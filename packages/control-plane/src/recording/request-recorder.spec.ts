@@ -635,7 +635,10 @@ describe('RequestRecorder', () => {
   });
 
   describe('learning contribution (add-semantic-learning task 3.3)', () => {
-    const vec = new Float32Array([0.1, 0.2, 0.3]);
+    // Values float32 represents exactly, so each serializes as written, and none can occur
+    // by chance in the draft: an ISO timestamp has 3 millisecond digits (`…:20.146Z`
+    // contains `0.1`, which once failed a substring check on [0.1, 0.2, 0.3]).
+    const vec = new Float32Array([0.8125, -0.4375, 0.28125]);
     const withSink = (): {
       recorder: RequestRecorder;
       enqueue: jest.Mock;
@@ -667,7 +670,8 @@ describe('RequestRecorder', () => {
       // The enqueued draft has NO vector anywhere.
       const d = enqueue.mock.calls[0]![0] as RequestLogDraft;
       expect(Object.values(d).some((v) => v instanceof Float32Array)).toBe(false);
-      expect(JSON.stringify(d)).not.toContain('0.1');
+      const json = JSON.stringify(d);
+      for (const x of vec) expect(json).not.toContain(String(x));
     });
 
     it('does NOT contribute when the decision-time gate was disabled', () => {

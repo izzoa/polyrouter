@@ -9,6 +9,7 @@ import {
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
   isNonRoutableVariant,
+  isWhollyBatchReserved,
   parseModelVariant,
   parseRoutingTarget,
 } from '@polyrouter/shared/server';
@@ -143,13 +144,23 @@ export interface RouteDecision {
   readonly chain: readonly RouteTarget[];
 }
 
-export type RouteErrorKind =
-  | 'unknown_model'
-  | 'ambiguous_model'
-  | 'empty_tier'
-  | 'unresolved_target'
-  | 'no_default'
-  | 'batch_only_model';
+/** The canonical list of resolver error kinds (clarify-batch-reserved-tier-refusal).
+ * `RouteErrorKind` derives from it, so the list cannot drift from the type, and the
+ * proxy's error-taxonomy test iterates it — every kind is checked in BOTH client
+ * envelopes rather than a hand-kept subset. A new kind lands here first; the
+ * control plane's `Record<RouteErrorKind, Mapped>` then fails to compile until the
+ * kind is mapped (the compile-time totality guard). */
+export const ROUTE_ERROR_KINDS = [
+  'unknown_model',
+  'ambiguous_model',
+  'empty_tier',
+  'unresolved_target',
+  'no_default',
+  'batch_only_model',
+  'batch_reserved_tier',
+] as const;
+
+export type RouteErrorKind = (typeof ROUTE_ERROR_KINDS)[number];
 
 export interface RouteError {
   readonly error: RouteErrorKind;
@@ -227,6 +238,27 @@ function resolveTier(
   const all = [...(snap.entriesByTierId.get(tier.id) ?? [])].sort(
     (a, b) => a.position - b.position,
   );
+  // A tier whose EVERY stored entry is reserved for batch is refused to a synchronous
+  // request as its own kind, `batch_reserved_tier` (clarify-batch-reserved-tier-
+  // refusal): the tenant set the whole tier aside, so "no models configured" would
+  // be false and the dashboard shows the entries. Three rules, each load-bearing:
+  //  - The condition is read from the STORED chain (`all`), never from what the
+  //    exclusions below left over. A later edit to the exclusion bookkeeping or to
+  //    the primary selection therefore cannot change which kind is returned, and a
+  //    chain with an UNRESERVED member (even a non-routable twin) is not a
+  //    reservation: it keeps `empty_tier`, because the tenant never reserved it.
+  //  - A wholly reserved chain whose position-0 entry is missing still reports the
+  //    reservation. The position-0 rule below guards against a config accident
+  //    silently promoting a fallback; here no member could serve a synchronous
+  //    request whatever sits at position 0, so the reservation is the operative
+  //    cause and `empty_tier` would repeat the false message.
+  //  - A reserved NON-ROUTABLE entry counts as reserved (the exclusion bookkeeping
+  //    below already gives the reservation precedence). In batch mode the same
+  //    entry is refused by name with `batch_only_model`.
+  // Batch mode never takes this branch: a batch is entitled to a reserved chain.
+  if (mode === 'sync' && isWhollyBatchReserved(all)) {
+    return { error: 'batch_reserved_tier', detail: tier.key };
+  }
   const modelById = (id: string): RouteModel | undefined => snap.models.find((m) => m.id === id);
   const nonRoutable = (e: RouteEntry): boolean => {
     const m = modelById(e.modelId);
@@ -272,8 +304,14 @@ function resolveTier(
         : dropped(atZero)
           ? entries[0] // position 0 was excluded → the next eligible member leads
           : atZero;
-  // A tier whose every member is non-routable is unusable — surfaced as the
-  // existing empty-tier error before any attempt, never a walk that cannot win.
+  // No primary: the tier is unusable here, surfaced as `empty_tier` before any
+  // attempt, never a walk that cannot win. A wholly batch-reserved chain was
+  // already answered above, so what still lands here is: a tier with no entries;
+  // a chain whose members are all non-routable with at least one UNRESERVED; reserved
+  // entries mixed with at least one unreserved non-routable entry; and a chain that
+  // is not wholly reserved but has no position-0 entry (no silent promotion).
+  // A batch resolution reaches it only for an empty tier, or for a chain with no
+  // reserved entry and no position 0.
   if (!primary) return { error: 'empty_tier', detail: tier.key };
   const chain: RouteTarget[] = [];
   if (mode === 'batch') {

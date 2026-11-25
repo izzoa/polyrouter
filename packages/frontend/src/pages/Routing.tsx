@@ -18,7 +18,7 @@ import { RangeSelector } from '../components/RangeSelector';
 import { Segmented } from '../components/Segmented';
 import { Toggle } from '../components/Toggle';
 import { BatchModeHelp } from '../components/BatchModeHelp';
-import type { TierEntryDto } from '../data/api';
+import type { RuleDto, TierDto, TierEntryDto } from '../data/api';
 import {
   layerSwitchState,
   semanticWorkloadMissingHalf,
@@ -52,7 +52,17 @@ import {
   type TargetsMatrixVm,
   type TargetsRowVm,
 } from '../data/targetsMatrix';
-import { isNonRoutableVariant } from '@polyrouter/shared';
+import {
+  isNonRoutableVariant,
+  isWhollyBatchReserved,
+  parseRoutingTarget,
+} from '@polyrouter/shared';
+import {
+  isEffectiveHeaderRule,
+  tierReservation,
+  type ImplicitPath,
+  type TierReservation,
+} from '../data/tierReservation';
 import { toCalibrationVm, toHistoryRows } from '../data/calibration';
 import { toLearningHistoryRows, toLearningVm } from '../data/semanticLearning';
 import { fmtUsd } from '../data/format';
@@ -191,7 +201,11 @@ function TargetSummary(props: { target: BandTargetState; unset: string }) {
           tt.kind === 'tier' ? (
             <span class="t-label" style="color:var(--text)">
               tier:{tt.key}
-              <Show when={!tt.empty}>
+              {/* A tier with nothing to serve shows no primary and fallback line: an empty
+                  one has none, and a wholly reserved one holds models that no synchronous
+                  request can reach, so listing them would read as serving
+                  (clarify-batch-reserved-tier-refusal D7). */}
+              <Show when={!tt.empty && !tt.batchOnly}>
                 <span style={TARGET_SUB_FONT}>
                   {' '}
                   <Icon name="chevronRight" size={11} /> {tt.primary}
@@ -602,16 +616,23 @@ function TargetCell(props: { cell: TargetCellVm; missingHalf: string }) {
     if (cell.scope !== null) return app.cleanWorkloadShadowed(cell.scope);
     return Promise.resolve();
   };
-  /** What an empty tier does, in this cell's own terms. */
-  const emptyText = (): string => {
+  /** What a tier that steers nothing does, in this cell's own terms: the cause, then the
+   * consequence, which is the same for every cause (an empty tier and a wholly
+   * batch-reserved one both leave the cell unusable). */
+  const unusableTierText = (cause: string): string => {
     const cell = c();
     const band = col().label.toLowerCase();
     if (cell.band === 'auto_workload')
-      return `This tier has no models — ${cell.scope ?? ''} requests are not claimed and follow the complexity path (band targets, then L2 and the cascade, then default).`;
+      return `${cause} — ${cell.scope ?? ''} requests are not claimed and follow the complexity path (band targets, then L2 and the cascade, then default).`;
     if (cell.scope === null)
-      return 'This tier has no models — the band steers nothing: confident verdicts fall through to default and the cascade cannot plan.';
-    return `This tier has no models — the ${cell.scope} ${band} band is unroutable for the class (no fall-back to the Any request target): its requests fall through to default.`;
+      return `${cause} — the band steers nothing: confident verdicts fall through to default and the cascade cannot plan.`;
+    return `${cause} — the ${cell.scope} ${band} band is unroutable for the class (no fall-back to the Any request target): its requests fall through to default.`;
   };
+  const emptyText = (): string => unusableTierText('This tier has no models');
+  /** A wholly reserved tier is NOT empty — it visibly holds models — so it never says
+   * "no models" (clarify-batch-reserved-tier-refusal D7). */
+  const batchOnlyText = (): string =>
+    unusableTierText('Every model in this tier is reserved for batch');
   const unresolvedText = (): string => {
     const cell = c();
     const band = col().label.toLowerCase();
@@ -698,6 +719,11 @@ function TargetCell(props: { cell: TargetCellVm; missingHalf: string }) {
           </Show>
           <Show when={c().notes.emptyTier}>
             <div style={TARGET_WARN_FONT}>{emptyText()}</div>
+          </Show>
+          <Show when={c().notes.batchOnlyTier}>
+            <div style={TARGET_WARN_FONT} data-testid="cell-batch-only">
+              {batchOnlyText()}
+            </div>
           </Show>
           <Show when={c().notes.unresolvedHint}>
             {(hint) => (
@@ -2705,6 +2731,71 @@ function FocusGuard(props: { onStranded: () => void; style?: string; children: J
   );
 }
 
+/** The line a caution says for one implicit path that reaches a wholly batch-reserved tier
+ * (clarify-batch-reserved-tier-refusal D8 item 3). Every sentence ends in what happens —
+ * "refused" — because status is never carried by the amber ink alone. */
+function CautionLine(props: { path: ImplicitPath }) {
+  const headerRule = (): string =>
+    props.path.kind === 'header_rule' ? `${props.path.name}: ${props.path.value}` : '';
+  return (
+    <div class="chain-caution-line" data-testid="tier-caution" data-path={props.path.kind}>
+      <Switch>
+        <Match when={props.path.kind === 'default_tier'}>
+          This is the default tier: requests that fall through to it are refused,{' '}
+          <span class="mono">auto</span> requests included.
+        </Match>
+        <Match when={props.path.kind === 'default_rule'}>
+          A default rule sends unmatched requests here — they are refused.
+        </Match>
+        <Match when={props.path.kind === 'header_rule'}>
+          Header rule <span class="mono">{headerRule()}</span> sends requests here — they are
+          refused.
+        </Match>
+      </Switch>
+    </div>
+  );
+}
+
+/** What a wholly batch-reserved tier means, under its card's header
+ * (clarify-batch-reserved-tier-refusal D8 items 2-3): a neutral statement, then the cautions
+ * for the implicit Layer-0 paths that reach it.
+ *
+ * The caution container is rendered on EVERY tier card, empty or not, because a live region
+ * that is inserted already holding its text is often not announced: it has to be in the
+ * accessibility tree before a toggle fills it. So while empty it must take no space and must
+ * not be `display:none`, `hidden` or hidden by `:empty` — each of those removes it from the
+ * tree. It carries no padding, margin, border or min-height of its own (`.chain-caution`);
+ * the spacing belongs to the lines, so an empty container is a 0px box.
+ *
+ * The lines are an `Index`: one line per path, updated in place. A `For` would key on each
+ * recomputation's fresh path objects and rebuild every line on any unrelated edit, which a
+ * screen reader can hear as the same caution announced again. */
+function TierBatchNotes(props: {
+  reservation: TierReservation;
+  labelOf: (e: TierEntryDto) => string;
+}) {
+  const first = (): string => {
+    const f = props.reservation.firstReserved;
+    return f === null ? '' : props.labelOf(f);
+  };
+  return (
+    <>
+      <Show when={props.reservation.batchOnly}>
+        <div class="chain-statement t-caption" data-testid="tier-batch-statement">
+          Interactive requests to this tier are refused — every entry is reserved for batch. Batches
+          sent to <span class="mono">POST /v1/batches</span> use <span class="mono">{first()}</span>{' '}
+          only.
+        </div>
+      </Show>
+      <div role="status" class="chain-caution" data-testid="tier-cautions">
+        <Index each={props.reservation.implicitPaths}>
+          {(path) => <CautionLine path={path()} />}
+        </Index>
+      </div>
+    </>
+  );
+}
+
 /**
  * The tier chains (redesign-auto-routing-pipeline D4): every chain card with its
  * drag, keyboard and tap reorder, batch reservation and add-model picker.
@@ -2753,6 +2844,11 @@ function TierChains() {
   const entryLabel = (e: TierEntryDto): string =>
     e.model?.externalModelId ?? modelById(e.modelId)?.externalModelId ?? e.modelId;
   const entries = (tierId: string): TierEntryDto[] => state.tierEntries[tierId] ?? [];
+  /** What the tier's batch reservations mean right now. Derived from the entries on screen,
+   * so the optimistic toggle updates it before its PUT returns. A plain function: its callers
+   * are boolean `Show` conditions and `TierBatchNotes`, which do the caching that matters. */
+  const reservationOf = (t: TierDto): TierReservation =>
+    tierReservation(t, entries(t.id), state.rules);
   const indexOfModel = (tierId: string, modelId: string): number =>
     entries(tierId).findIndex((e) => e.modelId === modelId);
   const orderOf = (tierId: string): string[] => entries(tierId).map((e) => e.modelId);
@@ -2876,7 +2972,7 @@ function TierChains() {
               data-dragging={drag()?.tierId === t.id ? 'true' : undefined}
             >
               <div class="chain-head">
-                <div style="display:flex;align-items:baseline;gap:8px;min-width:0">
+                <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0">
                   <span
                     class="mono"
                     id={`tier-h-${t.id}`}
@@ -2887,6 +2983,15 @@ function TierChains() {
                   <Show when={t.displayName ?? t.description}>
                     <span class="t-dense" style="color:var(--text3)">
                       {t.displayName ?? t.description}
+                    </span>
+                  </Show>
+                  {/* Every entry is reserved for batch: this tier refuses interactive requests
+                      (clarify-batch-reserved-tier-refusal). A static chip, Ink 2 on Chip Tone —
+                      no amber fill and no indigo, so it is not a second emphasis; the card's
+                      statement and cautions say what it means. */}
+                  <Show when={reservationOf(t).batchOnly}>
+                    <span class="chip chain-batch-chip" data-testid="tier-batch-only-chip">
+                      Batch only
                     </span>
                   </Show>
                 </div>
@@ -2918,6 +3023,7 @@ function TierChains() {
                   </Show>
                 </div>
               </div>
+              <TierBatchNotes reservation={reservationOf(t)} labelOf={entryLabel} />
               {/* THE GRID (fix-batch-capability-and-chain-alignment). The tracks
                   belong to the chain, not to the row: a grid declared per row sizes its
                   tracks from that row's own content, which is the ragged layout this
@@ -2929,6 +3035,15 @@ function TierChains() {
                     const dragging = (): boolean => {
                       const d = drag();
                       return d !== null && d.tierId === t.id && d.modelId === entry.modelId;
+                    };
+                    /** A reserved row after the lowest-position reserved one: a batch uses
+                     * only that first entry and interactive requests skip every reserved
+                     * one, so this row serves neither mode. */
+                    const notUsed = (): boolean =>
+                      reservationOf(t).laterReserved.includes(entry.modelId);
+                    const firstReservedLabel = (): string => {
+                      const f = reservationOf(t).firstReserved;
+                      return f === null ? '' : entryLabel(f);
                     };
                     return (
                       <div
@@ -3134,6 +3249,7 @@ function TierChains() {
                           when={
                             (entry.mode === 'batch' &&
                               !(modelById(entry.modelId)?.batchCapable ?? false)) ||
+                            notUsed() ||
                             nonRoutableNote(modelById(entry.modelId)) !== null ||
                             unlistedNote(modelById(entry.modelId), undefined) !== null
                           }
@@ -3150,6 +3266,15 @@ function TierChains() {
                             >
                               <span data-mode-orphaned={entry.modelId}>
                                 reserved for batch, but this provider has no batch API
+                              </span>
+                            </Show>
+                            {/* A later reserved row reads as a batch fallback unless it says
+                              otherwise: a batch goes only to the first reserved entry and
+                              never walks to another (clarify-batch-reserved-tier-refusal). */}
+                            <Show when={notUsed()}>
+                              <span data-mode-unused={entry.modelId}>
+                                Not used: interactive requests skip it, and a batch goes only to{' '}
+                                <span class="mono">{firstReservedLabel()}</span>.
                               </span>
                             </Show>
                             {/* A member stored before classification can be batch-only
@@ -3217,6 +3342,18 @@ function HeaderRules() {
   const providerNameFor = (m: Model | undefined): string | undefined =>
     m === undefined ? undefined : state.providers.find((p) => p.id === m.providerId)?.name;
   const headerRules = () => state.rules.filter((r) => r.matchType === 'header');
+  /** The rule's `tier:` target is wholly reserved for batch AND the rule is the one the proxy
+   * consults for its header name and value — a shadowed duplicate reaches nothing, so it gets
+   * no note (clarify-batch-reserved-tier-refusal D8 item 4). The same effectiveness test
+   * the tier card's caution uses. */
+  const refusesMatches = (ru: RuleDto): boolean => {
+    const parsed = parseRoutingTarget(ru.target);
+    if (parsed === null || parsed.kind !== 'tier') return false;
+    const tier = state.routingTiers.find((t) => t.key === parsed.key);
+    if (tier === undefined || !isWhollyBatchReserved(state.tierEntries[tier.id] ?? []))
+      return false;
+    return isEffectiveHeaderRule(ru, state.rules);
+  };
   // The rule's × stays on screen until the delete commits (D14). It is a glyph, so its
   // progressive label is its accessible name; the glyph itself does not change, nor its width.
   const deletingRule = createBusyMap();
@@ -3237,7 +3374,7 @@ function HeaderRules() {
           {(ru) => (
             <div
               class="mono t-dense"
-              style="display:flex;align-items:center;gap:8px;color:var(--text2);padding:8px;background:var(--bg);border:1px solid var(--border2);border-radius:6px"
+              style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--text2);padding:8px;background:var(--bg);border:1px solid var(--border2);border-radius:6px"
             >
               <span style="color:var(--text3)">
                 {ru.headerName}: {ru.headerValue ?? ''}
@@ -3262,6 +3399,15 @@ function HeaderRules() {
                     {note()}
                   </span>
                 )}
+              </Show>
+              <Show when={refusesMatches(ru)}>
+                <span
+                  data-batch-only-rule={ru.id}
+                  class="t-caption"
+                  style="color:var(--amber-text);overflow-wrap:anywhere"
+                >
+                  tier is batch only — matching requests are refused
+                </span>
               </Show>
               <button
                 type="button"

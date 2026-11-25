@@ -7,10 +7,10 @@
  * `FIXED_MESSAGE` is a `Record<string, …>` with a `?? 'provider error'` fallback and
  * is NOT — that silent-degradation path is closed here by test instead.
  */
-import { PROVIDER_ERROR_KINDS, ProviderError } from '@polyrouter/data-plane';
+import { PROVIDER_ERROR_KINDS, ProviderError, ROUTE_ERROR_KINDS } from '@polyrouter/data-plane';
 
 import { toSafeProviderMessage } from '../providers/providers.service';
-import { providerErrorToProxy, renderProxyError } from './proxy-errors';
+import { providerErrorToProxy, renderProxyError, routeError } from './proxy-errors';
 
 describe('every taxonomy kind has a client-facing mapping', () => {
   it.each([...PROVIDER_ERROR_KINDS])('%s maps to a sane proxy error', (kind) => {
@@ -173,6 +173,103 @@ describe('both protocol envelopes carry the distinction', () => {
       'openai',
     );
     expect((r.body as { error: { code: string } }).error.code).toBe('content_filter');
+  });
+});
+
+// clarify-batch-reserved-tier-refusal. The resolver's error kinds had no canonical list and
+// so no both-envelope test: `ROUTE_MAP` is compiler-total, but nothing checked that a route
+// kind is told apart from every other kind once the Anthropic envelope drops `code`. Driven
+// by `ROUTE_ERROR_KINDS`, so a kind added later is covered without editing this block.
+describe('every resolver kind has a client-facing mapping', () => {
+  const BATCH_RESERVED_MESSAGE =
+    'the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches';
+
+  it.each([...ROUTE_ERROR_KINDS])('%s maps to a sane proxy error', (kind) => {
+    const proxied = routeError({ error: kind, detail: 'internal-detail' });
+    expect(proxied.status).toBeGreaterThanOrEqual(400);
+    expect(proxied.publicMessage.length).toBeGreaterThan(0);
+    // `detail` is the resolver's internal field (a tier key or an external model id);
+    // it is never interpolated here (only `batch_only_model`'s derived base id is).
+    expect(proxied.publicMessage).not.toContain('internal-detail');
+  });
+
+  it('batch_reserved_tier is 400 / invalid_request_error / batch_reserved_tier with a fixed message', () => {
+    const proxied = routeError({ error: 'batch_reserved_tier', detail: 'batchonly' });
+    expect(proxied.status).toBe(400);
+    expect(proxied.errorType).toBe('invalid_request_error');
+    expect(proxied.code).toBe('batch_reserved_tier');
+    expect(proxied.publicMessage).toBe(BATCH_RESERVED_MESSAGE);
+  });
+
+  it('batch_reserved_tier renders the OpenAI envelope with its code', () => {
+    const r = renderProxyError(routeError({ error: 'batch_reserved_tier', detail: 't' }), 'openai');
+    expect(r.status).toBe(400);
+    expect(r.body).toEqual({
+      error: {
+        message: BATCH_RESERVED_MESSAGE,
+        type: 'invalid_request_error',
+        code: 'batch_reserved_tier',
+      },
+    });
+  });
+
+  it('batch_reserved_tier renders the Anthropic envelope with NO code', () => {
+    const r = renderProxyError(
+      routeError({ error: 'batch_reserved_tier', detail: 't' }),
+      'anthropic',
+    );
+    expect(r.status).toBe(400);
+    expect(r.body).toEqual({
+      type: 'error',
+      error: { type: 'invalid_request_error', message: BATCH_RESERVED_MESSAGE },
+    });
+    expect(JSON.stringify(r.body)).not.toContain('code');
+  });
+
+  // The tier is configuration the caller never named on a rule or `default` path, so the
+  // message is a constant: a tier key in it would disclose routing config to a key holder.
+  it('batch_reserved_tier never echoes the tier key in either envelope', () => {
+    for (const protocol of ['openai', 'anthropic'] as const) {
+      const r = renderProxyError(
+        routeError({ error: 'batch_reserved_tier', detail: 'secret-tier' }),
+        protocol,
+      );
+      expect(JSON.stringify(r.body)).not.toContain('secret-tier');
+    }
+  });
+
+  // The Anthropic envelope renders only `error.type` and `message`, so across the WHOLE
+  // taxonomy (resolver kinds and provider kinds, which share one client surface) no two
+  // kinds may share a status and message. `batch_only_model` is rendered without its base
+  // id here, which is its bare constant message.
+  it('no two kinds share a (status, message) pair in the Anthropic shape', () => {
+    const pair = (proxied: ReturnType<typeof routeError>): string => {
+      const r = renderProxyError(proxied, 'anthropic');
+      return `${String(r.status)}|${(r.body as { error: { message: string } }).error.message}`;
+    };
+    const seen = [
+      ...ROUTE_ERROR_KINDS.map((kind) => pair(routeError({ error: kind, detail: 'x' }))),
+      ...PROVIDER_ERROR_KINDS.map((kind) =>
+        pair(providerErrorToProxy(new ProviderError(kind, 'x'))),
+      ),
+    ];
+    expect(new Set(seen).size).toBe(ROUTE_ERROR_KINDS.length + PROVIDER_ERROR_KINDS.length);
+  });
+
+  // The kinds that share batch_reserved_tier's status: its message must differ from each.
+  it('batch_reserved_tier is distinct from every other 400 in the Anthropic shape', () => {
+    const message = (proxied: ReturnType<typeof routeError>): string =>
+      (renderProxyError(proxied, 'anthropic').body as { error: { message: string } }).error.message;
+    const mine = message(routeError({ error: 'batch_reserved_tier', detail: 'x' }));
+    for (const kind of ROUTE_ERROR_KINDS) {
+      if (kind === 'batch_reserved_tier') continue;
+      const other = routeError({ error: kind, detail: 'x' });
+      if (other.status === 400) expect(message(other)).not.toBe(mine);
+    }
+    for (const kind of PROVIDER_ERROR_KINDS) {
+      const other = providerErrorToProxy(new ProviderError(kind, 'x'));
+      if (other.status === 400) expect(message(other)).not.toBe(mine);
+    }
   });
 });
 

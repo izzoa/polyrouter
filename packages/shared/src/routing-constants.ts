@@ -21,6 +21,20 @@ export const MAX_MODELS_PER_TIER = 5;
  * alphanumerics / `-` / `_`. Keeps keys safe as header values and stable ids. */
 export const TIER_KEY_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,63})$/;
 
+/** A tier is WHOLLY batch-reserved when it holds at least one entry and EVERY
+ * stored entry has `mode: 'batch'` (clarify-batch-reserved-tier-refusal). Such a
+ * tier can never serve a synchronous request, whichever entry sits at position 0,
+ * so the proxy refuses it with `batch_reserved_tier` rather than `empty_tier`.
+ *
+ * ONE rule for both sides: the resolver (data plane) and the dashboard's Routing
+ * page call this same function, so the page and the proxy cannot disagree about
+ * which tiers are "batch only". An EMPTY list is false — an empty tier is a
+ * different state (`empty_tier`). Order-independent; reads only each entry's
+ * stored `mode`, never the position, the model, or what an exclusion left. */
+export function isWhollyBatchReserved(entries: readonly { readonly mode: string }[]): boolean {
+  return entries.length > 0 && entries.every((e) => e.mode === 'batch');
+}
+
 /** Valid rule match types (spec §5, §7.2). `header`/`default` drive Layer-0
  * resolution; `auto_high`/`auto_low` are Layer-1 structural band targets —
  * consumed only by the structural router (#13) and inert in Layer 0;

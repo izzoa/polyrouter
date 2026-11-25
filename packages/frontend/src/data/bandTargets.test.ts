@@ -154,6 +154,7 @@ describe('bandVms', () => {
       primary: 'GPT X',
       fallbacks: 1,
       empty: false,
+      batchOnly: false,
     });
     expect(vm.high.usable).toBe(true);
   });
@@ -174,6 +175,13 @@ describe('bandVms', () => {
     expect(vm.high.target).toMatchObject({ kind: 'tier', empty: true, primary: null });
     expect(vm.high.usable).toBe(false);
     expect(vm.cascadeNeedsBoth).toBe(true); // empty ≠ usable — the planner's truth
+  });
+
+  it('an EMPTY tier is `empty`, never `batchOnly` (the predicate is false for no entries)', () => {
+    const vm = bandVms(
+      input({ rules: [rule({ target: 'tier:premium' })], tierEntries: { 't-premium': [] } }),
+    );
+    expect(vm.high.target).toMatchObject({ kind: 'tier', empty: true, batchOnly: false });
   });
 
   it('a model target resolves with label, provider, and the model itself', () => {
@@ -309,5 +317,94 @@ describe('class-scoped bands (add-workload-scoped-bands)', () => {
     expect(structured.anyScoped).toBe(false);
     expect(anyScopedBandRule(rules)).toBe(true);
     expect(anyScopedBandRule([rule({ id: 'g' })])).toBe(false);
+  });
+});
+
+/* ── A wholly batch-reserved tier (clarify-batch-reserved-tier-refusal) ───────── */
+
+describe('a wholly batch-reserved tier target', () => {
+  type Entries = BandTargetsInput['tierEntries'];
+  const reserve = (tierId: string, modes: ('any' | 'batch')[]): Entries[string] =>
+    modes.map((mode, i) => ({
+      id: `${tierId}-e${String(i)}`,
+      tierId,
+      modelId: i % 2 === 0 ? 'm1' : 'm2',
+      position: i,
+      mode,
+      model: null,
+    }));
+  const withPremium = (modes: ('any' | 'batch')[]): Partial<BandTargetsInput> => ({
+    tierEntries: { ...input().tierEntries, 't-premium': reserve('t-premium', modes) },
+  });
+
+  it('is flagged batchOnly (not empty) and is NOT usable', () => {
+    const vm = bandVms(
+      input({ rules: [rule({ target: 'tier:premium' })], ...withPremium(['batch', 'batch']) }),
+    );
+    expect(vm.high.target).toMatchObject({
+      kind: 'tier',
+      key: 'premium',
+      empty: false,
+      batchOnly: true,
+    });
+    expect(vm.high.usable).toBe(false);
+  });
+
+  it('one reserved entry alone is wholly reserved', () => {
+    const vm = bandVms(
+      input({ rules: [rule({ target: 'tier:premium' })], ...withPremium(['batch']) }),
+    );
+    expect(vm.high.target).toMatchObject({ batchOnly: true });
+    expect(vm.high.usable).toBe(false);
+  });
+
+  it('a generic band on a wholly reserved tier makes cascadeNeedsBoth true with the cascade effective', () => {
+    const both = input({
+      rules: [
+        rule({ id: 'h', target: 'tier:premium' }),
+        rule({ id: 'l', matchType: 'auto_low', target: 'tier:cheap' }),
+      ],
+    });
+    expect(bandVms(both).cascadeNeedsBoth).toBe(false); // both usable: the control case
+    const reserved = bandVms({ ...both, ...withPremium(['batch', 'batch']) });
+    expect(reserved.high.usable).toBe(false);
+    expect(reserved.low.usable).toBe(true);
+    expect(reserved.cascadeNeedsBoth).toBe(true);
+    // The note is the cascade's own: it never appears with the cascade off.
+    expect(
+      bandVms({ ...both, ...withPremium(['batch']), cascadeEffective: false }).cascadeNeedsBoth,
+    ).toBe(false);
+  });
+
+  it('a MIXED tier (any one entry unreserved) stays usable, in either order', () => {
+    for (const modes of [
+      ['batch', 'any'],
+      ['any', 'batch'],
+      ['batch', 'any', 'batch'],
+    ] as const) {
+      const vm = bandVms(
+        input({ rules: [rule({ target: 'tier:premium' })], ...withPremium([...modes]) }),
+      );
+      expect(vm.high.target).toMatchObject({ kind: 'tier', empty: false, batchOnly: false });
+      expect(vm.high.usable).toBe(true);
+    }
+  });
+
+  it('never counts toward sameDestination — an unusable band has no destination', () => {
+    const rules = [
+      rule({ id: 'h', target: 'tier:premium' }),
+      rule({ id: 'l', matchType: 'auto_low', target: 'tier:premium' }),
+    ];
+    expect(bandVms(input({ rules })).sameDestination).toBe(true); // control: usable → same
+    expect(bandVms(input({ rules, ...withPremium(['batch', 'batch']) })).sameDestination).toBe(
+      false,
+    );
+  });
+
+  it('a class-scoped target reads the same rule (scopedBandVms)', () => {
+    const rules = [rule({ id: 'sc', workloadClass: 'code', target: 'tier:premium' })];
+    const vm = scopedBandVms(input({ rules, ...withPremium(['batch', 'batch']) }), 'code');
+    expect(vm.high.target).toMatchObject({ kind: 'tier', batchOnly: true });
+    expect(vm.high.usable).toBe(false);
   });
 });

@@ -11,6 +11,7 @@ export {
   resolveWorkloadTarget,
   bandRuleIsScoped,
   DECISION_LAYERS,
+  ROUTE_ERROR_KINDS,
 } from './resolve';
 export * from './structural';
 export type {

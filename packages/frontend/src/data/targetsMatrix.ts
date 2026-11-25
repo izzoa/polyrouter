@@ -34,11 +34,16 @@ import type { Model } from '../types';
  * - `unresolved` / `empty`: a rule whose target no longer resolves, or a tier
  *   with no models. A set-but-unusable scoped cell is one of these, never
  *   `inherit`: it is unroutable for the class, with no fall-back.
+ * - `batch_only` (clarify-batch-reserved-tier-refusal): a rule whose target tier
+ *   HOLDS models but every entry is reserved for batch — the resolver refuses
+ *   such a tier to a synchronous request, so the cell steers nothing, exactly as
+ *   an `empty` one does, and for the same set-but-unusable reasons. Its own kind
+ *   (never `empty`) because the tier is not empty and the cell must not say so.
  * - `readonly`: a reserved class's claim while the semantic workload source
  *   is not effective — an API-created rule is still carried for disclosure.
  * - `na`: the Any request row's Claim cell (a claim needs a class). */
 export type TargetCellKind =
-  'set' | 'inherit' | 'unset' | 'unresolved' | 'empty' | 'readonly' | 'na';
+  'set' | 'inherit' | 'unset' | 'unresolved' | 'empty' | 'batch_only' | 'readonly' | 'na';
 
 export type TargetColumn = 'claim' | 'strong' | 'cheap';
 
@@ -50,6 +55,10 @@ export interface TargetCellNotes {
   nonRoutable: Model | null;
   /** The target tier has no models: the cell steers nothing. */
   emptyTier: boolean;
+  /** The target tier holds models but every one is reserved for batch: the cell
+   * steers nothing (clarify-batch-reserved-tier-refusal). Never set together
+   * with `emptyTier`. */
+  batchOnlyTier: boolean;
   /** The late-binding guidance for an unresolved target, else null. */
   unresolvedHint: string | null;
 }
@@ -173,7 +182,7 @@ function kindOf(target: BandTargetState, whenUnset: 'unset' | 'inherit'): Target
     case 'unresolved':
       return 'unresolved';
     case 'tier':
-      return target.empty ? 'empty' : 'set';
+      return target.empty ? 'empty' : target.batchOnly ? 'batch_only' : 'set';
     case 'model':
       return 'set';
   }
@@ -184,6 +193,7 @@ function notesFor(target: BandTargetState): TargetCellNotes {
     nonRoutable:
       target.kind === 'model' && isNonRoutableVariant(target.model.variant) ? target.model : null,
     emptyTier: target.kind === 'tier' && target.empty,
+    batchOnlyTier: target.kind === 'tier' && target.batchOnly,
     unresolvedHint: unresolvedHint(target),
   };
 }
@@ -191,14 +201,19 @@ function notesFor(target: BandTargetState): TargetCellNotes {
 /** A band or claim target in one short phrase — the ONE label grammar the Targets
  * matrix and the Pipeline's status-now phrases share (split-auto-routing-readout-setup
  * D3), so a target reads the same wherever it is named. A degraded target keeps its
- * mark — `(empty)` for a tier with no models, `(unresolved)` for a literal that no
- * longer resolves — so no line presents an unusable target as healthy. */
+ * mark — `(empty)` for a tier with no models, `(batch only)` for a tier whose every
+ * entry is reserved for batch, `(unresolved)` for a literal that no longer
+ * resolves — so no line presents an unusable target as healthy. */
 export function targetLabel(t: BandTargetState): string {
   switch (t.kind) {
     case 'unset':
       return 'not set';
     case 'tier':
-      return t.empty ? `tier:${t.key} (empty)` : `tier:${t.key}`;
+      return t.empty
+        ? `tier:${t.key} (empty)`
+        : t.batchOnly
+          ? `tier:${t.key} (batch only)`
+          : `tier:${t.key}`;
     case 'model':
       return t.label;
     case 'unresolved':
@@ -305,7 +320,15 @@ function claimNoteOf(w: WorkloadVm): TargetsRowVm['claimNote'] {
   // A usable claim needs no row note: its band cells carry the claimed annotation.
   // An inert reserved row says it is inert, never that the bands apply.
   if (!w.live || w.effective === null || w.usable) return null;
-  const why = w.target.kind === 'unresolved' ? 'unresolved' : 'empty tier';
+  // The cause is worded for what it is. A wholly reserved tier is NOT "batch-only":
+  // on this page that word already names a non-routable variant (`nonRoutableNote`),
+  // and a deliberate reservation must not be reported in a variant's wording.
+  const why =
+    w.target.kind === 'unresolved'
+      ? 'unresolved'
+      : w.target.kind === 'tier' && w.target.batchOnly
+        ? 'all entries reserved for batch'
+        : 'empty tier';
   return {
     kind: 'unusable',
     text: `The Workload target for ${w.cls} is set but unusable (${why}) — it does not claim; the bands apply.`,

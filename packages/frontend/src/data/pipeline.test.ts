@@ -49,8 +49,13 @@ function model(id: string): Model {
   };
 }
 
-function entry(tierId: string, modelId: string, position: number): TierEntryDto {
-  return { id: `${tierId}-${modelId}`, tierId, modelId, position, mode: 'any', model: null };
+function entry(
+  tierId: string,
+  modelId: string,
+  position: number,
+  mode: TierEntryDto['mode'] = 'any',
+): TierEntryDto {
+  return { id: `${tierId}-${modelId}`, tierId, modelId, position, mode, model: null };
 }
 
 /** Both generic bands usable; `hollow` is an empty tier for the degraded cases. */
@@ -100,11 +105,14 @@ function input(
         { id: 't-premium', key: 'premium', displayName: null, description: null, createdAt: T0 },
         { id: 't-cheap', key: 'cheap', displayName: null, description: null, createdAt: T0 },
         { id: 't-hollow', key: 'hollow', displayName: null, description: null, createdAt: T0 },
+        { id: 't-batch', key: 'batchonly', displayName: null, description: null, createdAt: T0 },
         { id: 't-default', key: 'default', displayName: null, description: null, createdAt: T0 },
       ],
       tierEntries: {
         't-premium': [entry('t-premium', 'm1', 0), entry('t-premium', 'm2', 1)],
         't-cheap': [entry('t-cheap', 'm3', 0)],
+        // Wholly reserved for batch: holds models, but the proxy refuses it to sync.
+        't-batch': [entry('t-batch', 'm1', 0, 'batch'), entry('t-batch', 'm2', 1, 'batch')],
         't-default': [entry('t-default', 'm3', 0)],
       },
       models: [model('m1'), model('m2'), model('m3')],
@@ -585,6 +593,76 @@ describe('toPipelineVm — status now (D3)', () => {
     // Unset alone is a configuration choice, never a caution.
     const unset = toPipelineVm(input({ rules: [GENERIC[0]!] }));
     expect(status(unset, 'band').tone).toBe('neutral');
+  });
+
+  it('a wholly batch-reserved target shows (batch only) in caution tone, never (empty)', () => {
+    const vm = toPipelineVm(
+      input({ rules: [rule({ id: 'hi', matchType: 'auto_high', target: 'tier:batchonly' })] }),
+    );
+    expect(status(vm, 'band')).toMatchObject({
+      text: 'Strong: tier:batchonly (batch only) · Cheap: not set',
+      tone: 'caution',
+      routes: [
+        { from: 'Strong', to: 'tier:batchonly (batch only)' },
+        { from: 'Cheap', to: 'not set' },
+      ],
+    });
+    expect(statusText(vm)).not.toContain('(empty)');
+    // The cascade's own phrase names the same mark: both legs are not usable.
+    expect(status(vm, 'cascade')).toMatchObject({
+      text: 'On, but needs usable Strong and Cheap targets',
+      tone: 'caution',
+      lines: [{ text: 'Cheap: not set · Strong: tier:batchonly (batch only)' }],
+    });
+  });
+
+  it('a batch-only claim does not claim: it is counted as a configured claim that steers nothing', () => {
+    const vm = toPipelineVm(
+      input({
+        rules: [
+          ...GENERIC,
+          rule({
+            id: 'w',
+            matchType: 'auto_workload',
+            workloadClass: 'code',
+            target: 'tier:batchonly',
+          }),
+        ],
+      }),
+    );
+    expect(status(vm, 'workload').text).toBe('No class claims now');
+    expect(status(vm, 'workload').lines).toEqual([
+      { text: '1 configured claim steers nothing', tone: 'caution' },
+    ]);
+    expect(statusText(vm)).not.toContain('(empty)');
+  });
+
+  it('a batch-only generic Cheap is unusable, so only a class with its own usable Cheap cascades', () => {
+    const vm = toPipelineVm(
+      input({
+        rules: [
+          rule({ id: 'hi', matchType: 'auto_high', target: 'tier:premium' }),
+          rule({ id: 'lo', matchType: 'auto_low', target: 'tier:batchonly' }),
+          rule({ id: 'cc', matchType: 'auto_low', workloadClass: 'code', target: 'tier:cheap' }),
+        ],
+      }),
+    );
+    expect(status(vm, 'cascade')).toMatchObject({
+      text: 'On · Cheap first (tier:batchonly (batch only)), escalates to Strong (tier:premium)',
+      tone: 'neutral',
+      lines: [{ text: 'Only code can cascade — other ambiguous requests go to Default' }],
+    });
+    // Without the class's own Cheap, the batch-only band leaves nothing to cascade on.
+    const bare = toPipelineVm(
+      input({
+        rules: [
+          rule({ id: 'hi', matchType: 'auto_high', target: 'tier:premium' }),
+          rule({ id: 'lo', matchType: 'auto_low', target: 'tier:batchonly' }),
+        ],
+      }),
+    );
+    expect(status(bare, 'cascade').text).toBe('On, but needs usable Strong and Cheap targets');
+    expect(status(bare, 'cascade').tone).toBe('caution');
   });
 
   it('Confident band names unclaimed classes with their own targets, never claimed ones', () => {

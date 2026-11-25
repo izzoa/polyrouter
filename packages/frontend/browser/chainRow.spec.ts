@@ -8,8 +8,8 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 
-async function open(page: Page): Promise<void> {
-  await page.goto('/browser-harness.html?chain=1#/routing');
+async function open(page: Page, query = '?chain=1'): Promise<void> {
+  await page.goto(`/browser-harness.html${query}#/routing`);
   await page.waitForSelector('html[data-harness-ready="true"]');
   await page.waitForSelector('.chain-row');
   await page.waitForTimeout(300);
@@ -515,3 +515,319 @@ test.describe('chain row columns @desktop', () => {
     expect(spans!.belowContent, 'the note shares the content line').toBe(true);
   });
 });
+
+/**
+ * A wholly batch-reserved tier (clarify-batch-reserved-tier-refusal task 6.5).
+ *
+ * `?chain=batch` holds the default tier's four entries all reserved for batch, with an id
+ * that has no break opportunity first (so the statement and every later row's "Not used" note
+ * carry a token only `overflow-wrap` can wrap). No `default`-match rule is fixtured, so the
+ * fall-through caution shows, and one header rule targets the tier, so a second caution line
+ * and the Header rules row's "tier is batch only" note show too. The card then carries the
+ * chip, the statement, two caution lines and three row notes — the most new text this change
+ * puts on a card.
+ *
+ * Why a real browser: happy-dom lays nothing out, so no unit test can say that a chip wraps
+ * into the tier-name group instead of overflowing it, that a model id wraps inside a
+ * caption rather than widening the card (the card is `overflow: hidden`, so an overflow
+ * would be CLIPPED, not scrolled), or that an empty live region really measures 0px.
+ */
+/** The `?chain=batch` fixture's first reserved model id — no hyphen or slash, so only
+ * `overflow-wrap: anywhere` can break it. Mirrors `UNBROKEN_MODEL_ID` in
+ * `src/browserHarness.tsx`. */
+const UNBROKEN_MODEL_ID = 'claude_sonnet_4_5_20250929_enterprise_long_context_preview_edition';
+
+const RESERVED_TIER_VIEWPORTS = [
+  { name: '1440x900', width: 1440, height: 900, layout: 'columns' },
+  { name: '390x844', width: 390, height: 844, layout: 'lines' },
+  { name: '320x568', width: 320, height: 568, layout: 'lines' },
+] as const;
+
+/** The new text on the card, and whether each piece stays inside it. */
+async function reservedCardGeometry(page: Page) {
+  return page.evaluate(() => {
+    const card = document.querySelector('.panel[data-tier-id]');
+    if (!card) return null;
+    const c = card.getBoundingClientRect();
+    const inCard = (el: Element): boolean => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.left >= c.left - 0.5 && r.right <= c.right + 0.5;
+    };
+    // Each piece AND everything inside it (the Mono model id, tier key and header value are
+    // inline spans that wrap or overflow on their own).
+    const measure = (selector: string) => {
+      const els = [...card.querySelectorAll(selector)];
+      const all = els.flatMap((el) => [el, ...el.querySelectorAll('*')]);
+      return {
+        count: els.length,
+        outside: all.filter((el) => !inCard(el)).map((el) => el.tagName),
+        // A box whose content is wider than it is: the wrap failed and the card's own
+        // `overflow: hidden` is hiding the rest.
+        clipped: els.filter((el) => el.scrollWidth > el.clientWidth + 1).length,
+        text: els.map((el) => el.textContent ?? ''),
+      };
+    };
+    const chip = card.querySelector('[data-testid="tier-batch-only-chip"]');
+    const head = card.querySelector('.chain-head');
+    const headKids = head ? [...head.children] : [];
+    const chipBox = chip?.getBoundingClientRect();
+    return {
+      chip: measure('[data-testid="tier-batch-only-chip"]'),
+      statement: measure('[data-testid="tier-batch-statement"]'),
+      caution: measure('[data-testid="tier-caution"]'),
+      notes: measure('[data-mode-unused]'),
+      cautionHeight: card.querySelector('[data-testid="tier-cautions"]')?.getBoundingClientRect()
+        .height,
+      // The chip sits on the header's own band and over nothing that is not its own group.
+      chipInHead:
+        chipBox !== undefined && head !== null
+          ? chipBox.top >= head.getBoundingClientRect().top - 0.5 &&
+            chipBox.bottom <= head.getBoundingClientRect().bottom + 0.5
+          : false,
+      chipOverlaps:
+        chipBox === undefined
+          ? []
+          : headKids
+              .filter((k) => !k.contains(chip as Node))
+              .filter((k) => {
+                const r = k.getBoundingClientRect();
+                return (
+                  r.width > 0 &&
+                  chipBox.left < r.right - 0.5 &&
+                  r.left < chipBox.right - 0.5 &&
+                  chipBox.top < r.bottom - 0.5 &&
+                  r.top < chipBox.bottom - 0.5
+                );
+              })
+              .map((k) => (k as HTMLElement).className || k.tagName),
+      // Lines the statement's Mono id is broken across (one fragment top per line).
+      statementIdLines: (() => {
+        const id = card.querySelector('[data-testid="tier-batch-statement"] .mono:last-of-type');
+        if (!id) return 0;
+        const range = document.createRange();
+        range.selectNodeContents(id);
+        return new Set([...range.getClientRects()].map((x) => Math.round(x.top))).size;
+      })(),
+      // The chip stays inside the tier-name group that owns it. The card is wide enough to hide
+      // an overflow of the GROUP, so containment in the card alone would not see the chip
+      // running past it.
+      chipInGroup:
+        chipBox !== undefined && chip?.parentElement
+          ? chipBox.left >= chip.parentElement.getBoundingClientRect().left - 0.5 &&
+            chipBox.right <= chip.parentElement.getBoundingClientRect().right + 0.5
+          : false,
+      // The chip has wrapped onto a line of its own beneath the tier key.
+      chipWrapped:
+        chipBox !== undefined && chip?.previousElementSibling
+          ? chipBox.top >=
+            chip.parentElement!.firstElementChild!.getBoundingClientRect().bottom - 0.5
+          : false,
+      // The card is `overflow: hidden`: anything it clips shows up here and nowhere else.
+      cardClipped: card.scrollWidth - card.clientWidth,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+}
+
+for (const vp of RESERVED_TIER_VIEWPORTS) {
+  test.describe(`a wholly batch-reserved tier @${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('the chip, statement, caution and row notes stay inside the card', async ({ page }) => {
+      await open(page, '?chain=batch');
+      const g = await reservedCardGeometry(page);
+      expect(g, 'no tier card rendered').not.toBeNull();
+      // Anti-vacuity: every piece is really on the card, and the adversarial token really
+      // is in the places it is meant to stress.
+      expect(g!.chip.count, 'the Batch only chip is missing').toBe(1);
+      expect(g!.chip.text[0]).toBe('Batch only');
+      expect(g!.statement.count, 'the statement is missing').toBe(1);
+      expect(g!.caution.count, 'the default-tier and header-rule cautions').toBe(2);
+      expect(g!.caution.text[0]).toContain('This is the default tier');
+      expect(g!.caution.text[1]).toContain('x-polyrouter-tier: nightly-reprocessing-batch-queue');
+      // Rows 2-4 of four reserved entries; the first is the one a batch goes to.
+      expect(g!.notes.count, 'every reserved row after the first carries the note').toBe(3);
+      expect(g!.statement.text[0], 'the unbroken id must be in the statement').toContain(
+        UNBROKEN_MODEL_ID,
+      );
+      for (const n of g!.notes.text)
+        expect(n, 'the unbroken id must be in each note').toContain(UNBROKEN_MODEL_ID);
+      // The statement and the caution are real blocks: a 0px live region here would make
+      // the 0px measurement on a mixed tier (below) mean nothing.
+      expect(
+        g!.cautionHeight,
+        'the caution region has no height while it holds a line',
+      ).toBeGreaterThan(0);
+      // Containment.
+      expect(g!.chip.outside, 'the chip escapes the card').toEqual([]);
+      expect(g!.statement.outside, 'the statement escapes the card').toEqual([]);
+      expect(g!.caution.outside, 'the caution escapes the card').toEqual([]);
+      expect(g!.notes.outside, 'a row note escapes the card').toEqual([]);
+      // No box is wider than it is: the long id WRAPPED rather than being clipped.
+      expect(g!.statement.clipped, 'the statement clips its own text').toBe(0);
+      expect(g!.caution.clipped, 'the caution clips its own text').toBe(0);
+      expect(g!.notes.clipped, 'a row note clips its own text').toBe(0);
+      // The id is wider than the line below the desktop layout, so it must have been broken
+      // INSIDE the token across lines. (Anti-vacuity: were it narrower than the line, none of
+      // the containment checks above would be stressing `overflow-wrap`.)
+      if (vp.layout === 'lines')
+        expect(
+          g!.statementIdLines,
+          'the id was not broken across lines although it is wider than the card',
+        ).toBeGreaterThan(1);
+      // At the narrowest width the tier key, its display name and the chip cannot share a
+      // line, so the chip must have wrapped (anti-vacuity for the group's `flex-wrap`)...
+      if (vp.width === 320)
+        expect(g!.chipWrapped, 'nothing is forcing the chip to wrap at 320').toBe(true);
+      // ...and wherever it lands it stays inside the group.
+      expect(g!.chipInGroup, 'the chip runs past its tier-name group').toBe(true);
+      expect(g!.chipInHead, 'the chip leaves the header band').toBe(true);
+      expect(g!.chipOverlaps, 'the chip paints over the header controls').toEqual([]);
+      expect(g!.cardClipped, 'the card clips content it cannot show').toBeLessThanOrEqual(1);
+      expect(g!.docOverflow, 'the page scrolls horizontally').toBeLessThanOrEqual(1);
+    });
+
+    test('the chain rows of that tier keep their geometry', async ({ page }) => {
+      await open(page, '?chain=batch');
+      if (vp.layout === 'columns') {
+        // Desktop: the columns the chain owns are still shared by every row, with the long
+        // id and the notes in play.
+        const g = await columnEdges(page);
+        expect(g.rows).toBe(4);
+        for (const [name, edges] of Object.entries(g.cols)) {
+          expect(edges.some(Number.isNaN), `${name} is missing from a row`).toBe(false);
+          const spread = Math.max(...edges) - Math.min(...edges);
+          expect(
+            spread,
+            `${name} lands at ${edges.map((n) => n.toFixed(1)).join(' / ')}`,
+          ).toBeLessThan(0.5);
+        }
+        const over = await page.evaluate(() =>
+          [...document.querySelectorAll('.chain-row')].flatMap((row, i) =>
+            ['.chain-id', '.chain-price']
+              .map((sel) => ({ sel, el: row.querySelector(sel) }))
+              .filter(({ el }) => el !== null && el.scrollWidth > el.clientWidth + 1)
+              .map(({ sel }) => `row ${String(i)} ${sel}`),
+          ),
+        );
+        expect(over, 'a cell overflows its column').toEqual([]);
+        // Each row note spans its row on its own line rather than claiming a column.
+        const spans = await page.evaluate(() =>
+          [...document.querySelectorAll('.chain-row')]
+            .map((row, i) => {
+              const notes = row.querySelector('.chain-notes');
+              if (!notes) return null;
+              const r = row.getBoundingClientRect();
+              const n = notes.getBoundingClientRect();
+              const id = row.querySelector('.chain-id')!.getBoundingClientRect();
+              return { i, widthRatio: n.width / r.width, belowContent: n.top >= id.bottom - 0.5 };
+            })
+            .filter((x) => x !== null),
+        );
+        expect(spans.length, 'rows 2-4 carry a note').toBe(3);
+        for (const sp of spans) {
+          expect(
+            sp.widthRatio,
+            `row ${String(sp.i)}'s note is confined to a column`,
+          ).toBeGreaterThan(0.8);
+          expect(sp.belowContent, `row ${String(sp.i)}'s note shares the content line`).toBe(true);
+        }
+      } else {
+        // Below the narrow threshold the row is a wrapping flex line; its own assertions
+        // hold on every row of the reserved tier, notes included.
+        for (let i = 0; i < 4; i++) {
+          const g = await rowGeometry(page, i);
+          expect(g, `row ${String(i)} did not render`).not.toBeNull();
+          expect(g!.idWidth, `row ${String(i)}'s model id is collapsed`).toBeGreaterThan(80);
+          expect(g!.overlaps, `row ${String(i)}'s children overlap`).toEqual([]);
+          expect(g!.escaping, `row ${String(i)}'s children escape the row`).toEqual([]);
+          expect(g!.undersized, `row ${String(i)}'s move controls`).toEqual([]);
+        }
+        const lines = await page.evaluate(() => {
+          const row = document.querySelector('.chain-row');
+          const h = row?.querySelector('.drag-handle')?.getBoundingClientRect();
+          const b = row?.querySelector('.pos-badge')?.getBoundingClientRect();
+          return h && b ? b.left >= h.right - 0.5 && b.top < h.bottom - 0.5 : null;
+        });
+        expect(lines, 'the row stacked one cell per line').toBe(true);
+      }
+    });
+
+    test('the Header rules row carries its note without overflowing', async ({ page }) => {
+      // The row is a flex line that wraps (`flex-wrap`), so the note drops under the rule
+      // instead of widening the card past the viewport at 320.
+      await open(page, '?chain=batch');
+      const out = await page.evaluate(() => {
+        const note = document.querySelector('[data-batch-only-rule]');
+        const row = note?.parentElement;
+        const panel = row?.closest('.panel');
+        if (!note || !row || !panel) return null;
+        const n = note.getBoundingClientRect();
+        const r = row.getBoundingClientRect();
+        const p = panel.getBoundingClientRect();
+        const kids = [...row.children].map((k) => k.getBoundingClientRect());
+        return {
+          text: note.textContent,
+          noteInRow: n.left >= r.left - 0.5 && n.right <= r.right + 0.5,
+          rowInPanel: r.left >= p.left - 0.5 && r.right <= p.right + 0.5,
+          rowClipped: row.scrollWidth - row.clientWidth,
+          kidsInRow: kids.every((k) => k.left >= r.left - 0.5 && k.right <= r.right + 0.5),
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      expect(out, 'the Header rules row or its note is missing').not.toBeNull();
+      expect(out!.text).toContain('tier is batch only');
+      expect(out!.noteInRow, 'the note escapes its row').toBe(true);
+      expect(out!.kidsInRow, 'a part of the rule row escapes it').toBe(true);
+      expect(out!.rowInPanel, 'the rule row escapes the Header rules card').toBe(true);
+      expect(out!.rowClipped, 'the rule row clips content').toBeLessThanOrEqual(1);
+      expect(out!.docOverflow, 'the page scrolls horizontally').toBeLessThanOrEqual(1);
+    });
+
+    test('a tier card that is not batch only keeps an EMPTY, 0px, announced caution region', async ({
+      page,
+    }) => {
+      // The default `?chain=1` tier is MIXED (one reserved entry among four), so the region
+      // is empty. It must take no space, or every card without a caution gains a blank
+      // strip; and it must stay in the accessibility tree, or a screen reader misses the
+      // first announcement when a toggle fills it (design D8 item 3).
+      await open(page);
+      const region = page.getByTestId('tier-cautions');
+      await expect(region).toHaveCount(1);
+      const m = await region.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          height: el.getBoundingClientRect().height,
+          display: cs.display,
+          visibility: cs.visibility,
+          hiddenAttr: el.hasAttribute('hidden'),
+          children: el.childElementCount,
+          // The spacing belongs to the lines, so the region has none of its own.
+          box: [
+            cs.paddingTop,
+            cs.paddingBottom,
+            cs.marginTop,
+            cs.marginBottom,
+            cs.borderTopWidth,
+            cs.borderBottomWidth,
+            cs.minHeight,
+          ],
+        };
+      });
+      expect(m.children, 'the mixed tier must not carry a caution line').toBe(0);
+      expect(m.height, 'an empty caution region takes space').toBe(0);
+      expect(m.display, 'display:none drops the live region from the accessibility tree').not.toBe(
+        'none',
+      );
+      expect(m.visibility).not.toBe('hidden');
+      expect(m.hiddenAttr, 'the hidden attribute drops it from the accessibility tree').toBe(false);
+      expect(m.box.map((v) => (v === 'normal' ? '0px' : v))).toEqual(Array(7).fill('0px'));
+      // Playwright's role query excludes anything hidden for ARIA, so a match here is the
+      // region being present in the accessibility tree while empty.
+      await expect(page.getByRole('status').and(region)).toHaveCount(1);
+      // And no chip or statement on a tier that still serves.
+      await expect(page.getByTestId('tier-batch-only-chip')).toHaveCount(0);
+      await expect(page.getByTestId('tier-batch-statement')).toHaveCount(0);
+    });
+  });
+}

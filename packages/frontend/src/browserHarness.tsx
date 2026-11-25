@@ -286,6 +286,27 @@ const TIER_ENTRIES = [
   },
 }));
 
+// A WHOLLY reserved default tier (clarify-batch-reserved-tier-refusal task 6.5), opt-in via
+// `?chain=batch` so every other suite keeps the mixed chain above. The same four entries,
+// every one held for batch, in reverse order, so the fixture's longest model is first. The
+// statement ("Batches ... use {first reserved label} only") and every later row's "Not used"
+// note name the lowest-position reserved entry, so whatever that entry is called is the
+// longest token the new text carries.
+//
+// That entry's id is given NO break opportunity (underscores, no hyphen or slash): a
+// hyphenated id wraps at its hyphens whatever the stylesheet says, so it could never show
+// that `overflow-wrap: anywhere` is doing any work. A tenant-chosen id or tier key without
+// hyphens is the case that rule exists for. No rule is fixtured, so the seeded `default`
+// tier is the fall-through and the caution shows.
+const batchOnlyChain = params.get('chain') === 'batch';
+const UNBROKEN_MODEL_ID = 'claude_sonnet_4_5_20250929_enterprise_long_context_preview_edition';
+const BATCH_ONLY_ENTRIES = [...TIER_ENTRIES].reverse().map((e, i) => ({
+  ...e,
+  position: i,
+  mode: 'batch' as const,
+  model: i === 0 ? { ...e.model, externalModelId: UNBROKEN_MODEL_ID } : e.model,
+}));
+
 // Batch jobs (add-batch-inference, task 7.3). Ten columns is the widest table in the
 // app, so the batches fixture carries the worst case for EVERY one of them at once: the
 // long model id and provider label that already drive requests-table overflow, plus the
@@ -416,7 +437,10 @@ const CHAIN_PRICES = [
 const CHAIN_MODELS = TIER_ENTRIES.map((e, i) => ({
   id: e.modelId,
   providerId: 'p1',
-  externalModelId: e.model.externalModelId,
+  // The `?chain=batch` fixture renames the last model (see BATCH_ONLY_ENTRIES), and the
+  // catalog must agree with the entry that embeds it.
+  externalModelId:
+    batchOnlyChain && e.modelId === 'm-3' ? UNBROKEN_MODEL_ID : e.model.externalModelId,
   displayName: null,
   // contextWindow omitted: absent = unknown (honest-model-capabilities)
   supportsTools: false,
@@ -508,8 +532,27 @@ const client = new FakeApiClient({
   adminUsers: ADMIN_USERS,
   adminInvites: INVITES,
   batchJobs: params.get('batches') === 'states' ? [...BATCH_STATE_JOBS, ...BATCH_JOBS] : BATCH_JOBS,
-  ...(params.get('chain') === '1'
-    ? { tierEntries: { 'tier-default': TIER_ENTRIES }, models: { p1: CHAIN_MODELS } }
+  ...(params.get('chain') === '1' || batchOnlyChain
+    ? {
+        tierEntries: { 'tier-default': batchOnlyChain ? BATCH_ONLY_ENTRIES : TIER_ENTRIES },
+        models: { p1: CHAIN_MODELS },
+      }
+    : {}),
+  // The `?chain=batch` tier carries a display name whose longest word cannot shrink, so at
+  // the narrowest width the tier name, that name and the "Batch only" chip together are wider
+  // than the header's own line and the chip has to wrap beneath them.
+  ...(batchOnlyChain
+    ? {
+        tiers: [
+          {
+            id: 'tier-default',
+            key: 'default',
+            displayName: 'Nightly reprocessing',
+            description: null,
+            createdAt: '2026-08-01T09:00:00.000Z',
+          },
+        ],
+      }
     : {}),
   ...(autoPerf ? { autoPerf } : {}),
   ...(bodyCaptureStatus ? { bodyCaptureStatus } : {}),
@@ -1080,7 +1123,7 @@ if (params.get('costs') === 'split') {
 // a price, a tier target with fallbacks, a shadowed duplicate, an unresolved scoped rule
 // under a usable claim, an empty-tier claim and scoped band, and an API-created rule on
 // an inert reserved row — over a catalog whose labels push every picker to its cap.
-if (params.get('targets') === '1') {
+if (params.get('targets') === '1' || params.get('targets') === 'batch') {
   const pid = 'p-targets';
   client.providers = [
     {
@@ -1132,7 +1175,10 @@ if (params.get('targets') === '1') {
       tierId: 't-nightly',
       modelId: `m-t${String(i)}`,
       position: i,
-      mode: 'any' as const,
+      // `?targets=batch` holds every entry of the nightly tier for batch, so the cells that
+      // target it (a generic band, a scoped band, a claim) render the batch-only state beside
+      // the empty tier's (clarify-batch-reserved-tier-refusal task 6.6).
+      mode: params.get('targets') === 'batch' ? ('batch' as const) : ('any' as const),
       model: null,
     })),
     't-empty': [],
@@ -1165,6 +1211,33 @@ if (params.get('targets') === '1') {
     rule('structured-high', 'auto_high', 'structured', 'tier:empty-staging'),
     rule('research-claim', 'auto_workload', 'research', 'model:m-t0', 5),
     rule('research-claim-dupe', 'auto_workload', 'research', 'model:m-t1'),
+  ];
+  // The batch-only variant adds the third cell type that can target the reserved tier (a
+  // class-scoped band), beside the generic band (`g-low`) and the claim (`code-claim`) the
+  // base rules already point at it.
+  if (params.get('targets') === 'batch')
+    client.rules = [
+      ...client.rules,
+      rule('vision-low', 'auto_low', 'vision', 'tier:nightly-reprocessing'),
+    ];
+}
+
+// The wholly reserved tier's other implicit path (clarify-batch-reserved-tier-refusal task 6.5):
+// a header rule that sends matching requests to it. It adds a second caution line to the tier
+// card and the "tier is batch only" note to the Header rules row, so the browser suite measures
+// both at the locked widths. Still no `default`-match rule, so the fall-through caution stays.
+if (batchOnlyChain) {
+  client.rules = [
+    {
+      id: 'batch-only-header',
+      matchType: 'header',
+      workloadClass: null,
+      headerName: 'x-polyrouter-tier',
+      headerValue: 'nightly-reprocessing-batch-queue',
+      target: 'tier:default',
+      priority: 0,
+      createdAt: '2026-08-01T09:00:00.000Z',
+    },
   ];
 }
 

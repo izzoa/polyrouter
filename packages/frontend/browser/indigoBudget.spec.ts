@@ -180,7 +180,13 @@ async function* views(page: Page): AsyncGenerator<string> {
   await open(page, '/browser-harness.html?chain=1#/routing');
   await store(page, 'setRoutingSection', 'tiers');
   yield 'routing / Tiers & headers';
-  for (const query of ['', '?semantic=1']) {
+  // clarify-batch-reserved-tier-refusal (task 6.6): a wholly reserved tier, with its chip,
+  // statement, caution lines, row notes and a Header rules note, spends no indigo.
+  await open(page, '/browser-harness.html?chain=batch#/routing');
+  await store(page, 'setRoutingSection', 'tiers');
+  yield 'routing / Tiers & headers (a batch-only tier)';
+  // ...and so do the Targets matrix cells that target one.
+  for (const query of ['', '?semantic=1', '?targets=batch']) {
     await open(page, `/browser-harness.html${query}#/routing`);
     await store(page, 'setRoutingSection', 'auto');
     await page.waitForSelector('[data-testid="pipeline-stage"]');

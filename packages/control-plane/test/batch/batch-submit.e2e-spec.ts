@@ -548,16 +548,20 @@ describe('batch submission — Phase B §3 (add-batch-inference)', () => {
       { modelId: capped.models['gpt-4o']!, mode: 'batch' },
     ]);
     // Batch resolution does not apply the synchronous exclusion — otherwise the one
-    // configuration a batch is entitled to use would answer `empty_tier`.
+    // configuration a batch is entitled to use would be refused with the
+    // `batch_reserved_tier` that interactive traffic gets for it (below).
     const res = await submit(capped.key, doc('bulk-only', [item('a')]));
     expect(res.status).toBe(202);
-    // And the same tier refuses interactive traffic, loudly.
+    // And the same tier refuses interactive traffic, loudly — as the reservation it is
+    // (clarify-batch-reserved-tier-refusal), pointing the caller at this very endpoint,
+    // not as an `empty_tier` claiming the tier has no models.
     const sync = await request(server)
       .post('/v1/chat/completions')
       .set('Authorization', `Bearer ${capped.key}`)
       .send({ model: 'bulk-only', messages: [{ role: 'user', content: 'hi' }] });
     expect(sync.status).toBe(400);
-    expect(sync.body.error.code).toBe('empty_tier');
+    expect(sync.body.error.code).toBe('batch_reserved_tier');
+    expect(sync.body.error.message).toContain('POST /v1/batches');
   });
 
   it('preserves stored modes when a chain is rewritten by ids alone', async () => {

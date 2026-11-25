@@ -2356,6 +2356,47 @@ button:disabled[aria-busy='true'] {
     400 0.6875rem/1rem 'Geist',
     sans-serif;
   color: var(--amber-text);
+  /* A model id in a note is a long unbroken token: it wraps rather than widening the row. */
+  overflow-wrap: anywhere;
+}
+
+/* ---- a wholly batch-reserved tier (clarify-batch-reserved-tier-refusal D8) ----
+ *
+ * The chip is the static 20px `.chip` (Ink 2 on Chip Tone — no amber fill, no indigo, so it
+ * is not a second emphasis). The tier name's group aligns its items on a baseline; a chip in
+ * a taller line is centred (DESIGN.md), and its label never wraps inside it. */
+.chain-batch-chip {
+  align-self: center;
+  color: var(--text2);
+  white-space: nowrap;
+}
+
+/* The neutral statement under the header: Ink 3, one more rule under the header's own. A
+   tier key or model id in it wraps rather than overflowing the card. */
+.chain-statement {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border2);
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
+
+/* The caution region. It is rendered on every tier card, EMPTY on most, and it is a live
+   region: it must take no space while empty and must stay in the accessibility tree, so this
+   rule sets NO padding, margin, border or min-height, and never `display: none` (not under
+   `:empty` either, not `hidden`) — each of those would drop the region from the tree and the
+   first announcement into it is then often missed. Spacing belongs to `.chain-caution-line`,
+   so an empty region is a 0px box. */
+.chain-caution {
+  font:
+    400 0.6875rem/1rem 'Geist',
+    sans-serif;
+  color: var(--amber-text);
+}
+.chain-caution-line {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border2);
+  /* A header name, its value or `auto` is a Mono token: it wraps rather than overflowing. */
+  overflow-wrap: anywhere;
 }
 
 /* The batch reservation control (add-batch-mode-routing). Sits before the action group

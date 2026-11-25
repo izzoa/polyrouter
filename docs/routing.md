@@ -17,6 +17,20 @@ Whatever layer decides, the tier's fallback chain applies on provider failure, b
 enforced, and the decision (`decision_layer` + `routing_reason`) is recorded for the
 inspector. If a smart layer is unavailable, `auto` silently degrades to the default tier.
 
+**Batch-only tiers.** A tier whose every entry is reserved for batch (the Routing page
+marks it **Batch only**) has no capacity for interactive traffic. A synchronous request
+that resolves to it — by the `model` field, the `x-polyrouter-tier` header, a header or
+default rule, or the `default` tier itself — is refused on every one of those paths with
+`400 batch_reserved_tier`, before any upstream call, and nothing is recorded for the
+refused request. The message points at `POST /v1/batches`. A tier with no models at all
+still answers `empty_tier`, and so does one that mixes reserved entries with an unreserved
+entry that cannot serve. A band or workload target that names a batch-only tier never
+produces this error: like an empty tier, it counts as unusable and `auto` falls through to
+the default decision (which is refused only if the `default` tier is itself batch-only).
+Naming a reserved model directly still works, because a reservation steers routing and is
+not an access control. Batch work goes to `POST /v1/batches`, which sends it to the tier's
+lowest-position reserved entry only.
+
 ## Workload routing
 
 Beside the complexity bands, every `auto` request that Layer 1 evaluates records a

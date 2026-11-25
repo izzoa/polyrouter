@@ -15,6 +15,10 @@ heading is started.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A tier reserved wholly for batch is refused by name, and the Routing page says so.** A synchronous request that reaches a tier whose every entry is reserved for batch now gets `400 batch_reserved_tier` (type `invalid_request_error`, message `the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches`) instead of `empty_tier` claiming the tier has no models; status and type are unchanged, a tier with no models or with an unreserved entry that cannot serve keeps `empty_tier`, and a refused request is still not recorded. The Routing page marks such a tier Batch only, cautions when the `default` tier, the effective default rule or the effective header rule sends requests to it, and shows a band or workload target on it as `(batch only)`, not usable, as it already behaved.
+
 ## [0.34.0] — 2026-11-14
 
 [Release](https://github.com/izzoa/polyrouter/releases/tag/v0.34.0) ·

@@ -2042,8 +2042,8 @@ for (const vp of [
 const MATRIX_COLUMNS = ['claim', 'strong', 'cheap'] as const;
 const MATRIX_ROWS = 6; // "Any request" + code, vision, structured, research, writing
 
-async function openTargetsMatrix(page: Page): Promise<void> {
-  await open(page, '#/routing', '?targets=1');
+async function openTargetsMatrix(page: Page, query = '?targets=1'): Promise<void> {
+  await open(page, '#/routing', query);
   await openRoutingSection(page, 'Auto routing');
   // The whole tab, details included: an overflow the matrix causes and one a stage
   // detail causes look the same from the document's side.
@@ -2145,6 +2145,60 @@ test.describe('Targets matrix at the reflow width (?targets=1)', () => {
     }
   });
 });
+
+/** A batch-only tier in the matrix (clarify-batch-reserved-tier-refusal task 6.5). `?targets=batch`
+ * holds every entry of the nightly tier for batch, so a generic band, a claim and a class-scoped
+ * band all target a tier that serves no synchronous request. Each cell's warning opens "Every
+ * model in this tier is reserved for batch" — longer than the empty tier's — and must wrap inside
+ * its cell rather than widen the row or the document at any locked width. */
+for (const vp of [
+  { name: '1440x900', width: 1440, height: 900 },
+  { name: '390x844', width: 390, height: 844 },
+  { name: '320x568', width: 320, height: 568 },
+]) {
+  test.describe(`Targets matrix with a batch-only tier @${vp.name} (?targets=batch)`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('its three warnings state the reservation and stay inside the pane', async ({ page }) => {
+      await openTargetsMatrix(page, '?targets=batch');
+      const warnings = page.locator('[data-testid="cell-batch-only"]');
+      // Anti-vacuity: one per cell type — generic band, claim, scoped band.
+      await expect(warnings).toHaveCount(3);
+      const texts = (await warnings.allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim());
+      for (const t of texts) {
+        expect(t).toContain('Every model in this tier is reserved for batch');
+        expect(t, 'a reserved tier is not an empty one').not.toContain('no models');
+      }
+      // The three consequence endings, one each.
+      expect(texts.filter((t) => t.includes('the band steers nothing'))).toHaveLength(1);
+      expect(texts.filter((t) => t.includes('requests are not claimed'))).toHaveLength(1);
+      expect(texts.filter((t) => t.includes('is unroutable for the class'))).toHaveLength(1);
+      // Geometry: nothing wider than the document, and no glyph past the content pane.
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow.scrollWidth, 'the matrix overflows the document').toBeLessThanOrEqual(
+        overflow.clientWidth + 1,
+      );
+      const geom = await paneOverflow(page, '[data-testid="targets-matrix"]');
+      expect(geom.count).toBe(1);
+      expect(geom.escapes, 'matrix content escapes the pane').toEqual([]);
+      // Each warning is inside its own cell.
+      const outside = await page.evaluate(
+        () =>
+          [...document.querySelectorAll('[data-testid="cell-batch-only"]')].filter((w) => {
+            const cell = w.closest('[data-testid="targets-cell"]');
+            if (!cell) return true;
+            const a = w.getBoundingClientRect();
+            const b = cell.getBoundingClientRect();
+            return a.left < b.left - 0.5 || a.right > b.right + 0.5;
+          }).length,
+      );
+      expect(outside, 'a batch-only warning escapes its cell').toBe(0);
+    });
+  });
+}
 
 test.describe('Targets matrix above table-fit-targets (?targets=1)', () => {
   test.use({ viewport: { width: 1440, height: 900 } });

@@ -278,6 +278,15 @@ async function seedTenant(
     models['oai-nofunds1']!,
   ]);
   await port.tiers.insert(principal, { key: 'empty' }); // no entries
+  // clarify-batch-reserved-tier-refusal: every entry reserved for batch, so no synchronous
+  // request can be served from it — and, unlike `empty`, it DOES hold models.
+  {
+    const t = await port.tiers.insert(principal, { key: 'batchonly' });
+    await port.routingEntries.replaceForTier(principal, t.id, [
+      { modelId: models['gpt-4o']!, mode: 'batch' },
+      { modelId: models['claude-x']!, mode: 'batch' },
+    ]);
+  }
   // add-honest-user-agent: a chain whose first member fails before its first token,
   // so both upstream attempts of one request are recorded by the stub.
   {
@@ -491,6 +500,143 @@ describe('inference proxy e2e', () => {
     const res = await chat(A.key, { model: 'empty', messages: [] });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('empty_tier');
+  });
+
+  // --- a wholly batch-reserved tier (clarify-batch-reserved-tier-refusal) ---
+
+  describe('a wholly batch-reserved tier', () => {
+    const BATCH_RESERVED_MESSAGE =
+      'the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches';
+
+    const anthropicChat = (key: string, body: object) =>
+      request(server).post('/v1/messages').set('x-api-key', key).send(body);
+
+    const requestLogRows = async (userId: string): Promise<string> =>
+      (
+        await pool.query<{ n: string }>(
+          'SELECT count(*)::text AS n FROM request_log WHERE owner_user_id = $1',
+          [userId],
+        )
+      ).rows[0]!.n;
+
+    it.each([false, true])(
+      'refuses an OpenAI request with its own 400 (stream=%s), before any upstream call',
+      async (stream) => {
+        const before = stub.requests.length;
+        const res = await chat(A.key, { model: 'batchonly', stream, messages: [] });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toEqual({
+          message: BATCH_RESERVED_MESSAGE,
+          type: 'invalid_request_error',
+          code: 'batch_reserved_tier',
+        });
+        // The tier is configuration; the message is a constant and never echoes its key.
+        expect(JSON.stringify(res.body)).not.toContain('batchonly');
+        expect(stub.requests.length).toBe(before);
+      },
+    );
+
+    it.each([false, true])(
+      'refuses an Anthropic request with the same message and no code (stream=%s)',
+      async (stream) => {
+        const before = stub.requests.length;
+        const res = await anthropicChat(A.key, {
+          model: 'batchonly',
+          stream,
+          messages: [],
+          max_tokens: 16,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: BATCH_RESERVED_MESSAGE },
+        });
+        // The Anthropic envelope renders no `code`, so the message is the only carrier.
+        expect(JSON.stringify(res.body)).not.toContain('code');
+        expect(JSON.stringify(res.body)).not.toContain('batchonly');
+        expect(stub.requests.length).toBe(before);
+      },
+    );
+
+    it('refuses it through the x-polyrouter-tier header with model auto, on both protocols', async () => {
+      const before = stub.requests.length;
+      const oai = await request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${A.key}`)
+        .set('x-polyrouter-tier', 'batchonly')
+        .send({ model: 'auto', messages: [] });
+      expect(oai.status).toBe(400);
+      expect(oai.body.error.code).toBe('batch_reserved_tier');
+      expect(oai.body.error.message).toBe(BATCH_RESERVED_MESSAGE);
+
+      const ant = await request(server)
+        .post('/v1/messages')
+        .set('x-api-key', A.key)
+        .set('x-polyrouter-tier', 'batchonly')
+        .send({ model: 'auto', messages: [], max_tokens: 16 });
+      expect(ant.status).toBe(400);
+      expect(ant.body.error.message).toBe(BATCH_RESERVED_MESSAGE);
+      expect(JSON.stringify(ant.body)).not.toContain('code');
+      expect(stub.requests.length).toBe(before);
+    });
+
+    it('records nothing for a refused request: no request_log row, no recorder call', async () => {
+      const rowsBefore = await requestLogRows(A.userId);
+      const recordedBefore = recorded.length;
+      expect((await chat(A.key, { model: 'batchonly', messages: [] })).status).toBe(400);
+      expect(
+        (
+          await anthropicChat(A.key, {
+            model: 'batchonly',
+            stream: true,
+            messages: [],
+            max_tokens: 16,
+          })
+        ).status,
+      ).toBe(400);
+      // Give the async log writer the same chance it would get for a real request.
+      await new Promise((r) => setTimeout(r, 250));
+      expect(await requestLogRows(A.userId)).toBe(rowsBefore); // nothing recorded as traffic
+      expect(recorded.length).toBe(recordedBefore); // and nothing reached the recorder
+    });
+
+    it('still lets n > 1 win, and does not change what an empty tier or a named model does', async () => {
+      const both = await chat(A.key, { model: 'batchonly', messages: [], n: 2 });
+      expect(both.status).toBe(400);
+      expect(both.body.error.code).not.toBe('batch_reserved_tier'); // rejected before routing
+
+      // Naming a reserved model directly is still served: the reservation is not an ACL.
+      expect((await chat(A.key, { model: 'gpt-4o', messages: [] })).status).toBe(200);
+
+      // A tier with NO entries keeps its own code — the two causes are told apart.
+      const empty = await chat(A.key, { model: 'empty', messages: [] });
+      expect(empty.status).toBe(400);
+      expect(empty.body.error.code).toBe('empty_tier');
+    });
+
+    it('refuses an auto request that falls through to a wholly reserved default tier', async () => {
+      // Tenant B, so the other tests' `default` tier is untouched. A stated mode: a bare
+      // id would keep the stored one when it is restored.
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      const defaultTier = (await port.tiers.list(B.principal)).find((t) => t.key === 'default')!;
+      const gpt = B.models['gpt-4o']!;
+      const setMode = (mode: 'batch' | 'any') =>
+        port.routingEntries.replaceForTier(B.principal, defaultTier.id, [{ modelId: gpt, mode }]);
+      const before = stub.requests.length;
+      try {
+        await setMode('batch');
+        const refused = await chat(B.key, { model: 'auto', messages: [] });
+        expect(refused.status).toBe(400);
+        expect(refused.body.error.code).toBe('batch_reserved_tier');
+        expect(refused.body.error.message).toBe(BATCH_RESERVED_MESSAGE);
+        // Refused at Layer 0, before any automatic-routing layer or upstream call.
+        expect(stub.requests.length).toBe(before);
+      } finally {
+        await setMode('any');
+      }
+      // Restored: the same request serves again.
+      expect((await chat(B.key, { model: 'auto', messages: [] })).status).toBe(200);
+    });
   });
 
   it('rejects n>1 with a protocol-shaped 400 and makes no upstream call (E2.10)', async () => {

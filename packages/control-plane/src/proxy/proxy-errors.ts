@@ -96,6 +96,30 @@ const ROUTE_MAP: Record<RouteErrorKind, Mapped> = {
     type: 'invalid_request_error',
     code: 'batch_only_model',
   },
+  // clarify-batch-reserved-tier-refusal. Every stored entry of the resolved tier is
+  // reserved for batch, so no synchronous request can be served from it. Three
+  // choices, each deliberate:
+  //  - 400 `invalid_request_error`, not 403 or 404. The tier's configuration cannot
+  //    serve this request and retrying cannot change that, which is exactly what a
+  //    400 tells an SDK (and an unattended agent) not to retry. A reservation is not
+  //    an authorization control, so 403 would misstate it; the tier exists, so 404
+  //    would too. It also keeps the status and type the agent already got for this
+  //    case when it was reported as `empty_tier`.
+  //  - NO tier key (or any other value) in the message. On a rule or `default` path
+  //    the tier is configuration the caller never named, so echoing it would disclose
+  //    routing config to an agent-key holder. A constant message also keeps the
+  //    (status, message) distinctness check a constant.
+  //  - The message is the ONLY carrier of the distinction in the Anthropic envelope,
+  //    which renders no `code`: it must stay unique among every 400 (`empty_tier`,
+  //    `unresolved_target`, `batch_only_model`, provider `bad_request`, `content_policy`).
+  //    `error-taxonomy-surface.spec.ts` enforces that over the whole taxonomy.
+  batch_reserved_tier: {
+    status: 400,
+    message:
+      'the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches',
+    type: 'invalid_request_error',
+    code: 'batch_reserved_tier',
+  },
 };
 
 const PROVIDER_MAP: Record<ProviderErrorKind, Mapped> = {

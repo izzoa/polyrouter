@@ -59,8 +59,14 @@ function model(id: string, over: Partial<Model> = {}): Model {
   };
 }
 
-function entry(id: string, tierId: string, modelId: string, position: number) {
-  return { id, tierId, modelId, position, mode: 'any' as const, model: null };
+function entry(
+  id: string,
+  tierId: string,
+  modelId: string,
+  position: number,
+  mode: 'any' | 'batch' = 'any',
+) {
+  return { id, tierId, modelId, position, mode, model: null };
 }
 
 function input(
@@ -74,12 +80,21 @@ function input(
         { id: 't-premium', key: 'premium', displayName: null, description: null, createdAt: T0 },
         { id: 't-cheap', key: 'cheap', displayName: null, description: null, createdAt: T0 },
         { id: 't-empty', key: 'empty', displayName: null, description: null, createdAt: T0 },
+        { id: 't-batch', key: 'batchonly', displayName: null, description: null, createdAt: T0 },
+        { id: 't-mixed', key: 'mixed', displayName: null, description: null, createdAt: T0 },
         { id: 't-default', key: 'default', displayName: null, description: null, createdAt: T0 },
       ],
       tierEntries: {
         't-premium': [entry('e1', 't-premium', 'm1', 0), entry('e2', 't-premium', 'm2', 1)],
         't-cheap': [entry('e3', 't-cheap', 'm2', 0)],
         't-empty': [],
+        // Wholly reserved (clarify-batch-reserved-tier-refusal): holds models, serves none.
+        't-batch': [
+          entry('e5', 't-batch', 'm1', 0, 'batch'),
+          entry('e6', 't-batch', 'm2', 1, 'batch'),
+        ],
+        // One unreserved entry keeps a tier usable.
+        't-mixed': [entry('e7', 't-mixed', 'm1', 0, 'batch'), entry('e8', 't-mixed', 'm2', 1)],
         't-default': [entry('e4', 't-default', 'm1', 0)],
       },
       models: [
@@ -120,8 +135,13 @@ describe('targetLabel — the one grammar the matrix and the Pipeline share', ()
       primary: 'm',
       fallbacks: 0,
     } as const;
-    expect(targetLabel({ ...tier, empty: false })).toBe('tier:heavy');
-    expect(targetLabel({ ...tier, primary: null, empty: true })).toBe('tier:heavy (empty)');
+    expect(targetLabel({ ...tier, empty: false, batchOnly: false })).toBe('tier:heavy');
+    expect(targetLabel({ ...tier, primary: null, empty: true, batchOnly: false })).toBe(
+      'tier:heavy (empty)',
+    );
+    // A wholly reserved tier keeps its own mark — never `(empty)`, never the
+    // hyphenated "batch-only" that names a non-routable variant on this page.
+    expect(targetLabel({ ...tier, empty: false, batchOnly: true })).toBe('tier:heavy (batch only)');
     expect(
       targetLabel({ kind: 'model', label: 'ext-m1', provider: 'acme', model: model('m1') }),
     ).toBe('ext-m1');
@@ -509,6 +529,7 @@ describe('toTargetsMatrixVm — per-cell notes', () => {
     expect(strong.notes).toEqual({
       nonRoutable: null,
       emptyTier: true,
+      batchOnlyTier: false,
       unresolvedHint: null,
     });
     const research = row(vm, 'research').claim;
@@ -665,5 +686,151 @@ describe('toTargetsMatrixVm — short values (D9)', () => {
     for (const r of vm.rows)
       for (const c of [r.claim, r.strong, r.cheap])
         expect(Object.keys(c)).not.toContain('unroutable');
+  });
+});
+
+/* ── A wholly batch-reserved tier (clarify-batch-reserved-tier-refusal) ───────── */
+
+describe('toTargetsMatrixVm — a wholly batch-reserved tier target', () => {
+  const claim = (cls: 'code' | 'vision' | 'structured', target: string): RuleDto =>
+    rule({
+      id: `claim-${cls}`,
+      matchType: 'auto_workload',
+      workloadClass: cls,
+      target,
+    });
+
+  it('a generic cell takes kind batch_only, the batchOnlyTier note, and is unusable', () => {
+    const cell = row(
+      toTargetsMatrixVm(input({ rules: [rule({ id: 'g-high', target: 'tier:batchonly' })] })),
+      'any',
+    ).strong;
+    expect(cell.kind).toBe('batch_only');
+    expect(cell.usable).toBe(false);
+    expect(cell.notes).toEqual({
+      nonRoutable: null,
+      emptyTier: false,
+      batchOnlyTier: true,
+      unresolvedHint: null,
+    });
+    // The tier visibly holds models: the empty-tier state and note never apply.
+    expect(cell.target).toMatchObject({ kind: 'tier', empty: false, batchOnly: true });
+  });
+
+  it('a scoped cell is set-but-unusable for its class: batch_only with no inheritance', () => {
+    const vm = toTargetsMatrixVm(
+      input({
+        rules: [
+          GENERIC_HIGH,
+          GENERIC_LOW,
+          rule({ id: 'v-high', workloadClass: 'vision', target: 'tier:batchonly' }),
+        ],
+      }),
+    );
+    const strong = row(vm, 'vision').strong;
+    expect(strong.kind).toBe('batch_only');
+    expect(strong.inherits).toBeNull();
+    expect(strong.usable).toBe(false);
+    expect(strong.notes.batchOnlyTier).toBe(true);
+    expect(strong.notes.emptyTier).toBe(false);
+  });
+
+  it('a claim cell takes kind batch_only and the note', () => {
+    const vm = toTargetsMatrixVm(input({ rules: [claim('structured', 'tier:batchonly')] }));
+    const cell = row(vm, 'structured').claim;
+    expect(cell.kind).toBe('batch_only');
+    expect(cell.usable).toBe(false);
+    expect(cell.notes.batchOnlyTier).toBe(true);
+    expect(cell.notes.emptyTier).toBe(false);
+  });
+
+  it('an inherit cell whose generic target is batch-only says (batch only) and that verdicts go to Default', () => {
+    const vm = toTargetsMatrixVm(
+      input({
+        rules: [
+          rule({ id: 'g-high', target: 'tier:batchonly' }),
+          rule({ id: 'g-low', matchType: 'auto_low', target: 'tier:batchonly' }),
+        ],
+      }),
+    );
+    const strong = row(vm, 'vision').strong;
+    expect(strong.kind).toBe('inherit');
+    expect(strong.inherits).toMatchObject({ label: 'tier:batchonly (batch only)', usable: false });
+    expect(strong.valueText).toBe(
+      '= Any request · tier:batchonly (batch only) — confident high verdicts go to Default',
+    );
+    expect(strong.valueText).not.toMatch(/empty/);
+    expect(row(vm, 'vision').cheap.valueText).toBe(
+      '= Any request · tier:batchonly (batch only) — confident low verdicts go to Default',
+    );
+  });
+
+  it('a batch-only claim does not claim: the row is not claimed and its band cells are not', () => {
+    const vm = toTargetsMatrixVm(
+      input({ rules: [GENERIC_HIGH, GENERIC_LOW, claim('code', 'tier:batchonly')] }),
+    );
+    const code = row(vm, 'code');
+    expect(code.claimed).toBe(false);
+    expect(code.strong.claimed).toBe(false);
+    expect(code.cheap.claimed).toBe(false);
+    expect(code.strong.claimedNote).toBeNull();
+    expect(code.claim.kind).toBe('batch_only');
+  });
+
+  it('the claim note names the cause as "all entries reserved for batch", never "batch-only"', () => {
+    const code = row(
+      toTargetsMatrixVm(input({ rules: [claim('code', 'tier:batchonly')] })),
+      'code',
+    );
+    expect(code.claimNote).toEqual({
+      kind: 'unusable',
+      text: 'The Workload target for code is set but unusable (all entries reserved for batch) — it does not claim; the bands apply.',
+    });
+    expect(code.claimNote?.text).toContain('all entries reserved for batch');
+    // "batch-only" (hyphenated) already names a non-routable variant on this page.
+    expect(code.claimNote?.text).not.toContain('batch-only');
+    expect(code.claimNote?.text).not.toContain('empty tier');
+  });
+
+  it('a MIXED tier is a healthy set cell with no note', () => {
+    const cell = row(
+      toTargetsMatrixVm(input({ rules: [rule({ id: 'g-high', target: 'tier:mixed' })] })),
+      'any',
+    ).strong;
+    expect(cell.kind).toBe('set');
+    expect(cell.usable).toBe(true);
+    expect(cell.notes.batchOnlyTier).toBe(false);
+  });
+
+  it('an EMPTY tier keeps kind empty and never carries the batch-only note', () => {
+    const cell = row(
+      toTargetsMatrixVm(input({ rules: [rule({ id: 'g-high', target: 'tier:empty' })] })),
+      'any',
+    ).strong;
+    expect(cell.kind).toBe('empty');
+    expect(cell.notes.emptyTier).toBe(true);
+    expect(cell.notes.batchOnlyTier).toBe(false);
+  });
+
+  it('the cascade note and sameDestination read the generic bands on the shared rule', () => {
+    const reservedHigh = toTargetsMatrixVm(
+      input({
+        rules: [
+          rule({ id: 'g-high', target: 'tier:batchonly' }),
+          rule({ id: 'g-low', matchType: 'auto_low', target: 'tier:cheap' }),
+        ],
+      }),
+    );
+    expect(reservedHigh.cascadeNeedsBoth).toBe(true);
+    expect(reservedHigh.cascadeNote).not.toBeNull();
+    const bothReserved = toTargetsMatrixVm(
+      input({
+        rules: [
+          rule({ id: 'g-high', target: 'tier:batchonly' }),
+          rule({ id: 'g-low', matchType: 'auto_low', target: 'tier:batchonly' }),
+        ],
+      }),
+    );
+    expect(bothReserved.sameDestination).toBe(false); // an unusable band has no destination
   });
 });

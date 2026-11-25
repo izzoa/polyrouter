@@ -9,11 +9,18 @@
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from './App';
-import { ApiError, type AutoPerformance } from './data/api';
+import {
+  ApiError,
+  type AutoPerformance,
+  type ModelDto,
+  type RuleDto,
+  type TierDto,
+  type TierEntryDto,
+} from './data/api';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import { DEFAULT_AUTO_PERF, FakeApiClient } from './test/fakeClient';
-import { cellText, expandStage, openAutoTab } from './test/routingTabs';
+import { cellText, expandStage, openAutoTab, targetsCell, targetsRow } from './test/routingTabs';
 import { labelText } from './test/labelText';
 
 const flush = async (): Promise<void> => {
@@ -621,5 +628,245 @@ describe('Setup never waits on figures (split-auto-routing-readout-setup 3.1)', 
       ).toBeNull();
     await flipCascade(h);
     expect(fake.calls).toContain('setAutoLayers');
+  });
+});
+
+/* ── A target tier wholly reserved for batch (clarify-batch-reserved-tier-refusal task 6.3) ──
+ *
+ * The resolver refuses such a tier to a synchronous request and every smart layer degrades past
+ * it, so the Targets matrix must stop presenting it as a healthy target — and must not call it
+ * EMPTY either, because the tier visibly holds models. The same fixture carries a genuinely
+ * empty tier and a mixed one, so each copy is asserted against its contrast. */
+describe('a target tier wholly reserved for batch (task 6.3)', () => {
+  let h: Harness | null = null;
+  afterEach(() => {
+    h?.dispose();
+    h = null;
+  });
+
+  const NOW = '2026-07-15T00:00:00.000Z';
+  const tier = (key: string): TierDto => ({
+    id: `t-${key}`,
+    key,
+    displayName: null,
+    description: null,
+    createdAt: NOW,
+  });
+  const model = (id: string): ModelDto => ({
+    id,
+    providerId: 'p1',
+    externalModelId: id,
+    displayName: null,
+    supportsTools: false,
+    supportsVision: false,
+    supportsReasoning: false,
+    isFree: false,
+    inputPricePer1m: 1,
+    outputPricePer1m: 2,
+    effectivePrice: null,
+    listedPrice: null,
+    variant: null,
+    baseExternalModelId: null,
+    batchCapable: true,
+    batchEffectivePrice: null,
+    lastSyncedAt: null,
+    unlistedSince: null,
+  });
+  const chain = (key: string, modes: ('any' | 'batch')[]): TierEntryDto[] =>
+    modes.map((mode, i) => ({
+      id: `e-${key}-${String(i)}`,
+      tierId: `t-${key}`,
+      modelId: `${key}-m${String(i + 1)}`,
+      position: i,
+      mode,
+      model: null,
+    }));
+  const rule = (over: Partial<RuleDto>): RuleDto => ({
+    id: 'r',
+    matchType: 'auto_high',
+    workloadClass: null,
+    headerName: 'x-polyrouter-tier',
+    headerValue: null,
+    target: 'tier:batchy',
+    priority: 0,
+    createdAt: NOW,
+    ...over,
+  });
+
+  /** Every cell kind pointed at a wholly reserved tier, beside the same cells at an empty tier. */
+  function fixture(): FakeApiClient {
+    const entries = {
+      't-default': chain('default', ['any', 'any']),
+      't-batchy': chain('batchy', ['batch', 'batch']),
+      't-empty': [] as TierEntryDto[],
+    };
+    return new FakeApiClient({
+      tiers: [tier('default'), tier('batchy'), tier('empty')],
+      tierEntries: entries,
+      models: {
+        p1: [...entries['t-default'], ...entries['t-batchy']].map((e) => model(e.modelId)),
+      },
+      providers: [{ id: 'p1', name: 'OpenRouter' } as never],
+      rules: [
+        // Any request: Strong → the wholly reserved tier, Cheap → a healthy tier.
+        rule({ id: 'g-high', matchType: 'auto_high', target: 'tier:batchy' }),
+        rule({ id: 'g-low', matchType: 'auto_low', target: 'tier:default' }),
+        // code: a scoped Cheap at the reserved tier, a scoped Strong at the EMPTY tier.
+        rule({
+          id: 'code-low',
+          matchType: 'auto_low',
+          workloadClass: 'code',
+          target: 'tier:batchy',
+        }),
+        rule({
+          id: 'code-high',
+          matchType: 'auto_high',
+          workloadClass: 'code',
+          target: 'tier:empty',
+        }),
+        // Claims: vision at the reserved tier, structured at the EMPTY tier.
+        rule({
+          id: 'vision-claim',
+          matchType: 'auto_workload',
+          workloadClass: 'vision',
+          target: 'tier:batchy',
+        }),
+        rule({
+          id: 'structured-claim',
+          matchType: 'auto_workload',
+          workloadClass: 'structured',
+          target: 'tier:empty',
+        }),
+      ],
+    });
+  }
+
+  const warning = (cell: HTMLElement): string =>
+    squash(cell.querySelector('[data-testid="cell-batch-only"]')?.textContent);
+
+  it('every cell type reads its own copy, and none calls the tier empty', async () => {
+    h = await mount(fixture());
+    await openAutoTab(h.host);
+
+    // The generic band cell.
+    const generic = targetsCell(h.host, 'any', 'strong');
+    expect(generic.dataset['kind']).toBe('batch_only');
+    expect(warning(generic)).toBe(
+      'Every model in this tier is reserved for batch — the band steers nothing: confident verdicts fall through to default and the cascade cannot plan.',
+    );
+    // A scoped band cell: unroutable for the class, no fall-back to the Any request target.
+    const scoped = targetsCell(h.host, 'code', 'cheap');
+    expect(scoped.dataset['kind']).toBe('batch_only');
+    expect(warning(scoped)).toBe(
+      'Every model in this tier is reserved for batch — the code cheap band is unroutable for the class (no fall-back to the Any request target): its requests fall through to default.',
+    );
+    // A claim cell: it does not claim, and the class follows the complexity path.
+    const claim = targetsCell(h.host, 'vision', 'claim');
+    expect(claim.dataset['kind']).toBe('batch_only');
+    expect(warning(claim)).toBe(
+      'Every model in this tier is reserved for batch — vision requests are not claimed and follow the complexity path (band targets, then L2 and the cascade, then default).',
+    );
+
+    for (const cell of [generic, scoped, claim]) {
+      // The tier holds models, so it is never described as empty.
+      expect(cell.textContent).not.toContain('This tier has no models');
+      expect(cell.querySelector('[data-testid="cell-batch-only"]')).not.toBeNull();
+    }
+  });
+
+  it('shows no primary or fallback line for it: reserved capacity must not read as serving', async () => {
+    h = await mount(fixture());
+    await openAutoTab(h.host);
+    for (const [row, col] of [
+      ['any', 'strong'],
+      ['code', 'cheap'],
+      ['vision', 'claim'],
+    ] as const) {
+      const value = squash(targetsCell(h.host, row, col).querySelector('.tm-value')?.textContent);
+      expect(value, `${row}/${col}`).toBe('tier:batchy');
+      expect(value).not.toContain('batchy-m1');
+      expect(value).not.toContain('fallback');
+    }
+    // Contrast: a healthy tier still lists what it would serve with.
+    const healthy = squash(
+      targetsCell(h.host, 'any', 'cheap').querySelector('.tm-value')?.textContent,
+    );
+    expect(healthy).toContain('tier:default');
+    expect(healthy).toContain('default-m1');
+    expect(healthy).toContain('+1 fallback');
+    expect(targetsCell(h.host, 'any', 'cheap').dataset['kind']).toBe('set');
+  });
+
+  it('an EMPTY tier keeps its own kind and every one of its three copies', async () => {
+    // The refactor that shares the consequence text between the two causes must not move the
+    // empty tier's wording.
+    h = await mount(fixture());
+    await openAutoTab(h.host);
+    const emptyScoped = targetsCell(h.host, 'code', 'strong');
+    expect(emptyScoped.dataset['kind']).toBe('empty');
+    expect(squash(emptyScoped.textContent)).toContain(
+      'This tier has no models — the code strong band is unroutable for the class (no fall-back to the Any request target): its requests fall through to default.',
+    );
+    const emptyClaim = targetsCell(h.host, 'structured', 'claim');
+    expect(emptyClaim.dataset['kind']).toBe('empty');
+    expect(squash(emptyClaim.textContent)).toContain(
+      'This tier has no models — structured requests are not claimed and follow the complexity path (band targets, then L2 and the cascade, then default).',
+    );
+    // ...and neither carries the reservation copy.
+    for (const cell of [emptyScoped, emptyClaim]) {
+      expect(cell.querySelector('[data-testid="cell-batch-only"]')).toBeNull();
+      expect(cell.textContent).not.toContain('reserved for batch');
+    }
+  });
+
+  it('an empty tier as a generic band keeps the generic empty copy', async () => {
+    const fake = fixture();
+    fake.rules = fake.rules.map((r) => (r.id === 'g-low' ? { ...r, target: 'tier:empty' } : r));
+    h = await mount(fake);
+    await openAutoTab(h.host);
+    const cell = targetsCell(h.host, 'any', 'cheap');
+    expect(cell.dataset['kind']).toBe('empty');
+    expect(squash(cell.textContent)).toContain(
+      'This tier has no models — the band steers nothing: confident verdicts fall through to default and the cascade cannot plan.',
+    );
+  });
+
+  it('an inherit cell names the Any request target as batch only', async () => {
+    h = await mount(fixture());
+    await openAutoTab(h.host);
+    // vision has no scoped Strong rule: it inherits the generic Strong target, which is the
+    // wholly reserved tier — and says so rather than presenting it as healthy.
+    const inherit = targetsCell(h.host, 'vision', 'strong');
+    expect(inherit.dataset['kind']).toBe('inherit');
+    expect(squash(inherit.textContent)).toContain('tier:batchy (batch only)');
+    expect(inherit.textContent).not.toContain('(empty)');
+  });
+
+  it('a claim on a wholly reserved tier does not claim: the row says the bands apply', async () => {
+    h = await mount(fixture());
+    await openAutoTab(h.host);
+    const row = targetsRow(h.host, 'vision');
+    const note = row.querySelector('[data-testid="targets-claim-note"]');
+    expect(squash(note?.textContent)).toContain(
+      'set but unusable (all entries reserved for batch)',
+    );
+    expect(squash(note?.textContent)).toContain('the bands apply');
+    // The cause is worded as a reservation: "batch-only" already names a non-routable variant
+    // on this page, and a deliberate reservation must not be reported in its wording.
+    expect(squash(note?.textContent)).not.toContain('batch-only');
+    // No band cell of the class is annotated as claimed.
+    expect(row.querySelector('[data-testid="cell-claimed"]')).toBeNull();
+  });
+
+  it('a mixed tier is a healthy target, and unreserving the last entry heals the cell', async () => {
+    const fake = fixture();
+    // `batchy` gains an unreserved entry: no longer wholly reserved.
+    fake.tierEntries['t-batchy'] = chain('batchy', ['batch', 'any']);
+    h = await mount(fake);
+    await openAutoTab(h.host);
+    const cell = targetsCell(h.host, 'any', 'strong');
+    expect(cell.dataset['kind']).toBe('set');
+    expect(cell.querySelector('[data-testid="cell-batch-only"]')).toBeNull();
+    expect(squash(cell.querySelector('.tm-value')?.textContent)).toContain('+1 fallback');
   });
 });

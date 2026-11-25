@@ -24,6 +24,7 @@ export type { ParsedModelVariant } from './model-variants';
 export {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
+  isWhollyBatchReserved,
   MAX_MODELS_PER_TIER,
   RULE_MATCH_TYPES,
   SEMANTIC_WORKLOAD_CLASSES,

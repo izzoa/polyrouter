@@ -1,4 +1,4 @@
-import { parseRoutingTarget } from '@polyrouter/shared';
+import { isWhollyBatchReserved, parseRoutingTarget } from '@polyrouter/shared';
 import type { AutoPerformance, RuleDto, TierDto, TierEntryDto } from './api';
 import type { Model, Provider, Range } from '../types';
 
@@ -17,6 +17,13 @@ export type BandTargetState =
       primary: string | null;
       fallbacks: number;
       empty: boolean;
+      /** The tier holds entries and EVERY one is reserved for batch
+       * (clarify-batch-reserved-tier-refusal) — decided by the shared
+       * `isWhollyBatchReserved`, the resolver's own rule, so the page and the proxy
+       * cannot disagree. It is NOT `empty` (the tier visibly holds models): a
+       * wholly reserved tier cannot serve a synchronous request, so the resolver
+       * refuses it and every smart layer degrades past it. */
+      batchOnly: boolean;
     }
   | { kind: 'model'; label: string; provider: string | null; model: Model }
   | { kind: 'unresolved'; literal: string; parsed: 'tier' | 'model' | 'malformed' };
@@ -28,8 +35,9 @@ export interface BandVm {
   /** Every other rule of the band — dead weight the cleanup action removes. */
   shadowed: RuleDto[];
   target: BandTargetState;
-  /** The band steers something routable (not unset/empty/unresolved) —
-   * mirrors the cascade planner's resolve success condition. */
+  /** The band steers something routable (not unset/empty/batch-only/
+   * unresolved) — see `targetUsable` for which of the cascade planner's
+   * resolve failures this covers. */
   usable: boolean;
   /** Range-scoped unroutable count from the Auto-performance data (null
    * until that section has loaded). Cause-agnostic by construction. */
@@ -106,6 +114,9 @@ export function resolveTargetState(input: TargetCatalog, literal: string): BandT
             : (primaryEntry.model?.externalModelId ?? primaryEntry.modelId),
       fallbacks: Math.max(0, entries.length - 1),
       empty: entries.length === 0,
+      // false for an empty tier by the predicate's own definition — an empty tier
+      // stays `empty`, never `batchOnly`.
+      batchOnly: isWhollyBatchReserved(entries),
     };
   }
   const model = input.models.find((m) => m.id === parsed.id);
@@ -118,10 +129,15 @@ export function resolveTargetState(input: TargetCatalog, literal: string): BandT
   };
 }
 
-/** A target steers something routable (not unset/empty/unresolved) — mirrors
- * the resolver's success condition. */
+/** A target steers something routable (not unset/empty/batch-only/unresolved).
+ * Mirrors the resolver's success condition for an unset, unresolved, empty or
+ * wholly batch-reserved target; the resolver ALSO degrades a tier whose members
+ * are all non-routable or that has no position-0 entry, which this check does
+ * not see (design Open Question 3). A wholly reserved tier is unusable because
+ * `resolveBandTarget` / `resolveWorkloadTarget` turn its `batch_reserved_tier`
+ * refusal into "no target" and the request falls through. */
 export function targetUsable(target: BandTargetState): boolean {
-  return (target.kind === 'tier' && !target.empty) || target.kind === 'model';
+  return (target.kind === 'tier' && !target.empty && !target.batchOnly) || target.kind === 'model';
 }
 
 /** The GENERIC (unscoped) rules of a band — add-workload-scoped-bands: a

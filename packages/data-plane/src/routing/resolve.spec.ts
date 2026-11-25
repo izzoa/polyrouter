@@ -1,8 +1,10 @@
 import {
   resolveRoute,
   resolveBandTarget,
+  resolveTarget,
   resolveWorkloadTarget,
   isRouteError,
+  ROUTE_ERROR_KINDS,
   type EntryMode,
   type RouteDecision,
   type RouteModel,
@@ -812,9 +814,11 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
 
   it('refuses a wholly reserved tier to sync, and serves it to batch', () => {
     const t = tier([entry('m_a', 0, 'batch'), entry('m_b', 1, 'batch')]);
-    // The loud failure of a tier with no capacity for interactive traffic — the same
-    // error an all-non-routable chain gives, not a silent use of reserved capacity.
-    expect(sync(t)).toEqual({ error: 'empty_tier', detail: 'default' });
+    // The loud failure of a tier with no capacity for interactive traffic, named as the
+    // RESERVATION it is (clarify-batch-reserved-tier-refusal) — not `empty_tier`, whose
+    // message would deny entries the tenant can see — and never a silent use of
+    // reserved capacity.
+    expect(sync(t)).toEqual({ error: 'batch_reserved_tier', detail: 'default' });
     // The very configuration a batch is entitled to use: the exclusion is not applied.
     expect(batch(t)).toMatchObject({ modelId: 'm_a' });
   });
@@ -882,5 +886,237 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
       headers: {},
     });
     expect(r).toMatchObject({ modelId: 'm_a', decisionLayer: 'explicit' });
+  });
+
+  // ── clarify-batch-reserved-tier-refusal ──────────────────────────────────────
+  // The kind means EXACTLY "every stored entry is reserved" (the bridge will key
+  // off it), decided from the stored chain. Each case is one row of design D1.
+  describe('batch_reserved_tier — read from the stored chain (design D1)', () => {
+    const twin = model('m_twin', 'p1', 'alpha:batch', 'batch');
+    const withTwin = (entries: RouteEntry[]) =>
+      snap({ entriesByTierId: new Map([['t_default', entries]]), models: [...models, twin] });
+
+    it('a wholly reserved chain with NO position-0 entry still reports the reservation', () => {
+      // The position-0 rule guards a config accident; here no member could serve a
+      // synchronous request whatever sits at position 0, so `empty_tier` would repeat
+      // the false message.
+      expect(sync(tier([entry('m_a', 1, 'batch'), entry('m_b', 2, 'batch')]))).toEqual({
+        error: 'batch_reserved_tier',
+        detail: 'default',
+      });
+    });
+
+    it('a reserved NON-ROUTABLE entry alone counts as reserved in sync, and is refused by name in batch', () => {
+      const t = withTwin([entry('m_twin', 0, 'batch')]);
+      expect(sync(t)).toEqual({ error: 'batch_reserved_tier', detail: 'default' });
+      expect(batch(t)).toMatchObject({ error: 'batch_only_model', baseModelId: 'alpha' });
+    });
+
+    it('a reserved entry mixed with an UNRESERVED non-routable twin is NOT a reservation', () => {
+      // The tenant never reserved the twin, so labelling the chain a reservation
+      // would be wrong (and the bridge would later bridge a chain it must not).
+      expect(sync(withTwin([entry('m_a', 0, 'batch'), entry('m_twin', 1)]))).toEqual({
+        error: 'empty_tier',
+        detail: 'default',
+      });
+      expect(sync(withTwin([entry('m_twin', 0), entry('m_a', 1, 'batch')]))).toEqual({
+        error: 'empty_tier',
+        detail: 'default',
+      });
+    });
+
+    it('an unreserved non-routable chain keeps empty_tier', () => {
+      expect(sync(withTwin([entry('m_twin', 0)]))).toEqual({
+        error: 'empty_tier',
+        detail: 'default',
+      });
+    });
+
+    it('an empty tier keeps empty_tier (no entries is not a reservation)', () => {
+      expect(sync(tier([]))).toEqual({ error: 'empty_tier', detail: 'default' });
+    });
+
+    it('a chain with no position 0 that is NOT wholly reserved keeps empty_tier (no silent promotion)', () => {
+      expect(sync(tier([entry('m_a', 1, 'batch'), entry('m_b', 2)]))).toEqual({
+        error: 'empty_tier',
+        detail: 'default',
+      });
+    });
+
+    it('[reserved@0, any@1] still serves the unreserved member', () => {
+      const r = sync(tier([entry('m_a', 0, 'batch'), entry('m_b', 1)]));
+      expect(r).toMatchObject({ modelId: 'm_b' });
+      expect(isRouteError(r)).toBe(false);
+    });
+
+    it('a batch NEVER yields batch_reserved_tier, over every wholly reserved fixture', () => {
+      const fixtures: RoutingSnapshot[] = [
+        tier([entry('m_a', 0, 'batch')]),
+        tier([entry('m_a', 0, 'batch'), entry('m_b', 1, 'batch')]),
+        tier([entry('m_a', 1, 'batch'), entry('m_b', 2, 'batch')]),
+        tier([entry('m_a', 0, 'batch'), entry('m_b', 1, 'batch'), entry('m_c', 2, 'batch')]),
+        withTwin([entry('m_twin', 0, 'batch')]),
+        withTwin([entry('m_twin', 0, 'batch'), entry('m_a', 1, 'batch')]),
+        tier([]),
+      ];
+      for (const f of fixtures) {
+        const r = batch(f);
+        if (isRouteError(r)) expect(r.error).not.toBe('batch_reserved_tier');
+      }
+      // ...and the three non-empty reserved fixtures a batch is entitled to DO resolve.
+      expect(batch(fixtures[2]!)).toMatchObject({ modelId: 'm_a' });
+    });
+  });
+
+  describe('batch_reserved_tier — every Layer-0 path to a wholly reserved tier', () => {
+    const tiers = [
+      { id: 't_default', key: 'default' },
+      { id: 't_fast', key: 'fast' },
+      { id: 't_bo', key: 'batchonly' },
+    ];
+    const pathModels = [
+      model('m_def', 'p1', 'gpt-4o-mini'),
+      model('m_fast', 'p1', 'gpt-4o'),
+      model('m_a', 'p1', 'alpha'),
+      model('m_b', 'p1', 'beta'),
+    ];
+    const boEntries = [entry('m_a', 0, 'batch'), entry('m_b', 1, 'batch')];
+    const world = (over: { rules?: RouteRule[]; defaultEntries?: RouteEntry[] } = {}) =>
+      snap({
+        tiers,
+        models: pathModels,
+        rules: over.rules ?? [],
+        entriesByTierId: new Map([
+          ['t_default', over.defaultEntries ?? [entry('m_def', 0)]],
+          ['t_fast', [entry('m_fast', 0)]],
+          ['t_bo', boEntries],
+        ]),
+      });
+    const refused = { error: 'batch_reserved_tier', detail: 'batchonly' };
+
+    it('the model field naming the tier', () => {
+      expect(resolveRoute(world(), parse('batchonly'))).toEqual(refused);
+    });
+
+    it('the x-polyrouter-tier direct lookup, with `auto` and with an empty model', () => {
+      const h = { 'x-polyrouter-tier': 'batchonly' };
+      expect(resolveRoute(world(), parse('auto', h))).toEqual(refused);
+      expect(resolveRoute(world(), parse('', h))).toEqual(refused);
+    });
+
+    it('a tier-header remap rule (and it does not fall through to an other-header rule)', () => {
+      const s = world({
+        rules: [
+          rule({ id: 'r1', headerValue: 'bulk', target: 'tier:batchonly', priority: 1 }),
+          rule({ id: 'r2', headerName: 'x-env', headerValue: 'prod', target: 'tier:fast' }),
+        ],
+      });
+      const r = resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'bulk', 'x-env': 'prod' }));
+      expect(r).toEqual(refused);
+    });
+
+    it('the direct lookup does not fall through to an other-header rule either', () => {
+      const s = world({
+        rules: [rule({ id: 'r2', headerName: 'x-env', headerValue: 'prod', target: 'tier:fast' })],
+      });
+      const r = resolveRoute(
+        s,
+        parse('auto', { 'x-polyrouter-tier': 'batchonly', 'x-env': 'prod' }),
+      );
+      expect(r).toEqual(refused);
+    });
+
+    it('an other-header rule (and it does not fall through to a default-match rule)', () => {
+      const s = world({
+        rules: [
+          rule({ id: 'r1', headerName: 'x-tenant', headerValue: 'vip', target: 'tier:batchonly' }),
+          rule({ id: 'd', matchType: 'default', target: 'tier:fast' }),
+        ],
+      });
+      expect(resolveRoute(s, parse('auto', { 'x-tenant': 'vip' }))).toEqual(refused);
+    });
+
+    it('a default-match rule', () => {
+      const s = world({
+        rules: [rule({ id: 'd', matchType: 'default', target: 'tier:batchonly' })],
+      });
+      expect(resolveRoute(s, parse('auto'))).toEqual(refused);
+      expect(resolveRoute(s, parse(''))).toEqual(refused);
+    });
+
+    it('the seeded default tier, with `auto` and with an empty model', () => {
+      const s = world({ defaultEntries: [entry('m_def', 0, 'batch')] });
+      const expected = { error: 'batch_reserved_tier', detail: 'default' };
+      expect(resolveRoute(s, parse('auto'))).toEqual(expected);
+      expect(resolveRoute(s, parse(''))).toEqual(expected);
+    });
+
+    it('an explicitly named reserved model still resolves (a reservation is not an ACL)', () => {
+      expect(resolveRoute(world(), parse('alpha'))).toMatchObject({
+        modelId: 'm_a',
+        decisionLayer: 'explicit',
+      });
+    });
+  });
+
+  describe('batch_reserved_tier — the smart layers degrade, Layer 0 refuses', () => {
+    const smartSnap = (rules: RouteRule[]) =>
+      snap({
+        tiers: [
+          { id: 't_default', key: 'default' },
+          { id: 't_bo', key: 'batchonly' },
+        ],
+        models: [model('m_def', 'p1', 'gpt-4o-mini'), model('m_a', 'p1', 'alpha')],
+        rules,
+        entriesByTierId: new Map([
+          ['t_default', [entry('m_def', 0)]],
+          ['t_bo', [entry('m_a', 0, 'batch')]],
+        ]),
+      });
+
+    it('resolveBandTarget returns null for a generic and a scoped band rule', () => {
+      const generic = smartSnap([
+        rule({ id: 'h', matchType: 'auto_high', target: 'tier:batchonly' }),
+        rule({ id: 'l', matchType: 'auto_low', target: 'tier:batchonly' }),
+      ]);
+      expect(resolveBandTarget(generic, 'auto_high', 'structural', 'r')).toBeNull();
+      expect(resolveBandTarget(generic, 'auto_low', 'structural', 'r')).toBeNull();
+      const scoped = smartSnap([
+        {
+          ...rule({ id: 'hs', matchType: 'auto_high', target: 'tier:batchonly' }),
+          workloadClass: 'code',
+        },
+      ]);
+      expect(resolveBandTarget(scoped, 'auto_high', 'structural', 'r', 'code')).toBeNull();
+    });
+
+    it('resolveWorkloadTarget returns null for a workload rule targeting the tier', () => {
+      const s = smartSnap([
+        {
+          ...rule({ id: 'w', matchType: 'auto_workload', target: 'tier:batchonly' }),
+          workloadClass: 'code',
+        },
+      ]);
+      expect(resolveWorkloadTarget(s, 'code', 'workload:code')).toBeNull();
+    });
+
+    it('resolveTarget itself returns the typed error (Layer 0 surfaces it)', () => {
+      expect(resolveTarget(smartSnap([]), 'tier:batchonly', 'default', 'r')).toEqual({
+        error: 'batch_reserved_tier',
+        detail: 'batchonly',
+      });
+    });
+  });
+
+  it('ROUTE_ERROR_KINDS lists the new kind beside every existing one', () => {
+    expect([...ROUTE_ERROR_KINDS]).toEqual([
+      'unknown_model',
+      'ambiguous_model',
+      'empty_tier',
+      'unresolved_target',
+      'no_default',
+      'batch_only_model',
+      'batch_reserved_tier',
+    ]);
   });
 });

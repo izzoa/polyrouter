@@ -296,8 +296,9 @@ export class BatchService {
     // No headers: the tier header and every smart layer are outside the batch
     // path by construction (invariant 1); `auto` was refused by the ingress.
     // `mode: 'batch'` is not cosmetic: the resolver's SYNCHRONOUS composition
-    // excludes batch-reserved entries, so reusing it here would answer `empty_tier`
-    // for a wholly reserved tier — the one configuration a batch is entitled to use.
+    // excludes batch-reserved entries, so reusing it here would refuse a wholly
+    // reserved tier with `batch_reserved_tier` — the one configuration a batch is
+    // entitled to use (that kind is what a synchronous request gets for it).
     // It also selects the single never-promoted candidate (add-batch-mode-routing D3).
     const decision = resolveRoute(snapshot, { modelField, headers: {}, mode: 'batch' });
     if (isRouteError(decision)) throw routeError(decision);

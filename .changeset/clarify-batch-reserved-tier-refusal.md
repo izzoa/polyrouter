@@ -1,0 +1,12 @@
+---
+'@polyrouter/frontend': patch
+'@polyrouter/shared': patch
+'@polyrouter/data-plane': patch
+'@polyrouter/control-plane': patch
+---
+
+A tier reserved wholly for batch is refused by name, and the Routing page says so
+
+A tier whose every entry is reserved for batch could not serve a synchronous request, but the refusal said the tier "has no models configured", which the Routing page, showing the entries, contradicted. Such a request is now refused as `batch_reserved_tier`: HTTP 400, type `invalid_request_error`, code `batch_reserved_tier`, message `the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches`. It is the same on every path that reaches the tier: the `model` field, `x-polyrouter-tier`, a header rule, a default rule, or the seeded `default` tier, which refuses an `auto` request too, before automatic routing runs. The message never names the tier. The Anthropic envelope renders no `code`, so it tells the refusal apart from `empty_tier` by that message alone. The status and type are unchanged, which is what SDK retry logic branches on. Only the wholly reserved case moves off `empty_tier` (its old message was `the resolved routing tier has no models configured`); a tier with no entries, and one that mixes reserved entries with an unreserved entry that cannot serve, keep `empty_tier`. If you match on that code for a wholly reserved tier, match `batch_reserved_tier` too. As before, a refused request is not recorded: it leaves no request row.
+
+The Routing page's Tiers & headers card marks such a tier with a Batch only chip and a line saying interactive requests are refused and naming the entry a batch uses. It adds a caution, announced to assistive technology, when the proxy reaches that tier on its own: the `default` tier while no `default` rule exists, or the target of the effective `default` rule or of the effective `header` rule for its header and value; a shadowed rule is not named. A Header rules row that is that effective rule says `tier is batch only — matching requests are refused`. Every reserved row after the lowest-position one says it is not used, because interactive requests skip it and a batch goes only to the first. The Auto routing Targets matrix and the Pipeline no longer call a band or workload target on a wholly reserved tier usable: it reads `(batch only)`, never `(empty)`, with its own cell state and the same fall-through to the default decision. Automatic routing already behaved that way; only the page's description changes.

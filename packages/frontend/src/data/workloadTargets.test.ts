@@ -65,6 +65,7 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
     tiers: [
       { id: 't-coding', key: 'coding', displayName: null, description: null, createdAt: T0 },
       { id: 't-empty', key: 'empty', displayName: null, description: null, createdAt: T0 },
+      { id: 't-batch', key: 'batchonly', displayName: null, description: null, createdAt: T0 },
       { id: 't-default', key: 'default', displayName: null, description: null, createdAt: T0 },
     ],
     tierEntries: {
@@ -87,6 +88,17 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
         },
       ],
       't-empty': [],
+      // Wholly reserved for batch (clarify-batch-reserved-tier-refusal).
+      't-batch': [
+        {
+          id: 'e4',
+          tierId: 't-batch',
+          modelId: 'm1',
+          position: 0,
+          mode: 'batch' as const,
+          model: null,
+        },
+      ],
       't-default': [
         {
           id: 'e3',
@@ -169,6 +181,21 @@ describe('workloadVms (add-workload-routing D6)', () => {
     expect(vm.anyUsable).toBe(true);
   });
 
+  it('a claim on a wholly batch-reserved tier is flagged batchOnly (not empty) and does not steer', () => {
+    const vm = workloadVms(
+      input({ rules: [rule({ id: 'c', workloadClass: 'code', target: 'tier:batchonly' })] }),
+    );
+    const code = vm.rows.find((r) => r.cls === 'code')!;
+    expect(code.target).toMatchObject({
+      kind: 'tier',
+      key: 'batchonly',
+      empty: false,
+      batchOnly: true,
+    });
+    expect(code.usable).toBe(false);
+    expect(vm.anyUsable).toBe(false);
+  });
+
   it('resolves tier targets with primary + fallbacks, and flags unresolved tier/model/malformed literals', () => {
     const vm = workloadVms(
       input({
@@ -188,6 +215,7 @@ describe('workloadVms (add-workload-routing D6)', () => {
       primary: 'Coder',
       fallbacks: 1,
       empty: false,
+      batchOnly: false,
     });
     expect(by('code').usable).toBe(true);
     expect(by('vision').target).toEqual({

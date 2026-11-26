@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Test } from '@nestjs/testing';
-import { loadConfig } from '@polyrouter/shared';
+import { BATCH_JOB_STATUSES, isBatchJobTerminal, loadConfig } from '@polyrouter/shared';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
@@ -39,6 +39,17 @@ function getFreePort(): Promise<number> {
     });
   });
 }
+
+/** The two columns add-batch-cache-pricing adds to BOTH `request_log` and
+ * `request_attempt`. Every describe below that migrates the WHOLE folder and then
+ * pins an exact column set or exact rows must set them aside, because they postdate
+ * the migration that describe is about — one constant, so a rename is one edit. */
+const CACHE_1H_COLUMNS = ['cache_write_1h_tokens', 'cache_write_1h_price_snapshot'];
+
+/** A row without the columns `CACHE_1H_COLUMNS` names, for "this migration touched no
+ * other value" comparisons against a snapshot taken before they existed. */
+const withoutCache1h = (row: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(row).filter(([column]) => !CACHE_1H_COLUMNS.includes(column)));
 
 describe('migrations on boot (database-schema)', () => {
   const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
@@ -315,7 +326,7 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
     );
     expect(col.rows).toEqual([{ data_type: 'boolean', is_nullable: 'YES', column_default: null }]);
     // Columns a LATER migration adds to request_log (the folder is migrated in full).
-    const LATER = ['route_legs', 'committed_ms'];
+    const LATER = ['route_legs', 'committed_ms', ...CACHE_1H_COLUMNS];
     expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
       [...logColsBefore, 'billed'].sort(),
     );
@@ -326,8 +337,8 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
     expect(logAfter).toHaveLength(4);
     for (const r of logAfter) expect(r['billed']).toBeNull();
     expect(
-      logAfter.map(
-        ({ billed: _billed, route_legs: _legs, committed_ms: _committed, ...rest }) => rest,
+      logAfter.map(({ billed: _billed, route_legs: _legs, committed_ms: _committed, ...rest }) =>
+        withoutCache1h(rest),
       ),
     ).toEqual(logBefore);
     const phantom = logAfter.find((r) => r['id'] === 'L-err-est')!;
@@ -340,9 +351,11 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
 
     // request_attempt is unchanged: same columns, same row — it holds only calls
     // that ran, which are always billed, so it never carries the marker.
-    expect(await columnsOf('request_attempt')).toEqual(attemptColsBefore);
+    expect(
+      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+    ).toEqual(attemptColsBefore);
     expect(attemptColsBefore).not.toContain('billed');
-    expect(await rowsOf('request_attempt')).toEqual(attemptBefore);
+    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
   }, 120_000);
 
   it('the database rejects an inconsistent not-billed row and accepts every consistent one', async () => {
@@ -1096,7 +1109,7 @@ describe('request_log.route_legs migration (database-schema, record-route-legs)'
     );
     expect(col.rows).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
     // Columns a LATER migration adds to request_log (the folder is migrated in full).
-    const LATER = ['committed_ms'];
+    const LATER = ['committed_ms', ...CACHE_1H_COLUMNS];
     expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
       [...logColsBefore, COLUMN].sort(),
     );
@@ -1117,13 +1130,17 @@ describe('request_log.route_legs migration (database-schema, record-route-legs)'
     // every other value is untouched.
     const logAfter = await rowsOf('request_log');
     for (const r of logAfter) expect(r[COLUMN]).toBeNull();
-    expect(logAfter.map(({ [COLUMN]: _legs, committed_ms: _committed, ...rest }) => rest)).toEqual(
-      logBefore,
-    );
+    expect(
+      logAfter.map(({ [COLUMN]: _legs, committed_ms: _committed, ...rest }) =>
+        withoutCache1h(rest),
+      ),
+    ).toEqual(logBefore);
 
     // request_attempt, the spend ledger, is unchanged: same columns, same row.
-    expect(await columnsOf('request_attempt')).toEqual(attemptColsBefore);
-    expect(await rowsOf('request_attempt')).toEqual(attemptBefore);
+    expect(
+      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+    ).toEqual(attemptColsBefore);
+    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
 
     // A row written by this version stores a route record verbatim.
     const legs = [{ leg: 'primary', end: 'served', endedMs: 12, servedIndex: 0 }];
@@ -1282,7 +1299,11 @@ describe('request_log.committed_ms migration (database-schema, record-commit-tim
       [COLUMN],
     );
     expect(col.rows).toEqual([{ data_type: 'integer', is_nullable: 'YES', column_default: null }]);
-    expect(await columnsOf('request_log')).toEqual([...logColsBefore, COLUMN].sort());
+    // Columns a LATER migration adds to request_log (the folder is migrated in full).
+    const LATER = CACHE_1H_COLUMNS;
+    expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
+      [...logColsBefore, COLUMN].sort(),
+    );
 
     // No CHECK reads it and no index carries it (design D3: the writer keeps its shape).
     const checks = await pool.query<{ def: string }>(
@@ -1300,11 +1321,15 @@ describe('request_log.committed_ms migration (database-schema, record-commit-tim
     // every other value is untouched.
     const logAfter = await rowsOf('request_log');
     for (const r of logAfter) expect(r[COLUMN]).toBeNull();
-    expect(logAfter.map(({ [COLUMN]: _committed, ...rest }) => rest)).toEqual(logBefore);
+    expect(logAfter.map(({ [COLUMN]: _committed, ...rest }) => withoutCache1h(rest))).toEqual(
+      logBefore,
+    );
 
     // request_attempt, the spend ledger, is unchanged: same columns, same row.
-    expect(await columnsOf('request_attempt')).toEqual(attemptColsBefore);
-    expect(await rowsOf('request_attempt')).toEqual(attemptBefore);
+    expect(
+      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+    ).toEqual(attemptColsBefore);
+    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
 
     // A row written by this version stores its commit time verbatim.
     await pool.query(
@@ -1327,5 +1352,453 @@ describe('request_log.committed_ms migration (database-schema, record-commit-tim
     expect(await appliedCount()).toBe(applied);
     expect(await columnsOf('request_log')).toEqual(cols);
     expect(await rowsOf('request_log')).toEqual(rowsBefore);
+  }, 60_000);
+});
+
+/** add-batch-cache-pricing: eleven additive nullable columns across five tables and two
+ * CHECKs on `model_price`. Same two-step shape as the `request_log.billed` precedent —
+ * the REAL chain up to just before this migration, a seed of legacy rows in every table
+ * it touches, then the rest — so "existing rows are untouched" is proven against rows
+ * that genuinely predate the columns. */
+describe('batch cache-pricing columns migration (database-schema, add-batch-cache-pricing)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_bcp_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  const OWNER = 'u-mig-bcp';
+  const MARKER = 'ADD COLUMN "cache_write_1h_price_per_1m"';
+
+  /** Exactly the columns this migration adds, per table. */
+  const ADDED: Record<string, string[]> = {
+    model_price: [
+      'cache_write_1h_price_per_1m',
+      'batch_cache_read_price_per_1m',
+      'batch_cache_write_price_per_1m',
+      'batch_cache_write_1h_price_per_1m',
+    ],
+    model: ['listed_cache_read_price_per_1m', 'listed_cache_write_price_per_1m'],
+    request_log: CACHE_1H_COLUMNS,
+    request_attempt: CACHE_1H_COLUMNS,
+    batch_job: ['cache_write_1h_price_snapshot'],
+  };
+  const TABLES = Object.keys(ADDED);
+  const TYPE_OF = (column: string): string =>
+    column === 'cache_write_1h_tokens' ? 'integer' : 'double precision';
+  /** Columns a LATER migration adds to these tables (the folder is migrated in full).
+   * A change that adds a `request_log`/`request_attempt` column after this one lists it
+   * here, so this describe keeps judging only its own migration. Empty today. */
+  const LATER: string[] = [];
+
+  /** The migrations folder truncated just before this change's migration (journal + SQL
+   * files only — the migrator reads nothing else). */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('batch cache-pricing migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-bcp-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const columnsOf = async (table: string): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 ORDER BY column_name`,
+        [table],
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+  /** A row with this migration's columns (and any later ones) set aside. */
+  const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(row).filter(
+        ([column]) => !ADDED[table]!.includes(column) && !LATER.includes(column),
+      ),
+    );
+  const insertPrice = (key: string, cols: Record<string, number | null> = {}): Promise<unknown> => {
+    const names = Object.keys(cols);
+    return pool.query(
+      `INSERT INTO model_price (id, model_key, input_price_per_1m, output_price_per_1m, source,
+                                valid_from${names.map((n) => `, ${n}`).join('')})
+       VALUES ($1, $1, 3, 15, 'manual', now()${names.map((_, i) => `, $${String(i + 2)}`).join('')})`,
+      [key, ...names.map((n) => cols[n])],
+    );
+  };
+  const priceCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM model_price`)).rows[0]!.n;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('adds nullable columns to five tables without touching a single pre-existing row or column', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    for (const table of TABLES) {
+      for (const column of ADDED[table]!) {
+        expect(await columnsOf(table)).not.toContain(column); // the "before" world
+      }
+    }
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-bcp@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-api', $1, 'P-api', 'api_key', 'anthropic_compatible')`,
+      [OWNER],
+    );
+    // Catalog versions: one with a synchronous cache pair AND a batch pair (the exact
+    // shape the new columns sit beside), one with neither.
+    await pool.query(
+      `INSERT INTO model_price
+         (id, model_key, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m,
+          cache_write_price_per_1m, batch_input_price_per_1m, batch_output_price_per_1m,
+          source, valid_from)
+       VALUES ('MP-batch', 'anthropic:claude-sonnet-4-5', 3, 15, 0.3, 3.75, 1.5, 7.5,
+               'bundled', '2026-09-21T00:00:00Z'),
+              ('MP-plain', 'openai:gpt-4o', 2.5, 10, 1.25, NULL, NULL, NULL,
+               'bundled', '2026-09-21T00:00:00Z')`,
+    );
+    // Models with and without a captured listed price.
+    await pool.query(
+      `INSERT INTO model (id, provider_id, external_model_id, listed_input_price_per_1m,
+                          listed_output_price_per_1m, listed_is_free)
+       VALUES ('M-listed', 'P-api', 'claude-x', 4, 16, false),
+              ('M-bare', 'P-api', 'claude-y', NULL, NULL, NULL)`,
+    );
+    // A cached request already recorded: it carries cache tokens, snapshots and a cost
+    // that must survive verbatim and must not gain a reconstructed 1-hour split.
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, input_price_snapshot, output_price_snapshot,
+          cache_read_price_snapshot, cache_write_price_snapshot, price_version_id, price_source,
+          usage_estimated, cost, billed, duration_ms, status)
+       VALUES ('L-cached', $1, 'default', 'default tier', 2048, 503, 1800, 248,
+               2, 10, 0.2, 2.5, 'MP-batch', 'bundled', false, 0.00796, true, 5, 'success'),
+              ('L-plain', $1, 'default', 'default tier', 100, 4, NULL, NULL,
+               NULL, NULL, NULL, NULL, NULL, NULL, true, NULL, true, 5, 'error')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, cache_write_price_snapshot, cost, status,
+          usage_estimated)
+       VALUES ('A-1', 'L-cached', $1, 0, 2048, 503, 1800, 248, 2.5, 0.00796, 'success', false)`,
+      [OWNER],
+    );
+    // Batch jobs in every status, each with the batch snapshot a submission wrote.
+    for (const status of BATCH_JOB_STATUSES) {
+      await pool.query(
+        `INSERT INTO batch_job
+           (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+            item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+            output_price_snapshot, cache_read_price_snapshot, cache_write_price_snapshot,
+            price_version_id, price_source, completion_window_ms, terminal_at)
+         VALUES ($1, $2, 'ag', 'P-api', 'M-listed', '/v1/messages', 'anthropic_compatible', $3,
+                 4, 400, 'batch', 1, 5, NULL, NULL, 'MP-batch', 'bundled', 86400000, $4)`,
+        [`J-${status}`, OWNER, status, isBatchJobTerminal(status) ? new Date() : null],
+      );
+    }
+
+    const colsBefore: Record<string, string[]> = {};
+    const rowsBefore: Record<string, Record<string, unknown>[]> = {};
+    for (const table of TABLES) {
+      colsBefore[table] = await columnsOf(table);
+      rowsBefore[table] = await rowsOf(table);
+    }
+    expect(rowsBefore['model_price']).toHaveLength(2);
+    expect(rowsBefore['model']).toHaveLength(2);
+    expect(rowsBefore['request_log']).toHaveLength(2);
+    expect(rowsBefore['request_attempt']).toHaveLength(1);
+    expect(rowsBefore['batch_job']).toHaveLength(BATCH_JOB_STATUSES.length);
+
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+
+    for (const table of TABLES) {
+      // Each new column: the right type, nullable, no default (no row is rewritten, and
+      // an older writer that never names it stores NULL).
+      const cols = await pool.query<{
+        column_name: string;
+        data_type: string;
+        is_nullable: string;
+        column_default: string | null;
+      }>(
+        `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)
+         ORDER BY column_name`,
+        [table, ADDED[table]],
+      );
+      expect(cols.rows).toEqual(
+        [...ADDED[table]!].sort().map((column_name) => ({
+          column_name,
+          data_type: TYPE_OF(column_name),
+          is_nullable: 'YES',
+          column_default: null,
+        })),
+      );
+      // The table holds exactly its old columns plus these (a later migration's own
+      // columns are not this one's to judge).
+      expect((await columnsOf(table)).filter((c) => !LATER.includes(c))).toEqual(
+        [...colsBefore[table]!, ...ADDED[table]!].sort(),
+      );
+      // Every pre-existing row reads NULL in each new column, and EVERY other value —
+      // above all cost, the price snapshots, `billed` and `price_source` — is untouched.
+      const after = await rowsOf(table);
+      expect(after).toHaveLength(rowsBefore[table]!.length);
+      for (const row of after) {
+        for (const column of ADDED[table]!) expect(row[column]).toBeNull();
+      }
+      expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
+    }
+    // No 1-hour split is reconstructed for a row that recorded cache writes.
+    expect(
+      (await pool.query(`SELECT * FROM request_log WHERE id = 'L-cached'`)).rows[0],
+    ).toMatchObject({
+      cache_write_tokens: 248,
+      cache_write_1h_tokens: null,
+      cache_write_1h_price_snapshot: null,
+      cache_write_price_snapshot: 2.5,
+      cost: 0.00796,
+      price_source: 'bundled',
+    });
+
+    // Rows written by this version store the new columns verbatim.
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          cache_write_tokens, cache_write_1h_tokens, cache_write_1h_price_snapshot,
+          usage_estimated, cost, billed, duration_ms, status)
+       VALUES ('L-1h', $1, 'default', 'default tier', 10, 1, 248, 100, 4, false, 0.001, true, 5,
+               'success')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          cache_write_tokens, cache_write_1h_tokens, cache_write_1h_price_snapshot, cost, status,
+          usage_estimated)
+       VALUES ('A-1h', 'L-1h', $1, 0, 10, 1, 248, 100, 4, 0.001, 'success', false)`,
+      [OWNER],
+    );
+    await pool.query(
+      `UPDATE batch_job SET cache_write_1h_price_snapshot = 4 WHERE id = 'J-in_progress'`,
+    );
+    await pool.query(
+      `UPDATE model SET listed_cache_read_price_per_1m = 0.4, listed_cache_write_price_per_1m = 5
+       WHERE id = 'M-listed'`,
+    );
+    expect(
+      (
+        await pool.query(
+          `SELECT cache_write_1h_tokens, cache_write_1h_price_snapshot FROM request_log
+           WHERE id = 'L-1h'`,
+        )
+      ).rows,
+    ).toEqual([{ cache_write_1h_tokens: 100, cache_write_1h_price_snapshot: 4 }]);
+    expect(
+      (
+        await pool.query(
+          `SELECT cache_write_1h_tokens, cache_write_1h_price_snapshot FROM request_attempt
+           WHERE id = 'A-1h'`,
+        )
+      ).rows,
+    ).toEqual([{ cache_write_1h_tokens: 100, cache_write_1h_price_snapshot: 4 }]);
+    expect(
+      (
+        await pool.query(
+          `SELECT cache_write_1h_price_snapshot FROM batch_job WHERE id = 'J-in_progress'`,
+        )
+      ).rows,
+    ).toEqual([{ cache_write_1h_price_snapshot: 4 }]);
+    expect(
+      (
+        await pool.query(
+          `SELECT listed_cache_read_price_per_1m, listed_cache_write_price_per_1m FROM model
+           WHERE id = 'M-listed'`,
+        )
+      ).rows,
+    ).toEqual([{ listed_cache_read_price_per_1m: 0.4, listed_cache_write_price_per_1m: 5 }]);
+  }, 120_000);
+
+  it('the catalog rejects a negative new rate and a batch cache rate without a pair, and accepts every consistent shape', async () => {
+    const reject = (p: Promise<unknown>, constraint: string) =>
+      expect(p).rejects.toMatchObject({ code: '23514', constraint });
+    const before = await priceCount();
+
+    // A negative value in ANY of the four (the batch ones sit beside a pair, so the
+    // non-negative rule is the only one they break).
+    await reject(
+      insertPrice('N-1h', { cache_write_1h_price_per_1m: -0.01 }),
+      'model_price_cache_rates_nonneg',
+    );
+    for (const column of ADDED['model_price']!.slice(1)) {
+      await reject(
+        insertPrice(`N-${column}`, {
+          batch_input_price_per_1m: 1,
+          batch_output_price_per_1m: 5,
+          [column]: -0.01,
+        }),
+        'model_price_cache_rates_nonneg',
+      );
+    }
+    // A batch cache rate beside a NULL batch pair, each of the three on its own and a
+    // zero among them (a free rate still needs the pair it discounts).
+    for (const column of ADDED['model_price']!.slice(1)) {
+      await reject(
+        insertPrice(`P-${column}`, { [column]: 0.5 }),
+        'model_price_batch_cache_requires_pair',
+      );
+    }
+    await reject(
+      insertPrice('P-zero', { batch_cache_read_price_per_1m: 0 }),
+      'model_price_batch_cache_requires_pair',
+    );
+    // Rejected inserts left nothing behind.
+    expect(await priceCount()).toBe(before);
+
+    // Accepted: the catalog's existing shapes, a batch pair with all three batch cache
+    // rates (Sonnet 5.5's vendored shape), with a subset, with zeros, and a 1-hour rate
+    // alone with no batch pair at all.
+    await insertPrice('OK-pair-only', {
+      batch_input_price_per_1m: 1,
+      batch_output_price_per_1m: 5,
+    });
+    await insertPrice('OK-all', {
+      batch_input_price_per_1m: 1,
+      batch_output_price_per_1m: 5,
+      cache_write_1h_price_per_1m: 4,
+      batch_cache_read_price_per_1m: 0.05,
+      batch_cache_write_price_per_1m: 1.25,
+      batch_cache_write_1h_price_per_1m: 2,
+    });
+    await insertPrice('OK-read-only', {
+      batch_input_price_per_1m: 1.5,
+      batch_output_price_per_1m: 7.5,
+      batch_cache_read_price_per_1m: 0.075,
+    });
+    await insertPrice('OK-zeros', {
+      batch_input_price_per_1m: 0,
+      batch_output_price_per_1m: 0,
+      cache_write_1h_price_per_1m: 0,
+      batch_cache_read_price_per_1m: 0,
+      batch_cache_write_price_per_1m: 0,
+      batch_cache_write_1h_price_per_1m: 0,
+    });
+    await insertPrice('OK-1h-alone', { cache_write_1h_price_per_1m: 6 });
+    expect(await priceCount()).toBe(before + 5);
+    const all = await pool.query(
+      `SELECT cache_write_1h_price_per_1m, batch_cache_read_price_per_1m,
+              batch_cache_write_price_per_1m, batch_cache_write_1h_price_per_1m
+       FROM model_price WHERE id = 'OK-all'`,
+    );
+    expect(all.rows).toEqual([
+      {
+        cache_write_1h_price_per_1m: 4,
+        batch_cache_read_price_per_1m: 0.05,
+        batch_cache_write_price_per_1m: 1.25,
+        batch_cache_write_1h_price_per_1m: 2,
+      },
+    ]);
+  }, 60_000);
+
+  it('only model_price gains constraints: the other tables carry no default, CHECK or index on a new column', async () => {
+    const constraintDefs = async (table: string): Promise<{ name: string; def: string }[]> =>
+      (
+        await pool.query<{ name: string; def: string }>(
+          `SELECT c.conname AS name, pg_get_constraintdef(c.oid) AS def FROM pg_constraint c
+           JOIN pg_class t ON t.oid = c.conrelid
+           WHERE t.relname = $1 AND c.contype = 'c' ORDER BY c.conname`,
+          [table],
+        )
+      ).rows;
+    const indexDefs = async (table: string): Promise<string[]> =>
+      (
+        await pool.query<{ indexdef: string }>(
+          `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1`,
+          [table],
+        )
+      ).rows.map((r) => r.indexdef);
+    const mentions = (text: string, table: string): boolean =>
+      ADDED[table]!.some((column) => text.includes(column));
+
+    for (const table of ['model', 'request_log', 'request_attempt', 'batch_job']) {
+      const defaults = await pool.query(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)
+           AND (column_default IS NOT NULL OR is_nullable <> 'YES')`,
+        [table, ADDED[table]],
+      );
+      expect(defaults.rows).toEqual([]);
+      expect((await constraintDefs(table)).filter((c) => mentions(c.def, table))).toEqual([]);
+      expect((await indexDefs(table)).filter((d) => mentions(d, table))).toEqual([]);
+    }
+
+    // model_price: the four columns are defaultless and nullable too, no index carries
+    // one, and exactly the two new CHECKs read them.
+    const priceDefaults = await pool.query(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'model_price' AND column_name = ANY($1)
+         AND (column_default IS NOT NULL OR is_nullable <> 'YES')`,
+      [ADDED['model_price']],
+    );
+    expect(priceDefaults.rows).toEqual([]);
+    expect((await indexDefs('model_price')).filter((d) => mentions(d, 'model_price'))).toEqual([]);
+    expect(
+      (await constraintDefs('model_price'))
+        .filter((c) => mentions(c.def, 'model_price'))
+        .map((c) => c.name),
+    ).toEqual(['model_price_batch_cache_requires_pair', 'model_price_cache_rates_nonneg']);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols: Record<string, string[]> = {};
+    const rows: Record<string, Record<string, unknown>[]> = {};
+    for (const table of TABLES) {
+      cols[table] = await columnsOf(table);
+      rows[table] = await rowsOf(table);
+    }
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    for (const table of TABLES) {
+      expect(await columnsOf(table)).toEqual(cols[table]);
+      expect(await rowsOf(table)).toEqual(rows[table]);
+    }
   }, 60_000);
 });

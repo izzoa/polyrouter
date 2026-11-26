@@ -59,7 +59,17 @@ export interface AntRequest {
   thinking?: unknown;
   /** Opaque output-control block (effort / format) — carried, never interpreted. */
   output_config?: unknown;
+  /** Anthropic automatic caching: one top-level marker, carried opaquely
+   * (add-batch-cache-pricing). Block-level markers live on the blocks. */
+  cache_control?: unknown;
   stream?: boolean;
+}
+
+/** Anthropic's per-TTL cache-write split. `cache_creation_input_tokens` equals the
+ * sum of the two (the total stays on `AntUsage`). */
+export interface AntCacheCreation {
+  ephemeral_5m_input_tokens?: number;
+  ephemeral_1h_input_tokens?: number;
 }
 
 export interface AntUsage {
@@ -67,6 +77,9 @@ export interface AntUsage {
   output_tokens: number;
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
+  /** The write total's TTL split (add-batch-cache-pricing). Also arrives on
+   * `message_start`, whose usage type is `Partial<AntUsage>`. */
+  cache_creation?: AntCacheCreation;
 }
 
 export interface AntResponse {

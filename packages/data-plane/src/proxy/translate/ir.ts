@@ -122,6 +122,12 @@ export interface NormalizedRequest {
   readonly system?: readonly ContentBlock[];
   readonly messages: readonly NormalizedMessage[];
   readonly tools?: readonly NormalizedTool[];
+  /** Anthropic automatic caching: ONE top-level `cache_control` that the provider
+   * applies to the last cacheable block (add-batch-cache-pricing). Carried opaquely
+   * like the block-level marker: re-emitted only back to Anthropic, a documented
+   * drop crossing to OpenAI/Responses, never moved onto a block, never validated
+   * here (breakpoint validation is BR-6's). */
+  readonly cacheControl?: CacheControl;
   readonly toolChoice?: NormalizedToolChoice;
   /** Default true; maps to Anthropic `disable_parallel_tool_use = !this`. */
   readonly allowParallelTools?: boolean;
@@ -152,12 +158,22 @@ export type NormalizedStopReason =
  *   totalInput = inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0).
  * Missing usage is represented by `undefined` (the proxy flags
  * `usage_estimated`, #11), never a silent zero (spec §7.7, invariant 4).
+ *
+ * Every component is a NEUTRAL FACT the upstream reported. The IR carries no
+ * field about how a component is priced; that is decided at cost time from the
+ * price snapshot and the upstream's protocol (add-batch-cache-pricing).
  */
 export interface NormalizedUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheReadTokens?: number;
   readonly cacheWriteTokens?: number;
+  /** The part of `cacheWriteTokens` written at the 1-hour TTL (Anthropic's
+   * `cache_creation.ephemeral_1h_input_tokens`; add-batch-cache-pricing). A SUBSET
+   * of `cacheWriteTokens`: never larger, and never present without it. Absent
+   * means every write is a default-TTL write. OpenAI reports no TTL split, so only
+   * the Anthropic adapter sets it, and a serializer to OpenAI drops it. */
+  readonly cacheWrite1hTokens?: number;
 }
 
 /** Every component optional — for streaming, where usage arrives piecemeal. */

@@ -112,6 +112,12 @@ export interface ProviderConfig {
 export interface ProviderListedPricing {
   readonly inputPricePer1m: number;
   readonly outputPricePer1m: number;
+  /** The listed per-token cache-read rate, per-1M USD (OpenRouter `input_cache_read`;
+   * add-batch-cache-pricing). Omitted when the provider lists none or it is malformed. */
+  readonly cacheReadPricePer1m?: number;
+  /** The listed per-token cache-write rate, per-1M USD (OpenRouter `input_cache_write`).
+   * States no TTL, so it prices default-TTL writes only. Omitted like the read rate. */
+  readonly cacheWritePricePer1m?: number;
   readonly isFree?: boolean;
 }
 

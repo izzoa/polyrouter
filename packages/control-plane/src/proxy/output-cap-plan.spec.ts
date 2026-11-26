@@ -23,6 +23,7 @@ const meta = (externalModelId: string, providerBaseUrl: string | null) => ({
   tierKey: 'fast',
   providerBaseUrl,
   providerKind: 'api_key',
+  providerProtocol: 'openai_compatible',
   model: {
     externalModelId,
     inputPricePer1m: null,
@@ -30,6 +31,8 @@ const meta = (externalModelId: string, providerBaseUrl: string | null) => ({
     isFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: null,
   },
 });

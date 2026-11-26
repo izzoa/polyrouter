@@ -9,7 +9,26 @@ import {
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
-import { loadPriceContext, toEffectiveCapabilities } from './model-price-context';
+import { loadPriceContext, toEffectiveCapabilities, toEffectivePrice } from './model-price-context';
+
+// A pass-through spy on the shared resolver: `toEffectivePrice` returns display fields
+// only (no cache rates), so the only way to see which listed cache rates it hands the
+// resolver is to record its arguments. The real resolver still runs.
+const mockResolverCalls: Parameters<
+  typeof import('@polyrouter/shared/server').resolveModelPrice
+>[] = [];
+jest.mock('@polyrouter/shared/server', () => {
+  const actual = jest.requireActual<typeof import('@polyrouter/shared/server')>(
+    '@polyrouter/shared/server',
+  );
+  return {
+    ...actual,
+    resolveModelPrice: (...args: Parameters<typeof actual.resolveModelPrice>) => {
+      mockResolverCalls.push(args);
+      return actual.resolveModelPrice(...args);
+    },
+  };
+});
 
 const priceRow = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
   ({
@@ -178,5 +197,83 @@ describe('loadPriceContext — one providers read, one catalog read', () => {
     const caps = toEffectiveCapabilities(ctx.catalogRowOf(model), ctx.nativeRowOf(model));
     expect(caps.supportsVision).toBe(true);
     expect(calls.priceAtMany).toBe(1); // the whole ladder cost ONE read
+  });
+});
+
+describe('toEffectivePrice — listed cache rates reach the resolver (add-batch-cache-pricing)', () => {
+  const listedModel = (over: Partial<ModelRow> = {}): ModelRow =>
+    ({
+      id: 'm1',
+      providerId: 'pr1',
+      externalModelId: 'sakana/fugu-ultra',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+      listedIsFree: false,
+      ...over,
+    }) as unknown as ModelRow;
+
+  beforeEach(() => {
+    mockResolverCalls.length = 0;
+  });
+
+  it("hands the model's own listed cache rates to the resolver for the synchronous listed fallback", () => {
+    const price = toEffectivePrice(listedModel(), 'api_key', null);
+    expect(price).toMatchObject({ source: 'listed', inputPricePer1m: 4, estimated: true });
+    const [input, , , opts] = mockResolverCalls[0]!;
+    expect(input).toMatchObject({
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+    });
+    expect(opts).toBeUndefined(); // sync mode: no batch options at all
+  });
+
+  it("hands the TWIN's listed cache rates to the resolver in batch mode, never the model's own", () => {
+    const twin = listedModel({
+      externalModelId: 'sakana/fugu-ultra:batch',
+      listedInputPricePer1m: 2,
+      listedOutputPricePer1m: 8,
+      listedCacheReadPricePer1m: 0.2,
+      listedCacheWritePricePer1m: 2.5,
+    });
+    const price = toEffectivePrice(
+      listedModel({ listedInputPricePer1m: null, listedOutputPricePer1m: null }),
+      'api_key',
+      null,
+      null,
+      { twin },
+    );
+    expect(price).toMatchObject({ source: 'listed', inputPricePer1m: 2, outputPricePer1m: 8 });
+    const [, , , opts] = mockResolverCalls[0]!;
+    expect(opts).toMatchObject({
+      mode: 'batch',
+      listedBatchInputPricePer1m: 2,
+      listedBatchOutputPricePer1m: 8,
+      listedBatchCacheReadPricePer1m: 0.2,
+      listedBatchCacheWritePricePer1m: 2.5,
+    });
+  });
+
+  it('passes null cache rates when the twin is absent or lists none', () => {
+    toEffectivePrice(listedModel(), 'api_key', null, null, { twin: null });
+    expect(mockResolverCalls[0]![3]).toMatchObject({
+      mode: 'batch',
+      listedBatchCacheReadPricePer1m: null,
+      listedBatchCacheWritePricePer1m: null,
+    });
+    mockResolverCalls.length = 0;
+    toEffectivePrice(listedModel(), 'api_key', null, null, {
+      twin: listedModel({ listedCacheReadPricePer1m: null, listedCacheWritePricePer1m: null }),
+    });
+    expect(mockResolverCalls[0]![3]).toMatchObject({
+      listedBatchCacheReadPricePer1m: null,
+      listedBatchCacheWritePricePer1m: null,
+    });
   });
 });

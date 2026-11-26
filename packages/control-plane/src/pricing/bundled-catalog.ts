@@ -48,16 +48,82 @@ const LITELLM_SNAPSHOT: Record<string, unknown> = {
     supports_function_calling: true,
     supports_reasoning: true,
   },
+  // Re-vendored 2026-11-25 (add-batch-cache-pricing): every field below is LiteLLM's
+  // value for the keys the parser reads (fetched 2026-11-25), and every figure was
+  // cross-checked against the provider's published page (see design.md > Verified
+  // prices) before it was typed in. Nothing here is computed from another figure.
   'claude-sonnet-4-5': {
     litellm_provider: 'anthropic',
     mode: 'chat',
     input_cost_per_token: 0.000003,
     output_cost_per_token: 0.000015,
-    cache_read_input_token_cost: 0.0000003,
+    cache_read_input_token_cost: 3e-7,
     cache_creation_input_token_cost: 0.00000375,
+    cache_creation_input_token_cost_above_1hr: 0.000006,
+    // Batch pair and batch cache rates (LiteLLM now carries them for the anthropic
+    // family). The batch 1-hour write has no LiteLLM key, so it stays unknown.
+    input_cost_per_token_batches: 0.0000015,
+    output_cost_per_token_batches: 0.0000075,
+    cache_read_input_token_cost_batches: 1.5e-7,
+    cache_creation_input_token_cost_batches: 0.000001875,
     max_input_tokens: 200000,
     max_output_tokens: 64000,
     supports_function_calling: true,
+    supports_reasoning: true,
+    supports_vision: true,
+  },
+  'claude-sonnet-5-5': {
+    litellm_provider: 'anthropic',
+    mode: 'chat',
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_read_input_token_cost: 1e-7,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_creation_input_token_cost_above_1hr: 0.000004,
+    input_cost_per_token_batches: 0.000001,
+    output_cost_per_token_batches: 0.000005,
+    cache_read_input_token_cost_batches: 5e-8,
+    cache_creation_input_token_cost_batches: 0.00000125,
+    max_input_tokens: 1000000,
+    max_output_tokens: 128000,
+    supports_function_calling: true,
+    supports_reasoning: true,
+    supports_vision: true,
+  },
+  // OpenAI GPT-6.2 Sol: `cache_creation_input_token_cost` is the 30-minute write, the
+  // only write Chat Completions can make. The 12-hour write, the 272k-token context
+  // tier and the priority / ultrafast service tiers are not read by the parser.
+  'gpt-6.2-sol': {
+    litellm_provider: 'openai',
+    mode: 'chat',
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_read_input_token_cost: 1e-7,
+    cache_creation_input_token_cost: 0.0000025,
+    input_cost_per_token_batches: 0.000001,
+    output_cost_per_token_batches: 0.000005,
+    cache_read_input_token_cost_batches: 5e-8,
+    cache_creation_input_token_cost_batches: 0.00000125,
+    max_input_tokens: 922000,
+    max_output_tokens: 128000,
+    supports_function_calling: true,
+    supports_reasoning: true,
+    supports_vision: true,
+  },
+  // Gemini 4 Neon: implicit caching only, so LiteLLM (correctly) has no cache write.
+  'gemini/gemini-4-neon': {
+    litellm_provider: 'gemini',
+    mode: 'chat',
+    input_cost_per_token: 0.000003,
+    output_cost_per_token: 0.000015,
+    cache_read_input_token_cost: 1.5e-7,
+    input_cost_per_token_batches: 0.0000015,
+    output_cost_per_token_batches: 0.0000075,
+    cache_read_input_token_cost_batches: 7.5e-8,
+    max_input_tokens: 1048576,
+    max_output_tokens: 1048576,
+    supports_function_calling: true,
+    supports_reasoning: true,
     supports_vision: true,
   },
   'claude-3-5-haiku-latest': {
@@ -222,10 +288,9 @@ const LITELLM_SNAPSHOT: Record<string, unknown> = {
  * (add-output-cap-guardrails); entries whose live counterpart carries no
  * explicit cap (claude-3-5-haiku-latest, gemini-1.5-*, the openrouter free
  * model) deliberately stay cap-less — unknown-not-wrong. */
-// 2026-09-05: batch-tier pairs (add-batch-inference). LiteLLM carries them for
-// the `openai` family only — NO `anthropic`-family entry has one (only Bedrock/
-// Vertex variants do), so a direct Anthropic provider's batch rate stays unknown
-// (unknown-not-wrong; an operator override can supply it) until LiteLLM does.
+// 2026-09-05: batch-tier pairs (add-batch-inference). LiteLLM then carried them for
+// the `openai` family only, so the two entries that gained one here are the OpenAI
+// ones; the anthropic-family pair arrives with the 2026-11-25 re-vendor below.
 //
 // 2026-09-21: tri-state capability flags (honest-model-capabilities). NOTE that
 // the snapshot's JSON below is UNCHANGED by that work — what changed is the
@@ -236,6 +301,21 @@ const LITELLM_SNAPSHOT: Record<string, unknown> = {
 // skimming it. The bump is REQUIRED regardless: `applyVersions` skips any entry
 // whose `validFrom` is not later than the stored one, so without it an instance
 // that already seeded 2026-09-05 keeps every coerced `false` forever.
-export const BUNDLED_CATALOG_VERSION = new Date('2026-09-21T00:00:00.000Z');
+//
+// 2026-11-25: re-vendored for add-batch-cache-pricing. The parser now reads four more
+// LiteLLM keys (`cache_creation_input_token_cost_above_1hr` and the three
+// `…_batches` cache keys), so this is the point at which the anthropic-family batch
+// pair and the batch cache rates come FROM LiteLLM (LiteLLM has carried the pair for
+// every current Claude model since the 2026-09-05 note above; that note is replaced,
+// not contradicted). Four entries changed: `claude-sonnet-4-5` was refreshed to
+// LiteLLM's current values, and `claude-sonnet-5-5`, `gpt-6.2-sol` and
+// `gemini/gemini-4-neon` are new. `gpt-4o`, `gpt-4o-mini` and `claude-3-5-haiku-latest`
+// are unchanged: LiteLLM has no batch cache-read key for the two GPT-4o entries
+// (OpenAI lists none), and no longer lists the Haiku 3.5 key at all. Anthropic's batch
+// 1-hour write rate is published by no source, so no entry carries it. The bump
+// (UTC midnight of the apply date) is the mechanism that lands the new rows on an
+// instance that already seeded 2026-09-21: the seed skips any version no later than
+// the stored one.
+export const BUNDLED_CATALOG_VERSION = new Date('2026-11-25T00:00:00.000Z');
 
 export const BUNDLED_PRICES: BundledPrice[] = parseLiteLlmCatalog(LITELLM_SNAPSHOT);

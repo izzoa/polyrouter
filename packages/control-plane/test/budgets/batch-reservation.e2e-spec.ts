@@ -5,7 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { loadConfig } from '@polyrouter/shared';
+import { loadConfig, type AvailableBudgetProgress } from '@polyrouter/shared';
+import type { BatchItemOutcome } from '@polyrouter/data-plane';
 import {
   PERSISTENCE_MAINTENANCE,
   PERSISTENCE_PORT,
@@ -24,6 +25,7 @@ import { BUDGET_READER, type BudgetReader } from '../../src/database/budget.read
 import { SpendCounter } from '../../src/budgets/spend-counter';
 import { BudgetCache } from '../../src/budgets/budget-cache';
 import { BudgetService, BudgetEnforcementUnavailableError } from '../../src/budgets/budget-service';
+import { BatchSettlement } from '../../src/batch/batch-settlement';
 import { runBudgetOccurrence } from '../../src/budgets/budget.scheduler';
 import { periodInfo, toMicros } from '../../src/budgets/period';
 import { NotificationProducers } from '../../src/producers/notification-producers';
@@ -137,6 +139,7 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
     outputPriceSnapshot: 2,
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
+    cacheWrite1hPriceSnapshot: null,
     priceVersionId: 'v',
     priceSource: 'bundled',
     reservedCeilingMicros: ceiling,
@@ -331,6 +334,168 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
     // Nothing was recorded either way (the row's ceiling is what the reconcile reads).
     const [v] = await open.counter.readWithPending([monthKey(owner, open.counter)]);
     expect(v!.pending).toBe(0);
+  });
+
+  // add-batch-cache-pricing: a failed batch item recorded not billed meters zero. The batch is
+  // settled by the REAL settlement, so the item rows are exactly what production writes.
+  it('a settled batch with one completed and two not-billed items meters the completed item alone, under both bases', async () => {
+    const owner = await makeUser('not-billed-items');
+    const principal = userPrincipal(owner);
+    const budget = (basis: 'cash' | 'notional') =>
+      port.budgets.insert(principal, {
+        name: `nb-${basis}`,
+        scope: 'global',
+        agentId: null,
+        window: 'month',
+        action: 'block',
+        amount: 100,
+        meteringBasis: basis,
+        notifyChannelIds: '',
+        enabled: true,
+      });
+    const cashBudget = await budget('cash');
+    const notionalBudget = await budget('notional');
+    const { svc, counter } = instance();
+    await ready(counter);
+    const keyOf = (basis: 'cash' | 'notional'): string =>
+      counter.key(
+        owner,
+        'global',
+        'global',
+        'month',
+        periodInfo('month', new Date()).periodId,
+        basis,
+      );
+    const occurrence = (): Promise<void> =>
+      runBudgetOccurrence(
+        reader,
+        counter,
+        producers,
+        Date.now(),
+        STALE_MS,
+        maintenance.reservations,
+      );
+
+    // The job: three items whose per-item input estimate is 10,000 tokens (30,000 / 3), at
+    // $1 per 1M in and $2 per 1M out. Were a failed item billed at that estimate it would
+    // meter 10,000 µ$, so a counter that moves by the completed item alone is not vacuous.
+    const row = await port.batchJobs.insert(principal, {
+      ...jobValues('ag', toMicros(4)),
+      itemCount: 3,
+      estimatedInputTokens: 30_000,
+    });
+    expect((await svc.reserveForBatch(principal, 'ag', row.submittedAt, toMicros(4))).outcome).toBe(
+      'reserved',
+    );
+    let [cash, notional] = await counter.readWithPending([keyOf('cash'), keyOf('notional')]);
+    expect(cash).toEqual({ spend: 0, pending: toMicros(4) });
+    expect(notional).toEqual({ spend: 0, pending: toMicros(4) });
+
+    const outcomes: BatchItemOutcome[] = [
+      {
+        customId: 'done',
+        ok: true,
+        statusCode: 200,
+        response: {
+          id: 'r',
+          model: 'm',
+          content: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 1_000_000, outputTokens: 500_000 },
+        },
+      },
+      // An item response with a non-2xx status, and an error-file line for an item that
+      // never ran: both report the failure, so both are recorded not billed.
+      {
+        customId: 'rejected',
+        ok: false,
+        statusCode: 429,
+        kind: 'rate_limit',
+        reportedFailed: true,
+      },
+      {
+        customId: 'expired',
+        ok: false,
+        statusCode: null,
+        kind: 'unavailable',
+        reportedFailed: true,
+      },
+    ];
+    async function* stream(): AsyncIterable<BatchItemOutcome> {
+      for (const o of outcomes) yield await Promise.resolve(o);
+    }
+    const settled = await new BatchSettlement(port, new ProxyMetrics()).settle(
+      row,
+      stream(),
+      new Date(),
+      'prov',
+    );
+    // 1,000,000 x $1 + 500,000 x $2 = $2.00 exactly: the completed item's cost alone.
+    expect(settled).toMatchObject({
+      seen: 3,
+      completed: 1,
+      failed: 2,
+      settledCostMicros: 2_000_000,
+    });
+    const items = (await port.requestLogs.list(principal)).filter((r) => r.batchId === row.id);
+    expect(items).toHaveLength(3);
+    const notBilled = items.filter((r) => r.billed === false);
+    expect(notBilled).toHaveLength(2);
+    for (const r of notBilled) {
+      // The estimate is kept and flagged, the cost is a known zero.
+      expect(r).toMatchObject({
+        status: 'error',
+        cost: 0,
+        usageEstimated: true,
+        inputTokens: 10_000,
+      });
+    }
+    expect(items.find((r) => r.billed === true)?.cost).toBe(2);
+
+    // The terminal status: the job settles and the poller releases its reservation.
+    await port.batchJobs.update(principal, row.id, { status: 'finalizing' });
+    await port.batchJobs.settle(principal, row.id, {
+      status: 'completed',
+      completedCount: settled.completed,
+      failedCount: settled.failed,
+      settledCostMicros: settled.settledCostMicros,
+      terminalAt: new Date(),
+    });
+    await svc.releaseForBatch(principal, 'ag', row.submittedAt, toMicros(4));
+    [cash, notional] = await counter.readWithPending([keyOf('cash'), keyOf('notional')]);
+    expect(cash!.pending).toBe(0);
+    expect(notional!.pending).toBe(0);
+
+    // The reconciliation: each basis rises by the completed item's cost alone.
+    await occurrence();
+    [cash, notional] = await counter.readWithPending([keyOf('cash'), keyOf('notional')]);
+    expect(cash).toEqual({ spend: 2_000_000, pending: 0 });
+    expect(notional).toEqual({ spend: 2_000_000, pending: 0 });
+    const window = [
+      new Date(Date.now() - 24 * 3_600_000),
+      new Date(Date.now() + 24 * 3_600_000),
+    ] as const;
+    for (const basis of ['cash', 'notional'] as const) {
+      expect(await reader.spendMicrosFor(owner, null, window[0], window[1], basis)).toMatchObject({
+        micros: 2_000_000,
+        estimatedMicros: 0,
+      });
+    }
+
+    // Budget progress raises no estimated-usage or estimated-pricing caveat from the
+    // not-billed rows, though they keep their estimate: they still count as activity.
+    const progress = await port.budgetProgress.read(principal, [cashBudget.id, notionalBudget.id]);
+    for (const result of progress.results) {
+      const available = result as AvailableBudgetProgress;
+      expect(available.spentMicros).toBe(2_000_000);
+      expect(available.provenance).toEqual({
+        meteredRows: 3,
+        unpricedRows: 0,
+        unknownSpendMicros: 0,
+        usageEstimated: false,
+        priceEstimated: false,
+      });
+    }
   });
 
   it('every key one check-and-reserve touches shares one cluster slot (the real slot function)', () => {

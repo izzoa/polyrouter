@@ -11,6 +11,7 @@ import {
   type RequestLogInsertInput,
 } from '@polyrouter/shared/server';
 import { ProxyMetrics } from '../observability/proxy-metrics';
+import { cacheWrite1hOf } from '../recording/cache-write-1h';
 
 /** Rows per confirmed insert. Small enough that a crash loses little work,
  * large enough that a 100k-item batch is a few hundred round trips. */
@@ -37,6 +38,7 @@ export function snapshotOf(job: BatchJobRow): PriceSnapshot | null {
     outputPricePer1m: job.outputPriceSnapshot,
     cacheReadPricePer1m: job.cacheReadPriceSnapshot,
     cacheWritePricePer1m: job.cacheWritePriceSnapshot,
+    cacheWrite1hPricePer1m: job.cacheWrite1hPriceSnapshot,
     isFree: job.inputPriceSnapshot === 0 && job.outputPriceSnapshot === 0,
     source: (job.priceSource ?? 'bundled') as PriceSnapshot['source'],
     validFrom: null,
@@ -123,7 +125,18 @@ export class BatchSettlement {
       const usage: ResolvedUsage = outcome.ok
         ? usageOf(outcome, perItemInput)
         : { inputTokens: perItemInput, outputTokens: 0, estimated: true };
-      const cost = computeCost(usage, snapshot);
+      // A failed item is NOT BILLED only when its result positively reports the failure
+      // (`reportedFailed`, set by the adapter, design D7): an item-level error result, a
+      // non-2xx item response, or an error object. It keeps its per-item input estimate,
+      // flagged `usage_estimated`, and the job's snapshot, but costs exactly zero. A failed
+      // item that reports no failure (a 2xx body polyrouter could not read, or a line in no
+      // recognised shape) stays BILLED at the estimate: the provider completed, or may have
+      // completed, it. Billing is never read from `statusCode`: a null status covers both an
+      // error-file line and an unrecognised line, so it cannot tell them apart.
+      const notBilled = !outcome.ok && outcome.reportedFailed;
+      // The job's snapshotted UPSTREAM wire protocol prices a cache write, so a replay
+      // prices under the protocol the items were sent in, whatever the provider says later.
+      const cost = notBilled ? 0 : computeCost(usage, snapshot, job.protocol);
       if (outcome.ok) completed += 1;
       else failed += 1;
       if (cost !== null) costMicros += Math.round(cost * 1_000_000);
@@ -141,10 +154,12 @@ export class BatchSettlement {
         outputTokens: usage.outputTokens,
         cacheReadTokens: usage.cacheReadTokens ?? null,
         cacheWriteTokens: usage.cacheWriteTokens ?? null,
+        cacheWrite1hTokens: cacheWrite1hOf(usage),
         inputPriceSnapshot: job.inputPriceSnapshot,
         outputPriceSnapshot: job.outputPriceSnapshot,
         cacheReadPriceSnapshot: job.cacheReadPriceSnapshot,
         cacheWritePriceSnapshot: job.cacheWritePriceSnapshot,
+        cacheWrite1hPriceSnapshot: job.cacheWrite1hPriceSnapshot,
         priceVersionId: job.priceVersionId,
         priceSource: job.priceSource,
         priceMode: 'batch',
@@ -152,11 +167,10 @@ export class BatchSettlement {
         providerKind: job.providerKind,
         usageEstimated: usage.estimated,
         cost,
-        // Every batch item is BILLED as recorded (zero-cost-unbilled-errors): a failed
-        // item keeps its per-item input estimate priced at the batch snapshot — batch
-        // APIs have their own failure/expiry semantics, so zero-costing them is a
-        // follow-up, not this change. Written explicitly so no new row is NULL.
-        billed: true,
+        // Written explicitly so no new row is NULL (zero-cost-unbilled-errors): false only
+        // for a failed item whose result reports the failure, whose cost is then exactly 0
+        // (the `request_log_not_billed_consistent` CHECK); true for everything else.
+        billed: !notBilled,
         // The time the CALLER actually waited: the job's wall time. Latency
         // aggregates exclude batch rows precisely because of this (D10).
         durationMs,
@@ -192,6 +206,7 @@ function usageOf(outcome: BatchItemOutcome & { ok: true }, perItemInput: number)
     outputTokens: u.outputTokens,
     ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
     ...(u.cacheWriteTokens !== undefined ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
+    ...(u.cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens: u.cacheWrite1hTokens } : {}),
     estimated: false,
   };
 }

@@ -3,7 +3,7 @@ import { Logger } from '@nestjs/common';
 import { ROUTE_LEG_LIST_MAX, type RouteLeg } from '@polyrouter/shared';
 import type { PersistencePort, PriceSnapshot, Principal } from '@polyrouter/shared/server';
 import { userPrincipal } from '@polyrouter/shared/server';
-import { computeCost } from '@polyrouter/data-plane';
+import { computeCost, type ResolvedUsage } from '@polyrouter/data-plane';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import type { PricingService } from '../pricing/pricing.service';
 import {
@@ -46,9 +46,12 @@ function draft(over: Partial<RequestLogDraft> = {}): RequestLogDraft {
       modelIsFree: false,
       listedInputPricePer1m: null,
       listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
       listedIsFree: false,
       providerBaseUrl: 'https://api.openai.com/v1',
       providerKind: 'api_key',
+      providerProtocol: 'openai_compatible',
       at: new Date('2026-07-15T00:00:00Z'),
     },
     ...over,
@@ -74,26 +77,31 @@ function attemptDraft(over: Partial<RequestAttemptDraft> = {}): RequestAttemptDr
       modelIsFree: false,
       listedInputPricePer1m: null,
       listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
       listedIsFree: false,
       providerBaseUrl: 'https://api.openai.com/v1',
       providerKind: 'api_key',
+      providerProtocol: 'openai_compatible',
       at: new Date('2026-07-15T00:00:00Z'),
     },
     ...over,
   };
 }
 
-const snapshot = (): PriceSnapshot => ({
+const snapshot = (over: Partial<PriceSnapshot> = {}): PriceSnapshot => ({
   priceVersionId: 'v1',
   modelKey: 'openai:gpt-4o',
   inputPricePer1m: 2.5,
   outputPricePer1m: 10,
   cacheReadPricePer1m: null,
   cacheWritePricePer1m: null,
+  cacheWrite1hPricePer1m: null,
   isFree: false,
   source: 'bundled',
   validFrom: new Date('2026-07-15T00:00:00Z'),
   mode: 'sync',
+  ...over,
 });
 
 function makeWriter(overrides: {
@@ -228,6 +236,30 @@ describe('LogWriter', () => {
     await w2.flush();
     const [, unpriced] = i2.mock.calls[0] as [unknown, { priceSource: string | null }[]];
     expect(unpriced[0]!.priceSource).toBeNull();
+  });
+
+  it('passes the listed cache rates of a draft to the price lookup on BOTH ledgers (add-batch-cache-pricing)', async () => {
+    // The writer copies the listed fields one by one into `resolveForModel`'s model
+    // literal, once for the request_log row and once for the request_attempt row. A
+    // literal that left the cache rates out would record a listed-priced cached
+    // request as an unknown cost on that ledger alone.
+    const listed = {
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+    };
+    const resolveForModel = jest.fn().mockResolvedValue(snapshot());
+    const { writer } = makeWriter({ resolveForModel });
+    const base = draft({ id: 'L1' });
+    writer.enqueue({ ...base, pricing: { ...base.pricing, ...listed } });
+    const att = attemptDraft({ id: 'A1', requestLogId: 'L1' });
+    writer.enqueueAttempt({ ...att, pricing: { ...att.pricing, ...listed } });
+    await writer.flush();
+    expect(resolveForModel).toHaveBeenCalledTimes(2); // one per ledger
+    for (const [model] of resolveForModel.mock.calls as [Record<string, unknown>][]) {
+      expect(model).toMatchObject(listed);
+    }
   });
 
   it('batches per principal (a deleted owner cannot poison another tenant)', async () => {
@@ -551,12 +583,12 @@ describe('LogWriter not-billed rows (zero-cost-unbilled-errors)', () => {
     const rows = (insertMany.mock.calls[0] as [Principal, (Row & { id: string })[]])[1];
     expect(rows.find((r) => r.id === 'ok')).toMatchObject({
       billed: true,
-      cost: computeCost(usage, snapshot()),
+      cost: computeCost(usage, snapshot(), 'openai_compatible'),
     });
     // A billed ERROR keeps today's estimate cost (a first-event timeout, say).
     const billedError = rows.find((r) => r.id === 'err')!;
     expect(billedError.billed).toBe(true);
-    expect(billedError.cost).toBe(computeCost(estimated, snapshot()));
+    expect(billedError.cost).toBe(computeCost(estimated, snapshot(), 'openai_compatible'));
     expect(billedError.cost).toBeGreaterThan(0);
   });
 
@@ -597,7 +629,7 @@ describe('LogWriter not-billed rows (zero-cost-unbilled-errors)', () => {
       expect(rows).toHaveLength(2);
       const bad = rows.find((r) => r.id === 'bad')!;
       expect(bad.billed).toBe(true);
-      expect(bad.cost).toBe(computeCost(usage, snapshot()));
+      expect(bad.cost).toBe(computeCost(usage, snapshot(), 'openai_compatible'));
       expect(bad.cost).toBeGreaterThan(0);
       expect(rows.find((r) => r.id === 'sib')).toMatchObject({ billed: false, cost: 0 });
     },
@@ -989,5 +1021,188 @@ describe('committedMsColumn — the writer keeps the commit time an integer', ()
     await writer.flush();
     const [, rows] = insertMany.mock.calls[0] as [Principal, { committedMs: number | null }[]];
     expect(rows.map((r) => r.committedMs)).toEqual([412, null, null]);
+  });
+});
+
+describe('LogWriter cache-write columns (add-batch-cache-pricing)', () => {
+  // The 2048 / 1800 / 248 (148 five-minute + 100 one-hour) / 503 scenario: write 2.50,
+  // 1-hour 4, read 0.10, input 2, output 10 per 1M.
+  const sonnet = (): PriceSnapshot =>
+    snapshot({
+      modelKey: 'anthropic:claude-sonnet-5-5',
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      cacheReadPricePer1m: 0.1,
+      cacheWritePricePer1m: 2.5,
+      cacheWrite1hPricePer1m: 4,
+    });
+  const split = {
+    inputTokens: 2048,
+    outputTokens: 503,
+    cacheReadTokens: 1800,
+    cacheWriteTokens: 248,
+    cacheWrite1hTokens: 100,
+    estimated: false,
+  } as const;
+  const anthropicPricing = {
+    ...draft().pricing,
+    externalModelId: 'claude-sonnet-5-5',
+    providerBaseUrl: 'https://api.anthropic.com',
+    providerProtocol: 'anthropic_compatible',
+  };
+
+  type Cols = {
+    id: string;
+    cost: number | null;
+    cacheWriteTokens: number | null;
+    cacheWrite1hTokens: number | null;
+    cacheWritePriceSnapshot: number | null;
+    cacheWrite1hPriceSnapshot: number | null;
+  };
+
+  it('writes the 1-hour tokens and the 1-hour price snapshot on BOTH ledgers, and prices the split', async () => {
+    const resolveForModel = jest.fn().mockResolvedValue(sonnet());
+    const { writer, insertMany, attemptInsertMany } = makeWriter({ resolveForModel });
+    writer.enqueue(draft({ id: 'L1', usage: split, pricing: anthropicPricing }));
+    writer.enqueueAttempt(
+      attemptDraft({ id: 'A1', requestLogId: 'L1', usage: split, pricing: anthropicPricing }),
+    );
+    await writer.flush();
+    const [, logRows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    const [, attemptRows] = attemptInsertMany.mock.calls[0] as [Principal, Cols[]];
+    // 2048*2 + 503*10 + 1800*0.1 + 148*2.5 + 100*4 = 10076 micro-dollars.
+    for (const row of [logRows[0]!, attemptRows[0]!]) {
+      expect(row).toMatchObject({
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+        cacheWritePriceSnapshot: 2.5,
+        cacheWrite1hPriceSnapshot: 4,
+      });
+      expect(row.cost).toBeCloseTo(0.010076, 9);
+    }
+  });
+
+  it('a 1-hour part with no 1-hour rate is a null cost that the row explains, on both ledgers', async () => {
+    const resolveForModel = jest
+      .fn()
+      .mockResolvedValue({ ...sonnet(), cacheWrite1hPricePer1m: null });
+    const { writer, insertMany, attemptInsertMany } = makeWriter({ resolveForModel });
+    writer.enqueue(draft({ id: 'L1', usage: split, pricing: anthropicPricing }));
+    writer.enqueueAttempt(
+      attemptDraft({ id: 'A1', requestLogId: 'L1', usage: split, pricing: anthropicPricing }),
+    );
+    await writer.flush();
+    const [, logRows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    const [, attemptRows] = attemptInsertMany.mock.calls[0] as [Principal, Cols[]];
+    for (const row of [logRows[0]!, attemptRows[0]!]) {
+      expect(row.cost).toBeNull();
+      expect(row.cacheWrite1hTokens).toBe(100);
+      expect(row.cacheWrite1hPriceSnapshot).toBeNull();
+    }
+  });
+
+  it('clamps the 1-hour tokens to the write total, and writes null when there is no breakdown or no total', async () => {
+    const { writer, insertMany, attemptInsertMany } = makeWriter({ config: { maxQueue: 100 } });
+    const base = { inputTokens: 5, outputTokens: 5, estimated: false } as const;
+    const cases: [string, ResolvedUsage, number | null][] = [
+      ['clamped', { ...base, cacheWriteTokens: 248, cacheWrite1hTokens: 9999 }, 248],
+      ['negative', { ...base, cacheWriteTokens: 248, cacheWrite1hTokens: -5 }, 0],
+      ['zero', { ...base, cacheWriteTokens: 248, cacheWrite1hTokens: 0 }, 0],
+      ['whole', { ...base, cacheWriteTokens: 248, cacheWrite1hTokens: 100.9 }, 100],
+      ['no-breakdown', { ...base, cacheWriteTokens: 248 }, null],
+      ['no-total', { ...base, cacheWrite1hTokens: 100 }, null],
+      ['nan', { ...base, cacheWriteTokens: 248, cacheWrite1hTokens: Number.NaN }, null],
+    ];
+    for (const [id, usage] of cases) {
+      writer.enqueue(draft({ id: `L-${id}`, usage }));
+      writer.enqueueAttempt(attemptDraft({ id: `A-${id}`, requestLogId: `L-${id}`, usage }));
+    }
+    await writer.flush();
+    const [, logRows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    const [, attemptRows] = attemptInsertMany.mock.calls[0] as [Principal, Cols[]];
+    for (const [id, , expected] of cases) {
+      expect(logRows.find((r) => r.id === `L-${id}`)!.cacheWrite1hTokens).toBe(expected);
+      expect(attemptRows.find((r) => r.id === `A-${id}`)!.cacheWrite1hTokens).toBe(expected);
+    }
+  });
+
+  it("prices an openai_compatible draft's write with no write rate (non-null) and an anthropic_compatible one's as null, on both ledgers", async () => {
+    // 1000 uncached input, 4000 read at 1.25, 7000 written, 5 out; input 2.50, no write rate.
+    const usage = {
+      inputTokens: 1000,
+      outputTokens: 5,
+      cacheReadTokens: 4000,
+      cacheWriteTokens: 7000,
+      estimated: false,
+    } as const;
+    const noWriteRate = snapshot({ cacheReadPricePer1m: 1.25 });
+    const resolveForModel = jest.fn().mockResolvedValue(noWriteRate);
+    const { writer, insertMany, attemptInsertMany } = makeWriter({ resolveForModel });
+    const openai = { ...draft().pricing, providerProtocol: 'openai_compatible' };
+    const anthropic = { ...draft().pricing, providerProtocol: 'anthropic_compatible' };
+    writer.enqueue(draft({ id: 'L-oai', usage, pricing: openai }));
+    writer.enqueue(draft({ id: 'L-ant', usage, pricing: anthropic }));
+    writer.enqueueAttempt(
+      attemptDraft({ id: 'A-oai', requestLogId: 'L-oai', usage, pricing: openai }),
+    );
+    writer.enqueueAttempt(
+      attemptDraft({ id: 'A-ant', requestLogId: 'L-ant', usage, pricing: anthropic }),
+    );
+    await writer.flush();
+    const [, logRows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    const [, attemptRows] = attemptInsertMany.mock.calls[0] as [Principal, Cols[]];
+    for (const rows of [logRows, attemptRows]) {
+      const oai = rows.find((r) => r.id.endsWith('oai'))!;
+      const ant = rows.find((r) => r.id.endsWith('ant'))!;
+      // 1000*2.5 + 5*10 + 4000*1.25 + 7000*2.5 = 25050 micro-dollars.
+      expect(oai.cost).toBeCloseTo(0.02505, 9);
+      expect(oai.cost).toBe(computeCost(usage, noWriteRate, 'openai_compatible'));
+      expect(ant.cost).toBeNull();
+      // The rule is a cost rule only: no snapshot gains a write rate.
+      for (const r of [oai, ant]) {
+        expect(r.cacheWritePriceSnapshot).toBeNull();
+        expect(r.cacheWrite1hTokens).toBeNull();
+        expect(r.cacheWrite1hPriceSnapshot).toBeNull();
+      }
+    }
+  });
+
+  it('an openai_responses draft takes the same rule, and a snapshot write rate always wins', async () => {
+    const usage = {
+      inputTokens: 1000,
+      outputTokens: 5,
+      cacheWriteTokens: 7000,
+      estimated: false,
+    } as const;
+    const resolveForModel = jest
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockResolvedValueOnce(snapshot({ cacheWritePricePer1m: 3.125 }));
+    const { writer, insertMany } = makeWriter({ resolveForModel });
+    const responses = { ...draft().pricing, providerProtocol: 'openai_responses' };
+    writer.enqueue(draft({ id: 'no-rate', usage, pricing: responses }));
+    writer.enqueue(draft({ id: 'rate', usage, pricing: responses }));
+    await writer.flush();
+    const [, rows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    // 1000*2.5 + 5*10 + 7000*2.5 = 20050 micros; with a 3.125 write rate: 24425.
+    expect(rows.find((r) => r.id === 'no-rate')!.cost).toBeCloseTo(0.02005, 9);
+    const premium = rows.find((r) => r.id === 'rate')!;
+    expect(premium.cost).toBeCloseTo(0.024425, 9);
+    expect(premium.cacheWritePriceSnapshot).toBe(3.125);
+  });
+
+  it('a not-billed row is a known zero and still carries its 1-hour snapshot', async () => {
+    const resolveForModel = jest.fn().mockResolvedValue(sonnet());
+    const { writer, insertMany } = makeWriter({ resolveForModel });
+    writer.enqueue(
+      draft({ id: 'nb', status: 'error', billed: false, usage: { ...split, estimated: true } }),
+    );
+    await writer.flush();
+    const [, rows] = insertMany.mock.calls[0] as [Principal, Cols[]];
+    expect(rows[0]).toMatchObject({
+      cost: 0,
+      cacheWrite1hPriceSnapshot: 4,
+      cacheWrite1hTokens: 100,
+    });
   });
 });

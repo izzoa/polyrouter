@@ -147,6 +147,7 @@ interface Member {
     tierKey: string | null;
     providerBaseUrl: string | null;
     providerKind: string;
+    providerProtocol: string;
     model: {
       externalModelId: string;
       inputPricePer1m: null;
@@ -154,6 +155,8 @@ interface Member {
       isFree: boolean;
       listedInputPricePer1m: null;
       listedOutputPricePer1m: null;
+      listedCacheReadPricePer1m: null;
+      listedCacheWritePricePer1m: null;
       listedIsFree: null;
     };
   };
@@ -180,6 +183,7 @@ function chain(prefix: string, behaviours: readonly Behaviour[], client: AbortCo
         tierKey: prefix,
         providerBaseUrl: 'https://api.example.test/v1',
         providerKind: 'api_key',
+        providerProtocol: 'openai_compatible',
         model: {
           externalModelId: model,
           inputPricePer1m: null,
@@ -187,6 +191,8 @@ function chain(prefix: string, behaviours: readonly Behaviour[], client: AbortCo
           isFree: false,
           listedInputPricePer1m: null,
           listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
           listedIsFree: null,
         },
       },

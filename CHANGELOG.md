@@ -15,9 +15,22 @@ heading is started.
 
 ## [Unreleased]
 
+### Added
+
+- **Cached batch items are priced, because the catalog now carries the cache rates they need.** The price catalog gains four rates read from LiteLLM, the synchronous 1-hour cache write and the batch cache-read, cache-write and 1-hour cache-write rates (a batch cache rate is kept only beside a batch pair, and nothing is computed from a multiplier), so a batch item that reads or writes the prompt cache records a cost instead of `null` whenever the catalog carries its rate. The bundled snapshot is re-vendored (Claude Sonnet 5.5 is now priced for batch; Anthropic's batch 1-hour write rate is published by no source and stays unknown until a manual override supplies it), a batch's spend ceiling reserves the larger of the batch input and batch cache-write rates, OpenRouter's listed cache rates feed the listed-price fallback, and a request-level `cache_control` (Anthropic automatic caching) now reaches an Anthropic upstream and a batch item instead of being dropped.
+
 ### Fixed
 
+- **Failed batch items are no longer billed, 1-hour cache writes are no longer priced as 5-minute writes, and OpenAI cache writes are no longer priced as plain input.** A batch item whose result reports a failure (an Anthropic `errored` result, a non-2xx item response, an error-file line or an error entry) is recorded `billed = false` with `cost = 0` and meters zero against budgets, while one the provider answered 2xx but whose body could not be read, or one in an unrecognised result shape, stays billed at its estimate; a 1-hour write is priced at the 1-hour rate, or records a null cost when no rate is known, and an OpenAI-protocol cache write uses the snapshot's own write rate where it has one (GPT-5.6 and later), else the input rate.
 - **A tier reserved wholly for batch is refused by name, and the Routing page says so.** A synchronous request that reaches a tier whose every entry is reserved for batch now gets `400 batch_reserved_tier` (type `invalid_request_error`, message `the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches`) instead of `empty_tier` claiming the tier has no models; status and type are unchanged, a tier with no models or with an unreserved entry that cannot serve keeps `empty_tier`, and a refused request is still not recorded. The Routing page marks such a tier Batch only, cautions when the `default` tier, the effective default rule or the effective header rule sends requests to it, and shows a band or workload target on it as `(batch only)`, not usable, as it already behaved.
+
+### Upgrade notes
+
+- One migration runs on boot (`0050`): nullable columns only, no backfill and no new configuration. It adds four rates to `model_price` (`cache_write_1h_price_per_1m` and `batch_cache_{read,write,write_1h}_price_per_1m`, under two CHECK constraints), `listed_cache_read_price_per_1m` / `listed_cache_write_price_per_1m` to `model`, `cache_write_1h_tokens` and `cache_write_1h_price_snapshot` to `request_log` and `request_attempt`, and `cache_write_1h_price_snapshot` to `batch_job`. Recorded costs are never recomputed, and a batch submitted before the upgrade keeps the snapshot it was submitted with, so its cached items still record an unknown cost.
+- If you read usage on the wire, two fields are new and additive, and each appears only when the upstream reported it: OpenAI-protocol clients served by an Anthropic upstream now also see `prompt_tokens_details.cache_write_tokens`, and Anthropic clients see `usage.cache_creation`. A request-level `cache_control` sent to `/v1/messages` is now forwarded to an Anthropic upstream, and into a batch item, instead of being dropped; crossing to the OpenAI protocol it is still dropped.
+- Run **Refresh now** on the Settings page after upgrading (admin, self-hosted) to pick the new rates up at once; otherwise an instance that already refreshes daily gets them at its next pull.
+- A manual price override replaces the whole price set and stops refreshes for its model. If you overrode a model's batch pair before this release (for example Claude Sonnet 5.5's), you get none of the new batch cache rates for it until you re-submit the override with the full set, batch cache rates included; `docs/self-hosting.md` lists the Sonnet 5.5 values.
+- Failed batch items are now recorded not billed (see Fixed), so a `block` budget no longer counts the estimate it used to count for them. Items settled earlier keep their recorded cost.
 
 ## [0.34.0] — 2026-11-14
 

@@ -412,6 +412,15 @@ export const models = pgTable(
     // true only when every monetary dimension the provider lists is zero.
     listedInputPricePer1m: doublePrecision('listed_input_price_per_1m'),
     listedOutputPricePer1m: doublePrecision('listed_output_price_per_1m'),
+    // The provider's listed per-token cache rates (add-batch-cache-pricing): an
+    // OpenRouter-style pricing object carries `input_cache_read`/`input_cache_write`
+    // beside prompt/completion. Same lifecycle as the listed pair above — rewritten on
+    // every sync, cleared when none is listed or on a base_url/protocol change — and the
+    // same standing: an estimate that feeds `resolveModelPrice` only as the `listed`
+    // last resort (sync) or through the `:batch` twin (batch), never the catalog.
+    // Null = the provider lists no such rate. No default, no CHECK.
+    listedCacheReadPricePer1m: doublePrecision('listed_cache_read_price_per_1m'),
+    listedCacheWritePricePer1m: doublePrecision('listed_cache_write_price_per_1m'),
     listedIsFree: boolean('listed_is_free'),
     listedPriceCapturedAt: timestamp('listed_price_captured_at', { withTimezone: true }),
     listedSupportsTools: boolean('listed_supports_tools'),
@@ -577,6 +586,17 @@ export const modelPrices = pgTable(
     // rate unknown — never "free". Participates in change detection like a cap.
     batchInputPricePer1m: doublePrecision('batch_input_price_per_1m'),
     batchOutputPricePer1m: doublePrecision('batch_output_price_per_1m'),
+    // Cache-write rates beyond the default TTL, and batch-tier cache rates
+    // (add-batch-cache-pricing): USD per 1M, nullable, null = unknown — never "free"
+    // and never derived from a multiplier. `cache_write_price_per_1m` keeps meaning
+    // the provider's DEFAULT-TTL write rate (5 minutes for Anthropic); the 1-hour
+    // write rate is its own column. The three `batch_cache_*` rates exist only
+    // beside the batch pair (CHECK below), and each is its own row's figure — a
+    // batch snapshot never borrows one from the synchronous rates or another row.
+    cacheWrite1hPricePer1m: doublePrecision('cache_write_1h_price_per_1m'),
+    batchCacheReadPricePer1m: doublePrecision('batch_cache_read_price_per_1m'),
+    batchCacheWritePricePer1m: doublePrecision('batch_cache_write_price_per_1m'),
+    batchCacheWrite1hPricePer1m: doublePrecision('batch_cache_write_1h_price_per_1m'),
     source: text('source').notNull(), // bundled | refresh | manual
     validFrom: timestamp('valid_from', { withTimezone: true }).notNull(),
     createdAt: createdAt(),
@@ -591,6 +611,20 @@ export const modelPrices = pgTable(
       'model_price_batch_nonneg',
       sql`(${t.batchInputPricePer1m} IS NULL OR ${t.batchInputPricePer1m} >= 0)
         AND (${t.batchOutputPricePer1m} IS NULL OR ${t.batchOutputPricePer1m} >= 0)`,
+    ),
+    check(
+      'model_price_cache_rates_nonneg',
+      sql`(${t.cacheWrite1hPricePer1m} IS NULL OR ${t.cacheWrite1hPricePer1m} >= 0)
+        AND (${t.batchCacheReadPricePer1m} IS NULL OR ${t.batchCacheReadPricePer1m} >= 0)
+        AND (${t.batchCacheWritePricePer1m} IS NULL OR ${t.batchCacheWritePricePer1m} >= 0)
+        AND (${t.batchCacheWrite1hPricePer1m} IS NULL OR ${t.batchCacheWrite1hPricePer1m} >= 0)`,
+    ),
+    check(
+      'model_price_batch_cache_requires_pair',
+      sql`${t.batchInputPricePer1m} IS NOT NULL
+        OR (${t.batchCacheReadPricePer1m} IS NULL
+          AND ${t.batchCacheWritePricePer1m} IS NULL
+          AND ${t.batchCacheWrite1hPricePer1m} IS NULL)`,
     ),
     check(
       'model_price_max_output_positive',
@@ -642,10 +676,16 @@ export const requestLogs = pgTable(
     outputTokens: integer('output_tokens').notNull(),
     cacheReadTokens: integer('cache_read_tokens'),
     cacheWriteTokens: integer('cache_write_tokens'),
+    // The part of `cache_write_tokens` written at the 1-hour TTL, and its snapshotted
+    // rate (add-batch-cache-pricing). Null = no split reported / predates the column;
+    // the writer clamps it to `cache_write_tokens`, which is why no CHECK guards it
+    // (a CHECK here could poison the async writer's batch insert).
+    cacheWrite1hTokens: integer('cache_write_1h_tokens'),
     inputPriceSnapshot: doublePrecision('input_price_snapshot'),
     outputPriceSnapshot: doublePrecision('output_price_snapshot'),
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
+    cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
     priceVersionId: text('price_version_id'),
     // Snapshot provenance verbatim (add-native-price-fallback):
     // model|local|bundled|refresh|manual|native_family; null = unpriced or predates
@@ -910,10 +950,16 @@ export const requestAttempts = pgTable(
     outputTokens: integer('output_tokens').notNull(),
     cacheReadTokens: integer('cache_read_tokens'),
     cacheWriteTokens: integer('cache_write_tokens'),
+    // The part of `cache_write_tokens` written at the 1-hour TTL, and its snapshotted
+    // rate (add-batch-cache-pricing). Null = no split reported / predates the column;
+    // the writer clamps it to `cache_write_tokens`, which is why no CHECK guards it
+    // (a CHECK here could poison the async writer's batch insert).
+    cacheWrite1hTokens: integer('cache_write_1h_tokens'),
     inputPriceSnapshot: doublePrecision('input_price_snapshot'),
     outputPriceSnapshot: doublePrecision('output_price_snapshot'),
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
+    cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
     priceVersionId: text('price_version_id'),
     // Same provenance on the attempt ledger — an estimate hiding in a superseded
     // attempt must be discoverable (add-native-price-fallback).
@@ -1342,6 +1388,7 @@ export const batchJobs = pgTable(
     outputPriceSnapshot: doublePrecision('output_price_snapshot'),
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
+    cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
     priceVersionId: text('price_version_id'),
     priceSource: text('price_source'),
     // The reserved ceiling in integer micro-USD (the spend counter's unit); null =

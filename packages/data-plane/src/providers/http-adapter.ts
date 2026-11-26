@@ -566,6 +566,13 @@ function toUsdNumber(v: unknown): number | undefined {
  * a missing, non-finite, or negative prompt/completion omits the whole block (never a
  * wrong number). `isFree` is set ONLY when EVERY monetary field the provider lists parses
  * to zero — so a zero-token model with a per-request/image charge is `$0`, not free.
+ *
+ * Where listed, the per-token `input_cache_read`/`input_cache_write` rates are read the
+ * same way (add-batch-cache-pricing). A missing, non-finite or negative cache rate omits
+ * THAT rate only — the block and its input/output rates stay intact. The conditional
+ * `overrides` list is ignored (an estimate prices the unconditional rate), and the
+ * `isFree` rule above is unchanged: it already walks every listed dimension, cache
+ * rates included. The write rate carries no TTL, so it prices default-TTL writes only.
  */
 function parseListedPricing(rec: Record<string, unknown>): ProviderModelInfo['pricing'] {
   const pricing = rec['pricing'];
@@ -589,14 +596,29 @@ function parseListedPricing(rec: Record<string, unknown>): ProviderModelInfo['pr
   // Guard the scaling itself: a huge per-token value can overflow to Infinity (which
   // would serialize to JSON null / reach the DB as a bad value) — omit rather than emit it.
   if (!Number.isFinite(rawInput) || !Number.isFinite(rawOutput)) return undefined;
+  const cacheRead = parseListedCacheRate(p['input_cache_read']);
+  const cacheWrite = parseListedCacheRate(p['input_cache_write']);
   // Normalize the ×1e6 float noise at the boundary (0.0000002 × 1e6 =
   // 0.19999999999999998): 12 significant digits preserves every real price and
   // stores the clean value ("0.2"), not the artifact.
   return {
     inputPricePer1m: Number(rawInput.toPrecision(12)),
     outputPricePer1m: Number(rawOutput.toPrecision(12)),
+    ...(cacheRead !== undefined ? { cacheReadPricePer1m: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWritePricePer1m: cacheWrite } : {}),
     ...(allZero ? { isFree: true } : {}),
   };
+}
+
+/** One listed per-token cache rate scaled to per-1M USD, on the same 12-significant-digit
+ * normalisation as the input/output rates. A missing, non-finite, negative or overflowing
+ * rate is `undefined` (omitted), never a wrong number and never a reason to drop the block. */
+function parseListedCacheRate(v: unknown): number | undefined {
+  const perToken = toUsdNumber(v);
+  if (perToken === undefined || perToken < 0) return undefined;
+  const scaled = perToken * PER_MILLION;
+  if (!Number.isFinite(scaled)) return undefined;
+  return Number(scaled.toPrecision(12));
 }
 
 /** A string array, or undefined when the value is not one. Entries that are not

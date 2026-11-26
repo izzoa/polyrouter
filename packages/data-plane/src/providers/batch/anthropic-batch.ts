@@ -176,13 +176,28 @@ function toOutcome(
         response: responseIn(result['message']),
       };
     } catch {
-      return { customId, ok: false, statusCode: 200, kind: 'upstream_rejected' };
+      // A `succeeded` item whose message does not parse: the provider completed it,
+      // so it is not a reported failure (and stays billed at settlement).
+      return {
+        customId,
+        ok: false,
+        statusCode: 200,
+        kind: 'upstream_rejected',
+        reportedFailed: false,
+      };
     }
   }
   if (type === 'errored') {
     const envelope = asRecord(result['error']);
     const inner = envelope !== null ? asRecord(envelope['error']) : null;
-    return { customId, ok: false, statusCode: null, kind: anthropicErrorKind(inner?.['type']) };
+    // Documented: an `errored` result is not billed. The one positive failure report.
+    return {
+      customId,
+      ok: false,
+      statusCode: null,
+      kind: anthropicErrorKind(inner?.['type']),
+      reportedFailed: true,
+    };
   }
   // `canceled` / `expired`: the item never ran — neither recorded nor charged.
   return 'skip';

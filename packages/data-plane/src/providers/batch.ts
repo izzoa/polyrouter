@@ -71,6 +71,18 @@ export type BatchItemOutcome =
       readonly ok: false;
       readonly statusCode: number | null;
       readonly kind: ProviderErrorKind;
+      /** True ONLY when the result positively reports the item failed: an item-level
+       * error result, an item response with a non-2xx status, or an `error` object
+       * (an error-file line, an error entry), whatever status it carries. False for
+       * a 2xx result whose body could not be read, and for a line that names its
+       * `custom_id` but carries neither a `response` nor an `error` (an unrecognised
+       * or changed shape). Settlement bills by this mark and never by `statusCode`:
+       * a null status covers both an error-file line and an unrecognised line, so it
+       * cannot tell "the provider never completed it" from "this adapter could not
+       * read it" (add-batch-cache-pricing, design D7). A new shape is never marked,
+       * so a changed provider format over-records by one estimate per item rather
+       * than recording a charged item as not billed (invariant 4). */
+      readonly reportedFailed: boolean;
     };
 
 /** One upstream job as its listing reports it — enough for `submission_unknown`

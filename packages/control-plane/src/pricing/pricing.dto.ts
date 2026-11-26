@@ -55,6 +55,30 @@ export class OverrideDto {
   @Min(0)
   batchOutputPricePer1m?: number;
 
+  // Cache-write rate beyond the default TTL and the batch-tier cache rates
+  // (add-batch-cache-pricing). `RefreshEntryDto` inherits all four. A batch cache rate
+  // without the batch pair is a 422 from the service's trusted-source validation, not
+  // a DTO error here, so the rejection names the rule (same as the pair itself).
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  cacheWrite1hPricePer1m?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  batchCacheReadPricePer1m?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  batchCacheWritePricePer1m?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  batchCacheWrite1hPricePer1m?: number;
+
   @IsOptional()
   @IsBoolean()
   supportsTools?: boolean;

@@ -171,7 +171,13 @@ describe('observeAdapter forwards the batch seam (add-batch-inference D4)', () =
   it('wraps every batch call in an upstream.batch span and passes results through untouched', async () => {
     const outcomes = [
       { customId: 'a', ok: true as const, statusCode: 200, response: RESPONSE },
-      { customId: 'b', ok: false as const, statusCode: 429, kind: 'rate_limit' as const },
+      {
+        customId: 'b',
+        ok: false as const,
+        statusCode: 429,
+        kind: 'rate_limit' as const,
+        reportedFailed: true,
+      },
     ];
     const batch = {
       limits: {

@@ -219,6 +219,44 @@ healthcheck:
 | `SEMANTIC_WORKLOAD_MARGIN` / `SEMANTIC_WORKLOAD_MIN_SIM`                                                  | `0.05` / `0.20`                       | Semantic **workload** rails (need the semantic module): a structural-`none` `auto` request records `research` / `writing` only when the winning class leads the runner-up by ≥ `MARGIN` (the discriminating rail) and its cosine is ≥ `MIN_SIM` (a near-orthogonal guard; the spike showed 0.30 cost recall for no precision). Both ≤ 4 decimals, both part of the `semantic/…` workload revision, so a change never silently mixes two populations                                                                                                                                                                    |
 | `POLYROUTER_SUBNET` / `POLYROUTER_IMAGE`                                                                  | `172.28.5.0/24` / built               | Compose network CIDR (change on a collision) / prebuilt image override                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
+> **Batch and cache pricing.** The price catalog carries the rates a cached batch item needs:
+> the batch pair, the batch cache-read and cache-write rates, and the synchronous 1-hour
+> cache-write rate. They all come from LiteLLM's catalog, through the bundled snapshot and the
+> refresh above. Nothing is curated or computed from a multiplier, so a cached batch item is
+> priced once the catalog carries its batch cache rates, and a rate no source publishes stays
+> unknown. A batch submitted before an upgrade keeps the prices it was submitted with and is
+> never re-priced.
+>
+> - **After upgrading,** an admin may press **Refresh now** (Settings page) to pick the new rates
+>   up at once instead of at the next daily pull.
+> - **Anthropic's batch 1-hour cache-write rate is published by no source today.** A batch item
+>   that writes the cache at the 1-hour TTL records an unknown cost (`null`) rather than an
+>   understated one, until an override supplies the rate; like any unknown cost it counts as
+>   zero against a budget. `POST /api/pricing/:modelKey/override` accepts the rate as
+>   `batchCacheWrite1hPricePer1m`.
+> - **An override replaces the whole price set.** It appends a new `manual` version in which
+>   every rate and every other field it omits (context window, output cap, capability flags)
+>   becomes unknown, and a batch cache rate is accepted only with the batch pair in the same
+>   body. While that version is the latest for its model, no bundled snapshot, admin body or
+>   refresh writes that model again, and no endpoint releases it.
+> - **If you overrode a model's batch pair before upgrading** (for example Claude Sonnet 5.5,
+>   which an earlier release could not price for batch), you get none of this release's batch
+>   cache rates for it, and its cached batch items keep recording an unknown cost. Re-submit the
+>   override with the full set: the synchronous pair and cache rates, the batch pair, and the
+>   batch cache rates, plus any context window, output cap or capability flags you want to
+>   keep. For `anthropic:claude-sonnet-5-5` the rates, per 1M tokens, are `inputPricePer1m` 2,
+>   `outputPricePer1m` 10, `cacheReadPricePer1m` 0.1, `cacheWritePricePer1m` 2.5,
+>   `cacheWrite1hPricePer1m` 4, `batchInputPricePer1m` 1, `batchOutputPricePer1m` 5,
+>   `batchCacheReadPricePer1m` 0.05 and `batchCacheWritePricePer1m` 1.25. Without an override,
+>   Sonnet 5.5 is priced for batch by the bundle and the refresh, with its batch 1-hour write
+>   unknown.
+> - **A failed batch item is recorded not billed** (`billed` false, `cost` 0, its input tokens
+>   still flagged as an estimate) when its result reports the failure: an Anthropic `errored`
+>   result, a non-2xx item response, an OpenAI error-file line such as `batch_expired`, or an
+>   OpenRouter error entry. One the provider answered 2xx but whose body could not be read, and
+>   one in an unrecognised result shape, stay billed at their per-item estimate, because the
+>   provider may have charged for them.
+
 > **Outbound identity.** polyrouter identifies itself to every upstream it contacts (your
 > providers, their OAuth token endpoints, the pricing source and the Apprise sidecar) as
 > `User-Agent: polyrouter/<version>`, where `<version>` is the release version the dashboard

@@ -253,6 +253,7 @@ describe('OpenAI batch adapter — status, results, list, cancel (task 6.2)', ()
       ok: false,
       statusCode: 400,
       kind: 'bad_request',
+      reportedFailed: true,
     });
     // An ERROR-file line carries a code, not a status — only the code informs the
     // taxonomy, because the message may quote the item.
@@ -261,8 +262,139 @@ describe('OpenAI batch adapter — status, results, list, cancel (task 6.2)', ()
       ok: false,
       statusCode: null,
       kind: 'rate_limit',
+      reportedFailed: true,
     });
     expect(JSON.stringify(outcomes)).not.toContain('Rate limit reached');
+  });
+
+  describe('failure shapes state whether the provider completed the item (add-batch-cache-pricing, D7)', () => {
+    /** One batch whose OUTPUT file holds `output` lines and whose ERROR file holds `errors`. */
+    async function outcomesOf(output: readonly unknown[], errors: readonly unknown[] = []) {
+      const { batch } = build((url) => {
+        if (url === `${BATCHES}/b1`) return jsonResponse(completed);
+        if (url === `${FILES}/file-out123/content`) return jsonl(output);
+        if (url === `${FILES}/file-err123/content`) return jsonl(errors);
+        return errorResponse(404, '{}');
+      });
+      const out = [];
+      for await (const o of batch.results('b1')) out.push(o);
+      return out;
+    }
+
+    it('a non-2xx output line is a reported failure carrying its status', async () => {
+      const [o] = await outcomesOf([
+        {
+          custom_id: 'x',
+          response: { status_code: 400, body: { error: { type: 'invalid_request_error' } } },
+          error: null,
+        },
+      ]);
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: 400,
+        kind: 'bad_request',
+        reportedFailed: true,
+      });
+    });
+
+    it('an error-file batch_expired line has no status and is a reported failure', async () => {
+      const [o] = await outcomesOf(
+        [],
+        [
+          {
+            custom_id: 'x',
+            response: null,
+            error: {
+              code: 'batch_expired',
+              message: 'This request could not be executed before the batch expired.',
+            },
+          },
+        ],
+      );
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: null,
+        kind: 'upstream_rejected',
+        reportedFailed: true,
+      });
+    });
+
+    it('an error object is a reported failure whatever it carries', async () => {
+      const [o] = await outcomesOf([{ custom_id: 'x', error: { message: 'no code at all' } }]);
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: null,
+        kind: 'upstream_rejected',
+        reportedFailed: true,
+      });
+    });
+
+    it('a 2xx output line whose body does not parse keeps its 2xx status and is NOT a reported failure', async () => {
+      const outcomes = await outcomesOf([
+        {
+          custom_id: 'x',
+          response: { status_code: 200, body: { not: 'a completion' } },
+          error: null,
+        },
+        { custom_id: 'y', response: { status_code: 201, body: 'garbage' }, error: null },
+      ]);
+      expect(outcomes).toEqual([
+        {
+          customId: 'x',
+          ok: false,
+          statusCode: 200,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+        {
+          customId: 'y',
+          ok: false,
+          statusCode: 201,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+      ]);
+    });
+
+    it('a line naming its custom_id with neither a response nor an error is a failure with no status and NOT a reported one', async () => {
+      const outcomes = await outcomesOf(
+        [{ custom_id: 'x', result: {} }],
+        [{ custom_id: 'z', response: null, error: null }],
+      );
+      expect(outcomes).toEqual([
+        {
+          customId: 'x',
+          ok: false,
+          statusCode: null,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+        {
+          customId: 'z',
+          ok: false,
+          statusCode: null,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+      ]);
+    });
+
+    it('a line without a custom_id is still skipped, and no failed outcome carries usage', async () => {
+      const outcomes = await outcomesOf([
+        { result: {} },
+        { custom_id: 'x', result: {} },
+        { custom_id: 'y', response: { status_code: 500, body: {} }, error: null },
+      ]);
+      expect(outcomes.map((o) => o.customId)).toEqual(['x', 'y']);
+      for (const o of outcomes) {
+        expect(o.ok).toBe(false);
+        expect(o).not.toHaveProperty('response');
+        expect(o).not.toHaveProperty('usage');
+      }
+    });
   });
 
   it('skips a file the batch does not have, and reads a batch with only failures', async () => {

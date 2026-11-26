@@ -485,18 +485,31 @@ function toSafeHealth(h: DisplayedHealth): SafeProviderHealth {
 /** Map an adapter-surfaced listed price to the model row's `listed_*` DISPLAY-estimate
  * columns (add-provider-price-sync-and-edit). Returns explicit nulls when there is no
  * price, so the sync upsert **clears** any stale estimate (present-with-null). Never the
- * billing user-price columns. */
+ * billing user-price columns.
+ *
+ * The listed cache-read / cache-write rates (add-batch-cache-pricing) ride the same
+ * lifecycle: set with the price, and each cleared to null when the listing omits it — so a
+ * response that still lists prompt/completion but no cache-write rate CLEARS a stale write
+ * rate rather than keeping it — and both cleared when there is no price at all (which is also
+ * how the mid-sync endpoint check voids them). They are never written to the catalog. */
 function listedColumnsFrom(
   pricing: ProviderListedPricing | undefined,
   now: Date,
 ): Pick<
   ModelInsertInput,
-  'listedInputPricePer1m' | 'listedOutputPricePer1m' | 'listedIsFree' | 'listedPriceCapturedAt'
+  | 'listedInputPricePer1m'
+  | 'listedOutputPricePer1m'
+  | 'listedCacheReadPricePer1m'
+  | 'listedCacheWritePricePer1m'
+  | 'listedIsFree'
+  | 'listedPriceCapturedAt'
 > {
   if (pricing === undefined) {
     return {
       listedInputPricePer1m: null,
       listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
       listedIsFree: null,
       listedPriceCapturedAt: null,
     };
@@ -504,6 +517,8 @@ function listedColumnsFrom(
   return {
     listedInputPricePer1m: pricing.inputPricePer1m,
     listedOutputPricePer1m: pricing.outputPricePer1m,
+    listedCacheReadPricePer1m: pricing.cacheReadPricePer1m ?? null,
+    listedCacheWritePricePer1m: pricing.cacheWritePricePer1m ?? null,
     listedIsFree: pricing.isFree ?? false,
     listedPriceCapturedAt: now,
   };

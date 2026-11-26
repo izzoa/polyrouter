@@ -6,13 +6,46 @@
  * So we convert by formula, storing UNCACHED components in the IR
  * (`inputTokens` = fresh). A field-for-field copy would corrupt cost
  * (invariant 4, §7.7). Missing usage → `undefined`, never a silent zero.
+ *
+ * Every component is carried as a NEUTRAL FACT. This module never looks at a
+ * model, never drops or reconciles a count a provider reports, and the IR holds
+ * no field about how a component is priced: that is decided at cost time from the
+ * price snapshot and the upstream's protocol (add-batch-cache-pricing).
  */
 import type { NormalizedUsage, PartialUsage } from './ir';
-import type { AntUsage } from './wire/anthropic';
+import type { AntCacheCreation, AntUsage } from './wire/anthropic';
 import type { OaiUsage } from './wire/openai';
+
+/** The 1-hour part of an Anthropic write total: `cache_creation.ephemeral_1h_input_tokens`
+ * clamped into `[0, cache_creation_input_tokens]` (the total stays the authority).
+ * Undefined when the write total is absent or the split reports no 1-hour value, so a
+ * usage without `cache_creation` reads as all default-TTL writes. A zero is carried. */
+function oneHourFromAnthropic(
+  write: number | undefined,
+  split: AntCacheCreation | undefined,
+): number | undefined {
+  if (write === undefined) return undefined;
+  const hour = split?.ephemeral_1h_input_tokens;
+  if (typeof hour !== 'number' || !Number.isFinite(hour)) return undefined;
+  return Math.min(Math.max(hour, 0), write);
+}
+
+/** Anthropic's `cache_creation` split for a write total, or undefined when the IR
+ * carries no 1-hour part. The 5-minute value is the remainder, so the two always sum
+ * to `cache_creation_input_tokens`. Shared with the stream serializer's
+ * `message_start`. */
+export function cacheCreationToAnthropic(
+  write: number | undefined,
+  oneHour: number | undefined,
+): AntCacheCreation | undefined {
+  if (write === undefined || oneHour === undefined) return undefined;
+  const hour = Math.min(Math.max(oneHour, 0), write);
+  return { ephemeral_5m_input_tokens: write - hour, ephemeral_1h_input_tokens: hour };
+}
 
 export function usageFromAnthropic(u: AntUsage | undefined): NormalizedUsage | undefined {
   if (u === undefined) return undefined;
+  const oneHour = oneHourFromAnthropic(u.cache_creation_input_tokens, u.cache_creation);
   return {
     inputTokens: u.input_tokens,
     outputTokens: u.output_tokens,
@@ -22,10 +55,12 @@ export function usageFromAnthropic(u: AntUsage | undefined): NormalizedUsage | u
     ...(u.cache_creation_input_tokens !== undefined
       ? { cacheWriteTokens: u.cache_creation_input_tokens }
       : {}),
+    ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
   };
 }
 
 export function usageToAnthropic(u: NormalizedUsage): AntUsage {
+  const split = cacheCreationToAnthropic(u.cacheWriteTokens, u.cacheWrite1hTokens);
   return {
     input_tokens: u.inputTokens,
     output_tokens: u.outputTokens,
@@ -33,40 +68,62 @@ export function usageToAnthropic(u: NormalizedUsage): AntUsage {
     ...(u.cacheWriteTokens !== undefined
       ? { cache_creation_input_tokens: u.cacheWriteTokens }
       : {}),
+    ...(split !== undefined ? { cache_creation: split } : {}),
   };
 }
 
 export function usageFromOpenai(u: OaiUsage | undefined): NormalizedUsage | undefined {
   if (u === undefined) return undefined;
   const cached = u.prompt_tokens_details?.cached_tokens;
-  const cacheRead = cached ?? 0;
+  const written = u.prompt_tokens_details?.cache_write_tokens;
+  const cacheWrite = typeof written === 'number' ? written : undefined;
+  // Fresh input = prompt − cached − written, floored at zero. The subtraction is
+  // this module's contract for Chat Completions (the Responses API documents it; the
+  // Chat Completions reference calls the write count "unadjusted"), and the floor
+  // keeps a provider-reported overlap from going negative. Both counts are carried
+  // exactly as reported, for every model, with no reconciliation against each other.
+  // Whether and at what rate a write is priced is decided at cost time, never here.
   return {
-    inputTokens: u.prompt_tokens - cacheRead,
+    inputTokens: Math.max(0, u.prompt_tokens - (cached ?? 0) - (cacheWrite ?? 0)),
     outputTokens: u.completion_tokens,
     ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
-    // OpenAI has no separate cache-write billing.
+    ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
   };
 }
 
 export function usageToOpenai(u: NormalizedUsage): OaiUsage {
   const cacheRead = u.cacheReadTokens ?? 0;
   const cacheWrite = u.cacheWriteTokens ?? 0;
-  // A cross-translated Anthropic cache-write folds into prompt_tokens; OpenAI
-  // bills it at input rate (it has no cache-write price) — correct.
+  // prompt_tokens counts every input-side component, so a cross-translated
+  // Anthropic usage round-trips back to its three components. The write count is
+  // reported as `cache_write_tokens`; OpenAI Chat Completions has no TTL split, so
+  // `cacheWrite1hTokens` is dropped here (the total still arrives). GPT-5.6 and
+  // later charge a write premium and earlier models charge none; which applies is a
+  // cost-time decision from the price snapshot, not something this serializer knows.
   const promptTokens = u.inputTokens + cacheRead + cacheWrite;
+  const details = {
+    ...(u.cacheReadTokens !== undefined ? { cached_tokens: u.cacheReadTokens } : {}),
+    ...(u.cacheWriteTokens !== undefined ? { cache_write_tokens: u.cacheWriteTokens } : {}),
+  };
   return {
     prompt_tokens: promptTokens,
     completion_tokens: u.outputTokens,
     total_tokens: promptTokens + u.outputTokens,
-    ...(u.cacheReadTokens !== undefined
-      ? { prompt_tokens_details: { cached_tokens: u.cacheReadTokens } }
+    ...(u.cacheReadTokens !== undefined || u.cacheWriteTokens !== undefined
+      ? { prompt_tokens_details: details }
       : {}),
   };
 }
 
 // --- Streaming: partial usage arrives across events, merged per component ---
 
-const USAGE_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const;
+const USAGE_KEYS = [
+  'inputTokens',
+  'outputTokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'cacheWrite1hTokens',
+] as const;
 
 /** Component-wise merge; a later defined value wins over an earlier one. */
 export function mergePartialUsage(...parts: readonly (PartialUsage | undefined)[]): PartialUsage {
@@ -82,16 +139,23 @@ export function mergePartialUsage(...parts: readonly (PartialUsage | undefined)[
 }
 
 /** A complete `NormalizedUsage` requires input + output; otherwise `undefined`
- * (an interrupted stream leaves the missing components unset — never zero). */
+ * (an interrupted stream leaves the missing components unset — never zero). The
+ * 1-hour part is a subset of the write total, so it is kept (clamped) only when the
+ * total is present. */
 export function partialToNormalized(p: PartialUsage): NormalizedUsage | undefined {
   if (p.inputTokens === undefined || p.outputTokens === undefined) {
     return undefined;
   }
+  const oneHour =
+    p.cacheWriteTokens !== undefined && p.cacheWrite1hTokens !== undefined
+      ? Math.min(Math.max(p.cacheWrite1hTokens, 0), p.cacheWriteTokens)
+      : undefined;
   return {
     inputTokens: p.inputTokens,
     outputTokens: p.outputTokens,
     ...(p.cacheReadTokens !== undefined ? { cacheReadTokens: p.cacheReadTokens } : {}),
     ...(p.cacheWriteTokens !== undefined ? { cacheWriteTokens: p.cacheWriteTokens } : {}),
+    ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
   };
 }
 
@@ -100,6 +164,7 @@ export function partialUsageFromAnthropicStart(
   u: (Partial<AntUsage> & { output_tokens?: number }) | undefined,
 ): PartialUsage {
   if (u === undefined) return {};
+  const oneHour = oneHourFromAnthropic(u.cache_creation_input_tokens, u.cache_creation);
   return {
     ...(u.input_tokens !== undefined ? { inputTokens: u.input_tokens } : {}),
     ...(u.output_tokens !== undefined ? { outputTokens: u.output_tokens } : {}),
@@ -109,6 +174,7 @@ export function partialUsageFromAnthropicStart(
     ...(u.cache_creation_input_tokens !== undefined
       ? { cacheWriteTokens: u.cache_creation_input_tokens }
       : {}),
+    ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
   };
 }
 

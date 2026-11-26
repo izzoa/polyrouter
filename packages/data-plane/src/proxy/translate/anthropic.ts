@@ -34,6 +34,7 @@ import type {
 } from './wire/anthropic';
 import { stopReasonFromAnthropic, stopReasonToAnthropic } from './stop-reason';
 import {
+  cacheCreationToAnthropic,
   mergePartialUsage,
   partialUsageFromAnthropicStart,
   usageFromAnthropic,
@@ -247,6 +248,9 @@ function requestIn(wireInput: unknown): NormalizedRequest {
     ...(system !== undefined ? { system } : {}),
     messages,
     ...(tools !== undefined ? { tools } : {}),
+    // Anthropic automatic caching: the request-level marker, carried opaquely beside
+    // the block-level ones (add-batch-cache-pricing).
+    ...ccIn(wire.cache_control),
     ...(toolChoice !== undefined ? { toolChoice } : {}),
     ...(allowParallelTools !== undefined ? { allowParallelTools } : {}),
     params: {
@@ -319,6 +323,9 @@ function requestOut(ir: NormalizedRequest, options: AnthropicAdapterOptions): An
     messages,
     max_tokens: maxTokens,
     ...(tools !== undefined ? { tools } : {}),
+    // The request-level marker is re-emitted verbatim, and only on this protocol:
+    // the OpenAI and Responses serializers never emit it (a documented drop).
+    ...ccOut(ir.cacheControl),
     ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
     // OpenAI temperature is 0–2; Anthropic accepts 0–1 — clamp so a legal OpenAI
     // request routed here doesn't 400 (E2.9). Same-protocol input is in range.
@@ -599,6 +606,10 @@ async function* streamSerialize(
     switch (ev.type) {
       case 'message_start': {
         if (ev.usage !== undefined) tailUsage.push(ev.usage);
+        const split = cacheCreationToAnthropic(
+          ev.usage?.cacheWriteTokens,
+          ev.usage?.cacheWrite1hTokens,
+        );
         const usage = {
           input_tokens: ev.usage?.inputTokens ?? 0,
           output_tokens: ev.usage?.outputTokens ?? 0,
@@ -608,6 +619,7 @@ async function* streamSerialize(
           ...(ev.usage?.cacheWriteTokens !== undefined
             ? { cache_creation_input_tokens: ev.usage.cacheWriteTokens }
             : {}),
+          ...(split !== undefined ? { cache_creation: split } : {}),
         };
         yield formatSseEvent('message_start', {
           type: 'message_start',

@@ -5,6 +5,7 @@ import plain from './golden/openai/plain.json';
 import tools from './golden/openai/tools-multiturn.json';
 import multimodal from './golden/openai/multimodal.json';
 import malformed from './golden/openai/malformed-tool.json';
+import cacheWrite from './golden/openai/cache-write.json';
 
 const a = openaiAdapter;
 
@@ -69,6 +70,8 @@ describe('OpenAI adapter — request round-trip', () => {
 describe('OpenAI adapter — response round-trip', () => {
   it('plain response with cache tokens', () => roundTripResponse(plain.response));
   it('tool-call response', () => roundTripResponse(tools.response));
+  it('response usage with prompt_tokens_details.cache_write_tokens', () =>
+    roundTripResponse(cacheWrite.response));
 
   it('finish_reason tool_calls → tool_use with raw preserved', () => {
     const ir = a.responseIn(tools.response);
@@ -79,6 +82,16 @@ describe('OpenAI adapter — response round-trip', () => {
   it('usage uses uncached components', () => {
     const ir: NormalizedResponse = a.responseIn(plain.response);
     expect(ir.usage).toEqual({ inputTokens: 20, outputTokens: 5, cacheReadTokens: 80 });
+  });
+
+  it('usage subtracts cached AND written tokens from the prompt and keeps both counts', () => {
+    const ir: NormalizedResponse = a.responseIn(cacheWrite.response);
+    expect(ir.usage).toEqual({
+      inputTokens: 1000,
+      outputTokens: 5,
+      cacheReadTokens: 4000,
+      cacheWriteTokens: 7000,
+    });
   });
 });
 

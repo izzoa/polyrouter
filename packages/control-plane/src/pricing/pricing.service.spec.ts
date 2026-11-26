@@ -47,6 +47,10 @@ function makeStore() {
         maxOutputTokens: entry.maxOutputTokens ?? null,
         batchInputPricePer1m: entry.batchInputPricePer1m ?? null,
         batchOutputPricePer1m: entry.batchOutputPricePer1m ?? null,
+        cacheWrite1hPricePer1m: entry.cacheWrite1hPricePer1m ?? null,
+        batchCacheReadPricePer1m: entry.batchCacheReadPricePer1m ?? null,
+        batchCacheWritePricePer1m: entry.batchCacheWritePricePer1m ?? null,
+        batchCacheWrite1hPricePer1m: entry.batchCacheWrite1hPricePer1m ?? null,
         // Mirrors the real port's tri-state write (honest-model-capabilities): a
         // fake that coerced to false would make the null-aware change detection
         // look correct here while the column stored a lie in production.
@@ -329,6 +333,57 @@ describe('bundled snapshot — the tri-state re-derive (honest-model-capabilitie
     expect((await svc.priceAt('openai:gpt-4o', priorVersion))?.supportsTools).toBeNull();
   });
 
+  it('lands the 2026-11-25 batch cache rates on an instance that seeded the 2026-09-21 bundle (add-batch-cache-pricing)', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    const priorVersion = new Date('2026-09-21T00:00:00.000Z');
+
+    // The previous bundle's claude-sonnet-4-5: synchronous rates, no batch pair.
+    await svc.refresh(
+      {
+        source: 'body',
+        entries: [
+          {
+            modelKey: 'anthropic:claude-sonnet-4-5',
+            inputPricePer1m: 3,
+            outputPricePer1m: 15,
+            cacheReadPricePer1m: 0.3,
+            cacheWritePricePer1m: 3.75,
+            maxOutputTokens: 64000,
+          },
+        ],
+      },
+      priorVersion,
+    );
+    expect(
+      (await svc.priceAt('anthropic:claude-sonnet-4-5', priorVersion))?.batchInputPricePer1m,
+    ).toBeNull();
+
+    // Boot seeding at the bumped version appends the refreshed row (the rates joined
+    // change detection) and the keys this re-vendor added.
+    expect(await svc.seed()).toBeGreaterThan(0);
+    const after = new Date('2027-01-01T00:00:00.000Z');
+    const refreshed = await svc.priceAt('anthropic:claude-sonnet-4-5', after);
+    expect(refreshed).toMatchObject({
+      source: 'bundled',
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+      batchCacheWritePricePer1m: 1.875,
+      cacheWrite1hPricePer1m: 6,
+    });
+    expect(refreshed?.batchCacheReadPricePer1m).toBeCloseTo(0.15, 12);
+    expect(await svc.priceAt('anthropic:claude-sonnet-5-5', after)).toMatchObject({
+      inputPricePer1m: 2,
+      batchInputPricePer1m: 1,
+      batchCacheWritePricePer1m: 1.25,
+      batchCacheWrite1hPricePer1m: null,
+    });
+    // The superseded row stays queryable at its own valid_from (invariant 4).
+    expect(
+      (await svc.priceAt('anthropic:claude-sonnet-4-5', priorVersion))?.batchInputPricePer1m,
+    ).toBeNull();
+  });
+
   it('appends nothing when the content changes but the version does not', async () => {
     const { port, facilities } = makeStore();
     const svc = new PricingService(port, facilities, runtime, noFetch);
@@ -537,6 +592,286 @@ describe('PricingService — batch-tier pair (add-batch-inference)', () => {
   });
 });
 
+describe('PricingService — cache-TTL and batch cache rates (add-batch-cache-pricing)', () => {
+  const PAIR = { batchInputPricePer1m: 1, batchOutputPricePer1m: 5 };
+  const base = {
+    modelKey: 'anthropic:cache-model',
+    inputPricePer1m: 2,
+    outputPricePer1m: 10,
+    ...PAIR,
+  };
+
+  it('a refresh adding only a batch cache rate appends a version; the prior one stays', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.refresh({ source: 'body', entries: [base] }, day(2));
+    // Every price already matches, so before the rates joined change detection this
+    // was a silent no-op and existing rows could never gain them.
+    expect(
+      await svc.refresh(
+        { source: 'body', entries: [{ ...base, batchCacheReadPricePer1m: 0.05 }] },
+        day(3),
+      ),
+    ).toBe(1);
+    expect((await svc.priceAt('anthropic:cache-model', day(4)))?.batchCacheReadPricePer1m).toBe(
+      0.05,
+    );
+    expect(
+      (await svc.priceAt('anthropic:cache-model', day(2)))?.batchCacheReadPricePer1m,
+    ).toBeNull();
+    // The very same entry again is a no-op.
+    expect(
+      await svc.refresh(
+        { source: 'body', entries: [{ ...base, batchCacheReadPricePer1m: 0.05 }] },
+        day(4),
+      ),
+    ).toBe(0);
+  });
+
+  it.each([
+    ['cacheWrite1hPricePer1m', 4],
+    ['batchCacheReadPricePer1m', 0.05],
+    ['batchCacheWritePricePer1m', 1.25],
+    ['batchCacheWrite1hPricePer1m', 2],
+  ] as const)('a %s-only change appends a version', async (field, value) => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.refresh({ source: 'body', entries: [base] }, day(2));
+    expect(
+      await svc.refresh({ source: 'body', entries: [{ ...base, [field]: value }] }, day(3)),
+    ).toBe(1);
+    const row = await svc.priceAt('anthropic:cache-model', day(4));
+    expect(row?.[field]).toBe(value);
+    // The other three rates were not touched.
+    const others = (
+      [
+        'cacheWrite1hPricePer1m',
+        'batchCacheReadPricePer1m',
+        'batchCacheWritePricePer1m',
+        'batchCacheWrite1hPricePer1m',
+      ] as const
+    ).filter((f) => f !== field);
+    for (const f of others) expect(row?.[f]).toBeNull();
+  });
+
+  it('a later refresh omitting a rate appends a version carrying null (never carried forward)', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    const withRates = {
+      ...base,
+      cacheWrite1hPricePer1m: 4,
+      batchCacheReadPricePer1m: 0.05,
+      batchCacheWritePricePer1m: 1.25,
+    };
+    await svc.refresh({ source: 'body', entries: [withRates] }, day(2));
+    // The source stopped publishing the batch read: the pair and every other rate
+    // are unchanged, yet the removal is a change like any other.
+    const { batchCacheReadPricePer1m: _gone, ...without } = withRates;
+    expect(await svc.refresh({ source: 'body', entries: [without] }, day(3))).toBe(1);
+    const current = await svc.priceAt('anthropic:cache-model', day(4));
+    expect(current?.batchCacheReadPricePer1m).toBeNull();
+    expect(current?.batchCacheWritePricePer1m).toBe(1.25); // the others survive as stated
+    expect(current?.cacheWrite1hPricePer1m).toBe(4);
+    // History is never rewritten: the earlier version still carries the rate.
+    expect((await svc.priceAt('anthropic:cache-model', day(2)))?.batchCacheReadPricePer1m).toBe(
+      0.05,
+    );
+  });
+
+  it('a live pull parses the four keys end to end and stores them', async () => {
+    const { port, facilities } = makeStore();
+    const fetchImpl: PricingFetch = () =>
+      Promise.resolve({
+        'claude-live': {
+          litellm_provider: 'anthropic',
+          mode: 'chat',
+          input_cost_per_token: 0.000002,
+          output_cost_per_token: 0.00001,
+          cache_creation_input_token_cost_above_1hr: 0.000004,
+          input_cost_per_token_batches: 0.000001,
+          output_cost_per_token_batches: 0.000005,
+          cache_read_input_token_cost_batches: 5e-8,
+          cache_creation_input_token_cost_batches: 0.00000125,
+        },
+        // Batch cache keys but no pair: the parser drops them, the row still lands.
+        'claude-nopair': {
+          litellm_provider: 'anthropic',
+          mode: 'chat',
+          input_cost_per_token: 0.000002,
+          output_cost_per_token: 0.00001,
+          cache_read_input_token_cost_batches: 5e-8,
+        },
+      });
+    const svc = new PricingService(port, facilities, runtime, fetchImpl);
+    expect(await svc.refresh({ source: 'litellm' }, day(2))).toBe(2);
+    const live = await svc.priceAt('anthropic:claude-live', day(3));
+    expect(live).toMatchObject({
+      cacheWrite1hPricePer1m: 4,
+      batchCacheWritePricePer1m: 1.25,
+      batchCacheWrite1hPricePer1m: null, // unpublished: unknown, never derived
+    });
+    expect(live?.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12);
+    const nopair = await svc.priceAt('anthropic:claude-nopair', day(3));
+    expect(nopair?.inputPricePer1m).toBe(2);
+    expect(nopair?.batchCacheReadPricePer1m).toBeNull();
+  });
+
+  it('an override with a batch cache rate and no pair is rejected before any DB call', async () => {
+    const { port, facilities, versions } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    const lock = jest.spyOn(facilities, 'withAdvisoryLock');
+    const latest = jest.spyOn(port.pricing, 'latest');
+    await expect(
+      svc.override(
+        'anthropic:no-pair',
+        { inputPricePer1m: 2, outputPricePer1m: 10, batchCacheReadPricePer1m: 0.05 },
+        day(2),
+      ),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    // Each of the three batch cache rates alone is the same refusal.
+    for (const field of ['batchCacheWritePricePer1m', 'batchCacheWrite1hPricePer1m'] as const) {
+      await expect(
+        svc.override(
+          'anthropic:no-pair',
+          { inputPricePer1m: 2, outputPricePer1m: 10, [field]: 1 },
+          day(2),
+        ),
+      ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    }
+    // An admin body fails the same way, and before the lock too.
+    await expect(
+      svc.refresh(
+        {
+          source: 'body',
+          entries: [
+            {
+              modelKey: 'anthropic:no-pair',
+              inputPricePer1m: 2,
+              outputPricePer1m: 10,
+              batchCacheReadPricePer1m: 0.05,
+            },
+          ],
+        },
+        day(2),
+      ),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    expect(lock).not.toHaveBeenCalled();
+    expect(latest).not.toHaveBeenCalled();
+    expect(versions).toHaveLength(0);
+  });
+
+  it('a negative or non-finite cache rate fails fast for a trusted source', async () => {
+    const { port, facilities, versions } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    const lock = jest.spyOn(facilities, 'withAdvisoryLock');
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      for (const field of [
+        'cacheWrite1hPricePer1m',
+        'batchCacheReadPricePer1m',
+        'batchCacheWritePricePer1m',
+        'batchCacheWrite1hPricePer1m',
+      ] as const) {
+        await expect(
+          svc.override('anthropic:bad', { ...base, [field]: bad }, day(2)),
+        ).rejects.toBeInstanceOf(UnprocessableEntityException);
+      }
+    }
+    expect(lock).not.toHaveBeenCalled();
+    expect(versions).toHaveLength(0);
+  });
+
+  it('an override with a 1-hour rate alone appends a manual version', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    // No batch pair at all: the 1-hour write is a synchronous rate.
+    expect(
+      await svc.override(
+        'anthropic:hour-only',
+        { inputPricePer1m: 2, outputPricePer1m: 10, cacheWrite1hPricePer1m: 4 },
+        day(2),
+      ),
+    ).toBe(1);
+    const row = await svc.priceAt('anthropic:hour-only', day(3));
+    expect(row).toMatchObject({
+      source: 'manual',
+      cacheWrite1hPricePer1m: 4,
+      batchInputPricePer1m: null,
+      batchCacheReadPricePer1m: null,
+    });
+  });
+
+  it('an override supplies the batch pair with batch cache rates, and replaces the whole set', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.override(
+      'anthropic:claude-sonnet-5-5',
+      {
+        ...base,
+        cacheReadPricePer1m: 0.1,
+        cacheWritePricePer1m: 2.5,
+        cacheWrite1hPricePer1m: 4,
+        batchCacheReadPricePer1m: 0.05,
+        batchCacheWritePricePer1m: 1.25,
+        batchCacheWrite1hPricePer1m: 2,
+      },
+      day(2),
+    );
+    const row = await svc.priceAt('anthropic:claude-sonnet-5-5', day(3));
+    expect(row).toMatchObject({
+      source: 'manual',
+      batchCacheReadPricePer1m: 0.05,
+      batchCacheWritePricePer1m: 1.25,
+      batchCacheWrite1hPricePer1m: 2,
+    });
+    // A second override omitting the batch 1-hour rate stores it as unknown: an
+    // override restates the WHOLE set, it never merges with the earlier version.
+    await svc.override(
+      'anthropic:claude-sonnet-5-5',
+      { ...base, batchCacheReadPricePer1m: 0.05, batchCacheWritePricePer1m: 1.25 },
+      day(3),
+    );
+    expect(
+      (await svc.priceAt('anthropic:claude-sonnet-5-5', day(4)))?.batchCacheWrite1hPricePer1m,
+    ).toBeNull();
+  });
+
+  it('a manual-latest key is still skipped by a refresh that carries cache rates', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    // The operator overrode the pair before this release: no batch cache rates.
+    await svc.override('anthropic:claude-sonnet-5-5', base, day(2));
+    expect(
+      await svc.refresh(
+        {
+          source: 'body',
+          entries: [
+            {
+              ...base,
+              modelKey: 'anthropic:claude-sonnet-5-5',
+              cacheWrite1hPricePer1m: 4,
+              batchCacheReadPricePer1m: 0.05,
+              batchCacheWritePricePer1m: 1.25,
+            },
+          ],
+        },
+        day(3),
+      ),
+    ).toBe(0);
+    const row = await svc.priceAt('anthropic:claude-sonnet-5-5', day(4));
+    expect(row).toMatchObject({
+      source: 'manual',
+      batchCacheReadPricePer1m: null,
+      batchCacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+    // A seed re-apply cannot clobber it either: it appends every bundled key EXCEPT this one.
+    expect(await svc.seed()).toBe(
+      BUNDLED_PRICES.filter((p) => p.modelKey !== 'anthropic:claude-sonnet-5-5').length,
+    );
+    expect((await svc.priceAt('anthropic:claude-sonnet-5-5', day(400)))?.source).toBe('manual');
+  });
+});
+
 describe('PricingService — resolveForModel', () => {
   it('resolves a known provider via the catalog and an unknown host to unknown', async () => {
     const { port, facilities } = makeStore();
@@ -549,6 +884,8 @@ describe('PricingService — resolveForModel', () => {
       isFree: false,
       listedInputPricePer1m: null,
       listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
       listedIsFree: null,
     };
     const known = await svc.resolveForModel(model, 'https://api.openai.com/v1', 'api_key', AT);
@@ -579,6 +916,8 @@ describe('PricingService — resolveForModel', () => {
       isFree: false,
       listedInputPricePer1m: null,
       listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
       listedIsFree: null,
     };
     const snap = await svc.resolveForModel(model, 'https://openrouter.ai/api/v1', 'api_key', AT);
@@ -630,6 +969,8 @@ describe('PricingService — resolveForModel', () => {
           isFree: false,
           listedInputPricePer1m: null,
           listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
           listedIsFree: null,
         },
         'https://openrouter.ai/api/v1',
@@ -637,6 +978,183 @@ describe('PricingService — resolveForModel', () => {
         AT,
       ),
     ).rejects.toBe(boom); // no silent degrade to the native estimate
+  });
+
+  // add-batch-cache-pricing: the model's captured listed cache rates reach the SYNC
+  // `listed` snapshot (the last resort, after every catalog path misses).
+  it("carries the model's listed cache rates into a synchronous listed snapshot", async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.seed();
+    // An unmapped host: no exact or native-family key, so only `listed` can price it.
+    const listed = {
+      externalModelId: 'brand-new-model',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+      listedIsFree: false,
+    };
+    const snap = await svc.resolveForModel(listed, 'https://reseller.example/v1', 'api_key', AT);
+    expect(snap).toMatchObject({
+      source: 'listed',
+      priceVersionId: null,
+      inputPricePer1m: 4,
+      outputPricePer1m: 16,
+      cacheReadPricePer1m: 0.4,
+      cacheWritePricePer1m: 5,
+      cacheWrite1hPricePer1m: null,
+    });
+    // A model that lists no cache rates carries null for each.
+    const bare = await svc.resolveForModel(
+      { ...listed, listedCacheReadPricePer1m: null, listedCacheWritePricePer1m: null },
+      'https://reseller.example/v1',
+      'api_key',
+      AT,
+    );
+    expect(bare).toMatchObject({
+      source: 'listed',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+    });
+    // The catalog still wins and its snapshot carries ITS rates, never the listed ones.
+    const catalog = await svc.resolveForModel(
+      { ...listed, externalModelId: 'gpt-4o' },
+      'https://api.openai.com/v1',
+      'api_key',
+      AT,
+    );
+    expect(catalog).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+    expect(catalog?.cacheReadPricePer1m).not.toBe(0.4);
+    expect(catalog?.cacheWritePricePer1m).not.toBe(5);
+  });
+
+  it('carries the 1-hour write rate of the catalog row into a synchronous snapshot', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.seed();
+    const snap = await svc.resolveForModel(
+      {
+        externalModelId: 'claude-sonnet-5-5',
+        inputPricePer1m: null,
+        outputPricePer1m: null,
+        isFree: false,
+        listedInputPricePer1m: null,
+        listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
+        listedIsFree: null,
+      },
+      'https://api.anthropic.com/v1',
+      'api_key',
+      AT,
+    );
+    expect(snap).toMatchObject({ source: 'bundled', cacheWrite1hPricePer1m: 4 });
+  });
+});
+
+describe('PricingService — resolveBatchPricing twin cache rates (add-batch-cache-pricing)', () => {
+  const model = {
+    externalModelId: 'claude-x',
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    isFree: false,
+    listedInputPricePer1m: 3,
+    listedOutputPricePer1m: 15,
+    // The model's OWN listed cache rates are synchronous rates: batch mode must never read them.
+    listedCacheReadPricePer1m: 0.3,
+    listedCacheWritePricePer1m: 3.75,
+    listedIsFree: false,
+  };
+
+  it("passes the twin's listed cache rates into the batch snapshot, with a null 1-hour rate", async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.seed();
+    // An unmapped host: no catalog row, so the twin's captured rate is the last resort.
+    const { snapshot } = await svc.resolveBatchPricing(
+      model,
+      'https://reseller.example/v1',
+      'api_key',
+      AT,
+      {
+        inputPricePer1m: 1.5,
+        outputPricePer1m: 7.5,
+        cacheReadPricePer1m: 0.15,
+        cacheWritePricePer1m: 1.875,
+      },
+    );
+    expect(snapshot).toMatchObject({
+      source: 'listed',
+      mode: 'batch',
+      priceVersionId: null,
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 7.5,
+      cacheReadPricePer1m: 0.15,
+      cacheWritePricePer1m: 1.875,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('a twin without cache rates yields null, and no twin yields an unknown batch price (never the sync listed rates)', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.seed();
+    const noRates = await svc.resolveBatchPricing(
+      model,
+      'https://reseller.example/v1',
+      'api_key',
+      AT,
+      {
+        inputPricePer1m: 1.5,
+        outputPricePer1m: 7.5,
+        cacheReadPricePer1m: null,
+        cacheWritePricePer1m: null,
+      },
+    );
+    expect(noRates.snapshot).toMatchObject({
+      source: 'listed',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+    });
+    const noTwin = await svc.resolveBatchPricing(
+      model,
+      'https://reseller.example/v1',
+      'api_key',
+      AT,
+      null,
+    );
+    expect(noTwin.snapshot).toBeNull();
+  });
+
+  it('a catalog batch pair wins over the twin, and its snapshot carries its own batch cache rates', async () => {
+    const { port, facilities } = makeStore();
+    const svc = new PricingService(port, facilities, runtime, noFetch);
+    await svc.seed();
+    const { snapshot } = await svc.resolveBatchPricing(
+      { ...model, externalModelId: 'claude-sonnet-5-5' },
+      'https://api.anthropic.com/v1',
+      'api_key',
+      AT,
+      {
+        inputPricePer1m: 9,
+        outputPricePer1m: 9,
+        cacheReadPricePer1m: 9,
+        cacheWritePricePer1m: 9,
+      },
+    );
+    expect(snapshot).toMatchObject({
+      source: 'bundled',
+      mode: 'batch',
+      inputPricePer1m: 1,
+      outputPricePer1m: 5,
+      cacheWritePricePer1m: 1.25,
+      cacheWrite1hPricePer1m: null,
+    });
+    expect(snapshot?.cacheReadPricePer1m).toBeCloseTo(0.05, 12);
   });
 });
 

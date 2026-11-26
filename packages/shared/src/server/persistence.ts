@@ -336,6 +336,13 @@ export type ModelPriceInput = {
   maxOutputTokens?: number | null;
   batchInputPricePer1m?: number | null;
   batchOutputPricePer1m?: number | null;
+  // Cache-write rate beyond the default TTL and the batch-tier cache rates
+  // (add-batch-cache-pricing): nullable, null = unknown. A batch cache rate is
+  // only ever stored beside the batch pair (`model_price_batch_cache_requires_pair`).
+  cacheWrite1hPricePer1m?: number | null;
+  batchCacheReadPricePer1m?: number | null;
+  batchCacheWritePricePer1m?: number | null;
+  batchCacheWrite1hPricePer1m?: number | null;
   // Tri-state (honest-model-capabilities): null = unknown, no source has stated
   // it. Nullable like the cap above, and for the same reason.
   supportsTools?: boolean | null;
@@ -435,6 +442,9 @@ export interface BatchJobInsertInput {
   outputPriceSnapshot: number | null;
   cacheReadPriceSnapshot: number | null;
   cacheWritePriceSnapshot: number | null;
+  /** The 1-hour cache-write rate of the batch snapshot (add-batch-cache-pricing);
+   * null = unknown. Required so a submit path cannot forget to copy it. */
+  cacheWrite1hPriceSnapshot: number | null;
   priceVersionId: string | null;
   priceSource: string | null;
   /** Integer µ$; null = no finite ceiling (admitted under no `block` budget). */

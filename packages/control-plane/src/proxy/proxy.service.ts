@@ -140,6 +140,9 @@ interface AttemptMeta {
   readonly tierKey: string | null;
   readonly providerBaseUrl: string | null;
   readonly providerKind: string;
+  /** The serving provider's WIRE protocol — the upstream's, never the client's
+   * (`Prepared.protocol`). Cost prices a cache write by it (add-batch-cache-pricing D5). */
+  readonly providerProtocol: string;
   readonly model: Pick<
     ModelRow,
     | 'externalModelId'
@@ -148,6 +151,8 @@ interface AttemptMeta {
     | 'isFree'
     | 'listedInputPricePer1m'
     | 'listedOutputPricePer1m'
+    | 'listedCacheReadPricePer1m'
+    | 'listedCacheWritePricePer1m'
     | 'listedIsFree'
   >;
 }
@@ -1783,6 +1788,7 @@ export class ProxyService {
         tierKey: decision.tierKey,
         providerBaseUrl: provider.baseUrl,
         providerKind: provider.kind,
+        providerProtocol: provider.protocol,
         model: {
           externalModelId: model.externalModelId,
           inputPricePer1m: model.inputPricePer1m,
@@ -1792,6 +1798,10 @@ export class ProxyService {
           // fallback for recorded cost (record-listed-price-fallback).
           listedInputPricePer1m: model.listedInputPricePer1m,
           listedOutputPricePer1m: model.listedOutputPricePer1m,
+          // ...and the listed cache rates beside it, so a cached request priced by
+          // that fallback is not recorded as an unknown cost (add-batch-cache-pricing).
+          listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
+          listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
           listedIsFree: model.listedIsFree,
         },
       });
@@ -1983,7 +1993,7 @@ export class ProxyService {
       // cascade context (metaContext) never carries one by construction.
       ...(p.decision.matchedHeader !== null ? { routingHeader: p.decision.matchedHeader } : {}),
       ...(p.capture !== undefined ? { capture: p.capture.state } : {}),
-      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind },
+      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind, protocol: m.providerProtocol },
       model: m.model,
       startedAt: p.startedAt,
       requestChars: p.requestChars,
@@ -2057,7 +2067,7 @@ export class ProxyService {
       routingReason: reason,
       ...verdictFields(p),
       ...(p.capture !== undefined ? { capture: p.capture.state } : {}),
-      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind },
+      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind, protocol: m.providerProtocol },
       model: m.model,
       startedAt: p.startedAt,
       requestChars: p.requestChars,

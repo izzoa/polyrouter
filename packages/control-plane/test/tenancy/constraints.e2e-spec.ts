@@ -397,6 +397,7 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
     outputPriceSnapshot: 5,
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
+    cacheWrite1hPriceSnapshot: null,
     priceVersionId: 'v1',
     priceSource: 'bundled',
     reservedCeilingMicros: 25_000,

@@ -1,0 +1,34 @@
+{
+  "request": {
+    "model": "claude-sonnet-5-5",
+    "max_tokens": 256,
+    "cache_control": { "type": "ephemeral", "ttl": "1h" },
+    "system": [
+      {
+        "type": "text",
+        "text": "You are a terse assistant. Answer only from the reference text.",
+        "cache_control": { "type": "ephemeral" }
+      }
+    ],
+    "messages": [{ "role": "user", "content": "What is the capital of France?" }]
+  },
+  "response": {
+    "id": "msg_cache_ttl",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{ "type": "text", "text": "Paris." }],
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 2048,
+      "output_tokens": 503,
+      "cache_read_input_tokens": 1800,
+      "cache_creation_input_tokens": 248,
+      "cache_creation": {
+        "ephemeral_5m_input_tokens": 148,
+        "ephemeral_1h_input_tokens": 100
+      }
+    }
+  }
+}

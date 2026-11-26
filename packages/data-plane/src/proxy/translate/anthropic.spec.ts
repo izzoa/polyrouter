@@ -5,6 +5,7 @@ import type { NormalizedRequest } from './ir';
 import plain from './golden/anthropic/plain.json';
 import tools from './golden/anthropic/tools-multiturn.json';
 import multimodal from './golden/anthropic/multimodal.json';
+import automatic from './golden/anthropic/automatic-caching.json';
 
 const a = anthropicAdapter;
 
@@ -27,6 +28,20 @@ describe('Anthropic adapter — request round-trip', () => {
   it('multi-turn parallel tools with error result + trailing text', () =>
     roundTripRequest(tools.request));
   it('multimodal base64 image', () => roundTripRequest(multimodal.request));
+  it('automatic caching: a top-level cache_control (ttl 1h) beside a block marker', () =>
+    roundTripRequest(automatic.request));
+
+  it('automatic caching: the request-level marker is carried opaquely beside the block one', () => {
+    const ir = a.requestIn(automatic.request);
+    expect(ir.cacheControl).toEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(ir.system).toEqual([
+      {
+        type: 'text',
+        text: 'You are a terse assistant. Answer only from the reference text.',
+        cacheControl: { type: 'ephemeral' },
+      },
+    ]);
+  });
 
   it('splits a tool-result user turn into per-result tool messages + trailing user text', () => {
     const ir = a.requestIn(tools.request);
@@ -58,6 +73,17 @@ describe('Anthropic adapter — request round-trip', () => {
 describe('Anthropic adapter — response round-trip', () => {
   it('plain response with cache tokens', () => roundTripResponse(plain.response));
   it('tool-use response', () => roundTripResponse(tools.response));
+  it('response usage with a cache_creation TTL split', () => roundTripResponse(automatic.response));
+
+  it('usage carries the 1-hour part as a subset of the write count', () => {
+    expect(a.responseIn(automatic.response).usage).toEqual({
+      inputTokens: 2048,
+      outputTokens: 503,
+      cacheReadTokens: 1800,
+      cacheWriteTokens: 248,
+      cacheWrite1hTokens: 100,
+    });
+  });
 
   it('usage carries cache read and write components', () => {
     const ir = a.responseIn(plain.response);

@@ -6,6 +6,8 @@ import { anthropicAdapter } from './anthropic';
 import { fromChunks, collect } from './stream';
 import type { NormalizedStreamEvent } from './ir';
 import type { OaiRequest } from './wire/openai';
+import antStreamed from './golden/anthropic/streamed.json';
+import oaiCacheWrite from './golden/openai/cache-write.json';
 
 const oai = openaiAdapter;
 const ant = anthropicAdapter;
@@ -23,7 +25,9 @@ const antSse = (events: readonly { event: string; data: unknown }[]): string =>
 
 const textOf = (events: readonly NormalizedStreamEvent[]): string =>
   events
-    .filter((e): e is Extract<NormalizedStreamEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+    .filter(
+      (e): e is Extract<NormalizedStreamEvent, { type: 'text_delta' }> => e.type === 'text_delta',
+    )
     .map((e) => e.text)
     .join('');
 
@@ -40,8 +44,16 @@ function parseAntFrames(sse: string): { event: string; data: Record<string, unkn
 }
 
 const OAI_STREAM = [
-  { id: 'x', model: 'gpt', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] },
-  { id: 'x', model: 'gpt', choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }] },
+  {
+    id: 'x',
+    model: 'gpt',
+    choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+  },
+  {
+    id: 'x',
+    model: 'gpt',
+    choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }],
+  },
   { id: 'x', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
   { id: 'x', model: 'gpt', choices: [], usage: { prompt_tokens: 3, completion_tokens: 7 } },
 ];
@@ -49,7 +61,9 @@ const OAI_STREAM = [
 describe('E2.1 — conformant Anthropic message_delta when serializing an OpenAI upstream', () => {
   it('emits exactly one message_delta with numeric usage and a non-null stop_reason', async () => {
     const frames = parseAntFrames(
-      (await collect(ant.streamSerialize(oai.streamParse(fromChunks([oaiSse(OAI_STREAM)]))))).join(''),
+      (await collect(ant.streamSerialize(oai.streamParse(fromChunks([oaiSse(OAI_STREAM)]))))).join(
+        '',
+      ),
     );
     const deltas = frames.filter((f) => f.event === 'message_delta');
     expect(deltas).toHaveLength(1); // not one per IR event, no null-clobber
@@ -72,7 +86,11 @@ describe('E2.1 — conformant Anthropic message_delta when serializing an OpenAI
 
 describe('E2.2 — streamed OpenAI requests opt into usage', () => {
   it('sets stream_options.include_usage only when streaming', () => {
-    const ir = oai.requestIn({ model: 'gpt', messages: [{ role: 'user', content: 'hi' }], stream: true });
+    const ir = oai.requestIn({
+      model: 'gpt',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    });
     expect((oai.requestOut(ir) as OaiRequest).stream_options).toEqual({ include_usage: true });
     const irNo = oai.requestIn({ model: 'gpt', messages: [{ role: 'user', content: 'hi' }] });
     expect((oai.requestOut(irNo) as OaiRequest).stream_options).toBeUndefined();
@@ -95,9 +113,18 @@ describe('E2.7 — truncation is an error, not a clean stop', () => {
 
   it('Anthropic: exhaustion without message_stop yields error', async () => {
     const truncated = antSse([
-      { event: 'message_start', data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } } },
-      { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
-      { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hi' } } },
+      {
+        event: 'message_start',
+        data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } },
+      },
+      {
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      },
+      {
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hi' } },
+      },
     ]); // no message_stop
     const events = await collect(ant.streamParse(fromChunks([truncated])));
     expect(events.some((e) => e.type === 'error')).toBe(true);
@@ -107,21 +134,47 @@ describe('E2.7 — truncation is an error, not a clean stop', () => {
 describe('E2.8 — unknown blocks/parts/deltas degrade, never crash', () => {
   it('Anthropic stream: a thinking block is skipped, text streams, no malformed tool_use_delta', async () => {
     const withThinking = antSse([
-      { event: 'message_start', data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } } },
-      { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } } },
-      { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } } },
+      {
+        event: 'message_start',
+        data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } },
+      },
+      {
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } },
+      },
+      {
+        event: 'content_block_delta',
+        data: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'hmm' },
+        },
+      },
       { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
-      { event: 'content_block_start', data: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } } },
-      { event: 'content_block_delta', data: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hi' } } },
+      {
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+      },
+      {
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hi' } },
+      },
       { event: 'content_block_stop', data: { type: 'content_block_stop', index: 1 } },
-      { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } } },
+      {
+        event: 'message_delta',
+        data: {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn' },
+          usage: { output_tokens: 5 },
+        },
+      },
       { event: 'message_stop', data: { type: 'message_stop' } },
     ]);
     const events = await collect(ant.streamParse(fromChunks([withThinking])));
     expect(textOf(events)).toBe('Hi');
-    expect(
-      events.some((e) => e.type === 'tool_use_delta' && e.partialJson === undefined),
-    ).toBe(false);
+    expect(events.some((e) => e.type === 'tool_use_delta' && e.partialJson === undefined)).toBe(
+      false,
+    );
     expect(events.some((e) => e.type === 'message_stop')).toBe(true);
     // The surviving text block is re-indexed DENSELY (0), not left at its upstream
     // index (1) — else the Anthropic SDK appends it at 0 but routes its delta to 1
@@ -135,9 +188,18 @@ describe('E2.8 — unknown blocks/parts/deltas degrade, never crash', () => {
 
   it('Anthropic: a message_stop with no stop_reason ever seen is an IR error, not a clean stop', async () => {
     const incomplete = antSse([
-      { event: 'message_start', data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } } },
-      { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
-      { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hi' } } },
+      {
+        event: 'message_start',
+        data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } },
+      },
+      {
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      },
+      {
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hi' } },
+      },
       { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
       { event: 'message_stop', data: { type: 'message_stop' } }, // no message_delta with a stop_reason
     ]);
@@ -155,18 +217,16 @@ describe('E2.8 — unknown blocks/parts/deltas degrade, never crash', () => {
   });
 
   it('Anthropic response: an unknown block is skipped and serialization does not throw', () => {
-    const ir = ant.responseIn(
-      {
-        id: 'm',
-        model: 'c',
-        content: [
-          { type: 'thinking', thinking: 'reasoning' },
-          { type: 'text', text: 'answer' },
-        ],
-        stop_reason: 'end_turn',
-        usage: { input_tokens: 1, output_tokens: 1 },
-      },
-    );
+    const ir = ant.responseIn({
+      id: 'm',
+      model: 'c',
+      content: [
+        { type: 'thinking', thinking: 'reasoning' },
+        { type: 'text', text: 'answer' },
+      ],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
     expect(ir.content).toEqual([{ type: 'text', text: 'answer' }]);
     expect(() => ant.responseOut(ir)).not.toThrow();
     expect(() => oai.responseOut(ir)).not.toThrow();
@@ -190,17 +250,43 @@ describe('E2.8 — unknown blocks/parts/deltas degrade, never crash', () => {
 
   it('Anthropic stream: a malformed tool_use finalizes as inputParseError, never throws', async () => {
     const sse = antSse([
-      { event: 'message_start', data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } } },
-      { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'get_weather' } } },
-      { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{ "loc' } } },
+      {
+        event: 'message_start',
+        data: { type: 'message_start', message: { id: 'm', model: 'c', usage: {} } },
+      },
+      {
+        event: 'content_block_start',
+        data: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 't1', name: 'get_weather' },
+        },
+      },
+      {
+        event: 'content_block_delta',
+        data: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'input_json_delta', partial_json: '{ "loc' },
+        },
+      },
       { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } }, // never valid JSON
-      { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 3 } } },
+      {
+        event: 'message_delta',
+        data: {
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use' },
+          usage: { output_tokens: 3 },
+        },
+      },
       { event: 'message_stop', data: { type: 'message_stop' } },
     ]);
     const events = await collect(ant.streamParse(fromChunks([sse])));
     const stop = events.find((e) => e.type === 'block_stop');
     const finalized = stop?.type === 'block_stop' ? stop.finalizedToolUse : undefined;
-    expect(finalized && 'inputParseError' in finalized ? finalized.inputParseError : false).toBe(true);
+    expect(finalized && 'inputParseError' in finalized ? finalized.inputParseError : false).toBe(
+      true,
+    );
   });
 
   it('OpenAI stream: an in-band error frame becomes a normalized error event (no TypeError)', async () => {
@@ -208,5 +294,43 @@ describe('E2.8 — unknown blocks/parts/deltas degrade, never crash', () => {
     const events = await collect(oai.streamParse(fromChunks([sse])));
     const err = events.find((e) => e.type === 'error');
     expect(err?.type === 'error' ? err.error.type : null).toBe('server_error');
+  });
+});
+
+describe('add-batch-cache-pricing — usage components across a stream crossing', () => {
+  it('Anthropic split stream → OpenAI chunks: the write total survives, the TTL split is dropped', async () => {
+    const frames = (
+      await collect(
+        oai.streamSerialize(ant.streamParse(fromChunks([antSse(antStreamed.cacheSplitEvents)])), {
+          includeUsage: true,
+        }),
+      )
+    ).join('');
+    expect(frames).toContain('"cache_write_tokens":248');
+    expect(frames).toContain('"cached_tokens":1800');
+    expect(frames).not.toContain('cache_creation');
+    expect(frames).not.toContain('ephemeral');
+    // prompt_tokens counts every input-side component: 2048 + 1800 + 248.
+    expect(frames).toContain('"prompt_tokens":4096');
+  });
+
+  it('OpenAI cache-write chunks → Anthropic frames: nothing is fabricated on the Anthropic wire', async () => {
+    const frames = parseAntFrames(
+      (
+        await collect(
+          ant.streamSerialize(oai.streamParse(fromChunks([oaiSse(oaiCacheWrite.chunks)]))),
+        )
+      ).join(''),
+    );
+    const startUsage = (
+      frames.find((f) => f.event === 'message_start')!.data.message as {
+        usage: Record<string, unknown>;
+      }
+    ).usage;
+    // The documented placeholder (golden/README, A-9): the OpenAI terminal usage cannot
+    // be on the already-sent message_start, and no TTL split is invented for it.
+    expect(startUsage).not.toHaveProperty('cache_creation');
+    const delta = frames.find((f) => f.event === 'message_delta')!;
+    expect((delta.data.usage as { output_tokens: number }).output_tokens).toBe(5);
   });
 });

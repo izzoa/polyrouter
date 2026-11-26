@@ -20,7 +20,11 @@ const ctx = (over: Partial<RecordingContext> = {}): RecordingContext => ({
   tierAssigned: 'default',
   decisionLayer: 'default',
   routingReason: 'default tier',
-  provider: { baseUrl: 'https://api.openai.com/v1', kind: 'api_key' },
+  provider: {
+    baseUrl: 'https://api.openai.com/v1',
+    kind: 'api_key',
+    protocol: 'openai_compatible',
+  },
   model: {
     externalModelId: 'gpt-4o',
     inputPricePer1m: null,
@@ -28,6 +32,8 @@ const ctx = (over: Partial<RecordingContext> = {}): RecordingContext => ({
     isFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: null,
   },
   startedAt: Date.now() - 20,
@@ -56,6 +62,107 @@ describe('RequestRecorder', () => {
     expect(d.id).toBeTruthy();
     expect(d.durationMs).toBeGreaterThanOrEqual(0);
     expect(JSON.stringify(d)).not.toContain('messages'); // no prompt/response body
+  });
+
+  it('copies the model listed price AND listed cache rates into the draft pricing, on both ledgers (add-batch-cache-pricing)', () => {
+    const listedModel = {
+      externalModelId: 'sakana/fugu-ultra',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+      listedIsFree: false,
+    };
+    const enqueueAttempt = jest.fn();
+    const enqueue = jest.fn();
+    const writer = { enqueue, enqueueAttempt } as unknown as LogWriter;
+    const recorder = new RequestRecorder(writer, new ProxyMetrics());
+    recorder.record(ctx({ model: listedModel }), { status: 'success', outputChars: 0 });
+    recorder.recordAttempt(
+      'req-1',
+      ctx({ model: listedModel }),
+      { status: 'fallback', outputChars: 8 },
+      0,
+    );
+    const expected = {
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+      listedIsFree: false,
+    };
+    expect((enqueue.mock.calls[0]![0] as RequestLogDraft).pricing).toMatchObject(expected);
+    expect((enqueueAttempt.mock.calls[0]![0] as { pricing: unknown }).pricing).toMatchObject(
+      expected,
+    );
+  });
+
+  it("copies the serving PROVIDER's protocol, not the client's, into the draft pricing on both ledgers (add-batch-cache-pricing)", () => {
+    // An OpenAI-protocol client served by an Anthropic upstream: the upstream's protocol
+    // decides how a cache write is priced, so it is the one the draft must carry.
+    const enqueueAttempt = jest.fn();
+    const enqueue = jest.fn();
+    const writer = { enqueue, enqueueAttempt } as unknown as LogWriter;
+    const recorder = new RequestRecorder(writer, new ProxyMetrics());
+    const served = ctx({
+      protocol: 'openai',
+      provider: {
+        baseUrl: 'https://api.anthropic.com',
+        kind: 'api_key',
+        protocol: 'anthropic_compatible',
+      },
+    });
+    recorder.record(served, { status: 'success', outputChars: 0 });
+    recorder.recordAttempt('req-1', served, { status: 'fallback', outputChars: 8 }, 0);
+    expect((enqueue.mock.calls[0]![0] as RequestLogDraft).pricing.providerProtocol).toBe(
+      'anthropic_compatible',
+    );
+    expect(
+      (enqueueAttempt.mock.calls[0]![0] as { pricing: { providerProtocol: string } }).pricing
+        .providerProtocol,
+    ).toBe('anthropic_compatible');
+    // ...and the flipped case: an Anthropic client served by an OpenAI upstream.
+    enqueue.mockClear();
+    recorder.record(
+      ctx({
+        protocol: 'anthropic',
+        provider: {
+          baseUrl: 'https://api.openai.com/v1',
+          kind: 'api_key',
+          protocol: 'openai_compatible',
+        },
+      }),
+      { status: 'success', outputChars: 0 },
+    );
+    expect((enqueue.mock.calls[0]![0] as RequestLogDraft).pricing.providerProtocol).toBe(
+      'openai_compatible',
+    );
+  });
+
+  it('passes the provider-reported 1-hour cache-write part through to the draft usage (add-batch-cache-pricing)', () => {
+    const { recorder, enqueue } = makeRecorder();
+    recorder.record(ctx(), {
+      status: 'success',
+      outputChars: 0,
+      providerUsage: {
+        inputTokens: 2048,
+        outputTokens: 503,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+      },
+    });
+    expect((enqueue.mock.calls[0]![0] as RequestLogDraft).usage).toEqual({
+      inputTokens: 2048,
+      outputTokens: 503,
+      cacheReadTokens: 1800,
+      cacheWriteTokens: 248,
+      cacheWrite1hTokens: 100,
+      estimated: false,
+    });
   });
 
   it('estimates usage when the outcome carries none', () => {

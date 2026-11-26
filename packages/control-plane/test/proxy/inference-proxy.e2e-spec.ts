@@ -946,6 +946,57 @@ describe('inference proxy e2e', () => {
     expect(res.body.choices[0].message.content).toContain('Hello from stub');
   });
 
+  // add-batch-cache-pricing (design D5): cost prices a cache write by the UPSTREAM's wire
+  // protocol, so the proxy must hand the recorder the SERVING provider's protocol, never the
+  // client's. The two differ exactly on the cross-protocol walks below, where a client-keyed
+  // rule would price an Anthropic upstream's write as an OpenAI one (and the reverse).
+  it.each([
+    [
+      'an OpenAI client served by an Anthropic upstream',
+      'openai',
+      'claude-x',
+      'anthropic_compatible',
+    ],
+    [
+      'an Anthropic client served by an OpenAI upstream',
+      'anthropic',
+      'gpt-4o',
+      'openai_compatible',
+    ],
+    ['an OpenAI client served by an OpenAI upstream', 'openai', 'gpt-4o', 'openai_compatible'],
+    [
+      'an Anthropic client served by an Anthropic upstream',
+      'anthropic',
+      'claude-x',
+      'anthropic_compatible',
+    ],
+  ] as const)(
+    "records the serving provider's protocol, never the client's: %s",
+    async (_label, client, model, upstreamProtocol) => {
+      for (const stream of [false, true]) {
+        recorded.length = 0;
+        const res =
+          client === 'openai'
+            ? await chat(A.key, { model, stream, messages: [{ role: 'user', content: 'hi' }] })
+            : await request(server)
+                .post('/v1/messages')
+                .set('x-api-key', A.key)
+                .send({
+                  model,
+                  stream,
+                  max_tokens: 16,
+                  messages: [{ role: 'user', content: 'hi' }],
+                });
+        expect(res.status).toBe(200);
+        const mine = recorded.filter((r) => r.ctx.modelId === A.models[model]);
+        expect(mine).toHaveLength(1);
+        const { ctx } = mine[0]!;
+        expect(ctx.protocol).toBe(client); // the client's: a metric label
+        expect(ctx.provider.protocol).toBe(upstreamProtocol); // the upstream's: what cost reads
+      }
+    },
+  );
+
   // --- streaming ---
 
   it('streams SSE and terminates with [DONE]', async () => {

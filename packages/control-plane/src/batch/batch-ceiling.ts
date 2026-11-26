@@ -1,7 +1,7 @@
 /**
  * The batch spend ceiling (add-batch-inference D20, task 3.4) — pure.
  *
- * `Σ input_estimate × batch_in + Σ output_cap × batch_out`, where `input_estimate`
+ * `Σ input_estimate × input_rate + Σ output_cap × batch_out`, where `input_estimate`
  * is the routing-grade `chars/4` estimate (an ESTIMATE, not a bound: dense text can
  * exceed it) and `output_cap` is the item's own `max_tokens`, else the model's
  * catalog `max_output_tokens`. Output cannot overshoot the cap; input overshoot is
@@ -9,6 +9,14 @@
  * cap anywhere, or an unknown batch rate — the result says so, and the caller
  * refuses under a `block` budget (`batch_unbounded`) rather than admitting an
  * unbounded job.
+ *
+ * `input_rate` is `max(batch_in, batch_cache_write)` (add-batch-cache-pricing D9): a
+ * cold cache bills a written prefix above the batch input rate, so a reservation at
+ * the input rate alone could be exceeded by the item's own default-TTL writes. An
+ * unknown write rate falls back to the batch input rate and never makes the ceiling
+ * unbounded. The 1-hour write rate is deliberately NOT part of it: an item that writes
+ * at the 1-hour TTL can exceed its input reservation, a residual the spec names
+ * (BR-6 adds the x2 ceiling where its policy injects 1-hour markers).
  */
 
 export interface CeilingItem {
@@ -22,6 +30,9 @@ export interface BatchRate {
   /** USD per 1M tokens — the batch-tier pair. */
   readonly inputPricePer1m: number;
   readonly outputPricePer1m: number;
+  /** The snapshot's batch cache-write rate, null when unknown. Required, so a caller
+   * cannot silently reserve below an item's cache-write premium. */
+  readonly cacheWritePricePer1m: number | null;
 }
 
 export type Ceiling =
@@ -56,10 +67,16 @@ export function computeCeiling(
   if (uncapped) {
     return { kind: 'unbounded', reason: 'no_output_cap', estimatedInputTokens: inputTokens };
   }
+  // A written prefix bills at the cache-write rate, which can exceed the input rate;
+  // an unknown rate contributes nothing, so the input rate stands and the ceiling stays
+  // finite.
+  const write = rate.cacheWritePricePer1m;
+  const inputRate = Math.max(
+    rate.inputPricePer1m,
+    write !== null && Number.isFinite(write) ? write : 0,
+  );
   // USD/1M × tokens = µ$ exactly (the 1e6 factors cancel); round UP so the
   // reservation never understates.
-  const micros = Math.ceil(
-    inputTokens * rate.inputPricePer1m + outputTokens * rate.outputPricePer1m,
-  );
+  const micros = Math.ceil(inputTokens * inputRate + outputTokens * rate.outputPricePer1m);
   return { kind: 'bounded', micros, estimatedInputTokens: inputTokens };
 }

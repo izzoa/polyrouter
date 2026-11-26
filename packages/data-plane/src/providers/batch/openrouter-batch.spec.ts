@@ -177,7 +177,13 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
     expect(outcomes).toHaveLength(2);
     const failed = outcomes[0]!;
     const okItem = outcomes[1]!;
-    expect(failed).toEqual({ customId: 'req-2', ok: false, statusCode: 429, kind: 'rate_limit' });
+    expect(failed).toEqual({
+      customId: 'req-2',
+      ok: false,
+      statusCode: 429,
+      kind: 'rate_limit',
+      reportedFailed: true,
+    });
     expect(okItem).toMatchObject({ customId: 'req-1', ok: true, statusCode: 200 });
     if (okItem.ok) {
       expect(okItem.response.usage).toEqual({ inputTokens: 12, outputTokens: 9 });
@@ -186,6 +192,106 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
         canonResponse('openai', completed.results[1]!.response!.body),
       );
     }
+  });
+
+  describe('failure shapes state whether the provider completed the item (add-batch-cache-pricing, D7)', () => {
+    async function outcomesOf(results: readonly unknown[]) {
+      const { batch } = build(() => jsonResponse({ ...completed, results }));
+      const out = [];
+      for await (const o of batch.results('batch_123')) out.push(o);
+      return out;
+    }
+
+    it('an error entry with a numeric code is a reported failure carrying it as the status', async () => {
+      const [o] = await outcomesOf([
+        { custom_id: 'x', response: null, error: { code: 429, message: 'slow down' } },
+      ]);
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: 429,
+        kind: 'rate_limit',
+        reportedFailed: true,
+      });
+    });
+
+    it('an error entry carrying only a type has no status and is still a reported failure', async () => {
+      const [o] = await outcomesOf([
+        { custom_id: 'x', response: null, error: { type: 'provider_error' } },
+      ]);
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: null,
+        kind: 'upstream_rejected',
+        reportedFailed: true,
+      });
+    });
+
+    it('a non-2xx item response is a reported failure carrying its status', async () => {
+      const [o] = await outcomesOf([
+        {
+          custom_id: 'x',
+          response: { status_code: 500, body: { error: { message: 'boom' } } },
+          error: null,
+        },
+      ]);
+      expect(o).toMatchObject({ customId: 'x', ok: false, statusCode: 500, reportedFailed: true });
+    });
+
+    it('a 2xx entry whose body does not parse keeps its 2xx status and is NOT a reported failure', async () => {
+      const [o] = await outcomesOf([
+        {
+          custom_id: 'x',
+          response: { status_code: 200, body: { not: 'a completion' } },
+          error: null,
+        },
+      ]);
+      expect(o).toEqual({
+        customId: 'x',
+        ok: false,
+        statusCode: 200,
+        kind: 'upstream_rejected',
+        reportedFailed: false,
+      });
+    });
+
+    it('an entry naming its custom_id with neither a response nor an error is a failure with no status and NOT a reported one', async () => {
+      const outcomes = await outcomesOf([
+        { custom_id: 'x', result: {} },
+        { custom_id: 'y', response: null, error: null },
+      ]);
+      expect(outcomes).toEqual([
+        {
+          customId: 'x',
+          ok: false,
+          statusCode: null,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+        {
+          customId: 'y',
+          ok: false,
+          statusCode: null,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        },
+      ]);
+    });
+
+    it('no failed outcome carries provider usage', async () => {
+      const outcomes = await outcomesOf([
+        { custom_id: 'a', response: null, error: { code: 429 } },
+        { custom_id: 'b', result: {} },
+        { custom_id: 'c', response: { status_code: 200, body: {} }, error: null },
+      ]);
+      expect(outcomes).toHaveLength(3);
+      for (const o of outcomes) {
+        expect(o.ok).toBe(false);
+        expect(o).not.toHaveProperty('response');
+        expect(o).not.toHaveProperty('usage');
+      }
+    });
   });
 
   it('lists newest-first metadata with mapped statuses and no job-id echo', async () => {

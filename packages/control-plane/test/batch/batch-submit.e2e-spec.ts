@@ -189,10 +189,15 @@ async function seedTenant(
     listedOutputPricePer1m: 1,
   });
   await add(ant.id, 'claude-x');
+  // The twin's captured listed cache rates (add-batch-cache-pricing D8): read 0.1x and a
+  // 1.25x default-TTL write premium on the listed input of 1.5. Exact in binary floating
+  // point (0.15 is the one literal the assertions compare with `toBeCloseTo`).
   await add(ant.id, 'claude-x:batch', {
     variant: 'batch',
     listedInputPricePer1m: 1.5,
     listedOutputPricePer1m: 7.5,
+    listedCacheReadPricePer1m: 0.15,
+    listedCacheWritePricePer1m: 1.875,
   });
   await add(plain.id, 'gpt-plain');
   await port.ensureDefaultTier(principal);
@@ -705,6 +710,60 @@ describe('batch submission — Phase B §3 (add-batch-inference)', () => {
     expect(row?.priceSource).toBe('listed');
     expect(row?.inputPriceSnapshot).toBe(1.25);
     expect(await pendingOf(capped)).toBe(expectedMicros);
+  });
+
+  // add-batch-cache-pricing D9 — the ceiling reserves input at max(batch input, batch cache write).
+  it('a cache-write premium raises the reserved input rate, and the job row snapshots the cache rates', async () => {
+    const antItem = (id: string, max: number): Record<string, unknown> => ({
+      custom_id: id,
+      body: { max_tokens: max, messages: [{ role: 'user', content: `cached ${id}` }] },
+    });
+    const items = [antItem('w1', 100), antItem('w2', 50)];
+    const res = await submit(
+      capped.key,
+      JSON.stringify({ endpoint: '/v1/messages', model: 'claude-x', requests: items }),
+    );
+    expect(res.status).toBe(202);
+    const row = await port.batchJobs.findById(capped.principal, res.body.id as string);
+    const inputTokens = items.reduce(
+      (acc, i) => acc + Math.ceil(Buffer.byteLength(JSON.stringify(i)) / 4),
+      0,
+    );
+    // The twin lists input 1.5 and write 1.875 (1.25x): every input estimate is reserved at
+    // 1.875, plus each output cap at the listed output rate of 7.5.
+    const expectedMicros = Math.ceil(inputTokens * 1.875 + 150 * 7.5);
+    expect(row?.reservedCeilingMicros).toBe(expectedMicros);
+    // Not the pre-change ceiling at the listed input rate alone.
+    expect(expectedMicros).toBeGreaterThan(Math.ceil(inputTokens * 1.5 + 150 * 7.5));
+    expect(await pendingOf(capped)).toBe(expectedMicros);
+    // One snapshot, one source: the twin's listed batch pair and ITS cache rates; the
+    // listed snapshot has no 1-hour rate (OpenRouter states no TTL), so that stays null.
+    expect(row).toMatchObject({
+      priceMode: 'batch',
+      priceSource: 'listed',
+      protocol: 'anthropic_compatible',
+      inputPriceSnapshot: 1.5,
+      outputPriceSnapshot: 7.5,
+      cacheWritePriceSnapshot: 1.875,
+      cacheWrite1hPriceSnapshot: null,
+    });
+    expect(row?.cacheReadPriceSnapshot).toBeCloseTo(0.15, 12);
+  });
+
+  it('a twin that lists no cache-write rate reserves input at the batch input rate, with null cache snapshots', async () => {
+    // gpt-4o:batch lists only the pair: the ceiling is exactly the pre-change figure and a
+    // missing write rate neither bounds nor unbounds anything.
+    const items = [item('n1', { max_tokens: 20 })];
+    const res = await submit(free.key, doc('gpt-4o', items));
+    expect(res.status).toBe(202);
+    const row = await port.batchJobs.findById(free.principal, res.body.id as string);
+    const inputTokens = Math.ceil(Buffer.byteLength(JSON.stringify(items[0])) / 4);
+    expect(row?.reservedCeilingMicros).toBe(Math.ceil(inputTokens * 1.25 + 20 * 5));
+    expect(row).toMatchObject({
+      cacheReadPriceSnapshot: null,
+      cacheWritePriceSnapshot: null,
+      cacheWrite1hPriceSnapshot: null,
+    });
   });
 
   it('a synchronous request is blocked by spend + pending once a batch reservation exhausts the budget (3.3)', async () => {

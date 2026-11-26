@@ -169,6 +169,8 @@ function makePort(): FakePort {
         isFree: false,
         listedInputPricePer1m: values.listedInputPricePer1m ?? null,
         listedOutputPricePer1m: values.listedOutputPricePer1m ?? null,
+        listedCacheReadPricePer1m: values.listedCacheReadPricePer1m ?? null,
+        listedCacheWritePricePer1m: values.listedCacheWritePricePer1m ?? null,
         listedIsFree: values.listedIsFree ?? null,
         listedPriceCapturedAt: values.listedPriceCapturedAt ?? null,
         listedSupportsTools: null,
@@ -650,6 +652,149 @@ describe('ProvidersService — sync-models', () => {
       (c) => (c[2] as ModelInsertInput).externalModelId === 'longname',
     );
     expect((longNameCall?.[2] as ModelInsertInput).displayName?.length).toBe(512);
+  });
+});
+
+describe('ProvidersService — listed cache rates (add-batch-cache-pricing)', () => {
+  // The listed cache-read / cache-write rates ride the listed price's lifecycle: written
+  // for every admitted model on every sync (set or cleared), cleared on an endpoint change,
+  // and part of the upsert's conflict-update set (the last proven against Postgres in
+  // test/providers/provider-management.e2e-spec.ts — this fake upsert cannot show it).
+  async function setup() {
+    const made = makePort();
+    const seed = mkProvidersService(made.port, factory(), runtime('selfhosted'));
+    const prov = await seed.create(principal, {
+      ...baseCreate,
+      kind: 'api_key',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      credential: 'k',
+    });
+    const svc = (listing: ProviderModelInfo[], beforeReturn?: () => Promise<unknown>) =>
+      mkProvidersService(
+        made.port,
+        factory({
+          listModels: async () => {
+            await beforeReturn?.();
+            return listing;
+          },
+        }),
+        runtime('selfhosted'),
+      );
+    return { ...made, prov, svc };
+  }
+  const priced = (over: Partial<NonNullable<ProviderModelInfo['pricing']>> = {}) => ({
+    inputPricePer1m: 2,
+    outputPricePer1m: 10,
+    ...over,
+  });
+
+  it('sets the listed cache rates beside the listed price, on the base model and its :batch twin', async () => {
+    const { upsert, prov, svc } = await setup();
+    await svc([
+      {
+        id: 'vendor/m',
+        pricing: priced({ cacheReadPricePer1m: 0.1, cacheWritePricePer1m: 2.5 }),
+      },
+      {
+        id: 'vendor/m:batch',
+        pricing: priced({
+          inputPricePer1m: 1,
+          outputPricePer1m: 5,
+          cacheReadPricePer1m: 0.05,
+          cacheWritePricePer1m: 1.25,
+        }),
+      },
+    ]).syncModels(principal, prov.id);
+    const byId = (id: string) =>
+      upsert.mock.calls.map((c) => c[2]).find((v) => v.externalModelId === id)!;
+    expect(byId('vendor/m')).toMatchObject({
+      listedInputPricePer1m: 2,
+      listedOutputPricePer1m: 10,
+      listedCacheReadPricePer1m: 0.1,
+      listedCacheWritePricePer1m: 2.5,
+    });
+    expect(byId('vendor/m:batch')).toMatchObject({
+      listedInputPricePer1m: 1,
+      listedOutputPricePer1m: 5,
+      listedCacheReadPricePer1m: 0.05,
+      listedCacheWritePricePer1m: 1.25,
+    });
+  });
+
+  it('writes null for a cache rate the listing omits, so a priced model without one is explicit', async () => {
+    const { upsert, prov, svc } = await setup();
+    await svc([{ id: 'vendor/m', pricing: priced() }]).syncModels(principal, prov.id);
+    const values = upsert.mock.calls.at(-1)![2];
+    // Present-with-null, not absent: the upsert's conflict set only rewrites a key it is given.
+    expect(values).toHaveProperty('listedCacheReadPricePer1m', null);
+    expect(values).toHaveProperty('listedCacheWritePricePer1m', null);
+    expect(values.listedInputPricePer1m).toBe(2);
+  });
+
+  it('clears a stale cache-write rate on a re-sync that still lists prompt and completion', async () => {
+    const { upsert, prov, svc } = await setup();
+    await svc([
+      { id: 'vendor/m', pricing: priced({ cacheReadPricePer1m: 0.1, cacheWritePricePer1m: 2.5 }) },
+    ]).syncModels(principal, prov.id);
+    upsert.mockClear();
+    // Same model: the price moves, the cache-write rate is gone, the read rate stays.
+    await svc([
+      { id: 'vendor/m', pricing: priced({ inputPricePer1m: 3, cacheReadPricePer1m: 0.1 }) },
+    ]).syncModels(principal, prov.id);
+    expect(upsert.mock.calls[0]![2]).toMatchObject({
+      listedInputPricePer1m: 3,
+      listedCacheReadPricePer1m: 0.1,
+      listedCacheWritePricePer1m: null,
+    });
+  });
+
+  it('clears both cache rates, with the listed price, when a re-sync lists no pricing at all', async () => {
+    const { upsert, prov, svc } = await setup();
+    await svc([
+      { id: 'vendor/m', pricing: priced({ cacheReadPricePer1m: 0.1, cacheWritePricePer1m: 2.5 }) },
+    ]).syncModels(principal, prov.id);
+    upsert.mockClear();
+    await svc([{ id: 'vendor/m' }]).syncModels(principal, prov.id);
+    expect(upsert.mock.calls[0]![2]).toMatchObject({
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedPriceCapturedAt: null,
+    });
+  });
+
+  it('persists null cache rates when the endpoint moved while the listing was in flight', async () => {
+    const { upsert, prov, svc, port } = await setup();
+    const res = await svc(
+      [
+        {
+          id: 'vendor/m',
+          pricing: priced({ cacheReadPricePer1m: 0.1, cacheWritePricePer1m: 2.5 }),
+        },
+      ],
+      // A concurrent PATCH lands while listModels() is in flight.
+      () => port.providers.update(principal, prov.id, { baseUrl: 'https://openrouter.ai/v1' }),
+    ).syncModels(principal, prov.id);
+    expect(res.pricesCaptured).toBe(0); // the moved endpoint voids the capture
+    expect(upsert.mock.calls[0]![2]).toMatchObject({
+      listedInputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+    });
+  });
+
+  it('a PATCH that changes base_url or protocol clears the listed pricing, a name-only edit does not', async () => {
+    const { port, prov } = await setup();
+    const clear = jest.spyOn(port.models, 'clearListedPricingForProvider');
+    const svc = mkProvidersService(port, factory(), runtime('selfhosted'));
+    await svc.update(principal, prov.id, { name: 'renamed' });
+    expect(clear).not.toHaveBeenCalled();
+    await svc.update(principal, prov.id, { baseUrl: 'https://openrouter.ai/v1' });
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(clear).toHaveBeenLastCalledWith(principal, prov.id);
+    await svc.update(principal, prov.id, { protocol: 'anthropic_compatible' });
+    expect(clear).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1145,6 +1290,8 @@ describe('batchEffectivePrice on the model read (add-batch-mode-help tasks 1.1/1
     modelIsFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: false,
   };
   const catalogRow = (over: Record<string, unknown> = {}) =>

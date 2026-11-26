@@ -351,6 +351,13 @@
       "when": 1794662087796,
       "tag": "0049_loud_red_wolf",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1795649066197,
+      "tag": "0050_smart_machine_man",
+      "breakpoints": true
     }
   ]
 }

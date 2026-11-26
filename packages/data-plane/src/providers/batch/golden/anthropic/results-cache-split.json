@@ -1,0 +1,29 @@
+{
+  "lines": [
+    {
+      "custom_id": "req-4",
+      "result": {
+        "type": "succeeded",
+        "message": {
+          "id": "msg_cache_split",
+          "type": "message",
+          "role": "assistant",
+          "model": "claude-sonnet-5-5",
+          "content": [{ "type": "text", "text": "Paris." }],
+          "stop_reason": "end_turn",
+          "stop_sequence": null,
+          "usage": {
+            "input_tokens": 2048,
+            "output_tokens": 503,
+            "cache_read_input_tokens": 1800,
+            "cache_creation_input_tokens": 248,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 148,
+              "ephemeral_1h_input_tokens": 100
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -803,7 +803,11 @@ describe('request-logging e2e', () => {
       tierAssigned: null,
       decisionLayer: 'explicit',
       routingReason: 'explicit model',
-      provider: { baseUrl: 'https://api.openai.com/v1', kind: 'api_key' },
+      provider: {
+        baseUrl: 'https://api.openai.com/v1',
+        kind: 'api_key',
+        protocol: 'openai_compatible',
+      },
       model: {
         externalModelId: 'gpt-4o',
         inputPricePer1m: null,
@@ -811,6 +815,8 @@ describe('request-logging e2e', () => {
         isFree: false,
         listedInputPricePer1m: null,
         listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
         listedIsFree: null,
       },
       startedAt: Date.now(),
@@ -867,7 +873,11 @@ describe('request-logging e2e', () => {
       tierAssigned: null,
       decisionLayer: 'native-family-e2e',
       routingReason: 'native-family e2e',
-      provider: { baseUrl: 'https://openrouter.ai/api/v1', kind: 'api_key' },
+      provider: {
+        baseUrl: 'https://openrouter.ai/api/v1',
+        kind: 'api_key',
+        protocol: 'openai_compatible',
+      },
       model: {
         externalModelId,
         inputPricePer1m: null,
@@ -875,6 +885,8 @@ describe('request-logging e2e', () => {
         isFree: false,
         listedInputPricePer1m: null,
         listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
         listedIsFree: null,
       },
       startedAt: Date.now(),
@@ -951,7 +963,11 @@ describe('request-logging e2e', () => {
       tierAssigned: null,
       decisionLayer: 'listed-fallback-e2e',
       routingReason: 'listed fallback e2e',
-      provider: { baseUrl: 'https://openrouter.ai/api/v1', kind: 'api_key' },
+      provider: {
+        baseUrl: 'https://openrouter.ai/api/v1',
+        kind: 'api_key',
+        protocol: 'openai_compatible',
+      },
       model: {
         externalModelId: 'sakana/fugu-ultra',
         inputPricePer1m: null,
@@ -959,6 +975,8 @@ describe('request-logging e2e', () => {
         isFree: false,
         listedInputPricePer1m: 4,
         listedOutputPricePer1m: 16,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
         listedIsFree: false,
       },
       startedAt: Date.now(),
@@ -1003,6 +1021,370 @@ describe('request-logging e2e', () => {
       (r) => r.decisionLayer === 'listed-fallback-e2e' && r.id !== row!.id && r.cost !== null,
     );
     expect(afterCatalog!.priceSource).toBe('manual'); // catalog beats listed once present
+  });
+
+  it("listed fallback prices a CACHED request at the model's listed cache rates — flagged, snapshotted (add-batch-cache-pricing)", async () => {
+    // The catalog is GLOBAL — clear the key so a rerun can't hijack the resolution.
+    await pool.query(`DELETE FROM model_price WHERE model_key = $1`, [
+      'openrouter:sakana/fugu-cached',
+    ]);
+    // An unmapped vendor: the exact AND native-family catalog paths both miss, so only
+    // the model's captured listed price (and its listed cache rates) can price it.
+    const mkCtx = (cache: { read: number | null; write: number | null }): RecordingContext => ({
+      principal,
+      requestId: randomUUID(),
+      agentId: null,
+      protocol: 'openai',
+      providerId: 'p-openrouter',
+      providerName: 'openrouter',
+      modelId: gpt4oModelId,
+      tierAssigned: null,
+      decisionLayer: 'listed-cache-e2e',
+      routingReason: 'listed cache e2e',
+      provider: {
+        baseUrl: 'https://openrouter.ai/api/v1',
+        kind: 'api_key',
+        protocol: 'openai_compatible',
+      },
+      model: {
+        externalModelId: 'sakana/fugu-cached',
+        inputPricePer1m: null,
+        outputPricePer1m: null,
+        isFree: false,
+        listedInputPricePer1m: 4,
+        listedOutputPricePer1m: 16,
+        listedCacheReadPricePer1m: cache.read,
+        listedCacheWritePricePer1m: cache.write,
+        listedIsFree: false,
+      },
+      startedAt: Date.now(),
+      requestChars: 0,
+    });
+    const usage = {
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      cacheReadTokens: 1_000_000,
+      cacheWriteTokens: 1_000_000,
+    };
+    const withCacheRates = mkCtx({ read: 0.4, write: 5 });
+    recorder.record(withCacheRates, {
+      status: 'success',
+      providerUsage: usage,
+      outputChars: 0,
+    });
+    // The same model when the provider listed no cache rates: the cached tokens have
+    // no rate, so the cost is an honest null rather than an understated number.
+    const withoutCacheRates = mkCtx({ read: null, write: null });
+    recorder.record(withoutCacheRates, {
+      status: 'success',
+      providerUsage: usage,
+      outputChars: 0,
+    });
+    await writer.flush();
+
+    const rows = (await port.requestLogs.list(principal)).filter(
+      (r) => r.decisionLayer === 'listed-cache-e2e',
+    );
+    const priced = rows.find((r) => r.cost !== null);
+    const unpriced = rows.find((r) => r.cost === null);
+    expect(priced).toBeDefined();
+    expect(unpriced).toBeDefined();
+
+    expect(priced!.priceSource).toBe('listed'); // the provider's own estimate, marked
+    expect(priced!.priceVersionId).toBeNull();
+    expect(priced!.cacheReadTokens).toBe(1_000_000);
+    expect(priced!.cacheWriteTokens).toBe(1_000_000);
+    expect(priced!.inputPriceSnapshot).toBe(4);
+    expect(priced!.outputPriceSnapshot).toBe(16);
+    expect(priced!.cacheReadPriceSnapshot).toBe(0.4);
+    expect(priced!.cacheWritePriceSnapshot).toBe(5);
+    expect(priced!.cost).toBeCloseTo(25.4, 6); // 4 + 16 + 0.4 (read) + 5 (write)
+
+    // No listed cache rate, so the snapshot's cache rates are null and the cost unknown.
+    expect(unpriced!.priceSource).toBe('listed');
+    expect(unpriced!.inputPriceSnapshot).toBe(4);
+    expect(unpriced!.cacheReadPriceSnapshot).toBeNull();
+    expect(unpriced!.cacheWritePriceSnapshot).toBeNull();
+  });
+
+  // add-batch-cache-pricing (design D5): a cache write's 1-hour part is priced at its own
+  // rate, and an OpenAI-protocol write with no write rate is priced at the input rate. Every
+  // case drives the real recorder, writer and pricing service against real Postgres, with a
+  // KNOWN-host provider so the bundled catalog resolves (deriveModelKey is pure, no network).
+  describe('cache-write TTL and the OpenAI-protocol write rule (add-batch-cache-pricing)', () => {
+    type Protocol = 'openai_compatible' | 'anthropic_compatible' | 'openai_responses';
+    const OPENAI_HOST = 'https://api.openai.com/v1';
+    const ANTHROPIC_HOST = 'https://api.anthropic.com';
+    let seq = 0;
+
+    /** The catalog is GLOBAL and the database outlives a run: an earlier test overrides
+     * `openai:gpt-4o` to a manual 999, and a seed skips a key whose latest row is manual. So
+     * every key a case reads is cleared and re-seeded to the BUNDLED rows it is about. */
+    const resetBundled = async (...keys: string[]): Promise<void> => {
+      await pool.query(`DELETE FROM model_price WHERE model_key = ANY($1::text[])`, [keys]);
+      await pricing.seed();
+    };
+
+    const ctxFor = (o: {
+      baseUrl: string;
+      externalModelId: string;
+      providerProtocol: Protocol;
+      /** The CLIENT's protocol: a metric label that must never decide a cost. */
+      clientProtocol?: 'openai' | 'anthropic';
+      kind?: 'api_key' | 'custom';
+      /** A model-own price, honored for a `custom` provider only. */
+      own?: { input: number; output: number };
+    }): RecordingContext & { decisionLayer: string } => ({
+      principal,
+      requestId: randomUUID(),
+      agentId: null,
+      protocol: o.clientProtocol ?? 'openai',
+      providerId: 'p-known',
+      providerName: 'known',
+      modelId: gpt4oModelId,
+      tierAssigned: null,
+      // One decision layer per context, so every recorded row is found by its own label.
+      decisionLayer: `cache-ttl-e2e-${String(seq++)}`,
+      routingReason: 'cache ttl e2e',
+      provider: { baseUrl: o.baseUrl, kind: o.kind ?? 'api_key', protocol: o.providerProtocol },
+      model: {
+        externalModelId: o.externalModelId,
+        inputPricePer1m: o.own?.input ?? null,
+        outputPricePer1m: o.own?.output ?? null,
+        isFree: false,
+        listedInputPricePer1m: null,
+        listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
+        listedIsFree: null,
+      },
+      startedAt: Date.now(),
+      requestChars: 0,
+    });
+
+    type Row = Awaited<ReturnType<PersistencePort['requestLogs']['list']>>[number];
+    const recordRow = async (
+      ctx: RecordingContext & { decisionLayer: string },
+      usage: {
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens?: number;
+        cacheWriteTokens?: number;
+        cacheWrite1hTokens?: number;
+      },
+    ): Promise<Row> => {
+      recorder.record(ctx, { status: 'success', providerUsage: usage, outputChars: 0 });
+      await writer.flush();
+      const row = (await port.requestLogs.list(principal)).find(
+        (r) => r.decisionLayer === ctx.decisionLayer,
+      );
+      expect(row).toBeDefined();
+      return row!;
+    };
+
+    // The 2048 / 1800 / 248 (148 five-minute + 100 one-hour) / 503 scenario.
+    const SPLIT = {
+      inputTokens: 2048,
+      outputTokens: 503,
+      cacheReadTokens: 1800,
+      cacheWriteTokens: 248,
+      cacheWrite1hTokens: 100,
+    };
+
+    it('a 1-hour cache write is priced at its own rate, recorded on both columns, and immutable', async () => {
+      await resetBundled('anthropic:claude-sonnet-5-5');
+      const row = await recordRow(
+        ctxFor({
+          baseUrl: ANTHROPIC_HOST,
+          externalModelId: 'claude-sonnet-5-5',
+          providerProtocol: 'anthropic_compatible',
+          clientProtocol: 'anthropic',
+        }),
+        SPLIT,
+      );
+      // The bundled row: input 2, output 10, cache-read 0.10, write 2.50, 1-hour 4 per 1M.
+      // 2048*2 + 503*10 + 1800*0.1 + 148*2.5 + 100*4 = 10076 micro-dollars.
+      expect(row.priceSource).toBe('bundled');
+      expect(row.cost).toBeCloseTo(0.010076, 9);
+      expect(row.cacheWriteTokens).toBe(248);
+      expect(row.cacheWrite1hTokens).toBe(100);
+      expect(row.cacheWritePriceSnapshot).toBeCloseTo(2.5, 9);
+      expect(row.cacheWrite1hPriceSnapshot).toBeCloseTo(4, 9);
+      // Never the old shape: pricing all 248 writes at the default-TTL rate would cost 0.009926.
+      expect(row.cost).not.toBeCloseTo(0.009926, 9);
+
+      // A later catalog change to either rate leaves the recorded row untouched.
+      await pricing.override(
+        'anthropic:claude-sonnet-5-5',
+        {
+          inputPricePer1m: 999,
+          outputPricePer1m: 999,
+          cacheReadPricePer1m: 999,
+          cacheWritePricePer1m: 999,
+          cacheWrite1hPricePer1m: 999,
+        },
+        new Date(),
+      );
+      const again = await port.requestLogs.findById(principal, row.id);
+      expect(again).toMatchObject({
+        cost: row.cost,
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+        cacheWritePriceSnapshot: row.cacheWritePriceSnapshot,
+        cacheWrite1hPriceSnapshot: row.cacheWrite1hPriceSnapshot,
+        priceVersionId: row.priceVersionId,
+      });
+      await resetBundled('anthropic:claude-sonnet-5-5'); // leave the global catalog as seeded
+    });
+
+    it('a 1-hour write with no 1-hour rate is a null cost the row explains; no breakdown prices as before', async () => {
+      const key = 'anthropic:cache-1h-norate-e2e';
+      await pool.query(`DELETE FROM model_price WHERE model_key = $1`, [key]);
+      // A row with every rate EXCEPT the 1-hour one (an override restates the whole set).
+      await pricing.override(
+        key,
+        {
+          inputPricePer1m: 2,
+          outputPricePer1m: 10,
+          cacheReadPricePer1m: 0.1,
+          cacheWritePricePer1m: 2.5,
+        },
+        new Date(Date.now() - 60_000),
+      );
+      const mk = () =>
+        ctxFor({
+          baseUrl: ANTHROPIC_HOST,
+          externalModelId: 'cache-1h-norate-e2e',
+          providerProtocol: 'anthropic_compatible',
+          clientProtocol: 'anthropic',
+        });
+      const split = await recordRow(mk(), SPLIT);
+      expect(split.cost).toBeNull(); // never the understated cost of pricing the 1-hour part at 2.50
+      expect(split.cacheWrite1hTokens).toBe(100); // non-zero tokens ...
+      expect(split.cacheWrite1hPriceSnapshot).toBeNull(); // ... and no rate: the missing rate is on the row
+      expect(split.cacheWritePriceSnapshot).toBe(2.5);
+
+      // The same model when the provider reported no TTL breakdown: every write is a
+      // default-TTL write, priced exactly as before this change.
+      const { cacheWrite1hTokens: _omitted, ...noBreakdown } = SPLIT;
+      void _omitted;
+      const plain = await recordRow(mk(), noBreakdown);
+      expect(plain.cacheWrite1hTokens).toBeNull();
+      expect(plain.cacheWrite1hPriceSnapshot).toBeNull();
+      // 2048*2 + 503*10 + 1800*0.1 + 248*2.5 = 9926 micro-dollars.
+      expect(plain.cost).toBeCloseTo(0.009926, 9);
+    });
+
+    it('the OpenAI-protocol write rule: priced at the input rate with no write rate, at the snapshot write rate when there is one', async () => {
+      await resetBundled('openai:gpt-4o', 'openai:gpt-6.2-sol');
+      // Cache-write tokens only, so the rule is the one thing under test.
+      const writes = { inputTokens: 1000, outputTokens: 5, cacheWriteTokens: 7000 };
+
+      // gpt-4o's bundled row has NO write rate (input 2.50, output 10): the 7000 write tokens
+      // are priced at the input rate, so the cost is non-null and the snapshot stays null.
+      const gpt4o = await recordRow(
+        ctxFor({
+          baseUrl: OPENAI_HOST,
+          externalModelId: 'gpt-4o',
+          providerProtocol: 'openai_compatible',
+        }),
+        writes,
+      );
+      // 1000*2.5 + 5*10 + 7000*2.5 = 20050 micro-dollars.
+      expect(gpt4o.cost).toBeCloseTo(0.02005, 9);
+      expect(gpt4o.cacheWriteTokens).toBe(7000);
+      expect(gpt4o.cacheWritePriceSnapshot).toBeNull(); // a cost rule, not a price: no snapshot gains a rate
+      expect(gpt4o.cacheWrite1hTokens).toBeNull();
+      expect(gpt4o.cacheWrite1hPriceSnapshot).toBeNull();
+      expect(gpt4o.inputPriceSnapshot).toBeCloseTo(2.5, 9);
+      expect(gpt4o.usageEstimated).toBe(false);
+      expect(gpt4o.priceSource).toBe('bundled'); // the rule changes neither source nor estimate flag
+
+      // The SAME usage on an Anthropic-protocol upstream with a model-own price and no cache
+      // rates is an unknown cost: Anthropic charges a premium, so an unknown rate is unknown.
+      const own = { input: 2.5, output: 10 };
+      const anthropicOwn = await recordRow(
+        ctxFor({
+          baseUrl: 'https://llm.example.test/v1',
+          externalModelId: 'own-priced-e2e',
+          providerProtocol: 'anthropic_compatible',
+          clientProtocol: 'anthropic',
+          kind: 'custom',
+          own,
+        }),
+        writes,
+      );
+      expect(anthropicOwn.cost).toBeNull();
+      expect(anthropicOwn.cacheWriteTokens).toBe(7000);
+      expect(anthropicOwn.cacheWritePriceSnapshot).toBeNull();
+      // ... and on an OpenAI-protocol upstream the model-own price takes the rule too.
+      const openaiOwn = await recordRow(
+        ctxFor({
+          baseUrl: 'https://llm.example.test/v1',
+          externalModelId: 'own-priced-e2e',
+          providerProtocol: 'openai_compatible',
+          kind: 'custom',
+          own,
+        }),
+        writes,
+      );
+      expect(openaiOwn.cost).toBeCloseTo(0.02005, 9);
+
+      // gpt-6.2-sol HAS a write rate (2.50 against an input rate of 2): the snapshot's rate
+      // always wins, so the writes are priced at it and never at the input rate.
+      const sol = await recordRow(
+        ctxFor({
+          baseUrl: OPENAI_HOST,
+          externalModelId: 'gpt-6.2-sol',
+          providerProtocol: 'openai_compatible',
+        }),
+        writes,
+      );
+      expect(sol.cacheWritePriceSnapshot).toBeCloseTo(2.5, 9);
+      expect(sol.inputPriceSnapshot).toBeCloseTo(2, 9);
+      // 1000*2 + 5*10 + 7000*2.5 = 19550 micro-dollars (at the input rate it would be 16050).
+      expect(sol.cost).toBeCloseTo(0.01955, 9);
+      expect(sol.cost).not.toBeCloseTo(0.01605, 9);
+      await resetBundled('openai:gpt-4o', 'openai:gpt-6.2-sol'); // leave the catalog as seeded
+    });
+
+    it("the rule follows the UPSTREAM provider's protocol: flipping the client's changes nothing, flipping the provider's does", async () => {
+      await resetBundled('openai:gpt-4o', 'openai:gpt-6.2-sol');
+      const writes = { inputTokens: 1000, outputTokens: 5, cacheWriteTokens: 7000 };
+      const cost = async (
+        model: string,
+        providerProtocol: Protocol,
+        clientProtocol: 'openai' | 'anthropic',
+      ): Promise<number | null> =>
+        (
+          await recordRow(
+            ctxFor({
+              baseUrl: OPENAI_HOST,
+              externalModelId: model,
+              providerProtocol,
+              clientProtocol,
+            }),
+            writes,
+          )
+        ).cost;
+
+      // gpt-4o (no write rate): the PROVIDER's protocol decides, in both client protocols.
+      expect(await cost('gpt-4o', 'openai_compatible', 'openai')).toBeCloseTo(0.02005, 9);
+      expect(await cost('gpt-4o', 'openai_compatible', 'anthropic')).toBeCloseTo(0.02005, 9);
+      expect(await cost('gpt-4o', 'openai_responses', 'anthropic')).toBeCloseTo(0.02005, 9);
+      expect(await cost('gpt-4o', 'anthropic_compatible', 'openai')).toBeNull();
+      expect(await cost('gpt-4o', 'anthropic_compatible', 'anthropic')).toBeNull();
+      // gpt-6.2-sol (a write rate): the snapshot's rate wins on every protocol and client.
+      for (const [providerProtocol, clientProtocol] of [
+        ['openai_compatible', 'openai'],
+        ['openai_compatible', 'anthropic'],
+        ['anthropic_compatible', 'openai'],
+        ['anthropic_compatible', 'anthropic'],
+      ] as const) {
+        expect(await cost('gpt-6.2-sol', providerProtocol, clientProtocol)).toBeCloseTo(0.01955, 9);
+      }
+      await resetBundled('openai:gpt-4o', 'openai:gpt-6.2-sol');
+    });
   });
 
   // zero-cost-unbilled-errors: a request no provider ran is recorded at cost 0 and
@@ -1501,7 +1883,11 @@ describe('request-logging e2e', () => {
         tierAssigned: null,
         decisionLayer: 'unbilled-immutable-e2e',
         routingReason: 'unbilled immutable e2e',
-        provider: { baseUrl: 'https://api.openai.com/v1', kind: 'api_key' },
+        provider: {
+          baseUrl: 'https://api.openai.com/v1',
+          kind: 'api_key',
+          protocol: 'openai_compatible',
+        },
         model: {
           externalModelId: 'zc-unbilled-e2e',
           inputPricePer1m: null,
@@ -1509,6 +1895,8 @@ describe('request-logging e2e', () => {
           isFree: false,
           listedInputPricePer1m: null,
           listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
           listedIsFree: null,
         },
         startedAt: Date.now(),

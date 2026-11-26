@@ -515,7 +515,27 @@ describe('cascade routing e2e', () => {
 
   it('a bad cheap answer escalates; the served row is strong + a cheap ledger row records the spend', async () => {
     inflightCalls.length = 0;
-    const res = await send('sysBad');
+    // add-batch-cache-pricing: both cascade context builders hand the recorder the SERVING
+    // provider's wire protocol (what cost prices a cache write by), never the client's.
+    const recorder = app.get(RequestRecorder);
+    const recordSpy = jest.spyOn(recorder, 'record');
+    const attemptSpy = jest.spyOn(recorder, 'recordAttempt');
+    let res: request.Response;
+    try {
+      res = await send('sysBad');
+      const contexts = [
+        ...recordSpy.mock.calls.map((c) => c[0]),
+        ...attemptSpy.mock.calls.map((c) => c[1]),
+      ];
+      expect(contexts.length).toBeGreaterThanOrEqual(2); // the served row and the cheap ledger row
+      for (const ctx of contexts) {
+        expect(ctx.protocol).toBe('openai'); // the client's
+        expect(ctx.provider.protocol).toBe('openai_compatible'); // the upstream's
+      }
+    } finally {
+      recordSpy.mockRestore();
+      attemptSpy.mockRestore();
+    }
     // add-stream-keepalive: admitted on the cheap member, relabelled ONCE to the strong
     // tier's first member — explicit labels, never `undefined` (buffered path).
     const marks = inflightCalls.flatMap((c) => (c.op === 'mark' ? [c.entry] : []));

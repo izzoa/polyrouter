@@ -1,0 +1,57 @@
+{
+  "response": {
+    "id": "chatcmpl-cachewrite",
+    "object": "chat.completion",
+    "created": 1700000500,
+    "model": "gpt-6.2-sol",
+    "choices": [
+      {
+        "index": 0,
+        "message": { "role": "assistant", "content": "Paris." },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12000,
+      "completion_tokens": 5,
+      "total_tokens": 12005,
+      "prompt_tokens_details": { "cached_tokens": 4000, "cache_write_tokens": 7000 }
+    }
+  },
+  "chunks": [
+    {
+      "id": "chatcmpl-cachewrite-s",
+      "object": "chat.completion.chunk",
+      "created": 1700000600,
+      "model": "gpt-6.2-sol",
+      "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-cachewrite-s",
+      "object": "chat.completion.chunk",
+      "created": 1700000600,
+      "model": "gpt-6.2-sol",
+      "choices": [{ "index": 0, "delta": { "content": "Paris." }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-cachewrite-s",
+      "object": "chat.completion.chunk",
+      "created": 1700000600,
+      "model": "gpt-6.2-sol",
+      "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+    },
+    {
+      "id": "chatcmpl-cachewrite-s",
+      "object": "chat.completion.chunk",
+      "created": 1700000600,
+      "model": "gpt-6.2-sol",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 12000,
+        "completion_tokens": 5,
+        "total_tokens": 12005,
+        "prompt_tokens_details": { "cached_tokens": 4000, "cache_write_tokens": 7000 }
+      }
+    }
+  ]
+}

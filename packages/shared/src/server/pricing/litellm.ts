@@ -16,6 +16,14 @@ interface LiteLlmEntry {
   output_cost_per_token_batches?: unknown;
   cache_read_input_token_cost?: unknown;
   cache_creation_input_token_cost?: unknown;
+  // add-batch-cache-pricing. These four are the ONLY cache-TTL / batch-cache keys
+  // read: LiteLLM's context-tiered (`…_above_<n>k_tokens…`), service-tier
+  // (`…_priority`, `…_flex`, `…_ultrafast`) and longer-TTL (`…_above_12hr…`) keys are
+  // deliberately not declared, because the catalog prices one flat tier per model.
+  cache_creation_input_token_cost_above_1hr?: unknown;
+  cache_read_input_token_cost_batches?: unknown;
+  cache_creation_input_token_cost_batches?: unknown;
+  cache_creation_input_token_cost_above_1hr_batches?: unknown;
   max_input_tokens?: unknown;
   max_tokens?: unknown;
   max_output_tokens?: unknown;
@@ -40,6 +48,14 @@ function positiveInteger(v: unknown): number | undefined {
 function per1m(v: unknown): number | undefined {
   const n = finiteNumber(v);
   return n === undefined ? undefined : n * PER_MILLION;
+}
+
+/** A cache-TTL or batch cache rate (add-batch-cache-pricing): converted exactly like
+ * every other rate, but a non-finite or NEGATIVE value drops that one rate — never
+ * the row, and never a neighbouring rate. */
+function nonNegativePer1m(v: unknown): number | undefined {
+  const n = per1m(v);
+  return n !== undefined && n >= 0 ? n : undefined;
 }
 
 /** A capability flag is THREE-valued (honest-model-capabilities): an explicit
@@ -82,10 +98,27 @@ export function parseLiteLlmCatalog(json: unknown): BundledPrice[] {
     // never used, and a negative one drops the pair, never the row.
     const batchIn = per1m(e.input_cost_per_token_batches);
     const batchOut = per1m(e.output_cost_per_token_batches);
-    const batchPair =
-      batchIn !== undefined && batchOut !== undefined && batchIn >= 0 && batchOut >= 0
-        ? { batchInputPricePer1m: batchIn, batchOutputPricePer1m: batchOut }
-        : {};
+    const hasBatchPair =
+      batchIn !== undefined && batchOut !== undefined && batchIn >= 0 && batchOut >= 0;
+    const batchPair = hasBatchPair
+      ? { batchInputPricePer1m: batchIn, batchOutputPricePer1m: batchOut }
+      : {};
+    // Cache-write 1-hour rate and batch cache rates (add-batch-cache-pricing). The
+    // 1-hour rate is a synchronous rate, so it stands alone. The three batch cache
+    // rates are emitted ONLY beside a batch pair (the table's CHECK refuses one
+    // without it, and a batch snapshot takes its cache rates from the same source as
+    // its pair). Nothing here is computed from another rate by a multiplier: a key
+    // LiteLLM omits stays absent (unknown), never derived.
+    const cacheWrite1h = nonNegativePer1m(e.cache_creation_input_token_cost_above_1hr);
+    const batchCacheRead = hasBatchPair
+      ? nonNegativePer1m(e.cache_read_input_token_cost_batches)
+      : undefined;
+    const batchCacheWrite = hasBatchPair
+      ? nonNegativePer1m(e.cache_creation_input_token_cost_batches)
+      : undefined;
+    const batchCacheWrite1h = hasBatchPair
+      ? nonNegativePer1m(e.cache_creation_input_token_cost_above_1hr_batches)
+      : undefined;
     const tools = capabilityFlag(e.supports_function_calling);
     const vision = capabilityFlag(e.supports_vision);
     const reasoning = capabilityFlag(e.supports_reasoning);
@@ -103,6 +136,12 @@ export function parseLiteLlmCatalog(json: unknown): BundledPrice[] {
       ...(reasoning !== undefined ? { supportsReasoning: reasoning } : {}),
       ...(isFree ? { isFree: true } : {}),
       ...batchPair,
+      ...(cacheWrite1h !== undefined ? { cacheWrite1hPricePer1m: cacheWrite1h } : {}),
+      ...(batchCacheRead !== undefined ? { batchCacheReadPricePer1m: batchCacheRead } : {}),
+      ...(batchCacheWrite !== undefined ? { batchCacheWritePricePer1m: batchCacheWrite } : {}),
+      ...(batchCacheWrite1h !== undefined
+        ? { batchCacheWrite1hPricePer1m: batchCacheWrite1h }
+        : {}),
     });
   }
   return out;

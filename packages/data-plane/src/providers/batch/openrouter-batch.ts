@@ -116,19 +116,40 @@ function toOutcome(t: BatchTransport, raw: unknown): BatchItemOutcome | null {
         };
       } catch {
         // A success line whose body does not parse as the wire shape: recorded
-        // as a failed item, never dropped silently.
-        return { customId, ok: false, statusCode, kind: 'upstream_rejected' };
+        // as a failed item, never dropped silently. The provider completed it, so
+        // it is not a reported failure.
+        return {
+          customId,
+          ok: false,
+          statusCode,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        };
       }
     }
+    // A non-2xx item response is the provider's own report that the item failed.
     return {
       customId,
       ok: false,
       statusCode,
       kind: kindForStatus(statusCode, response['body'], t.credential),
+      reportedFailed: true,
     };
   }
   const error = asRecord(rec['error']);
-  const status = error !== null ? (asNumber(error['status']) ?? asNumber(error['code'])) : null;
+  if (error === null) {
+    // Neither a `response` nor an `error` object: an unrecognised shape, never a
+    // reported failure (settlement bills it at the estimate).
+    return {
+      customId,
+      ok: false,
+      statusCode: null,
+      kind: 'upstream_rejected',
+      reportedFailed: false,
+    };
+  }
+  // An `error` entry is a positive failure report, whatever status it carries.
+  const status = asNumber(error['status']) ?? asNumber(error['code']);
   return {
     customId,
     ok: false,
@@ -137,6 +158,7 @@ function toOutcome(t: BatchTransport, raw: unknown): BatchItemOutcome | null {
       status !== null && status >= 400
         ? kindForStatus(status, error, t.credential)
         : 'upstream_rejected',
+    reportedFailed: true,
   };
 }
 

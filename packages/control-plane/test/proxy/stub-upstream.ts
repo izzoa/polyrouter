@@ -312,7 +312,17 @@ export interface StubBatch {
 export interface StubBatchResult {
   custom_id: string;
   response: { status_code: number; body: Record<string, unknown> } | null;
-  error: { code: number; message: string } | null;
+  error: {
+    code: number;
+    message: string;
+    /** OpenAI file plane: the error-file line's string `code` (default
+     * `rate_limit_exceeded`), e.g. `batch_expired` for an item that never ran. */
+    oai_code?: string;
+  } | null;
+  /** OpenAI file plane: an OUTPUT-file line written verbatim beside `id`/`custom_id`,
+   * for a shape the stub's `response`/`error` pair cannot express (a line carrying
+   * neither a `response` nor an `error` object). Takes the place of `response`. */
+  output_line?: Record<string, unknown>;
 }
 
 function openRouterBatchObject(b: StubBatch, withResults: boolean): Record<string, unknown> {
@@ -518,25 +528,32 @@ function serveOpenAiBatch(
     if (b === undefined || b.results === null)
       return json(404, { error: { message: 'no such file' } });
     const lines = b.results
-      .filter((r) => (wantErrors ? r.error !== null : r.response !== null))
+      .filter((r) =>
+        wantErrors ? r.error !== null : r.response !== null || r.output_line !== undefined,
+      )
       .map((r) =>
-        r.response !== null
-          ? {
-              id: `batch_req_${r.custom_id}`,
-              custom_id: r.custom_id,
-              response: {
-                status_code: r.response.status_code,
-                request_id: 'req_x',
-                body: r.response.body,
+        r.output_line !== undefined && !wantErrors
+          ? { id: `batch_req_${r.custom_id}`, custom_id: r.custom_id, ...r.output_line }
+          : r.response !== null
+            ? {
+                id: `batch_req_${r.custom_id}`,
+                custom_id: r.custom_id,
+                response: {
+                  status_code: r.response.status_code,
+                  request_id: 'req_x',
+                  body: r.response.body,
+                },
+                error: null,
+              }
+            : {
+                id: `batch_req_${r.custom_id}`,
+                custom_id: r.custom_id,
+                response: null,
+                error: {
+                  code: r.error?.oai_code ?? 'rate_limit_exceeded',
+                  message: r.error?.message ?? '',
+                },
               },
-              error: null,
-            }
-          : {
-              id: `batch_req_${r.custom_id}`,
-              custom_id: r.custom_id,
-              response: null,
-              error: { code: 'rate_limit_exceeded', message: r.error?.message ?? '' },
-            },
       );
     res.writeHead(200, { 'content-type': 'application/jsonl' });
     res.end(lines.map((l) => JSON.stringify(l)).join('\n') + '\n');

@@ -39,6 +39,13 @@ export interface OverrideInput {
   /** Batch-tier pair (add-batch-inference): both or neither — validated as a trusted source. */
   readonly batchInputPricePer1m?: number;
   readonly batchOutputPricePer1m?: number;
+  /** Cache-write rate beyond the default TTL, and the batch-tier cache rates
+   * (add-batch-cache-pricing). A batch cache rate needs the batch pair in the SAME body:
+   * an override replaces the whole price set, so a rate it omits becomes unknown. */
+  readonly cacheWrite1hPricePer1m?: number;
+  readonly batchCacheReadPricePer1m?: number;
+  readonly batchCacheWritePricePer1m?: number;
+  readonly batchCacheWrite1hPricePer1m?: number;
   readonly supportsTools?: boolean;
   readonly supportsVision?: boolean;
   readonly supportsReasoning?: boolean;
@@ -65,6 +72,12 @@ function toInput(entry: BundledPrice, validFrom: Date, source: string): ModelPri
     maxOutputTokens: entry.maxOutputTokens ?? null,
     batchInputPricePer1m: entry.batchInputPricePer1m ?? null,
     batchOutputPricePer1m: entry.batchOutputPricePer1m ?? null,
+    // add-batch-cache-pricing: a source that omits a rate writes NULL (unknown), never
+    // the earlier version's value and never 0 — a rate is never carried forward.
+    cacheWrite1hPricePer1m: entry.cacheWrite1hPricePer1m ?? null,
+    batchCacheReadPricePer1m: entry.batchCacheReadPricePer1m ?? null,
+    batchCacheWritePricePer1m: entry.batchCacheWritePricePer1m ?? null,
+    batchCacheWrite1hPricePer1m: entry.batchCacheWrite1hPricePer1m ?? null,
     // Tri-state (honest-model-capabilities): an omitting source writes NULL, not
     // false. `?? false` here is what turned "LiteLLM said nothing" into "this model
     // cannot call tools" for the whole unannotated tail of the catalog.
@@ -95,7 +108,15 @@ function unchanged(entry: BundledPrice, latest: ModelPriceRow): boolean {
     // The batch pair participates like a cap (add-batch-inference): a changed
     // batch rate for a model whose sync prices are unchanged is a new version.
     (entry.batchInputPricePer1m ?? null) === latest.batchInputPricePer1m &&
-    (entry.batchOutputPricePer1m ?? null) === latest.batchOutputPricePer1m
+    (entry.batchOutputPricePer1m ?? null) === latest.batchOutputPricePer1m &&
+    // The four cache rates (add-batch-cache-pricing) participate exactly like the
+    // batch pair, null-aware: without them a refresh of a model whose other fields
+    // match is a no-op, so existing rows would never gain the rates, and a rate a
+    // source stopped publishing would never be recorded as gone.
+    (entry.cacheWrite1hPricePer1m ?? null) === latest.cacheWrite1hPricePer1m &&
+    (entry.batchCacheReadPricePer1m ?? null) === latest.batchCacheReadPricePer1m &&
+    (entry.batchCacheWritePricePer1m ?? null) === latest.batchCacheWritePricePer1m &&
+    (entry.batchCacheWrite1hPricePer1m ?? null) === latest.batchCacheWrite1hPricePer1m
   );
 }
 
@@ -142,6 +163,30 @@ function validate(entry: BundledPrice): void {
   ) {
     throw new UnprocessableEntityException('batch prices must be finite and non-negative');
   }
+  // Cache-write 1-hour and batch cache rates (add-batch-cache-pricing): finite and
+  // non-negative, and a batch cache rate only beside the batch pair — the table's
+  // `model_price_batch_cache_requires_pair` CHECK would refuse the insert, and
+  // refusing it HERE (before the advisory lock) keeps a throw from rolling back the
+  // whole apply. The untrusted live pull never presents one: the parser dropped it.
+  const cacheRates = [
+    entry.cacheWrite1hPricePer1m,
+    entry.batchCacheReadPricePer1m,
+    entry.batchCacheWritePricePer1m,
+    entry.batchCacheWrite1hPricePer1m,
+  ];
+  if (cacheRates.some((rate) => rate !== undefined && (!Number.isFinite(rate) || rate < 0))) {
+    throw new UnprocessableEntityException('cache prices must be finite and non-negative');
+  }
+  if (
+    !hasIn &&
+    (entry.batchCacheReadPricePer1m !== undefined ||
+      entry.batchCacheWritePricePer1m !== undefined ||
+      entry.batchCacheWrite1hPricePer1m !== undefined)
+  ) {
+    throw new UnprocessableEntityException(
+      'batch cache prices require the batch input/output pair',
+    );
+  }
 }
 
 @Injectable()
@@ -172,6 +217,8 @@ export class PricingService {
       | 'isFree'
       | 'listedInputPricePer1m'
       | 'listedOutputPricePer1m'
+      | 'listedCacheReadPricePer1m'
+      | 'listedCacheWritePricePer1m'
       | 'listedIsFree'
     >,
     providerBaseUrl: string | null,
@@ -201,6 +248,8 @@ export class PricingService {
         modelIsFree: model.isFree,
         listedInputPricePer1m: model.listedInputPricePer1m,
         listedOutputPricePer1m: model.listedOutputPricePer1m,
+        listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
+        listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
         listedIsFree: model.listedIsFree ?? false,
       },
       catalogRow,
@@ -226,12 +275,21 @@ export class PricingService {
       | 'isFree'
       | 'listedInputPricePer1m'
       | 'listedOutputPricePer1m'
+      | 'listedCacheReadPricePer1m'
+      | 'listedCacheWritePricePer1m'
       | 'listedIsFree'
     >,
     providerBaseUrl: string | null,
     providerKind: string,
     at: Date,
-    listedTwin: { inputPricePer1m: number | null; outputPricePer1m: number | null } | null,
+    listedTwin: {
+      inputPricePer1m: number | null;
+      outputPricePer1m: number | null;
+      /** The twin's captured listed cache rates (add-batch-cache-pricing); they price a
+       * cached batch item only together with the twin's pair. */
+      cacheReadPricePer1m: number | null;
+      cacheWritePricePer1m: number | null;
+    } | null,
   ): Promise<{ snapshot: PriceSnapshot | null; maxOutputTokens: number | null }> {
     const key =
       providerBaseUrl !== null ? deriveModelKey(providerBaseUrl, model.externalModelId) : null;
@@ -252,6 +310,8 @@ export class PricingService {
         modelIsFree: model.isFree,
         listedInputPricePer1m: model.listedInputPricePer1m,
         listedOutputPricePer1m: model.listedOutputPricePer1m,
+        listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
+        listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
         listedIsFree: model.listedIsFree ?? false,
       },
       catalogRow,
@@ -260,6 +320,8 @@ export class PricingService {
         mode: 'batch',
         listedBatchInputPricePer1m: listedTwin?.inputPricePer1m ?? null,
         listedBatchOutputPricePer1m: listedTwin?.outputPricePer1m ?? null,
+        listedBatchCacheReadPricePer1m: listedTwin?.cacheReadPricePer1m ?? null,
+        listedBatchCacheWritePricePer1m: listedTwin?.cacheWritePricePer1m ?? null,
       },
     );
     return {
@@ -352,6 +414,18 @@ export class PricingService {
         : {}),
       ...(prices.cacheWritePricePer1m !== undefined
         ? { cacheWritePricePer1m: prices.cacheWritePricePer1m }
+        : {}),
+      ...(prices.cacheWrite1hPricePer1m !== undefined
+        ? { cacheWrite1hPricePer1m: prices.cacheWrite1hPricePer1m }
+        : {}),
+      ...(prices.batchCacheReadPricePer1m !== undefined
+        ? { batchCacheReadPricePer1m: prices.batchCacheReadPricePer1m }
+        : {}),
+      ...(prices.batchCacheWritePricePer1m !== undefined
+        ? { batchCacheWritePricePer1m: prices.batchCacheWritePricePer1m }
+        : {}),
+      ...(prices.batchCacheWrite1hPricePer1m !== undefined
+        ? { batchCacheWrite1hPricePer1m: prices.batchCacheWrite1hPricePer1m }
         : {}),
       ...(prices.contextWindow !== undefined ? { contextWindow: prices.contextWindow } : {}),
       ...(prices.maxOutputTokens !== undefined ? { maxOutputTokens: prices.maxOutputTokens } : {}),

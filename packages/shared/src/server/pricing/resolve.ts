@@ -7,13 +7,7 @@
 import type { ModelPriceRow } from '../db/schema';
 
 export type PriceSource =
-  | 'model'
-  | 'local'
-  | 'bundled'
-  | 'refresh'
-  | 'manual'
-  | 'native_family'
-  | 'listed';
+  'model' | 'local' | 'bundled' | 'refresh' | 'manual' | 'native_family' | 'listed';
 
 /** A resolved unit-price snapshot. `priceVersionId`/`validFrom` are set for a
  * catalog hit so #11 can record exactly which version priced the request. */
@@ -24,6 +18,12 @@ export interface PriceSnapshot {
   readonly outputPricePer1m: number;
   readonly cacheReadPricePer1m: number | null;
   readonly cacheWritePricePer1m: number | null;
+  /** The rate for a cache write held for one hour (add-batch-cache-pricing),
+   * beside `cacheWritePricePer1m`, which stays the provider's default-TTL write
+   * rate. A catalog or native-family snapshot copies its row's value; a model-own,
+   * local or listed snapshot carries null (no source states a 1-hour rate for
+   * them). Null = unknown, never "free". */
+  readonly cacheWrite1hPricePer1m: number | null;
   readonly isFree: boolean;
   readonly source: PriceSource;
   readonly validFrom: Date | null;
@@ -43,6 +43,11 @@ export interface PriceResolutionOptions {
   readonly mode?: PriceMode;
   readonly listedBatchInputPricePer1m?: number | null;
   readonly listedBatchOutputPricePer1m?: number | null;
+  /** The twin's captured listed cache rates (add-batch-cache-pricing), read only
+   * together with its listed pair: the twin path takes its cache rates from the
+   * SAME source as its pair, with a null 1-hour rate. */
+  readonly listedBatchCacheReadPricePer1m?: number | null;
+  readonly listedBatchCacheWritePricePer1m?: number | null;
 }
 
 /** What the resolver needs about a tenant model (the caller supplies the catalog
@@ -58,6 +63,14 @@ export interface PriceResolutionInput {
    * provider listed no price for this model. */
   readonly listedInputPricePer1m: number | null;
   readonly listedOutputPricePer1m: number | null;
+  /** The model's captured listed cache-read / cache-write rates
+   * (add-batch-cache-pricing), carried by the `listed` snapshot only. REQUIRED
+   * (`number | null`), never optional: an optional field would let any site that
+   * copies listed fields one by one drop it silently, and a listed-priced cached
+   * request would keep recording a null cost. A required field makes the compiler
+   * find every copying site. */
+  readonly listedCacheReadPricePer1m: number | null;
+  readonly listedCacheWritePricePer1m: number | null;
   readonly listedIsFree: boolean;
 }
 
@@ -77,6 +90,13 @@ export interface BundledPrice {
   /** Batch-tier pair (add-batch-inference): both present or both absent. */
   readonly batchInputPricePer1m?: number;
   readonly batchOutputPricePer1m?: number;
+  /** Cache-write rate beyond the default TTL, and the batch-tier cache rates
+   * (add-batch-cache-pricing). Each is sourced, never derived from a multiplier;
+   * absent = unknown. A batch cache rate is present only beside the batch pair. */
+  readonly cacheWrite1hPricePer1m?: number;
+  readonly batchCacheReadPricePer1m?: number;
+  readonly batchCacheWritePricePer1m?: number;
+  readonly batchCacheWrite1hPricePer1m?: number;
 }
 
 /** Provider base_url host → LiteLLM `litellm_provider` family. Aligned to
@@ -220,6 +240,7 @@ export function resolveModelPrice(
       outputPricePer1m: input.modelOutputPricePer1m,
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
       isFree: input.modelIsFree,
       source: 'model',
       validFrom: null,
@@ -234,6 +255,7 @@ export function resolveModelPrice(
       outputPricePer1m: 0,
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
       isFree: true,
       source: 'local',
       validFrom: null,
@@ -248,6 +270,7 @@ export function resolveModelPrice(
       outputPricePer1m: catalogRow.outputPricePer1m,
       cacheReadPricePer1m: catalogRow.cacheReadPricePer1m,
       cacheWritePricePer1m: catalogRow.cacheWritePricePer1m,
+      cacheWrite1hPricePer1m: catalogRow.cacheWrite1hPricePer1m,
       isFree: catalogRow.isFree,
       source: catalogRow.source as PriceSource,
       validFrom: catalogRow.validFrom,
@@ -265,6 +288,7 @@ export function resolveModelPrice(
       outputPricePer1m: nativeCatalogRow.outputPricePer1m,
       cacheReadPricePer1m: nativeCatalogRow.cacheReadPricePer1m,
       cacheWritePricePer1m: nativeCatalogRow.cacheWritePricePer1m,
+      cacheWrite1hPricePer1m: nativeCatalogRow.cacheWrite1hPricePer1m,
       isFree: nativeCatalogRow.isFree,
       source: 'native_family',
       validFrom: nativeCatalogRow.validFrom,
@@ -288,8 +312,11 @@ export function resolveModelPrice(
         modelKey: null,
         inputPricePer1m: input.listedInputPricePer1m,
         outputPricePer1m: input.listedOutputPricePer1m,
-        cacheReadPricePer1m: null,
-        cacheWritePricePer1m: null,
+        // The captured listed cache rates (add-batch-cache-pricing); each null when
+        // the provider listed none. No source states a listed 1-hour rate.
+        cacheReadPricePer1m: input.listedCacheReadPricePer1m,
+        cacheWritePricePer1m: input.listedCacheWritePricePer1m,
+        cacheWrite1hPricePer1m: null,
         isFree: input.listedIsFree,
         source: 'listed',
         validFrom: null,
@@ -317,8 +344,13 @@ function resolveBatchPrice(
           modelKey: row.modelKey,
           inputPricePer1m: row.batchInputPricePer1m,
           outputPricePer1m: row.batchOutputPricePer1m,
-          cacheReadPricePer1m: null,
-          cacheWritePricePer1m: null,
+          // The batch cache rates come from THIS row with THIS row's pair
+          // (add-batch-cache-pricing): one source per snapshot. A rate the row lacks
+          // stays null — never borrowed from the next source, and never from the
+          // row's synchronous cache rates.
+          cacheReadPricePer1m: row.batchCacheReadPricePer1m,
+          cacheWritePricePer1m: row.batchCacheWritePricePer1m,
+          cacheWrite1hPricePer1m: row.batchCacheWrite1hPricePer1m,
           isFree: row.batchInputPricePer1m === 0 && row.batchOutputPricePer1m === 0,
           source,
           validFrom: row.validFrom,
@@ -341,8 +373,11 @@ function resolveBatchPrice(
       modelKey: null,
       inputPricePer1m: li,
       outputPricePer1m: lo,
-      cacheReadPricePer1m: null,
-      cacheWritePricePer1m: null,
+      // The twin's own captured cache rates with the twin's pair; an OpenRouter
+      // `input_cache_write` states no TTL, so the 1-hour rate is always null.
+      cacheReadPricePer1m: opts.listedBatchCacheReadPricePer1m ?? null,
+      cacheWritePricePer1m: opts.listedBatchCacheWritePricePer1m ?? null,
+      cacheWrite1hPricePer1m: null,
       isFree: li === 0 && lo === 0,
       source: 'listed',
       validFrom: null,

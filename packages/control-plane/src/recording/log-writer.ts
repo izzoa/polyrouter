@@ -48,6 +48,7 @@ import { ProxyMetrics } from '../observability/proxy-metrics';
 import { TRACER_NAME } from '../observability/tracing';
 import { BODY_CAPTURE_CONFIG, type BodyCaptureConfig } from '../body-capture/body-capture.config';
 import { PricingService } from '../pricing/pricing.service';
+import { cacheWrite1hOf } from './cache-write-1h';
 
 /** Pricing inputs captured at request-completion time, resolved later in the
  * writer against the effective-dated catalog at `at` (so cost stays immutable). */
@@ -60,9 +61,18 @@ export interface DraftPricing {
    * — the resolver's last-resort fallback when the catalog is unknown. */
   readonly listedInputPricePer1m: number | null;
   readonly listedOutputPricePer1m: number | null;
+  /** The listed cache-read / cache-write rates captured beside the pair
+   * (add-batch-cache-pricing). REQUIRED, like the resolver's input fields: a copying
+   * site that left one out would record a listed-priced cached request as unknown. */
+  readonly listedCacheReadPricePer1m: number | null;
+  readonly listedCacheWritePricePer1m: number | null;
   readonly listedIsFree: boolean;
   readonly providerBaseUrl: string | null;
   readonly providerKind: string;
+  /** The serving provider's WIRE protocol — the upstream's, never the client's. REQUIRED,
+   * so a drafting site that left it out fails to compile instead of recording a wrong
+   * cost: `computeCost` prices a cache write by it (add-batch-cache-pricing D5). */
+  readonly providerProtocol: string;
   readonly at: Date;
 }
 
@@ -679,6 +689,8 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
           isFree: d.pricing.modelIsFree,
           listedInputPricePer1m: d.pricing.listedInputPricePer1m,
           listedOutputPricePer1m: d.pricing.listedOutputPricePer1m,
+          listedCacheReadPricePer1m: d.pricing.listedCacheReadPricePer1m,
+          listedCacheWritePricePer1m: d.pricing.listedCacheWritePricePer1m,
           listedIsFree: d.pricing.listedIsFree,
         },
         d.pricing.providerBaseUrl,
@@ -712,10 +724,12 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       outputTokens: d.usage.outputTokens,
       cacheReadTokens: d.usage.cacheReadTokens ?? null,
       cacheWriteTokens: d.usage.cacheWriteTokens ?? null,
+      cacheWrite1hTokens: cacheWrite1hOf(d.usage),
       inputPriceSnapshot: price?.inputPricePer1m ?? null,
       outputPriceSnapshot: price?.outputPricePer1m ?? null,
       cacheReadPriceSnapshot: price?.cacheReadPricePer1m ?? null,
       cacheWritePriceSnapshot: price?.cacheWritePricePer1m ?? null,
+      cacheWrite1hPriceSnapshot: price?.cacheWrite1hPricePer1m ?? null,
       priceVersionId: price?.priceVersionId ?? null,
       priceSource: price?.source ?? null,
       // Immutable snapshot of the SERVING provider's kind — decides whether this row's
@@ -723,7 +737,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       // that priced the row, so it can never disagree with the price snapshot.
       providerKind: d.pricing.providerKind,
       usageEstimated: d.usage.estimated,
-      cost: notBilled ? 0 : computeCost(d.usage, price),
+      cost: notBilled ? 0 : computeCost(d.usage, price, d.pricing.providerProtocol),
       billed: !notBilled,
       durationMs: d.durationMs,
       status: d.status,
@@ -929,6 +943,8 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
           isFree: d.pricing.modelIsFree,
           listedInputPricePer1m: d.pricing.listedInputPricePer1m,
           listedOutputPricePer1m: d.pricing.listedOutputPricePer1m,
+          listedCacheReadPricePer1m: d.pricing.listedCacheReadPricePer1m,
+          listedCacheWritePricePer1m: d.pricing.listedCacheWritePricePer1m,
           listedIsFree: d.pricing.listedIsFree,
         },
         d.pricing.providerBaseUrl,
@@ -949,10 +965,12 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       outputTokens: d.usage.outputTokens,
       cacheReadTokens: d.usage.cacheReadTokens ?? null,
       cacheWriteTokens: d.usage.cacheWriteTokens ?? null,
+      cacheWrite1hTokens: cacheWrite1hOf(d.usage),
       inputPriceSnapshot: price?.inputPricePer1m ?? null,
       outputPriceSnapshot: price?.outputPricePer1m ?? null,
       cacheReadPriceSnapshot: price?.cacheReadPricePer1m ?? null,
       cacheWritePriceSnapshot: price?.cacheWritePricePer1m ?? null,
+      cacheWrite1hPriceSnapshot: price?.cacheWrite1hPricePer1m ?? null,
       priceVersionId: price?.priceVersionId ?? null,
       priceSource: price?.source ?? null,
       // Each attempt records the kind of the provider that served THAT attempt — a
@@ -960,7 +978,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       // two rows must classify independently.
       providerKind: d.pricing.providerKind,
       usageEstimated: d.usage.estimated,
-      cost: computeCost(d.usage, price),
+      cost: computeCost(d.usage, price, d.pricing.providerProtocol),
       status: d.status,
     };
   }

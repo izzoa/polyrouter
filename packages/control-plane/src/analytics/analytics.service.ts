@@ -294,6 +294,8 @@ export class AnalyticsService {
         isFree: model.isFree,
         listedInputPricePer1m: model.listedInputPricePer1m,
         listedOutputPricePer1m: model.listedOutputPricePer1m,
+        listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
+        listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
         listedIsFree: model.listedIsFree,
       },
       provider.baseUrl,

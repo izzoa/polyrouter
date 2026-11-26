@@ -108,6 +108,8 @@ const modelsOf = (ids: readonly string[]): ModelRow[] =>
     isFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: null,
   })) as unknown as ModelRow[];
 

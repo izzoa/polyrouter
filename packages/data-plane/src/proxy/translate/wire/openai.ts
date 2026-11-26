@@ -62,7 +62,9 @@ export interface OaiUsage {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens?: number;
-  prompt_tokens_details?: { cached_tokens?: number };
+  /** `cache_write_tokens` is, on Chat Completions, "the unadjusted number of prompt
+   * tokens written to cache" (add-batch-cache-pricing). There is no TTL split. */
+  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
 }
 
 export interface OaiResponseMessage {

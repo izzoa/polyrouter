@@ -5,6 +5,7 @@ import { mergePartialUsage, partialToNormalized } from './usage';
 import type { NormalizedStreamEvent, NormalizedUsage, ToolUseBlock } from './ir';
 import oaiStreamed from './golden/openai/streamed.json';
 import antStreamed from './golden/anthropic/streamed.json';
+import oaiCacheWrite from './golden/openai/cache-write.json';
 
 const oai = openaiAdapter;
 const ant = anthropicAdapter;
@@ -195,11 +196,14 @@ describe('streaming — Anthropic parse + usage lifecycle', () => {
     const frames = await collect(oai.streamSerialize(fromArray(events), { includeUsage: true }));
     const reparsed = await collect(oai.streamParse(fromChunks([frames.join('')])));
     expect(concatText(reparsed)).toBe('Hello world');
-    // Crossing to OpenAI folds cache-write into prompt_tokens: reparsed input = 100+10.
+    // Crossing to OpenAI reports the write count as cache_write_tokens, so the three
+    // components survive the cross (add-batch-cache-pricing); only the TTL split
+    // (none in this fixture) would be dropped.
     expect(mergedUsage(reparsed)).toEqual({
-      inputTokens: 110,
+      inputTokens: 100,
       outputTokens: 2,
       cacheReadTokens: 80,
+      cacheWriteTokens: 10,
     });
   });
 
@@ -221,5 +225,54 @@ describe('streaming — interrupted stream', () => {
     const events = await collect(oai.streamParse(fromChunks([oaiSse(truncated)])));
     expect(concatText(events)).toBe('Hello world');
     expect(mergedUsage(events)).toBeUndefined();
+  });
+});
+
+describe('streaming — cache TTL split and cache writes (add-batch-cache-pricing)', () => {
+  it('Anthropic: the split on message_start merges with output from message_delta', async () => {
+    const events = await collect(
+      ant.streamParse(fromChunks([antSse(antStreamed.cacheSplitEvents)])),
+    );
+    expect(concatText(events)).toBe('Paris.');
+    expect(mergedUsage(events)).toEqual({
+      inputTokens: 2048,
+      outputTokens: 503,
+      cacheReadTokens: 1800,
+      cacheWriteTokens: 248,
+      cacheWrite1hTokens: 100,
+    });
+  });
+
+  it('Anthropic: re-serializes to a stream whose message_start re-parses to the same usage', async () => {
+    const events = await collect(
+      ant.streamParse(fromChunks([antSse(antStreamed.cacheSplitEvents)])),
+    );
+    const frames = (await collect(ant.streamSerialize(fromArray(events)))).join('');
+    expect(frames).toContain(
+      '"cache_creation":{"ephemeral_5m_input_tokens":148,"ephemeral_1h_input_tokens":100}',
+    );
+    const reparsed = await collect(ant.streamParse(fromChunks([frames])));
+    expect(mergedUsage(reparsed)).toEqual(mergedUsage(events));
+  });
+
+  it('OpenAI: the terminal chunk with cache_write_tokens yields uncached input and both counts', async () => {
+    const events = await collect(oai.streamParse(fromChunks([oaiSse(oaiCacheWrite.chunks)])));
+    expect(concatText(events)).toBe('Paris.');
+    expect(mergedUsage(events)).toEqual({
+      inputTokens: 1000,
+      outputTokens: 5,
+      cacheReadTokens: 4000,
+      cacheWriteTokens: 7000,
+    });
+  });
+
+  it('OpenAI: re-serializes to a terminal chunk that re-parses to the same usage', async () => {
+    const events = await collect(oai.streamParse(fromChunks([oaiSse(oaiCacheWrite.chunks)])));
+    const frames = (
+      await collect(oai.streamSerialize(fromArray(events), { includeUsage: true }))
+    ).join('');
+    expect(frames).toContain('"cache_write_tokens":7000');
+    const reparsed = await collect(oai.streamParse(fromChunks([frames])));
+    expect(mergedUsage(reparsed)).toEqual(mergedUsage(events));
   });
 });

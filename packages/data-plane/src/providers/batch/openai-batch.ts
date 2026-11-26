@@ -174,25 +174,50 @@ function toOutcome(t: BatchTransport, raw: unknown): BatchItemOutcome | null {
           response: t.translate.responseIn(response['body']),
         };
       } catch {
-        return { customId, ok: false, statusCode, kind: 'upstream_rejected' };
+        // A 2xx line whose body does not parse: completed upstream, so not a
+        // reported failure.
+        return {
+          customId,
+          ok: false,
+          statusCode,
+          kind: 'upstream_rejected',
+          reportedFailed: false,
+        };
       }
     }
+    // A non-2xx item response is the provider's own report that the item failed.
     return {
       customId,
       ok: false,
       statusCode,
       kind: kindForStatus(statusCode, response['body'], t.credential),
+      reportedFailed: true,
     };
   }
   const error = asRecord(rec['error']);
+  if (error === null) {
+    // The line names its `custom_id` but carries neither a `response` nor an `error`
+    // object: an unrecognised (or changed) result shape. It is NOT a reported
+    // failure, so settlement bills it at the estimate rather than recording a
+    // possibly-charged item as not billed.
+    return {
+      customId,
+      ok: false,
+      statusCode: null,
+      kind: 'upstream_rejected',
+      reportedFailed: false,
+    };
+  }
   // The error file's line carries `{code, message}` — a code, never a status. The
-  // message may quote the item, so only the CODE informs the taxonomy.
-  const code = error !== null ? asString(error['code']) : null;
+  // message may quote the item, so only the CODE informs the taxonomy. An `error`
+  // object is a positive failure report whatever it carries.
+  const code = asString(error['code']);
   return {
     customId,
     ok: false,
     statusCode: null,
     kind: code === 'rate_limit_exceeded' ? 'rate_limit' : 'upstream_rejected',
+    reportedFailed: true,
   };
 }
 

@@ -39,6 +39,8 @@ function model(id: string, variant: string | null = null, externalModelId?: stri
     isFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: null,
     listedPriceCapturedAt: null,
     listedSupportsTools: null,

@@ -20,6 +20,7 @@ import {
 import create from './golden/anthropic/create.json';
 import ended from './golden/anthropic/retrieve-ended.json';
 import results from './golden/anthropic/results.json';
+import resultsCacheSplit from './golden/anthropic/results-cache-split.json';
 import list from './golden/anthropic/list.json';
 import rejected from './golden/anthropic/rejected.json';
 
@@ -114,6 +115,41 @@ describe('Anthropic batch adapter — create', () => {
       status: 'in_progress',
       completionWindowMs: 86_400_000,
       resultsExpireAt: new Date(Date.parse('2026-09-05T18:37:24.100435Z') + 29 * 86_400_000),
+    });
+  });
+
+  it('carries a request-level cache_control (automatic caching) onto the item exactly as the synchronous path does', async () => {
+    // add-batch-cache-pricing: batch items go through the same requestIn/requestOut,
+    // so the top-level marker reaches the item with no batch-specific code.
+    const marker = { type: 'ephemeral', ttl: '1h' };
+    const wire = {
+      model: 'ignored-by-batch',
+      max_tokens: 32,
+      cache_control: marker,
+      system: [{ type: 'text', text: 'Stable prefix.', cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: 'Say hello.' }],
+    };
+    const { batch, calls } = build(() => jsonResponse(create.response));
+    await batch.submit({
+      items: [{ customId: 'req-1', request: anthropicAdapter.requestIn(wire) }],
+      model: 'claude-sonnet-5-5',
+      jobId: 'job-1',
+    });
+    const sent = JSON.parse(await drain(calls[0]!.init.body)) as {
+      requests: Array<{ custom_id: string; params: Record<string, unknown> }>;
+    };
+    const params = sent.requests[0]!.params;
+    expect(params['cache_control']).toEqual(marker);
+    // ...identical to what the synchronous serializer emits for the same request, and
+    // the block-level marker is untouched.
+    const sync = anthropicAdapter.requestOut({
+      ...anthropicAdapter.requestIn(wire),
+      model: 'claude-sonnet-5-5',
+      stream: false,
+    }) as unknown as Record<string, unknown>;
+    expect(params).toEqual(sync);
+    expect((params['system'] as { cache_control?: unknown }[])[0]!.cache_control).toEqual({
+      type: 'ephemeral',
     });
   });
 
@@ -219,11 +255,13 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
     expect(calls[1]!.url).toBe(`${BATCHES}/msgbatch_013Zva2CMHLNnXjNJJKqJ2EF/results`);
     expect(calls[1]!.init.headers['x-api-key']).toBe(CREDENTIAL);
     expect(outcomes).toHaveLength(2); // the expired line is not an outcome
+    // `errored` is the one positive failure report: no status, marked as reported.
     expect(outcomes[0]).toEqual({
       customId: 'req_2',
       ok: false,
       statusCode: null,
       kind: 'rate_limit',
+      reportedFailed: true,
     });
     expect(outcomes[1]).toMatchObject({ customId: 'req-1', ok: true, statusCode: 200 });
     if (outcomes[1]!.ok) {
@@ -236,6 +274,65 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
       expect(
         canonResponse('anthropic', anthropicAdapter.responseOut(outcomes[1]!.response)),
       ).toEqual(canonResponse('anthropic', results.lines[2]!.result.message));
+    }
+  });
+
+  it('a succeeded item whose message does not parse keeps its 2xx status and is NOT a reported failure', async () => {
+    const lines = [
+      { custom_id: 'req-9', result: { type: 'succeeded', message: 'not a message' } },
+      { custom_id: 'req-10', result: { type: 'succeeded', message: {} } },
+    ];
+    const { batch } = build(() => jsonl(lines));
+    const outcomes = [];
+    for await (const o of batch.results('msgbatch_x')) outcomes.push(o);
+    expect(outcomes).toEqual([
+      {
+        customId: 'req-9',
+        ok: false,
+        statusCode: 200,
+        kind: 'upstream_rejected',
+        reportedFailed: false,
+      },
+      {
+        customId: 'req-10',
+        ok: false,
+        statusCode: 200,
+        kind: 'upstream_rejected',
+        reportedFailed: false,
+      },
+    ]);
+  });
+
+  it('no failed outcome carries provider usage', async () => {
+    const lines = [
+      ...results.lines,
+      { custom_id: 'req-9', result: { type: 'succeeded', message: 'not a message' } },
+    ];
+    const { batch } = build(() => jsonl(lines));
+    const failed = [];
+    for await (const o of batch.results('msgbatch_x')) if (!o.ok) failed.push(o);
+    expect(failed).toHaveLength(2);
+    for (const o of failed) {
+      expect(o).not.toHaveProperty('response');
+      expect(o).not.toHaveProperty('usage');
+    }
+  });
+
+  it('a succeeded line with a cache_creation split carries the 1-hour part in the outcome usage', async () => {
+    const { batch } = build(() => jsonl(resultsCacheSplit.lines));
+    const outcomes = [];
+    for await (const o of batch.results('msgbatch_x')) outcomes.push(o);
+    expect(outcomes).toHaveLength(1);
+    const outcome = outcomes[0]!;
+    expect(outcome).toMatchObject({ customId: 'req-4', ok: true, statusCode: 200 });
+    if (outcome.ok) {
+      expect(outcome.response.usage).toEqual({
+        inputTokens: 2048,
+        outputTokens: 503,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+      });
     }
   });
 

@@ -169,13 +169,19 @@ export class BatchService {
         ? {
             inputPricePer1m: twin.listedInputPricePer1m,
             outputPricePer1m: twin.listedOutputPricePer1m,
+            cacheReadPricePer1m: twin.listedCacheReadPricePer1m,
+            cacheWritePricePer1m: twin.listedCacheWritePricePer1m,
           }
         : null,
     );
     const ceiling = computeCeiling(
       parsed.items.map((i) => ({ chars: i.chars, maxOutputTokens: i.maxOutputTokens })),
       snapshot !== null
-        ? { inputPricePer1m: snapshot.inputPricePer1m, outputPricePer1m: snapshot.outputPricePer1m }
+        ? {
+            inputPricePer1m: snapshot.inputPricePer1m,
+            outputPricePer1m: snapshot.outputPricePer1m,
+            cacheWritePricePer1m: snapshot.cacheWritePricePer1m,
+          }
         : null,
       maxOutputTokens,
     );
@@ -198,6 +204,7 @@ export class BatchService {
       outputPriceSnapshot: snapshot?.outputPricePer1m ?? null,
       cacheReadPriceSnapshot: snapshot?.cacheReadPricePer1m ?? null,
       cacheWritePriceSnapshot: snapshot?.cacheWritePricePer1m ?? null,
+      cacheWrite1hPriceSnapshot: snapshot?.cacheWrite1hPricePer1m ?? null,
       priceVersionId: snapshot?.priceVersionId ?? null,
       priceSource: snapshot?.source ?? null,
       reservedCeilingMicros: ceiling.kind === 'bounded' ? ceiling.micros : null,

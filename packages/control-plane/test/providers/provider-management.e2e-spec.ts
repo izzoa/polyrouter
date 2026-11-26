@@ -581,6 +581,175 @@ describe('provider management', () => {
     await request(server).delete(`/api/providers/${created.body.id}`).set('x-test-user', alice);
   });
 
+  // --- add-batch-cache-pricing: the provider-listed cache rates ride the listed price ---
+
+  /** The listed columns straight from Postgres (the API does not expose the cache rates),
+   * keyed by external id so a re-sync's rows can be compared to the first sync's. */
+  const listedRows = async (providerId: string) =>
+    (
+      await pool.query<{
+        id: string;
+        external_model_id: string;
+        listed_input_price_per_1m: number | null;
+        listed_output_price_per_1m: number | null;
+        listed_cache_read_price_per_1m: number | null;
+        listed_cache_write_price_per_1m: number | null;
+        listed_price_captured_at: Date | null;
+      }>(
+        `SELECT id, external_model_id, listed_input_price_per_1m, listed_output_price_per_1m,
+                listed_cache_read_price_per_1m, listed_cache_write_price_per_1m,
+                listed_price_captured_at
+           FROM model WHERE provider_id = $1 ORDER BY external_model_id`,
+        [providerId],
+      )
+    ).rows;
+  const syncAsAlice = (providerId: string): request.Test =>
+    request(server).post(`/api/providers/${providerId}/sync-models`).set('x-test-user', alice);
+
+  it('captures the listed cache rates on the base model and its :batch twin, never in the catalog', async () => {
+    const created = await asAlice().send({ ...OR, credential: 'k' });
+    nextModels = () => [
+      {
+        id: 'vendor/cache-probe',
+        pricing: {
+          inputPricePer1m: 2,
+          outputPricePer1m: 10,
+          cacheReadPricePer1m: 0.1,
+          cacheWritePricePer1m: 2.5,
+        },
+      },
+      {
+        id: 'vendor/cache-probe:batch',
+        pricing: {
+          inputPricePer1m: 1,
+          outputPricePer1m: 5,
+          cacheReadPricePer1m: 0.05,
+          cacheWritePricePer1m: 1.25,
+        },
+      },
+      // Priced but listing no cache rates: both stay null, and the model is still priced.
+      { id: 'vendor/no-cache', pricing: { inputPricePer1m: 3, outputPricePer1m: 6 } },
+    ];
+    const sync = await syncAsAlice(created.body.id);
+    expect(sync.body.pricesCaptured).toBe(3);
+
+    const rows = await listedRows(created.body.id);
+    const by = (id: string) => rows.find((r) => r.external_model_id === id)!;
+    expect(by('vendor/cache-probe')).toMatchObject({
+      listed_input_price_per_1m: 2,
+      listed_output_price_per_1m: 10,
+      listed_cache_read_price_per_1m: 0.1,
+      listed_cache_write_price_per_1m: 2.5,
+    });
+    expect(by('vendor/cache-probe:batch')).toMatchObject({
+      listed_input_price_per_1m: 1,
+      listed_output_price_per_1m: 5,
+      listed_cache_read_price_per_1m: 0.05,
+      listed_cache_write_price_per_1m: 1.25,
+    });
+    expect(by('vendor/no-cache')).toMatchObject({
+      listed_input_price_per_1m: 3,
+      listed_cache_read_price_per_1m: null,
+      listed_cache_write_price_per_1m: null,
+    });
+    // The global catalog is not written by a sync (invariant 4): none of these keys has a row.
+    const cat = await pool.query<{ n: string }>(
+      `SELECT count(*)::text n FROM model_price
+        WHERE model_key LIKE 'openrouter:vendor/cache-probe%' OR model_key = 'openrouter:vendor/no-cache'`,
+    );
+    expect(cat.rows[0]!.n).toBe('0');
+    await request(server).delete(`/api/providers/${created.body.id}`).set('x-test-user', alice);
+  });
+
+  it('a re-sync rewrites the listed cache rates on the EXISTING row, and clears a rate it no longer lists', async () => {
+    const created = await asAlice().send({ ...OR, credential: 'k' });
+    nextModels = () => [
+      {
+        id: 'vendor/cache-probe',
+        pricing: {
+          inputPricePer1m: 2,
+          outputPricePer1m: 10,
+          cacheReadPricePer1m: 0.1,
+          cacheWritePricePer1m: 2.5,
+        },
+      },
+    ];
+    await syncAsAlice(created.body.id).expect(200);
+    const first = (await listedRows(created.body.id))[0]!;
+    expect(first.listed_cache_write_price_per_1m).toBe(2.5);
+
+    // Same model: the price moves, the read rate changes, the write rate is no longer listed.
+    // A column written only on INSERT would leave the first sync's values on this row.
+    nextModels = () => [
+      {
+        id: 'vendor/cache-probe',
+        pricing: { inputPricePer1m: 3, outputPricePer1m: 12, cacheReadPricePer1m: 0.3 },
+      },
+    ];
+    await syncAsAlice(created.body.id).expect(200);
+    const rows = await listedRows(created.body.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.id).toBe(first.id); // the existing row, rewritten
+    expect(rows[0]).toMatchObject({
+      listed_input_price_per_1m: 3,
+      listed_output_price_per_1m: 12,
+      listed_cache_read_price_per_1m: 0.3,
+      listed_cache_write_price_per_1m: null,
+    });
+
+    // A later sync that lists no pricing at all clears the whole estimate.
+    nextModels = () => [{ id: 'vendor/cache-probe' }];
+    await syncAsAlice(created.body.id).expect(200);
+    expect((await listedRows(created.body.id))[0]).toMatchObject({
+      listed_input_price_per_1m: null,
+      listed_cache_read_price_per_1m: null,
+      listed_cache_write_price_per_1m: null,
+      listed_price_captured_at: null,
+    });
+    await request(server).delete(`/api/providers/${created.body.id}`).set('x-test-user', alice);
+  });
+
+  it('a PATCH of base_url clears the listed cache rates together with the listed price; a name edit keeps them', async () => {
+    const created = await asAlice().send({ ...OR, credential: 'k' });
+    nextModels = () => [
+      {
+        id: 'vendor/cache-probe',
+        pricing: {
+          inputPricePer1m: 2,
+          outputPricePer1m: 10,
+          cacheReadPricePer1m: 0.1,
+          cacheWritePricePer1m: 2.5,
+        },
+      },
+    ];
+    await syncAsAlice(created.body.id).expect(200);
+    // Control: a name-only edit leaves the captured rates intact.
+    await request(server)
+      .patch(`/api/providers/${created.body.id}`)
+      .set('x-test-user', alice)
+      .send({ name: 'renamed' })
+      .expect(200);
+    expect((await listedRows(created.body.id))[0]).toMatchObject({
+      listed_input_price_per_1m: 2,
+      listed_cache_read_price_per_1m: 0.1,
+      listed_cache_write_price_per_1m: 2.5,
+    });
+
+    await request(server)
+      .patch(`/api/providers/${created.body.id}`)
+      .set('x-test-user', alice)
+      .send({ baseUrl: 'https://openrouter.ai/v1' })
+      .expect(200);
+    // The rates were captured from the OLD endpoint: all four listed columns clear as one.
+    expect((await listedRows(created.body.id))[0]).toMatchObject({
+      listed_input_price_per_1m: null,
+      listed_output_price_per_1m: null,
+      listed_cache_read_price_per_1m: null,
+      listed_cache_write_price_per_1m: null,
+    });
+    await request(server).delete(`/api/providers/${created.body.id}`).set('x-test-user', alice);
+  });
+
   it('the models-list is_free filter uses the effective price', async () => {
     const created = await asAlice().send({ ...OR, credential: 'k' });
     nextModels = () => [
@@ -788,6 +957,78 @@ describe('provider management', () => {
     // statement about the OLD provider's models.
     expect(m).not.toHaveProperty('supportsVision');
     expect(m).not.toHaveProperty('supportsTools');
+    await port.providers.remove(principal, provider.id);
+  });
+
+  it('an endpoint change during an in-flight sync clears the listed cache rates already stored', async () => {
+    const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+    const principal: Principal = userPrincipal(alice);
+    const provider = await port.providers.insert(principal, {
+      name: 'race-cache',
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      encryptedCredentials: encryptSecret('k', 'a'.repeat(64)),
+    });
+    const listing: ProviderModelInfo[] = [
+      {
+        id: 'race/cache-model',
+        pricing: {
+          inputPricePer1m: 9,
+          outputPricePer1m: 9,
+          cacheReadPricePer1m: 0.9,
+          cacheWritePricePer1m: 11,
+        },
+      },
+    ];
+    const adapterWith = (beforeReturn: () => Promise<unknown>): ProviderAdapterFactory =>
+      (() =>
+        ({
+          protocol: 'openai_compatible',
+          chat: () => Promise.reject(new Error('n/a')),
+          chatStream: async function* () {
+            /* n/a */
+          },
+          testConnection: () => Promise.resolve({ ok: true, models: 0 }),
+          listModels: async () => {
+            await beforeReturn();
+            return listing;
+          },
+        }) as unknown as ProviderAdapter) as unknown as ProviderAdapterFactory;
+    const rt = { key: 'a'.repeat(64), mode: 'selfhosted' as const };
+
+    // First sync, no race: the rates land on the row.
+    const quiet = mkSvc(
+      port,
+      adapterWith(() => Promise.resolve()),
+      rt,
+    );
+    expect((await quiet.syncModels(principal, provider.id)).pricesCaptured).toBe(1);
+    expect((await listedRows(provider.id))[0]).toMatchObject({
+      listed_input_price_per_1m: 9,
+      listed_cache_read_price_per_1m: 0.9,
+      listed_cache_write_price_per_1m: 11,
+    });
+
+    // Second sync: the endpoint moves while the (old endpoint's) listing is in flight. The
+    // moved endpoint voids the capture, so the EXISTING row's cache rates are cleared with its
+    // price rather than refreshed from the old endpoint or left as the first sync wrote them.
+    const racing = mkSvc(
+      port,
+      adapterWith(async () => {
+        await port.providers.update(principal, provider.id, {
+          baseUrl: 'https://openrouter.ai/v1',
+        });
+      }),
+      rt,
+    );
+    expect((await racing.syncModels(principal, provider.id)).pricesCaptured).toBe(0);
+    expect((await listedRows(provider.id))[0]).toMatchObject({
+      listed_input_price_per_1m: null,
+      listed_output_price_per_1m: null,
+      listed_cache_read_price_per_1m: null,
+      listed_cache_write_price_per_1m: null,
+    });
     await port.providers.remove(principal, provider.id);
   });
 

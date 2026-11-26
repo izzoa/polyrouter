@@ -12,6 +12,16 @@ provider (OpenAI Chat Completions; Anthropic Messages `2023-06-01`) as of
 2026-07. No live provider keys are used, so no real tokens or account data are
 embedded. The base64 image bytes are a 1×1 transparent PNG.
 
+The cache fixtures added by `add-batch-cache-pricing` (`automatic-caching`, the
+`cacheSplitEvents` stream, `cache-write`) follow the Anthropic prompt-caching
+documentation (https://platform.claude.com/docs/en/build-with-claude/prompt-caching:
+the single top-level `cache_control` of automatic caching, and `usage.cache_creation`
+with `ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`, whose sum is
+`cache_creation_input_tokens`) and the OpenAI Chat Completions reference
+(https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/:
+`usage.prompt_tokens_details.cache_write_tokens`), both accessed 2026-11-25. The
+figures are invented, not captured from a live response.
+
 Refreshing these from **sanitized live captures** (when keys exist) is a
 maintenance follow-up — the round-trip and cross-translation contracts hold
 regardless of the fixture's source, because they compare a payload against its
@@ -35,7 +45,19 @@ own normalized form, not against a provider's live output.
   normalized on the way into the IR" below).
 - `streamed` — a text stream and a tool-call stream, exercising the usage
   lifecycle (Anthropic start/delta; OpenAI empty-`choices` terminal chunk),
-  per-block tool-JSON assembly, and split-frame tolerance.
+  per-block tool-JSON assembly, and split-frame tolerance. The Anthropic file
+  also holds `cacheSplitEvents`: a stream whose `message_start` usage carries the
+  `cache_creation` TTL split (148 five-minute + 100 one-hour of a 248-token write).
+- `automatic-caching` (Anthropic) — a request with a top-level `cache_control`
+  (`ttl: "1h"`, Anthropic automatic caching) beside a system-block marker, and a
+  response whose usage carries a `cache_creation` split (2048 fresh / 1800 read /
+  248 written, 100 of them at one hour / 503 out).
+- `cache-write` (OpenAI) — a response and a streamed terminal usage chunk whose
+  `prompt_tokens_details` carries `cache_write_tokens` beside `cached_tokens`
+  (12000 prompt = 1000 fresh + 4000 read + 7000 written). The usage is consistent
+  (`cached_tokens + cache_write_tokens ≤ prompt_tokens`), so it round-trips; there
+  is no overlap fixture, because an overlapping count cannot round-trip and is
+  covered by a unit case in `usage.spec.ts` instead.
 
 ## Request-control passthrough & intentional cross-protocol drops
 
@@ -47,6 +69,13 @@ a protocol that lacks them** (see `request-fidelity.spec.ts`):
   tool_use / tool_result blocks, tools, and system blocks; **dropped** crossing
   to OpenAI (no wire equivalent). Not modeled on image blocks or nested
   tool-result content.
+- request-level `cache_control` (Anthropic **automatic caching**: one top-level
+  marker the provider applies to the last cacheable block) — carried
+  Anthropic→Anthropic verbatim and opaquely, beside the block-level markers; **dropped**
+  crossing to OpenAI and to the Responses protocol. It is never moved onto a
+  block, never validated, and never fabricated for a request that did not carry
+  one. A batch item is serialized by the same `requestOut`, so it carries the
+  marker exactly as a synchronous request does.
 - `response_format` (OpenAI structured output) — carried OpenAI→OpenAI;
   **dropped** crossing to Anthropic.
 - reasoning controls — OpenAI `reasoning_effort` and Anthropic `thinking` are
@@ -99,6 +128,31 @@ wherever a null keyword was present. It is why the `tool-schema-nulls` fixtures 
 `In(normalized)`, and the ordinary round-trip on `normalized`. `canon` is deliberately not
 taught to drop nulls, so a regression that leaked one back out fails the suite. The
 fixture checks live in `tool-schema-golden.spec.ts`.
+
+### Cache usage: the TTL split and OpenAI cache writes
+
+Usage is carried in **uncached components** (`inputTokens` is fresh input), and
+`canon` is deliberately not taught to drop any new usage field, so a field that is
+read but not written fails its own round trip.
+
+- **Anthropic 1-hour split.** `usage.cache_creation.ephemeral_1h_input_tokens` is
+  read into `cacheWrite1hTokens`, clamped to `cache_creation_input_tokens` (which
+  stays the total), and re-emitted as `cache_creation` with the 5-minute remainder,
+  buffered and on a streamed `message_start`. A usage without `cache_creation`
+  leaves it undefined, so every write reads as a default-TTL write. A reported zero
+  is carried.
+- **Dropped crossing to OpenAI.** Chat Completions reports no TTL split, so the
+  split is a documented drop: the **total** still arrives as
+  `prompt_tokens_details.cache_write_tokens` and counts in `prompt_tokens`, and
+  `cache_creation` is never fabricated for an OpenAI-origin usage.
+- **OpenAI cache writes.** `prompt_tokens_details.cache_write_tokens` is read into
+  `cacheWriteTokens` for **every** model, as a neutral count, and fresh input is
+  `prompt_tokens − cached_tokens − cache_write_tokens`, floored at zero. The
+  translator never looks at the model, never drops, zeroes or reconciles a count a
+  provider reports (including one that overlaps `cached_tokens`), and the IR holds
+  no field about how a write is priced. **Whether and at what rate an OpenAI-protocol
+  write is priced is decided at cost time from the price snapshot and the upstream's
+  protocol (`request-logging`), never in this module.**
 
 ### Streamed usage on a cross-protocol `message_start` (A-9)
 

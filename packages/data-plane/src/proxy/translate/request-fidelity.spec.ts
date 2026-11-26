@@ -144,6 +144,73 @@ describe('E2.5 — response_format + source-tagged reasoning', () => {
   });
 });
 
+describe('add-batch-cache-pricing — request-level cache_control (Anthropic automatic caching)', () => {
+  const TOP = { type: 'ephemeral', ttl: '1h' };
+  const wire = {
+    model: 'claude',
+    max_tokens: 100,
+    cache_control: TOP,
+    system: [{ type: 'text', text: 'big stable prompt', cache_control: { type: 'ephemeral' } }],
+    tools: [
+      {
+        name: 'get_weather',
+        input_schema: { type: 'object' },
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+
+  it('survives an Anthropic round-trip verbatim and leaves block-level markers unchanged', () => {
+    const ir = ant.requestIn(wire);
+    expect(ir.cacheControl).toEqual(TOP);
+    const out = ant.requestOut(ir) as AntRequest;
+    expect(out.cache_control).toEqual(TOP);
+    // The block-level markers are exactly where they were, never merged with it.
+    expect((out.system as { cache_control?: unknown }[])[0]!.cache_control).toEqual({
+      type: 'ephemeral',
+    });
+    expect(out.tools![0]!.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(canonRequest('anthropic', out)).toEqual(canonRequest('anthropic', wire));
+    expect(ant.requestIn(out)).toEqual(ir);
+  });
+
+  it('a request without it carries no cacheControl and emits no cache_control key', () => {
+    const { cache_control: _omitted, ...plain } = wire;
+    const ir = ant.requestIn(plain);
+    expect(ir).not.toHaveProperty('cacheControl');
+    expect(ant.requestOut(ir)).not.toHaveProperty('cache_control');
+  });
+
+  it('is opaque: an unknown shape passes through without validation', () => {
+    const odd = { type: 'ephemeral', ttl: '5m', future_field: [1, 2] };
+    const out = ant.requestOut(ant.requestIn({ ...wire, cache_control: odd })) as AntRequest;
+    expect(out.cache_control).toEqual(odd);
+  });
+
+  it('is DROPPED crossing to OpenAI, with no marker moved onto a block or fabricated', () => {
+    const ir = ant.requestIn(wire);
+    const out = oai.requestOut(ir) as OaiRequest;
+    expect(JSON.stringify(out)).not.toContain('cache_control');
+    expect(JSON.stringify(out)).not.toContain('cacheControl');
+    expect(JSON.stringify(out)).not.toContain('ephemeral');
+  });
+
+  it('is DROPPED crossing to the Responses protocol', () => {
+    const out = createResponsesAdapter().requestOut(ant.requestIn(wire));
+    expect(JSON.stringify(out)).not.toContain('cache_control');
+    expect(JSON.stringify(out)).not.toContain('cacheControl');
+    expect(JSON.stringify(out)).not.toContain('ephemeral');
+  });
+
+  it('an OpenAI-origin request never gains one when serialized to Anthropic', () => {
+    const ir = oai.requestIn({ model: 'gpt', messages: [{ role: 'user', content: 'hi' }] });
+    expect(ir).not.toHaveProperty('cacheControl');
+    const out = ant.requestOut({ ...ir, params: { maxOutputTokens: 10 } }) as AntRequest;
+    expect(out).not.toHaveProperty('cache_control');
+  });
+});
+
 describe('E2.4/E2.3 — a non-text system block is skipped, not emitted as an empty block', () => {
   it('drops an anomalous non-text system block instead of producing empty text', () => {
     const ir = {

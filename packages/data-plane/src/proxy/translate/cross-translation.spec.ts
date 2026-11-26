@@ -6,6 +6,8 @@ import oaiTools from './golden/openai/tools-multiturn.json';
 import oaiPlain from './golden/openai/plain.json';
 import antTools from './golden/anthropic/tools-multiturn.json';
 import antPlain from './golden/anthropic/plain.json';
+import antAutomatic from './golden/anthropic/automatic-caching.json';
+import oaiCacheWrite from './golden/openai/cache-write.json';
 
 const oai = openaiAdapter;
 const ant = anthropicAdapter;
@@ -92,6 +94,26 @@ describe('cross-translation — request (Anthropic → OpenAI)', () => {
   });
 });
 
+describe('cross-translation — automatic caching (Anthropic → OpenAI)', () => {
+  it('drops the request-level and block-level cache_control, fabricating nothing', () => {
+    const ir = ant.requestIn(antAutomatic.request);
+    expect(ir.cacheControl).toEqual({ type: 'ephemeral', ttl: '1h' });
+    const out = JSON.stringify(oai.requestOut(ir));
+    expect(out).not.toContain('cache_control');
+    expect(out).not.toContain('ephemeral');
+    expect(out).not.toContain('"1h"');
+    // The substance is still there.
+    expect(out).toContain('What is the capital of France?');
+  });
+
+  it('a request that crossed OpenAI and came back holds no cacheControl anywhere', () => {
+    // The OpenAI wire never held it, so nothing can be re-fabricated from it.
+    const viaOpenai = oai.requestIn(oai.requestOut(ant.requestIn(antAutomatic.request)));
+    expect(viaOpenai).not.toHaveProperty('cacheControl');
+    expect(JSON.stringify(viaOpenai)).not.toContain('cacheControl');
+  });
+});
+
 describe('cross-translation — full multi-turn round-trip (OpenAI → Anthropic → OpenAI)', () => {
   it('is canonically equivalent in message substance (ids, results, order, inputs)', () => {
     const ir1 = oai.requestIn(oaiTools.request);
@@ -118,7 +140,7 @@ describe('cross-translation — response usage matrix', () => {
       prompt_tokens: 110,
       completion_tokens: 5,
       total_tokens: 115,
-      prompt_tokens_details: { cached_tokens: 80 },
+      prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
     });
   });
 
@@ -129,6 +151,35 @@ describe('cross-translation — response usage matrix', () => {
       input_tokens: 20,
       output_tokens: 5,
       cache_read_input_tokens: 80,
+    });
+  });
+
+  it('Anthropic response with a 1-hour split → OpenAI keeps the write total and drops the split', () => {
+    const ir = ant.responseIn(antAutomatic.response);
+    const oaiWire = oai.responseOut(ir) as { usage?: unknown };
+    expect(oaiWire.usage).toEqual({
+      prompt_tokens: 4096,
+      completion_tokens: 503,
+      total_tokens: 4599,
+      prompt_tokens_details: { cached_tokens: 1800, cache_write_tokens: 248 },
+    });
+    // ...and the total survives a trip back, with every write now a default-TTL write.
+    expect(usageOf(oai.responseIn(oaiWire))).toEqual({
+      inputTokens: 2048,
+      outputTokens: 503,
+      cacheReadTokens: 1800,
+      cacheWriteTokens: 248,
+    });
+  });
+
+  it('OpenAI response with cache_write_tokens → Anthropic usage components, no split fabricated', () => {
+    const ir = oai.responseIn(oaiCacheWrite.response);
+    const antWire = ant.responseOut(ir) as { usage?: unknown };
+    expect(antWire.usage).toEqual({
+      input_tokens: 1000,
+      output_tokens: 5,
+      cache_read_input_tokens: 4000,
+      cache_creation_input_tokens: 7000,
     });
   });
 

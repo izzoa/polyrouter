@@ -13,7 +13,7 @@ import { BudgetService } from '../../src/budgets/budget-service';
 import { periodInfo } from '../../src/budgets/period';
 import { NotificationProducers } from '../../src/producers/notification-producers';
 import type { DashboardEvent } from '../../src/events/dashboard-events';
-import { completeStubBatch, type StubBatch } from '../proxy/stub-upstream';
+import { completeStubBatch, type StubBatch, type StubBatchResult } from '../proxy/stub-upstream';
 import { createBatchHarness, doc, item, type BatchHarness, type Tenant } from './harness';
 import { seedTenant } from './harness';
 
@@ -125,9 +125,11 @@ describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () =
       expect(r.outputPriceSnapshot).toBe(job.outputPriceSnapshot);
       expect(r.priceSource).toBe(job.priceSource);
       expect(r.providerKind).toBe('local');
-      // Every settled item — failed ones included — is written BILLED, explicitly
-      // (zero-cost-unbilled-errors): a new row's marker is never NULL.
-      expect(r.billed).toBe(true);
+      // Every settled item is written with an EXPLICIT billed marker
+      // (zero-cost-unbilled-errors): a new row's marker is never NULL. A completed item
+      // is billed; the failed one carries an upstream error entry (a positive failure
+      // report), so it is NOT billed (add-batch-cache-pricing D7) and costs exactly 0.
+      expect(r.billed).toBe(r.status === 'success');
       // record-commit-time: a batch item never streamed, so it records no commit time.
       expect(r.committedMs).toBeNull();
       expect(r.decisionLayer).toBe('explicit');
@@ -141,6 +143,7 @@ describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () =
     const failedRow = rows.find((r) => r.status === 'error')!;
     expect(failedRow.errorKind).toBe('rate_limit');
     expect(failedRow.errorStatus).toBe(429);
+    expect(failedRow).toMatchObject({ billed: false, cost: 0, usageEstimated: true });
     // Settled cost equals the sum of the item rows' immutable costs.
     const summed = rows.reduce((acc, r) => acc + Math.round((r.cost ?? 0) * 1_000_000), 0);
     expect(job.settledCostMicros).toBe(summed);
@@ -658,5 +661,451 @@ describe('OpenAI file-plane batches — Phase C (add-batch-inference)', () => {
     const rows = (await h.port.batchJobs.list(t.principal, { limit: 50 })).rows;
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: 'failed', errorKind: 'bad_request' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// add-batch-cache-pricing §8: cached items are priced from the job's snapshot,
+// failed items are recorded not billed only when the result reports a failure,
+// and a replayed settlement moves nothing (invariant 4).
+// ---------------------------------------------------------------------------
+describe('cached and failed batch items — add-batch-cache-pricing', () => {
+  let h: BatchHarness;
+  let server: App;
+  let poller: BatchPoller;
+  const userIds: string[] = [];
+
+  const tenant = async (label: string): Promise<Tenant> => {
+    const t = await seedTenant(h.port, h.pool, label, h.stub.url, null);
+    userIds.push(t.userId);
+    return t;
+  };
+  const submitRaw = (t: Tenant, body: string) =>
+    request(server)
+      .post('/v1/batches')
+      .set('Authorization', `Bearer ${t.key}`)
+      .set('Content-Type', 'application/json')
+      .send(body);
+  /** An Anthropic Message Batches submission: `endpoint` and `model` first. */
+  const antDoc = (model: string, ids: string[]): string =>
+    JSON.stringify({
+      endpoint: '/v1/messages',
+      model,
+      requests: ids.map((id) => ({
+        custom_id: id,
+        body: { max_tokens: 20, messages: [{ role: 'user', content: `hi ${id}` }] },
+      })),
+    });
+  const jobOf = async (t: Tenant, id: string): Promise<BatchJobRow> =>
+    (await h.port.batchJobs.findById(t.principal, id))!;
+  const upstreamOf = async (t: Tenant, id: string): Promise<StubBatch> =>
+    h.stub.batches.get((await jobOf(t, id)).upstreamBatchId!)!;
+  const itemsOf = async (t: Tenant, jobId: string) =>
+    (await h.port.requestLogs.list(t.principal))
+      .filter((r) => r.batchId === jobId)
+      .sort((a, b) => a.id.localeCompare(b.id));
+  const rowFor = async (t: Tenant, jobId: string, customId: string) => {
+    const r = (await itemsOf(t, jobId)).find((x) => x.id === itemRowId(jobId, customId));
+    if (r === undefined) throw new Error(`no settled row for ${customId}`);
+    return r;
+  };
+  /** The twin's captured listed cache rates (what the batch snapshot is priced from). */
+  const setTwinCacheRates = (t: Tenant, model: string, read: number | null, write: number | null) =>
+    h.pool.query(
+      `UPDATE model SET listed_cache_read_price_per_1m = $2, listed_cache_write_price_per_1m = $3
+        WHERE id = $1`,
+      [t.models[model], read, write],
+    );
+  /** A poller with no in-memory state, sharing the app's singletons: a restart. */
+  const freshPoller = (): BatchPoller =>
+    new BatchPoller(
+      h.redis,
+      h.port,
+      h.maintenance,
+      {
+        enabled: true,
+        maxItems: 10,
+        maxBodyBytes: 1024,
+        pollIntervalMs: 15_000,
+        windowMarginMs: 3_600_000,
+      },
+      h.app.get(BatchService),
+      h.settlement!,
+      h.app.get(BudgetService),
+      h.app.get(NotificationProducers),
+      h.metrics,
+      h.events,
+    );
+  const antMessage = (id: string, usage: Record<string, unknown>): StubBatchResult['response'] => ({
+    status_code: 200,
+    body: {
+      id: `msg_${id}`,
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-x',
+      content: [{ type: 'text', text: `done ${id}` }],
+      stop_reason: 'end_turn',
+      usage,
+    },
+  });
+  /** Settled micros the way settlement sums them: each row's cost, null counting nothing. */
+  const micros = (cost: number | null): number => Math.round((cost ?? 0) * 1_000_000);
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withPoller: true });
+    server = h.app.getHttpServer();
+    poller = h.poller!;
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  it('prices cached items from the job snapshot, records failed items not billed, and a replay moves no cost', async () => {
+    const t = await tenant('cache-anthropic');
+    // The twin's listed batch pair is 1.5 / 7.5; give it listed cache rates: read 0.15 and
+    // a 1.25x default-TTL write premium. A listed snapshot has NO 1-hour rate.
+    await setTwinCacheRates(t, 'claude-x:batch', 0.15, 1.875);
+    const res = await submitRaw(t, antDoc('claude-x', ['A', 'B', 'C', 'D']));
+    expect(res.status).toBe(202);
+    const id = res.body.id as string;
+    const job = await jobOf(t, id);
+    expect(job).toMatchObject({
+      priceSource: 'listed',
+      protocol: 'anthropic_compatible',
+      inputPriceSnapshot: 1.5,
+      outputPriceSnapshot: 7.5,
+      cacheWritePriceSnapshot: 1.875,
+      cacheWrite1hPriceSnapshot: null,
+    });
+    expect(job.cacheReadPriceSnapshot).toBeCloseTo(0.15, 12);
+
+    const upstream = await upstreamOf(t, id);
+    upstream.results = [
+      // A: cache read + cache creation, no `cache_creation` split.
+      {
+        custom_id: 'A',
+        response: antMessage('A', {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_read_input_tokens: 1000,
+          cache_creation_input_tokens: 400,
+        }),
+        error: null,
+      },
+      // B: a split whose 1-hour part is non-zero.
+      {
+        custom_id: 'B',
+        response: antMessage('B', {
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_creation_input_tokens: 300,
+          cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 100 },
+        }),
+        error: null,
+      },
+      // C: an `errored` result — Anthropic documents it as not billed.
+      { custom_id: 'C', response: null, error: { code: 429, message: 'stub rate limited' } },
+      // D: `succeeded`, but the message is not a Message: completed upstream, unreadable here.
+      { custom_id: 'D', response: { status_code: 200, body: {} }, error: null },
+    ];
+    upstream.status = 'completed';
+    await poller.sweep();
+
+    const settled = await jobOf(t, id);
+    expect(settled.status).toBe('completed');
+    expect(settled).toMatchObject({ completedCount: 2, failedCount: 2 });
+    const [a, b, c, d] = await Promise.all(['A', 'B', 'C', 'D'].map((k) => rowFor(t, id, k)));
+
+    // A: the snapshot math over all three components, non-null.
+    expect(a).toMatchObject({
+      status: 'success',
+      billed: true,
+      usageEstimated: false,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 1000,
+      cacheWriteTokens: 400,
+      cacheWrite1hTokens: null,
+      cacheWritePriceSnapshot: 1.875,
+      cacheWrite1hPriceSnapshot: null,
+    });
+    expect(a!.cost).not.toBeNull();
+    expect(a!.cost).toBeCloseTo((100 * 1.5 + 50 * 7.5 + 1000 * 0.15 + 400 * 1.875) / 1e6, 12);
+
+    // B: unknown cost, never a guess: the listed snapshot has no 1-hour rate. The row
+    // names the missing rate: non-zero 1-hour tokens beside a null 1-hour snapshot.
+    expect(b).toMatchObject({
+      status: 'success',
+      billed: true,
+      cost: null,
+      cacheWriteTokens: 300,
+      cacheWrite1hTokens: 100,
+      cacheWrite1hPriceSnapshot: null,
+    });
+
+    // C: not billed, zero, the estimate flagged, the job's snapshot kept.
+    expect(c).toMatchObject({
+      status: 'error',
+      billed: false,
+      cost: 0,
+      usageEstimated: true,
+      errorKind: 'rate_limit',
+      inputPriceSnapshot: 1.5,
+      outputPriceSnapshot: 7.5,
+      cacheWritePriceSnapshot: 1.875,
+      priceVersionId: job.priceVersionId,
+      priceSource: 'listed',
+    });
+    const perItemInput = Math.ceil(job.estimatedInputTokens / job.itemCount);
+    expect(c!.inputTokens).toBe(perItemInput);
+    expect(c!.outputTokens).toBe(0);
+
+    // D: billed at the per-item estimate: the provider completed it.
+    expect(d).toMatchObject({
+      status: 'error',
+      billed: true,
+      usageEstimated: true,
+      errorKind: 'upstream_rejected',
+      errorStatus: 200,
+      inputTokens: perItemInput,
+    });
+    expect(d!.cost).toBeCloseTo((perItemInput * 1.5) / 1e6, 12);
+
+    // The settled cost is A's cost plus D's: B is unknown, C is zero.
+    expect(settled.settledCostMicros).toBe(micros(a!.cost) + micros(d!.cost));
+
+    // The catalog moves on after submission: the twin's listed cache rates change, and
+    // the settlement is replayed (a crash mid-finalise) through a fresh poller. Nothing
+    // is inserted twice and no cost, billed marker or snapshot changes.
+    const before = await itemsOf(t, id);
+    expect(before).toHaveLength(4);
+    await setTwinCacheRates(t, 'claude-x:batch', 9, 99);
+    await h.pool.query(
+      `UPDATE batch_job SET status = 'finalizing', terminal_at = NULL WHERE id = $1`,
+      [id],
+    );
+    const fresh = freshPoller();
+    try {
+      await fresh.sweep();
+    } finally {
+      await fresh.onApplicationShutdown();
+    }
+    const replayed = await jobOf(t, id);
+    expect(replayed.status).toBe('completed');
+    expect(replayed.settledCostMicros).toBe(settled.settledCostMicros);
+    expect(replayed).toMatchObject({
+      cacheWritePriceSnapshot: 1.875,
+      cacheWrite1hPriceSnapshot: null,
+    });
+    expect(await itemsOf(t, id)).toEqual(before);
+  });
+
+  it('a cache write on an Anthropic job with no batch write rate is an unknown cost, never a guess', async () => {
+    // No listed cache rates on this tenant's `claude-x:batch` twin: the snapshot has no
+    // write rate, and Anthropic charges a premium for writes, so the cost is unknown.
+    const t = await tenant('cache-anthropic-norate');
+    const id = (await submitRaw(t, antDoc('claude-x', ['W']))).body.id as string;
+    const job = await jobOf(t, id);
+    expect(job).toMatchObject({ cacheReadPriceSnapshot: null, cacheWritePriceSnapshot: null });
+    const upstream = await upstreamOf(t, id);
+    upstream.results = [
+      {
+        custom_id: 'W',
+        response: antMessage('W', {
+          input_tokens: 500,
+          output_tokens: 20,
+          cache_creation_input_tokens: 500,
+        }),
+        error: null,
+      },
+    ];
+    upstream.status = 'completed';
+    await poller.sweep();
+    expect(await rowFor(t, id, 'W')).toMatchObject({
+      status: 'success',
+      billed: true,
+      cost: null,
+      cacheWriteTokens: 500,
+      cacheWritePriceSnapshot: null,
+    });
+    expect((await jobOf(t, id)).settledCostMicros).toBe(0);
+  });
+
+  it('on OpenRouter an error entry with a 429 is not billed, and a completed item still is', async () => {
+    const t = await tenant('cache-openrouter');
+    const id = (await submitRaw(t, doc('gpt-4o', [item('ok'), item('x-fail')]))).body.id as string;
+    completeStubBatch(await upstreamOf(t, id));
+    await poller.sweep();
+    const ok = await rowFor(t, id, 'ok');
+    const failed = await rowFor(t, id, 'x-fail');
+    expect(ok).toMatchObject({ status: 'success', billed: true });
+    expect(ok.cost).toBeGreaterThan(0);
+    expect(failed).toMatchObject({
+      status: 'error',
+      billed: false,
+      cost: 0,
+      usageEstimated: true,
+      errorKind: 'rate_limit',
+      errorStatus: 429,
+    });
+    expect((await jobOf(t, id)).settledCostMicros).toBe(micros(ok.cost));
+  });
+
+  it('on the OpenAI file plane a 400 line and a batch_expired line are not billed; a line in no recognised shape is billed at the estimate', async () => {
+    const t = await tenant('cache-openai-failures');
+    const id = (
+      await submitRaw(
+        t,
+        doc('oai-gpt-4o', [item('ok'), item('bad'), item('exp'), item('shapeless')]),
+      )
+    ).body.id as string;
+    const job = await jobOf(t, id);
+    const upstream = await upstreamOf(t, id);
+    upstream.results = [
+      {
+        custom_id: 'ok',
+        response: {
+          status_code: 200,
+          body: {
+            id: 'chatcmpl-ok',
+            object: 'chat.completion',
+            created: 1,
+            model: 'oai-gpt-4o',
+            choices: [
+              { index: 0, message: { role: 'assistant', content: 'fine' }, finish_reason: 'stop' },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 },
+          },
+        },
+        error: null,
+      },
+      // An output line whose own response is a 400: the provider reports the failure.
+      {
+        custom_id: 'bad',
+        response: {
+          status_code: 400,
+          body: { error: { message: 'bad request', type: 'invalid_request_error' } },
+        },
+        error: null,
+      },
+      // An error-file line for an item that could not be executed.
+      {
+        custom_id: 'exp',
+        response: null,
+        error: { code: 0, message: 'could not be executed', oai_code: 'batch_expired' },
+      },
+      // An output line that names its custom_id but carries neither a response nor an error.
+      {
+        custom_id: 'shapeless',
+        response: null,
+        error: null,
+        output_line: { response: null, error: null },
+      },
+    ];
+    upstream.status = 'completed';
+    await poller.sweep();
+
+    const settled = await jobOf(t, id);
+    expect(settled.status).toBe('completed');
+    expect(settled).toMatchObject({ completedCount: 1, failedCount: 3 });
+    const ok = await rowFor(t, id, 'ok');
+    const bad = await rowFor(t, id, 'bad');
+    const exp = await rowFor(t, id, 'exp');
+    const shapeless = await rowFor(t, id, 'shapeless');
+
+    expect(ok).toMatchObject({ status: 'success', billed: true });
+    expect(bad).toMatchObject({
+      status: 'error',
+      billed: false,
+      cost: 0,
+      usageEstimated: true,
+      errorStatus: 400,
+    });
+    expect(exp).toMatchObject({
+      status: 'error',
+      billed: false,
+      cost: 0,
+      usageEstimated: true,
+      errorStatus: null,
+    });
+    // A line in no recognised shape stays billed: the provider may have completed it.
+    const perItemInput = Math.ceil(job.estimatedInputTokens / job.itemCount);
+    expect(shapeless).toMatchObject({
+      status: 'error',
+      billed: true,
+      usageEstimated: true,
+      inputTokens: perItemInput,
+      errorKind: 'upstream_rejected',
+      errorStatus: null,
+    });
+    expect(shapeless.cost).toBeCloseTo((perItemInput * 1.25) / 1e6, 12);
+    // The not-billed rows keep the job's snapshot; the settled cost counts them as zero.
+    for (const r of [bad, exp]) {
+      expect(r.inputPriceSnapshot).toBe(job.inputPriceSnapshot);
+      expect(r.outputPriceSnapshot).toBe(job.outputPriceSnapshot);
+      expect(r.priceVersionId).toBe(job.priceVersionId);
+    }
+    expect(settled.settledCostMicros).toBe(micros(ok.cost) + micros(shapeless.cost));
+  });
+
+  it('an OpenAI-protocol write with no batch write rate is priced at the batch input rate and metered; the same usage on Anthropic is unknown', async () => {
+    const t = await tenant('cache-openai-write');
+    const id = (await submitRaw(t, doc('oai-gpt-4o', [item('w')]))).body.id as string;
+    const job = await jobOf(t, id);
+    // The twin lists a pair only: no write rate in the snapshot, and none synthesised.
+    expect(job).toMatchObject({
+      protocol: 'openai_compatible',
+      inputPriceSnapshot: 1.25,
+      outputPriceSnapshot: 5,
+      cacheReadPriceSnapshot: null,
+      cacheWritePriceSnapshot: null,
+    });
+    const upstream = await upstreamOf(t, id);
+    upstream.results = [
+      {
+        custom_id: 'w',
+        response: {
+          status_code: 200,
+          body: {
+            id: 'chatcmpl-w',
+            object: 'chat.completion',
+            created: 1,
+            model: 'oai-gpt-4o',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: 'cached' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: {
+              prompt_tokens: 1000,
+              completion_tokens: 20,
+              total_tokens: 1020,
+              prompt_tokens_details: { cache_write_tokens: 500 },
+            },
+          },
+        },
+        error: null,
+      },
+    ];
+    upstream.status = 'completed';
+    await poller.sweep();
+    const r = await rowFor(t, id, 'w');
+    // 500 fresh input + 500 written at the batch input rate (1.25) + 20 output at 5.
+    expect(r).toMatchObject({
+      status: 'success',
+      billed: true,
+      usageEstimated: false,
+      inputTokens: 500,
+      outputTokens: 20,
+      cacheWriteTokens: 500,
+      cacheWritePriceSnapshot: null,
+    });
+    expect(r.cost).not.toBeNull();
+    expect(r.cost).toBeCloseTo((500 * 1.25 + 500 * 1.25 + 20 * 5) / 1e6, 12);
+    expect((await jobOf(t, id)).settledCostMicros).toBe(micros(r.cost));
+    expect((await jobOf(t, id)).settledCostMicros).toBeGreaterThan(0);
   });
 });

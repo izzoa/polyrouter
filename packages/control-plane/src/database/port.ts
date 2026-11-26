@@ -330,6 +330,13 @@ function createModelAccessor(db: Db): ModelAccessor {
           set['listedInputPricePer1m'] = rest['listedInputPricePer1m'];
         if ('listedOutputPricePer1m' in rest)
           set['listedOutputPricePer1m'] = rest['listedOutputPricePer1m'];
+        // The listed cache rates (add-batch-cache-pricing) follow the same rule. A column
+        // written only on INSERT would freeze at a row's first sync, so a rate the provider
+        // later drops (or changes) would stay attached to the id.
+        if ('listedCacheReadPricePer1m' in rest)
+          set['listedCacheReadPricePer1m'] = rest['listedCacheReadPricePer1m'];
+        if ('listedCacheWritePricePer1m' in rest)
+          set['listedCacheWritePricePer1m'] = rest['listedCacheWritePricePer1m'];
         if ('listedIsFree' in rest) set['listedIsFree'] = rest['listedIsFree'];
         if ('listedPriceCapturedAt' in rest)
           set['listedPriceCapturedAt'] = rest['listedPriceCapturedAt'];
@@ -564,6 +571,10 @@ function createModelAccessor(db: Db): ModelAccessor {
         .set({
           listedInputPricePer1m: null,
           listedOutputPricePer1m: null,
+          // The listed cache rates come from the same old endpoint's listing
+          // (add-batch-cache-pricing); this `.set` names every column it clears.
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
           listedIsFree: null,
           listedPriceCapturedAt: null,
           // The classification was derived from the OLD endpoint's billing family
@@ -849,6 +860,10 @@ function createPricingCatalog(db: Db): PricingCatalog {
           maxOutputTokens: entry.maxOutputTokens ?? null,
           batchInputPricePer1m: entry.batchInputPricePer1m ?? null,
           batchOutputPricePer1m: entry.batchOutputPricePer1m ?? null,
+          cacheWrite1hPricePer1m: entry.cacheWrite1hPricePer1m ?? null,
+          batchCacheReadPricePer1m: entry.batchCacheReadPricePer1m ?? null,
+          batchCacheWritePricePer1m: entry.batchCacheWritePricePer1m ?? null,
+          batchCacheWrite1hPricePer1m: entry.batchCacheWrite1hPricePer1m ?? null,
           // Tri-state (honest-model-capabilities): null = unknown reaches the column
           // as null. This is the LAST layer before the write, so a `?? false` here
           // would silently undo the honest null the service just resolved.

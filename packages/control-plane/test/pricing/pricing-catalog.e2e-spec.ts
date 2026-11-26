@@ -120,6 +120,45 @@ describe('pricing catalog (self-host)', () => {
     expect(gpt4o).toMatchObject({ batchInputPricePer1m: 1.25, batchOutputPricePer1m: 5 });
   });
 
+  it('boot seeds the re-vendored Claude Sonnet 5.5 with the cache-TTL and batch cache rates (add-batch-cache-pricing)', async () => {
+    const list = await request(server).get('/api/pricing').set('x-test-user', user);
+    expect(list.status).toBe(200);
+    const sonnet = list.body.find(
+      (r: { modelKey: string }) => r.modelKey === 'anthropic:claude-sonnet-5-5',
+    );
+    expect(sonnet).toBeDefined();
+    expect(sonnet).toMatchObject({
+      source: 'bundled',
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      cacheWritePricePer1m: 2.5,
+      cacheWrite1hPricePer1m: 4,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+      batchCacheWritePricePer1m: 1.25,
+      // Published by no source: the key is PRESENT and null (unknown), not absent.
+      batchCacheWrite1hPricePer1m: null,
+    });
+    expect(sonnet.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12);
+    // The by-key read returns the same four fields.
+    const one = await request(server)
+      .get('/api/pricing/anthropic:claude-sonnet-5-5')
+      .set('x-test-user', user);
+    expect(one.status).toBe(200);
+    expect(one.body).toHaveProperty('cacheWrite1hPricePer1m', 4);
+    expect(one.body).toHaveProperty('batchCacheWrite1hPricePer1m', null);
+    expect(one.body.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12);
+    expect(one.body).toHaveProperty('batchCacheWritePricePer1m', 1.25);
+    // The synchronous-only OpenAI row carries all four as null, not as 0.
+    const gpt4o = list.body.find((r: { modelKey: string }) => r.modelKey === 'openai:gpt-4o');
+    expect(gpt4o).toMatchObject({
+      cacheWrite1hPricePer1m: null,
+      batchCacheReadPricePer1m: null,
+      batchCacheWritePricePer1m: null,
+      batchCacheWrite1hPricePer1m: null,
+    });
+  });
+
   it('status starts at the seed truth: bundled newest, NEVER refreshed (add-pricing-refresh-ui)', async () => {
     // Ordered BEFORE any refresh in this suite — provable because setup
     // resets BOTH global tables (model_price + pricing_refresh_run).
@@ -226,6 +265,219 @@ describe('pricing catalog (self-host)', () => {
     expect((await request(server).get('/api/pricing/status')).status).toBe(401);
   });
 
+  it('an admin refresh body adding a batch cache rate appends a version, and one removing it appends a null (add-batch-cache-pricing)', async () => {
+    const key = 'anthropic:e2e-cache-probe';
+    const entry = {
+      modelKey: key,
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 10)); // distinct valid_from per apply
+    const post = (entries: unknown[]) =>
+      request(server)
+        .post('/api/pricing/refresh')
+        .set('x-test-user', admin)
+        .send({ source: 'body', entries });
+
+    const first = await post([entry]);
+    expect(first.status).toBe(200);
+    expect(first.body.added).toBe(1);
+    await tick();
+
+    // Same prices, plus a batch cache-read rate: a new version, not a no-op.
+    const added = await post([{ ...entry, batchCacheReadPricePer1m: 0.05 }]);
+    expect(added.status).toBe(200);
+    expect(added.body.added).toBe(1);
+    const withRate = await request(server).get(`/api/pricing/${key}`).set('x-test-user', user);
+    expect(withRate.body).toMatchObject({ batchCacheReadPricePer1m: 0.05, source: 'refresh' });
+    await tick();
+
+    // The same body again changes nothing.
+    expect((await post([{ ...entry, batchCacheReadPricePer1m: 0.05 }])).body.added).toBe(0);
+    await tick();
+
+    // The rate is gone from the next body: a further version carrying null.
+    const removed = await post([entry]);
+    expect(removed.status).toBe(200);
+    expect(removed.body.added).toBe(1);
+    const without = await request(server).get(`/api/pricing/${key}`).set('x-test-user', user);
+    expect(without.body.batchCacheReadPricePer1m).toBeNull();
+    expect(without.body).toMatchObject({ batchInputPricePer1m: 1, batchOutputPricePer1m: 5 });
+
+    // History is intact: the version that carried the rate is still the row of record
+    // for a lookup at its own time, and three versions exist (never updated in place).
+    const rows = await pool.query<{ n: string }>(
+      'SELECT count(*)::text AS n FROM model_price WHERE model_key = $1',
+      [key],
+    );
+    expect(rows.rows[0]!.n).toBe('3');
+    const past = await request(server)
+      .get(`/api/pricing/${key}`)
+      .query({ at: new Date(Date.parse(withRate.body.validFrom) + 1).toISOString() })
+      .set('x-test-user', user);
+    expect(past.body.batchCacheReadPricePer1m).toBe(0.05);
+  });
+
+  it('the four new rates round-trip through an admin body entry and a manual override (add-batch-cache-pricing)', async () => {
+    const key = 'anthropic:e2e-cache-roundtrip';
+    const body = await request(server)
+      .post('/api/pricing/refresh')
+      .set('x-test-user', admin)
+      .send({
+        source: 'body',
+        entries: [
+          {
+            modelKey: key,
+            inputPricePer1m: 2,
+            outputPricePer1m: 10,
+            cacheWrite1hPricePer1m: 4,
+            batchInputPricePer1m: 1,
+            batchOutputPricePer1m: 5,
+            batchCacheReadPricePer1m: 0.05,
+            batchCacheWritePricePer1m: 1.25,
+            batchCacheWrite1hPricePer1m: 2,
+          },
+        ],
+      });
+    expect(body.status).toBe(200);
+    expect(body.body.added).toBe(1);
+    const row = await request(server).get(`/api/pricing/${key}`).set('x-test-user', user);
+    expect(row.body).toMatchObject({
+      cacheWrite1hPricePer1m: 4,
+      batchCacheReadPricePer1m: 0.05,
+      batchCacheWritePricePer1m: 1.25,
+      batchCacheWrite1hPricePer1m: 2,
+    });
+
+    // An override supplying the batch pair with batch cache rates is accepted as a
+    // manual version, and a 1-hour rate alone (no batch pair at all) is accepted too.
+    const pair = await request(server)
+      .post(`/api/pricing/${key}/override`)
+      .set('x-test-user', admin)
+      .send({
+        inputPricePer1m: 2,
+        outputPricePer1m: 10,
+        batchInputPricePer1m: 1,
+        batchOutputPricePer1m: 5,
+        batchCacheWrite1hPricePer1m: 2.5,
+      });
+    expect(pair.status).toBe(200);
+    expect(pair.body.added).toBe(1);
+    const overridden = await request(server).get(`/api/pricing/${key}`).set('x-test-user', user);
+    // An override restates the WHOLE set: every rate it omitted is now unknown.
+    expect(overridden.body).toMatchObject({
+      source: 'manual',
+      batchCacheWrite1hPricePer1m: 2.5,
+      batchCacheReadPricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+    const hourOnly = await request(server)
+      .post('/api/pricing/anthropic:e2e-hour-only/override')
+      .set('x-test-user', admin)
+      .send({ inputPricePer1m: 2, outputPricePer1m: 10, cacheWrite1hPricePer1m: 4 });
+    expect(hourOnly.status).toBe(200);
+    expect(
+      (await request(server).get('/api/pricing/anthropic:e2e-hour-only').set('x-test-user', user))
+        .body,
+    ).toMatchObject({ source: 'manual', cacheWrite1hPricePer1m: 4, batchInputPricePer1m: null });
+
+    // A later refresh body for a manual-latest key is skipped (never clobbers it).
+    const skipped = await request(server)
+      .post('/api/pricing/refresh')
+      .set('x-test-user', admin)
+      .send({
+        source: 'body',
+        entries: [
+          {
+            modelKey: key,
+            inputPricePer1m: 2,
+            outputPricePer1m: 10,
+            batchInputPricePer1m: 1,
+            batchOutputPricePer1m: 5,
+            batchCacheReadPricePer1m: 0.05,
+          },
+        ],
+      });
+    expect(skipped.body.added).toBe(0);
+    expect(
+      (await request(server).get(`/api/pricing/${key}`).set('x-test-user', user)).body.source,
+    ).toBe('manual');
+  });
+
+  it('an override carrying a batch cache rate without a pair is a 422 and writes nothing (add-batch-cache-pricing)', async () => {
+    const key = 'anthropic:e2e-no-pair';
+    const count = async (): Promise<number> =>
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            'SELECT count(*)::text AS n FROM model_price WHERE model_key = $1',
+            [key],
+          )
+        ).rows[0]!.n,
+      );
+    const runsBefore = (
+      await pool.query<{ n: string }>('SELECT count(*)::text AS n FROM pricing_refresh_run')
+    ).rows[0]!.n;
+
+    for (const field of [
+      'batchCacheReadPricePer1m',
+      'batchCacheWritePricePer1m',
+      'batchCacheWrite1hPricePer1m',
+    ]) {
+      const res = await request(server)
+        .post(`/api/pricing/${key}/override`)
+        .set('x-test-user', admin)
+        .send({ inputPricePer1m: 2, outputPricePer1m: 10, [field]: 1 });
+      expect(res.status).toBe(422);
+    }
+    // An admin body entry fails the same way, as one whole body: nothing is written
+    // for the valid entry beside it, and no run is recorded.
+    const body = await request(server)
+      .post('/api/pricing/refresh')
+      .set('x-test-user', admin)
+      .send({
+        source: 'body',
+        entries: [
+          { modelKey: 'anthropic:e2e-valid-sibling', inputPricePer1m: 1, outputPricePer1m: 2 },
+          { modelKey: key, inputPricePer1m: 2, outputPricePer1m: 10, batchCacheReadPricePer1m: 1 },
+        ],
+      });
+    expect(body.status).toBe(422);
+
+    expect(await count()).toBe(0);
+    expect((await request(server).get(`/api/pricing/${key}`).set('x-test-user', user)).status).toBe(
+      404,
+    );
+    expect(
+      (
+        await request(server)
+          .get('/api/pricing/anthropic:e2e-valid-sibling')
+          .set('x-test-user', user)
+      ).status,
+    ).toBe(404);
+    expect(
+      (await pool.query<{ n: string }>('SELECT count(*)::text AS n FROM pricing_refresh_run'))
+        .rows[0]!.n,
+    ).toBe(runsBefore);
+
+    // A negative rate never reaches the service: the DTO refuses it.
+    const negative = await request(server)
+      .post(`/api/pricing/${key}/override`)
+      .set('x-test-user', admin)
+      .send({
+        inputPricePer1m: 2,
+        outputPricePer1m: 10,
+        batchInputPricePer1m: 1,
+        batchOutputPricePer1m: 5,
+        batchCacheReadPricePer1m: -0.05,
+      });
+    expect(negative.status).toBeGreaterThanOrEqual(400);
+    expect(negative.status).toBeLessThan(500);
+    expect(await count()).toBe(0);
+  });
+
   it('a non-admin cannot mutate; reads still work', async () => {
     expect(
       (
@@ -243,6 +495,45 @@ describe('pricing catalog (self-host)', () => {
           .send({ source: 'bundled' })
       ).status,
     ).toBe(403);
+    // The new cache-rate fields open no side door: a non-admin is refused on both
+    // mutation routes, and the refused body writes nothing (add-batch-cache-pricing).
+    expect(
+      (
+        await request(server)
+          .post('/api/pricing/anthropic:e2e-non-admin/override')
+          .set('x-test-user', user)
+          .send({
+            inputPricePer1m: 1,
+            outputPricePer1m: 1,
+            batchInputPricePer1m: 1,
+            batchOutputPricePer1m: 1,
+            batchCacheReadPricePer1m: 0.1,
+            cacheWrite1hPricePer1m: 2,
+          })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(server)
+          .post('/api/pricing/refresh')
+          .set('x-test-user', user)
+          .send({
+            source: 'body',
+            entries: [
+              {
+                modelKey: 'anthropic:e2e-non-admin',
+                inputPricePer1m: 1,
+                outputPricePer1m: 1,
+                batchCacheWritePricePer1m: 1,
+              },
+            ],
+          })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await request(server).get('/api/pricing/anthropic:e2e-non-admin').set('x-test-user', user))
+        .status,
+    ).toBe(404);
     expect((await request(server).get('/api/pricing').set('x-test-user', user)).status).toBe(200);
   });
 });

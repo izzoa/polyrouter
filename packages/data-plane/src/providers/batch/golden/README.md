@@ -25,6 +25,12 @@ Hand-authored to the published documentation as of 2026-09:
   across `output_file_id` and `error_file_id`, and NO output expiry unless one is
   requested at create time — hence a null retention deadline).
 
+`anthropic/results-cache-split.json` (add-batch-cache-pricing) holds one `succeeded` line whose
+usage carries the `cache_creation` TTL split, pinning that the outcome's usage keeps the 1-hour
+part (`cacheWrite1hTokens`). The failure shapes (an `errored` result, a non-2xx line, an error
+object, a 2xx line whose body cannot be read, and a line with neither a `response` nor an `error`)
+are pinned inline in each adapter's spec, with the `reportedFailed` mark settlement bills by.
+
 No live keys or account data are embedded. `retrieve-ended.json` deliberately
 carries a foreign `results_url` to pin that the adapter reads results from the
 batch's OWN path on the configured origin — the credential can never follow an

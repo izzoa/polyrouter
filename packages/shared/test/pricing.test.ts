@@ -24,6 +24,10 @@ const catalogRow = (over: Partial<ModelPriceRow> = {}): ModelPriceRow => ({
   isFree: false,
   batchInputPricePer1m: null,
   batchOutputPricePer1m: null,
+  cacheWrite1hPricePer1m: null,
+  batchCacheReadPricePer1m: null,
+  batchCacheWritePricePer1m: null,
+  batchCacheWrite1hPricePer1m: null,
   source: 'bundled',
   validFrom: new Date('2026-07-15T00:00:00Z'),
   createdAt: new Date('2026-07-15T00:00:00Z'),
@@ -95,6 +99,8 @@ describe('resolveModelPrice', () => {
     modelIsFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: false,
   };
 
@@ -326,6 +332,8 @@ describe('resolveModelPrice — native-family fallback', () => {
     modelIsFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: false,
   };
   const nativeRow = catalogRow({
@@ -365,6 +373,8 @@ describe('resolveModelPrice — native-family fallback', () => {
         modelIsFree: false,
         listedInputPricePer1m: null,
         listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
         listedIsFree: false,
       },
       null,
@@ -379,6 +389,8 @@ describe('resolveModelPrice — native-family fallback', () => {
         modelIsFree: false,
         listedInputPricePer1m: null,
         listedOutputPricePer1m: null,
+        listedCacheReadPricePer1m: null,
+        listedCacheWritePricePer1m: null,
         listedIsFree: false,
       },
       null,
@@ -397,6 +409,8 @@ describe('resolveModelPrice — listed fallback (record-listed-price-fallback)',
     modelIsFree: false,
     listedInputPricePer1m: 3,
     listedOutputPricePer1m: 15,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: false,
   };
   const nativeRow = catalogRow({ id: 'v-native', modelKey: 'openai:gpt-4o', source: 'refresh' });
@@ -478,6 +492,10 @@ describe('batch-tier pricing (add-batch-inference)', () => {
     isFree: false,
     batchInputPricePer1m: null,
     batchOutputPricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    batchCacheReadPricePer1m: null,
+    batchCacheWritePricePer1m: null,
+    batchCacheWrite1hPricePer1m: null,
     source: 'bundled',
     validFrom: new Date('2026-01-01T00:00:00Z'),
     createdAt: new Date('2026-01-01T00:00:00Z'),
@@ -490,6 +508,8 @@ describe('batch-tier pricing (add-batch-inference)', () => {
     modelIsFree: false,
     listedInputPricePer1m: null,
     listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
     listedIsFree: false,
   };
 
@@ -612,6 +632,419 @@ describe('batch-tier pricing (add-batch-inference)', () => {
     expect(resolveModelPrice(custom, null, null, { mode: 'batch' })).toBeNull();
     expect(
       resolveModelPrice({ ...input, providerKind: 'local' }, null, null, { mode: 'batch' }),
+    ).toBeNull();
+  });
+});
+
+describe('parseLiteLlmCatalog — cache-TTL and batch cache rates (add-batch-cache-pricing)', () => {
+  // The Claude Sonnet 5.5 entry as LiteLLM ships it (fetched 2026-11-25), keys the
+  // parser must NOT read included: a service tier, a context tier and a longer TTL.
+  const SONNET_5_5 = {
+    litellm_provider: 'anthropic',
+    mode: 'chat',
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_read_input_token_cost: 1e-7,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_creation_input_token_cost_above_1hr: 0.000004,
+    input_cost_per_token_batches: 0.000001,
+    output_cost_per_token_batches: 0.000005,
+    cache_read_input_token_cost_batches: 5e-8,
+    cache_creation_input_token_cost_batches: 0.00000125,
+    max_input_tokens: 1000000,
+    max_output_tokens: 128000,
+  };
+  const parseOne = (entry: Record<string, unknown>) => {
+    const rows = parseLiteLlmCatalog({
+      model: { litellm_provider: 'anthropic', mode: 'chat', ...entry },
+    });
+    expect(rows).toHaveLength(1);
+    return rows[0]!;
+  };
+
+  it('maps the Sonnet 5.5 entry to 0.05 / 1.25 / 4 beside the batch pair 1 / 5', () => {
+    const row = parseLiteLlmCatalog({ 'claude-sonnet-5-5': SONNET_5_5 })[0]!;
+    expect(row.modelKey).toBe('anthropic:claude-sonnet-5-5');
+    expect(row.batchInputPricePer1m).toBe(1);
+    expect(row.batchOutputPricePer1m).toBe(5);
+    // 5e-8 * 1e6 is 0.049999999999999996 in IEEE doubles: the conversion is the SAME
+    // `per1m` every synchronous rate uses (spec: "converted exactly as the synchronous
+    // prices are"), so the figure is asserted to the precision a price is quoted in.
+    expect(row.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12);
+    expect(row.batchCacheWritePricePer1m).toBe(1.25);
+    expect(row.cacheWrite1hPricePer1m).toBe(4);
+    // The synchronous side is untouched by the new keys.
+    expect(row.inputPricePer1m).toBe(2);
+    expect(row.outputPricePer1m).toBe(10);
+    expect(row.cacheReadPricePer1m).toBeCloseTo(0.1, 12);
+    expect(row.cacheWritePricePer1m).toBe(2.5);
+  });
+
+  it('publishes no batch 1-hour rate unless LiteLLM does, and never computes one', () => {
+    const row = parseLiteLlmCatalog({ 'claude-sonnet-5-5': SONNET_5_5 })[0]!;
+    // LiteLLM has a 1-hour write and a batch pair, but no `…_above_1hr_batches` key:
+    // the rate stays absent (unknown) — not 2 × the batch input, not 4 / 2.
+    expect(row).not.toHaveProperty('batchCacheWrite1hPricePer1m');
+    // When LiteLLM does publish it, it is read like the others.
+    const published = parseOne({
+      ...SONNET_5_5,
+      cache_creation_input_token_cost_above_1hr_batches: 0.000002,
+    });
+    expect(published.batchCacheWrite1hPricePer1m).toBe(2);
+  });
+
+  it('drops batch cache rates that have no batch pair, keeping the row and its other rates', () => {
+    const noPair = parseOne({
+      input_cost_per_token: 0.000002,
+      output_cost_per_token: 0.00001,
+      cache_creation_input_token_cost_above_1hr: 0.000004,
+      cache_read_input_token_cost_batches: 5e-8,
+      cache_creation_input_token_cost_batches: 0.00000125,
+      cache_creation_input_token_cost_above_1hr_batches: 0.000002,
+    });
+    expect(noPair.inputPricePer1m).toBe(2);
+    expect(noPair.outputPricePer1m).toBe(10);
+    expect(noPair).not.toHaveProperty('batchCacheReadPricePer1m');
+    expect(noPair).not.toHaveProperty('batchCacheWritePricePer1m');
+    expect(noPair).not.toHaveProperty('batchCacheWrite1hPricePer1m');
+    // The 1-hour write is a SYNCHRONOUS rate: it does not need a batch pair.
+    expect(noPair.cacheWrite1hPricePer1m).toBe(4);
+    // A half pair is no pair (existing rule), so it drops the batch cache rates too.
+    const halfPair = parseOne({
+      input_cost_per_token: 0.000002,
+      output_cost_per_token: 0.00001,
+      input_cost_per_token_batches: 0.000001,
+      cache_read_input_token_cost_batches: 5e-8,
+    });
+    expect(halfPair).not.toHaveProperty('batchInputPricePer1m');
+    expect(halfPair).not.toHaveProperty('batchCacheReadPricePer1m');
+    expect(halfPair.inputPricePer1m).toBe(2);
+  });
+
+  it('ignores context-tiered, service-tier and longer-TTL keys', () => {
+    const row = parseOne({
+      ...SONNET_5_5,
+      cache_read_input_token_cost_above_272k_tokens_batches: 1e-7,
+      cache_read_input_token_cost_above_272k_tokens: 2e-7,
+      cache_creation_input_token_cost_above_272k_tokens_batches: 0.0000025,
+      cache_read_input_token_cost_priority: 2e-7,
+      cache_creation_input_token_cost_priority: 0.000005,
+      cache_read_input_token_cost_flex: 7.5e-8,
+      cache_read_input_token_cost_ultrafast: 3e-7,
+      input_cost_per_token_priority: 0.000004,
+      cache_creation_input_token_cost_above_12hr: 0.000005,
+      cache_creation_input_token_cost_above_12hr_batches: 0.0000025,
+    });
+    // Exactly the same row as without those keys: nothing leaked into any field.
+    expect(row).toEqual(parseOne(SONNET_5_5));
+    expect(row.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12); // not the 272k tier's 0.1
+    expect(row.batchCacheWritePricePer1m).toBe(1.25); // not the 272k tier's 2.5
+    expect(row).not.toHaveProperty('batchCacheWrite1hPricePer1m'); // the 12 h key is not the 1 h key
+  });
+
+  it('a negative or non-finite rate drops that one rate and keeps the row', () => {
+    const negativeRead = parseOne({ ...SONNET_5_5, cache_read_input_token_cost_batches: -5e-8 });
+    expect(negativeRead).not.toHaveProperty('batchCacheReadPricePer1m');
+    // Its neighbours, the pair and the synchronous prices survive.
+    expect(negativeRead.batchCacheWritePricePer1m).toBe(1.25);
+    expect(negativeRead.cacheWrite1hPricePer1m).toBe(4);
+    expect(negativeRead.batchInputPricePer1m).toBe(1);
+    expect(negativeRead.batchOutputPricePer1m).toBe(5);
+    expect(negativeRead.inputPricePer1m).toBe(2);
+
+    const negative1h = parseOne({ ...SONNET_5_5, cache_creation_input_token_cost_above_1hr: -1 });
+    expect(negative1h).not.toHaveProperty('cacheWrite1hPricePer1m');
+    expect(negative1h.batchCacheWritePricePer1m).toBe(1.25);
+
+    // Non-numbers and non-finite numbers are dropped the same way (a JSON parse can
+    // yield a string; a hand-built source can carry Infinity).
+    const junk = parseOne({
+      ...SONNET_5_5,
+      cache_creation_input_token_cost_batches: '0.00000125',
+      cache_creation_input_token_cost_above_1hr: Infinity,
+    });
+    expect(junk).not.toHaveProperty('batchCacheWritePricePer1m');
+    expect(junk).not.toHaveProperty('cacheWrite1hPricePer1m');
+    expect(junk.batchCacheReadPricePer1m).toBeCloseTo(0.05, 12);
+
+    // A zero is a legitimate rate (free cache read), not "absent".
+    const zero = parseOne({ ...SONNET_5_5, cache_read_input_token_cost_batches: 0 });
+    expect(zero.batchCacheReadPricePer1m).toBe(0);
+  });
+
+  it('an entry with none of the new keys yields a row without them (no field is invented)', () => {
+    const row = parseOne({
+      input_cost_per_token: 0.0000025,
+      output_cost_per_token: 0.00001,
+      input_cost_per_token_batches: 0.00000125,
+      output_cost_per_token_batches: 0.000005,
+    });
+    expect(Object.keys(row).sort()).toEqual(
+      [
+        'batchInputPricePer1m',
+        'batchOutputPricePer1m',
+        'inputPricePer1m',
+        'modelKey',
+        'outputPricePer1m',
+      ].sort(),
+    );
+  });
+});
+
+describe('resolveModelPrice — cache rates in a snapshot (add-batch-cache-pricing)', () => {
+  const row = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    catalogRow({
+      id: 'v-ant',
+      modelKey: 'anthropic:claude-sonnet-5-5',
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      cacheReadPricePer1m: 0.1,
+      cacheWritePricePer1m: 2.5,
+      cacheWrite1hPricePer1m: 4,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+      batchCacheReadPricePer1m: 0.05,
+      batchCacheWritePricePer1m: 1.25,
+      batchCacheWrite1hPricePer1m: null,
+      ...over,
+    });
+  const input: PriceResolutionInput = {
+    providerKind: 'api_key',
+    modelInputPricePer1m: null,
+    modelOutputPricePer1m: null,
+    modelIsFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: false,
+  };
+  const batch = { mode: 'batch' } as const;
+
+  it('batch: an exact row with a pair and cache rates yields them all, with the row provenance', () => {
+    const s = resolveModelPrice(input, row(), null, batch);
+    expect(s).toMatchObject({
+      priceVersionId: 'v-ant',
+      source: 'bundled',
+      mode: 'batch',
+      inputPricePer1m: 1,
+      outputPricePer1m: 5,
+      cacheReadPricePer1m: 0.05,
+      cacheWritePricePer1m: 1.25,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('batch: a row that states its own batch 1-hour rate carries it', () => {
+    const s = resolveModelPrice(input, row({ batchCacheWrite1hPricePer1m: 2 }), null, batch);
+    expect(s?.cacheWrite1hPricePer1m).toBe(2);
+  });
+
+  it('batch: an exact row with a pair but no batch read is null, never borrowed from the native row', () => {
+    const native = row({ id: 'v-native', modelKey: 'anthropic:claude-sonnet-5-5' });
+    const s = resolveModelPrice(input, row({ batchCacheReadPricePer1m: null }), native, batch);
+    expect(s).toMatchObject({ priceVersionId: 'v-ant', source: 'bundled', mode: 'batch' });
+    // The native row states 0.05; the exact row's snapshot must not carry it.
+    expect(s?.cacheReadPricePer1m).toBeNull();
+    // The rates the exact row does state are still its own.
+    expect(s?.cacheWritePricePer1m).toBe(1.25);
+  });
+
+  it('batch: an exact row with a synchronous cache read and no batch read is null (no sync stand-in)', () => {
+    const s = resolveModelPrice(
+      input,
+      row({
+        cacheReadPricePer1m: 0.1,
+        cacheWritePricePer1m: 2.5,
+        cacheWrite1hPricePer1m: 4,
+        batchCacheReadPricePer1m: null,
+        batchCacheWritePricePer1m: null,
+        batchCacheWrite1hPricePer1m: null,
+      }),
+      null,
+      batch,
+    );
+    expect(s).toMatchObject({
+      mode: 'batch',
+      inputPricePer1m: 1,
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('batch: the native-family row supplies its own batch cache rates with its own pair', () => {
+    const native = row({ id: 'v-native' });
+    const exactNoPair = row({
+      id: 'v-exact',
+      batchInputPricePer1m: null,
+      batchOutputPricePer1m: null,
+      batchCacheReadPricePer1m: null,
+      batchCacheWritePricePer1m: null,
+      batchCacheWrite1hPricePer1m: null,
+    });
+    const s = resolveModelPrice(input, exactNoPair, native, batch);
+    expect(s).toMatchObject({
+      priceVersionId: 'v-native',
+      source: 'native_family',
+      cacheReadPricePer1m: 0.05,
+      cacheWritePricePer1m: 1.25,
+    });
+  });
+
+  it('batch: the twin path carries the twin listed cache rates with a null 1-hour rate', () => {
+    const s = resolveModelPrice(input, null, null, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 1.5,
+      listedBatchOutputPricePer1m: 7.5,
+      listedBatchCacheReadPricePer1m: 0.075,
+      listedBatchCacheWritePricePer1m: 1.875,
+    });
+    expect(s).toMatchObject({
+      source: 'listed',
+      priceVersionId: null,
+      mode: 'batch',
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 7.5,
+      cacheReadPricePer1m: 0.075,
+      cacheWritePricePer1m: 1.875,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('batch: the twin path with no listed cache rates carries null, and a catalog pair never takes the twin rates', () => {
+    const bare = resolveModelPrice(input, null, null, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 1.5,
+      listedBatchOutputPricePer1m: 7.5,
+    });
+    expect(bare).toMatchObject({
+      source: 'listed',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+    // The catalog row wins and its snapshot carries ITS cache rates, not the twin's.
+    const mixed = resolveModelPrice(input, row({ batchCacheReadPricePer1m: null }), null, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 1.5,
+      listedBatchOutputPricePer1m: 7.5,
+      listedBatchCacheReadPricePer1m: 0.075,
+      listedBatchCacheWritePricePer1m: 1.875,
+    });
+    expect(mixed).toMatchObject({ source: 'bundled', priceVersionId: 'v-ant' });
+    expect(mixed?.cacheReadPricePer1m).toBeNull();
+  });
+
+  it('batch: the twin cache rates need the twin pair (no pair, no snapshot)', () => {
+    expect(
+      resolveModelPrice(input, null, null, {
+        mode: 'batch',
+        listedBatchCacheReadPricePer1m: 0.075,
+        listedBatchCacheWritePricePer1m: 1.875,
+      }),
+    ).toBeNull();
+  });
+
+  it('sync: the catalog and native-family snapshots carry the row 1-hour write rate', () => {
+    const exact = resolveModelPrice(input, row(), null);
+    expect(exact).toMatchObject({
+      source: 'bundled',
+      mode: 'sync',
+      cacheReadPricePer1m: 0.1,
+      cacheWritePricePer1m: 2.5,
+      cacheWrite1hPricePer1m: 4,
+    });
+    const native = resolveModelPrice(input, null, row({ id: 'v-native' }));
+    expect(native).toMatchObject({
+      source: 'native_family',
+      priceVersionId: 'v-native',
+      cacheWrite1hPricePer1m: 4,
+    });
+    // A row with no 1-hour rate is null, never the default-TTL rate.
+    const none = resolveModelPrice(input, row({ cacheWrite1hPricePer1m: null }), null);
+    expect(none?.cacheWrite1hPricePer1m).toBeNull();
+  });
+
+  it('sync: the listed snapshot carries the listed cache rates and a null 1-hour rate', () => {
+    const s = resolveModelPrice(
+      {
+        ...input,
+        listedInputPricePer1m: 4,
+        listedOutputPricePer1m: 16,
+        listedCacheReadPricePer1m: 0.4,
+        listedCacheWritePricePer1m: 5,
+      },
+      null,
+      null,
+    );
+    expect(s).toMatchObject({
+      source: 'listed',
+      priceVersionId: null,
+      mode: 'sync',
+      inputPricePer1m: 4,
+      outputPricePer1m: 16,
+      cacheReadPricePer1m: 0.4,
+      cacheWritePricePer1m: 5,
+      cacheWrite1hPricePer1m: null,
+    });
+    // Each is null when the provider listed none.
+    const bare = resolveModelPrice(
+      { ...input, listedInputPricePer1m: 4, listedOutputPricePer1m: 16 },
+      null,
+      null,
+    );
+    expect(bare).toMatchObject({
+      source: 'listed',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('sync: listed cache rates never leak into a catalog, model-own or local snapshot', () => {
+    const withListedCache: PriceResolutionInput = {
+      ...input,
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+    };
+    // Catalog wins: its own rates, not the listed ones.
+    const cat = resolveModelPrice(withListedCache, row({ cacheReadPricePer1m: null }), null);
+    expect(cat).toMatchObject({ source: 'bundled', cacheReadPricePer1m: null });
+    const own = resolveModelPrice(
+      {
+        ...withListedCache,
+        providerKind: 'custom',
+        modelInputPricePer1m: 1,
+        modelOutputPricePer1m: 2,
+      },
+      null,
+      null,
+    );
+    expect(own).toMatchObject({
+      source: 'model',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+    const local = resolveModelPrice({ ...withListedCache, providerKind: 'local' }, null, null);
+    expect(local).toMatchObject({
+      source: 'local',
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+    });
+  });
+
+  it('a listed cache rate without a listed pair is not used (a half listed price stays unknown)', () => {
+    expect(
+      resolveModelPrice(
+        { ...input, listedCacheReadPricePer1m: 0.4, listedCacheWritePricePer1m: 5 },
+        null,
+        null,
+      ),
     ).toBeNull();
   });
 });

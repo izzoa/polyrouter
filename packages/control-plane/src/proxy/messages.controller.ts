@@ -1,8 +1,9 @@
-import { Body, Controller, Inject, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Inject, Optional, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
 import { CurrentPrincipal } from '../auth/principal.decorator';
+import { BridgeService } from '../bridge/bridge.service';
 import { handleInference } from './proxy-http';
 import { PROXY_RUNTIME, type ProxyRuntime } from './proxy.config';
 import { ProxyService } from './proxy.service';
@@ -16,6 +17,9 @@ export class MessagesController {
     private readonly svc: ProxyService,
     private readonly registry: StreamDrainRegistry,
     @Inject(PROXY_RUNTIME) private readonly rt: ProxyRuntime,
+    // OPTIONAL (add-batch-bridge): absent in a proxy assembled without the bridge (the
+    // hand-wired harnesses), which then behaves exactly as it always did.
+    @Optional() private readonly bridge?: BridgeService,
   ) {}
 
   @Post('messages')
@@ -26,7 +30,12 @@ export class MessagesController {
     @Res() res: Response,
   ): Promise<void> {
     return handleInference(
-      { svc: this.svc, registry: this.registry, keepalive: this.rt.streamKeepalive },
+      {
+        svc: this.svc,
+        registry: this.registry,
+        keepalive: this.rt.streamKeepalive,
+        ...(this.bridge !== undefined ? { bridge: this.bridge } : {}),
+      },
       'anthropic',
       principal,
       body,

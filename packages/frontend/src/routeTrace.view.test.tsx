@@ -382,6 +382,7 @@ describe('the inspector draws the recorded route as a trace (task 4.1)', () => {
     // dashboard-analytics "A fallback request draws its walk, not its tier": the request's tier
     // chain was [A, B, C]; A was rate-limited, B skipped, and C served.
     const tier: TierDto = {
+      interactiveMode: 'refuse',
       id: 'tier-heavy',
       key: 'heavy',
       displayName: 'Heavy',

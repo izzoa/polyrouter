@@ -17,6 +17,9 @@ import { foldInflight, emptyInflight, inflightDisplay } from './inflight';
 import type { InflightRow } from './api';
 
 const job = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id,
   upstreamBatchId: `up-${id}`,
   status: 'in_progress',

@@ -2,6 +2,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { HMAC, createBatchHarness } from './batch/harness';
+import { bridgeTenant } from './bridge/support';
+import { liveJob } from './bridge/delivery-support';
 
 /**
  * Production single-port topology (app-bootstrap): boots the real compiled
@@ -26,7 +29,17 @@ import { join } from 'node:path';
  * request to each is a protocol-shaped 401), and that SIGTERM ends the process through the
  * drain: `stop()` reports whether it had to fall back to SIGKILL, and the scenarios assert it
  * did not.
+ *
+ * add-batch-bridge task 10.1: the same real graph boots with `BridgeModule`, and a SIGTERM while a
+ * BUFFERED bridged waiter holds ends the process through the drain too. A buffered waiter is not
+ * tracked by the stream registry, so without the drain-start release it would hold `server.close()`
+ * until the SIGKILL fallback.
  */
+
+/** The environment as the test process started with it, taken before anything in this file boots
+ * an in-process application (which sets its own, such as `NODE_ENV=test`): a spawned server must
+ * see the shell's environment, never a sibling harness's. */
+const ORIGINAL_ENV: NodeJS.ProcessEnv = { ...process.env };
 
 const repoRoot = join(__dirname, '..', '..', '..');
 const frontendIndex = join(repoRoot, 'packages', 'frontend', 'dist', 'index.html');
@@ -81,10 +94,13 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-async function startProdServer(inheritedNodeEnv: string | undefined): Promise<RunningServer> {
+async function startProdServer(
+  inheritedNodeEnv: string | undefined,
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<RunningServer> {
   const port = await getFreePort();
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...ORIGINAL_ENV,
     PORT: String(port),
     // The real app now includes the auth + provider + notification planes; production requires real secrets.
     BETTER_AUTH_SECRET: 'a'.repeat(64),
@@ -92,6 +108,7 @@ async function startProdServer(inheritedNodeEnv: string | undefined): Promise<Ru
     PROVIDER_CREDENTIAL_KEY: 'c'.repeat(64),
     NOTIFY_CREDENTIALS_SECRET: 'd'.repeat(64),
     METRICS_ENABLED: 'true', // pinned — a developer shell must not flip the /metrics assertion
+    ...extraEnv,
   };
   delete env['NODE_ENV'];
   delete env['SEED_DATA'];
@@ -195,8 +212,9 @@ function bounded<T>(what: string, p: Promise<T>): Promise<T> {
 async function withProdServer(
   inheritedNodeEnv: string | undefined,
   run: (server: RunningServer) => Promise<void>,
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<{ forcedKill: boolean }> {
-  const server = await startProdServer(inheritedNodeEnv);
+  const server = await startProdServer(inheritedNodeEnv, extraEnv);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let forcedKill = false;
   try {
@@ -349,5 +367,75 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
       expect(health.headers.get('access-control-allow-origin')).toBeNull();
     });
     expect(forcedKill).toBe(false);
+  });
+
+  it('a SIGTERM while a buffered bridged waiter holds ends the process through the drain, never the SIGKILL fallback (add-batch-bridge task 10.1)', async () => {
+    // The only test that builds the REAL module graph, so it is the one that proves `BridgeModule`
+    // resolves in it (the drain registry, the batch service and the waiter registry together) and
+    // that the drain-start release works there, where the module order differs from every
+    // hand-wired harness. The bridged job is made by an in-process application on the SAME
+    // Postgres and Redis (the real graph has no stub batch seam: a loopback provider carries none),
+    // and the spawned server then meets the retry of that request: it re-attaches, and holds.
+    const userIds: string[] = [];
+    const h = await createBatchHarness({ withBridge: true });
+    try {
+      await h.app.listen(0, '127.0.0.1');
+      const t = await bridgeTenant(h, userIds, 'prod-drain');
+      const made = await liveJob(h, h.app.getHttpServer(), t, 'prod-drain');
+
+      let sigtermForced = true;
+      await withProdServer(
+        undefined,
+        async (server) => {
+          const holding = fetch(`${server.baseUrl}/v1/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${t.key}`,
+              'x-polyrouter-bridge-hold': '40',
+            },
+            body: JSON.stringify(made.body),
+            signal: AbortSignal.timeout(30_000),
+          });
+          let answered = false;
+          void holding.then(
+            () => {
+              answered = true;
+            },
+            () => {
+              answered = true;
+            },
+          );
+          // The request is held on the running job: nothing answers it while the server idles.
+          await new Promise((resolve) => setTimeout(resolve, 2_500));
+          expect(answered).toBe(false);
+
+          // SIGTERM: the drain releases the waiter at once, and the process ends by itself.
+          const startedAt = Date.now();
+          sigtermForced = await server.stop();
+          const res = await bounded('the released waiter', holding);
+          expect(res.status).toBe(503);
+          expect(res.headers.get('retry-after')).toBe('60');
+          expect(res.headers.get('x-should-retry')).toBe('true');
+          expect(res.headers.get('x-polyrouter-batch-id')).toBe(made.job.id);
+          // Far below the 15 s drain deadline and the 8 s kill fallback of `stop()`.
+          expect(Date.now() - startedAt).toBeLessThan(8_000);
+        },
+        // The agent key the in-process application minted is verified against its secret.
+        { API_KEY_HMAC_SECRET: HMAC },
+      );
+      expect(sigtermForced).toBe(false);
+      // Nothing cancelled the job: it is still the claim a restart re-attaches to.
+      const row = (
+        await h.pool.query(
+          `SELECT cancel_requested, bridge_closed_at FROM batch_job WHERE id = $1`,
+          [made.job.id],
+        )
+      ).rows[0] as { cancel_requested: boolean; bridge_closed_at: Date | null };
+      expect(row.cancel_requested).toBe(false);
+      expect(row.bridge_closed_at).toBeNull();
+    } finally {
+      await h.close(userIds);
+    }
   });
 });

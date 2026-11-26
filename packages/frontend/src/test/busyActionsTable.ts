@@ -196,6 +196,11 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     busyLabel: 'Rotating…',
     why: 'Rotate key, per agent',
   },
+  {
+    key: 'pages/Agents.tsx app.setAgentBridgeReady',
+    cls: 'switch',
+    why: 'the bridge-ready switch, per agent (locked while its PATCH runs; add-batch-bridge)',
+  },
 
   // Batches
   { key: 'pages/Batches.tsx load', cls: 'not-a-button', why: 'the page’s mount load' },
@@ -406,6 +411,16 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     key: 'pages/Routing.tsx app.commitTierOrder',
     cls: 'not-a-button',
     why: 'the ↑ / ↓ reorder applies at once; the write it queues is coalesced. See F3',
+  },
+  {
+    key: 'pages/Routing.tsx changeBridge#1',
+    cls: 'switch',
+    why: 'a tier card’s bridge switch, turning it off (add-batch-bridge): the switch is aria-disabled while its PATCH runs, and no confirmation is asked',
+  },
+  {
+    key: 'pages/Routing.tsx changeBridge#2',
+    cls: 'dialog',
+    why: 'the bridge confirm dialog’s commit (add-batch-bridge): the dialog carries the wait, reading Turning on… with both of its buttons disabled until the PATCH settles; bridgeControl.test.tsx walks it',
   },
   {
     key: 'pages/Routing.tsx app.deleteTier',

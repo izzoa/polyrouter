@@ -41,6 +41,8 @@ function model(id: string, over: Partial<Model> = {}): Model {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -62,9 +64,30 @@ function input(over: Partial<BandTargetsInput> = {}): BandTargetsInput {
   return {
     rules: [],
     tiers: [
-      { id: 't-premium', key: 'premium', displayName: null, description: null, createdAt: T0 },
-      { id: 't-cheap', key: 'cheap', displayName: null, description: null, createdAt: T0 },
-      { id: 't-default', key: 'default', displayName: null, description: null, createdAt: T0 },
+      {
+        interactiveMode: 'refuse',
+        id: 't-premium',
+        key: 'premium',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 't-cheap',
+        key: 'cheap',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 't-default',
+        key: 'default',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
     ],
     tierEntries: {
       't-premium': [

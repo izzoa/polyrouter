@@ -25,6 +25,11 @@ export interface AgentAuthRecord {
   /** The agent's own calibration epoch, stamped onto rows it decides. Paired
    * with `structural_scope`, because both counters default to 0. */
   calibrationEpoch: number;
+  /** The owner's attestation that this agent's client is configured for the batch bridge's
+   * long waits (add-batch-bridge). Rides the projection the guard ALREADY performs, so the
+   * `/v1` hot path gains no query: a new bridged claim from an agent without it is refused,
+   * while re-attaching to a job it already holds never reads it. Not a credential. */
+  bridgeReady: boolean;
 }
 
 export interface AgentAuthAccessor {

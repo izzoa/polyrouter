@@ -111,6 +111,51 @@ const fmtDateTime = (iso: string): string =>
     minute: '2-digit',
   });
 
+/* ── The cancel confirmation's words (add-batch-bridge task 14.5; `dashboard-core` "A bridged job is
+ * marked and its cancel names the consequence", "A bridged job its agent no longer waits on warns
+ * that a retry is new paid work", "A bridged job whose provider match is unverified does not
+ * promise a provider-side cancel").
+ *
+ * A `/v1/batches` job keeps today's confirmation. A bridged job is an agent's interactive request,
+ * so cancelling it also decides what that agent's next retry does, and the confirmation says so in
+ * plain words. Which words depend on whether the bridge still holds the request for its agent
+ * (`claimOpen` on the job read), never on the status and never on whether the provider id is
+ * withheld. Neither wording uses the word "claim": that is the bridge's own bookkeeping.
+ *
+ * Kept in this module, as literals, because the destructive-copy guard (`destructiveTreatment.
+ * test.ts`) reads a confirmation's words from the file that builds it. */
+/** What cancelling asks of the provider, and what stays on the bill. */
+const PROVIDER_STOPS =
+  'Cancelling asks the provider to stop; anything it already completed is still recorded and still charged. The reserved budget is released once that settles.';
+
+/** A bridged job whose provider match is unverified: polyrouter holds no id it can safely send a
+ * cancel to, so it says so rather than promising a stop. */
+const PROVIDER_RUNS_ON =
+  'polyrouter can’t cancel this job at the provider, where it runs to its end. Anything it completes is still recorded and still charged. The reserved budget is released once it ends.';
+
+/** The agent is still waiting, or still being told to retry the same job: its request and its
+ * retries get a failure and stop, and nothing new is bought. */
+const AGENT_HELD =
+  'The agent’s waiting request, if there still is one, and any retry of it get a failure instead of a result, and polyrouter starts no new paid job.';
+
+/** The bridge stopped holding the request for its agent: a retry is a new request, and so new
+ * paid work. It never says the retry fails: it does not. */
+const AGENT_RELEASED =
+  'The agent’s request is no longer held for it. If the agent retries, the retry starts a new paid batch job.';
+
+export const cancelBody = (job: BatchJobDto): string => {
+  if (job.origin !== 'bridge') {
+    const remaining = Math.max(0, job.counts.total - job.counts.completed - job.counts.failed);
+    return (
+      `${String(remaining)} of ${String(job.counts.total)} requests have not run yet. ` +
+      PROVIDER_STOPS
+    );
+  }
+  return `${job.claimOpen ? AGENT_HELD : AGENT_RELEASED} ${
+    job.upstreamIdWithheld ? PROVIDER_RUNS_ON : PROVIDER_STOPS
+  }`;
+};
+
 /**
  * The Batches page (add-batch-inference Phase D).
  *
@@ -158,15 +203,16 @@ export function Batches(props: { live: boolean }) {
    * cancelling. The reload is a read, not part of what the dialog asked: once the cancel is
    * accepted, the dialog closes even if the reload fails, because an alert saying the cancel
    * failed would be untrue. That failure is the page's, reported as every failed refresh is,
-   * by the banner saying the list may be stale. */
-  const cancel = (job: BatchJobDto): void => {
-    const remaining = Math.max(0, job.counts.total - job.counts.completed - job.counts.failed);
+   * by the banner saying the list may be stale. A bridged job's body says what happens to the
+   * agent that is waiting on it (`data/batchCancelCopy.ts`). */
+  const cancel = (opened: BatchJobDto): void => {
+    // The row the page holds NOW, which its 15 s poll keeps current: a bridged job's wording
+    // follows `claimOpen`, which can flip between polls, and no extra read is made for it. The
+    // row the click came from is the fallback for a job a refresh has just dropped.
+    const job = rows().find((r) => r.id === opened.id) ?? opened;
     app.confirmDestructive({
       title: 'Cancel this batch?',
-      body:
-        `${String(remaining)} of ${String(job.counts.total)} requests have not run yet. ` +
-        'Cancelling asks the provider to stop; anything it already completed is still recorded ' +
-        'and still charged. The reserved budget is released once that settles.',
+      body: cancelBody(job),
       label: 'Cancel batch',
       dismissLabel: 'Keep running',
       commitLabel: 'Cancel batch',
@@ -249,6 +295,26 @@ export function Batches(props: { live: boolean }) {
   );
 }
 
+/** The status dot and word. */
+function StatusLine(props: { job: BatchJobDto }) {
+  return (
+    <span style="display:flex;align-items:center;gap:8px;min-width:0">
+      <span
+        aria-hidden="true"
+        style={{
+          width: '6px',
+          height: '6px',
+          'border-radius': '50%',
+          flex: 'none',
+          background: statusColor(props.job),
+          ...(pulses(props.job) ? { animation: 'pulse 1.5s ease-in-out infinite' } : {}),
+        }}
+      />
+      <span style="color:var(--text)">{statusLabel(props.job)}</span>
+    </span>
+  );
+}
+
 function Row(props: { job: BatchJobDto; onCancel: () => void }) {
   const job = (): BatchJobDto => props.job;
   const terminal = (): boolean => TERMINAL.has(job().status);
@@ -266,20 +332,17 @@ function Row(props: { job: BatchJobDto; onCancel: () => void }) {
           then the row action, which stays on line one in every form. Explicit placement keeps
           today's column order on line one (design D11). */}
       <Cell label="Status">
-        <span style="display:flex;align-items:center;gap:8px;min-width:0">
-          <span
-            aria-hidden="true"
-            style={{
-              width: '6px',
-              height: '6px',
-              'border-radius': '50%',
-              flex: 'none',
-              background: statusColor(job()),
-              ...(pulses(job()) ? { animation: 'pulse 1.5s ease-in-out infinite' } : {}),
-            }}
-          />
-          <span style="color:var(--text)">{statusLabel(job())}</span>
-        </span>
+        {/* A bridged job (an agent's interactive request the bridge turned into a batch job)
+            carries a text marker under its status. The cell has ONE child, because each direct
+            child of a priority cell is its own grid item; an `api` row keeps the bare line. */}
+        <Show when={job().origin === 'bridge'} fallback={<StatusLine job={job()} />}>
+          <span style="display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0">
+            <StatusLine job={job()} />
+            <span class="chip" style="white-space:nowrap" data-testid="batch-bridged">
+              Bridged
+            </span>
+          </span>
+        </Show>
       </Cell>
       {/* Identifiers: cut with an end ellipsis on one line, keeping the full text as
           content and as the title (task 9.2). */}

@@ -3827,3 +3827,183 @@ test.describe('column priorities: each table sheds columns before it stacks (add
     for (const h of heights) expect(h, 'a completed row grew a second line').toBeLessThan(40);
   });
 });
+
+/* ── The batch bridge surfaces (add-batch-bridge task 14.6) ─────────────────────────────────────
+ *
+ * The Agents row's bridge-ready switch and recipes action, the Routing tier header's bridge
+ * control in each of its four states (with the notes under it), and a bridged Batches row's
+ * marker, at the locked desktop, phone and reflow widths. Structural bounds throughout
+ * (geometry-contract.ts): the control sits INSIDE its row or card, nothing overlaps its
+ * neighbours, and the document never scrolls sideways. The Agents row and the tier header are
+ * the two places a new control joined a measured layout, so a control that wrapped out of its
+ * block, or pushed the header wider than its card, is what these catch.
+ */
+const BRIDGE_WIDTHS = [
+  { name: '1440x900', width: 1440, height: 900 },
+  { name: '390x844', width: 390, height: 844 },
+  { name: '320x568', width: 320, height: 568 },
+] as const;
+
+interface Edges {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** The boxes of every element matching `sel` inside the nth `scope` match. */
+async function boxesIn(page: Page, scope: string, sel: string): Promise<Edges[]> {
+  return page.evaluate(
+    ([sc, s]) => {
+      const root = document.querySelector(sc as string);
+      if (!root) return [];
+      return [...root.querySelectorAll(s as string)]
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0)
+        .map((r) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom }));
+    },
+    [scope, sel] as const,
+  );
+}
+
+const boxOfSel = async (page: Page, sel: string): Promise<Edges> => {
+  const all = await boxesIn(page, 'body', sel);
+  expect(all.length, `${sel} is not rendered`).toBeGreaterThan(0);
+  return all[0]!;
+};
+
+const inside = (inner: Edges, outer: Edges, slack = 1): boolean =>
+  inner.left >= outer.left - slack &&
+  inner.top >= outer.top - slack &&
+  inner.right <= outer.right + slack &&
+  inner.bottom <= outer.bottom + slack;
+
+const overlaps = (a: Edges, b: Edges): boolean =>
+  a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+
+async function expectNoSidewaysScroll(page: Page, what: string): Promise<void> {
+  const overflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(
+    overflow.scrollWidth,
+    `${what} overflows the document (${String(overflow.scrollWidth)} > ${String(overflow.clientWidth)})`,
+  ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+}
+
+for (const vp of BRIDGE_WIDTHS) {
+  test.describe(`the batch bridge surfaces at ${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('the Agents row’s bridge-ready switch and recipes action sit inside their agent’s block', async ({
+      page,
+    }) => {
+      await open(page, '#/agents');
+      const groups = page.locator('.rs-agent-group');
+      await expect(groups.first()).toBeVisible();
+      const count = await groups.count();
+      expect(count, 'the fixture lists agents').toBeGreaterThan(0);
+      for (let i = 0; i < count; i += 1) {
+        const group = await groups.nth(i).evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        });
+        const sw = await groups.nth(i).locator('[role="switch"]').boundingBox();
+        const action = await groups
+          .nth(i)
+          .locator('button[aria-label^="Client recipes for "]')
+          .boundingBox();
+        expect(sw, `agent ${String(i)}: the switch is rendered`).not.toBeNull();
+        expect(action, `agent ${String(i)}: the recipes action is rendered`).not.toBeNull();
+        const box = (b: { x: number; y: number; width: number; height: number }): Edges => ({
+          left: b.x,
+          top: b.y,
+          right: b.x + b.width,
+          bottom: b.y + b.height,
+        });
+        expect(inside(box(sw!), group), `agent ${String(i)}: the switch escapes its block`).toBe(
+          true,
+        );
+        expect(
+          inside(box(action!), group),
+          `agent ${String(i)}: the action escapes its block`,
+        ).toBe(true);
+        expect(
+          overlaps(box(sw!), box(action!)),
+          `agent ${String(i)}: the switch and the action overlap`,
+        ).toBe(false);
+        // The action keeps the 24px floor on both axes.
+        expect(action!.height, `agent ${String(i)}: the action's height`).toBeGreaterThanOrEqual(
+          24,
+        );
+      }
+      await expectNoSidewaysScroll(page, 'Agents');
+
+      // Opened, the recipes panel stays inside the same agent's block, and nothing scrolls sideways.
+      await page.locator('button[aria-label^="Client recipes for "]').first().click();
+      await page.waitForSelector('.br-panel');
+      const first = await boxesIn(page, '.rs-agent-group', '.br-panel');
+      const block = await boxOfSel(page, '.rs-agent-group');
+      expect(inside(first[0]!, block), 'the recipes panel escapes its agent’s block').toBe(true);
+      await expectNoSidewaysScroll(page, 'Agents with a recipes panel open');
+    });
+
+    test('the Routing tier header’s bridge control sits inside its card in every state', async ({
+      page,
+    }) => {
+      await open(page, '#/routing', '?bridge=1');
+      await page.waitForSelector('[data-tier-id="t-queue"]');
+      // Off, active, inactive, unavailable: the four states the control can be in.
+      const states = [
+        ['t-queue', 'off', 'false'],
+        ['t-overnight', 'active', 'true'],
+        ['t-staging', 'inactive', 'true'],
+        ['t-legacy', 'unavailable', 'false'],
+      ] as const;
+      for (const [tier, state, checked] of states) {
+        const card = `[data-tier-id="${tier}"]`;
+        const cardBox = await boxOfSel(page, card);
+        const control = await boxOfSel(page, `${card} [data-testid="tier-bridge-control"]`);
+        const sw = page.locator(`${card} [data-testid="tier-bridge-control"] [role="switch"]`);
+        await expect(sw, `${state}: the switch state`).toHaveAttribute('aria-checked', checked);
+        expect(inside(control, cardBox), `${state}: the control escapes its card`).toBe(true);
+        const head = await boxOfSel(page, `${card} .chain-head`);
+        expect(inside(control, head), `${state}: the control escapes the card header`).toBe(true);
+        // It shares the header's line with the tier name, chip and Delete: none overlaps it.
+        for (const neighbour of ['.chain-batch-chip', '.icon-x']) {
+          const others = await boxesIn(page, card, neighbour);
+          for (const o of others)
+            expect(overlaps(control, o), `${state}: the control overlaps ${neighbour}`).toBe(false);
+        }
+        // Every note under it stays inside the card, and wraps instead of widening it.
+        for (const note of await boxesIn(page, card, '[data-testid="tier-bridge-note"]'))
+          expect(inside(note, cardBox), `${state}: a note escapes its card`).toBe(true);
+      }
+      // The default tier is wholly reserved and carries no control, as it never can.
+      await expect(
+        page.locator('[data-tier-id="tier-default"] [data-testid="tier-bridge-control"]'),
+      ).toHaveCount(0);
+      await expectNoSidewaysScroll(page, 'Routing (the bridge states)');
+    });
+
+    test('a bridged Batches row keeps its marker inside the row, and the table its ten columns', async ({
+      page,
+    }) => {
+      await open(page, '#/batches', '?bridge=1');
+      await page.waitForSelector('[data-batch-job="bj-bridged-held"]');
+      for (const job of ['bj-bridged-held', 'bj-bridged-released']) {
+        const row = `[data-batch-job="${job}"]`;
+        const rowBox = await boxOfSel(page, row);
+        const marker = await boxOfSel(page, `${row} [data-testid="batch-bridged"]`);
+        expect(inside(marker, rowBox), `${job}: the marker escapes its row`).toBe(true);
+        // It is a marker beside the status, not over it: clear of the Cancel action.
+        for (const b of await boxesIn(page, row, 'button'))
+          expect(overlaps(marker, b), `${job}: the marker overlaps a button`).toBe(false);
+      }
+      // A marker on a bridged row adds no column: the head still has ten cells.
+      await expect(page.locator('.rs-table-batches .table-head > *')).toHaveCount(10);
+      await expectNoSidewaysScroll(page, 'Batches (bridged rows)');
+    });
+  });
+}

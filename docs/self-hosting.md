@@ -213,6 +213,7 @@ healthcheck:
 | `PROXY_FIRST_EVENT_TIMEOUT_MS` / `PROXY_IDLE_TIMEOUT_MS`                                                  | `30000` / `30000`                     | Time-to-first-token / buffered-read idle bound — **raise both for slow local models** (a 30s prefill would otherwise 503 and trip the breaker). For ONE slow provider in a mixed chain, prefer its per-provider override (the provider form's "Advanced — patience for slow models") over raising the instance default: timeouts trip that provider's breaker, and while its recovery probe runs with doubled patience, a provider slower than 2× its bound stays in a skip loop until its patience is raised                                                                                                          |
 | `PROXY_STREAM_HEARTBEAT_MS` / `PROXY_STREAM_EARLY_COMMIT_MS`                                              | `15000` / `20000`                     | Stream keepalives: a keepalive after this much client-facing silence on a streaming response, and an early `200` + SSE headers (then keepalives) when no first token has arrived by the second value — so a CDN/proxy idle limit (Cloudflare ~100s) never drops a slow or thinking stream. Each must be `0` (off) or below 60000. With the early commit on, a stream that fails **after** it gets its error inside the stream instead of an HTTP status; `PROXY_STREAM_EARLY_COMMIT_MS=0` restores status codes for every pre-first-token failure. See [Behind a reverse proxy or CDN](#behind-a-reverse-proxy-or-cdn) |
 | `PROXY_DRAIN_RETRY_AFTER_S`                                                                               | `60`                                  | Seconds in the `Retry-After` header of the `503` that refuses new requests while the server is shutting down, so clients retry after the restart instead of failing the turn. Whole seconds, **1–60** (boot fails naming the variable otherwise). 60 is the ceiling because it is the largest delay common SDKs and Claude Code honour; beyond it they stop honouring the header or give up. Lower it if your container restarts faster.                                                                                                                                                                               |
+| `BRIDGE_*` (11 variables) / `BATCH_BRIDGE_POLL_INTERVAL_MS`                                               | see [Batch bridge](#batch-bridge)     | Sizing and bounds for the opt-in batch bridge: the hold and retry delay, the claim windows, the resubmission, open-job, held-connection and slot caps, and the bridged poll lane. They change nothing until an owner turns the bridge on for a tier.                                                                                                                                                                                                                                                                                                                                                                   |
 | `SEMANTIC_MODEL_PATH`                                                                                     | unset                                 | Opt-in **Layer 2 semantic embedder**: path to a local model bundle (see the semantic-layer section) — pair it with `semantic` in `ROUTING_AUTO_LAYERS`. Also enables the semantic **workload** source (`research` / `writing`). Unset = the module is absent entirely; a set-but-broken path fails boot loudly                                                                                                                                                                                                                                                                                                         |
 | `EVENTS_ENABLED`                                                                                          | `true`                                | Dashboard live event stream (`GET /api/events`). `false` turns it off entirely and the dashboard stays on its normal polling refresh — no feature is lost, only push                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `EVENTS_HEARTBEAT_MS`                                                                                     | `25000`                               | Keep-alive interval; must stay under your proxy's idle-reap window (boot fails if ≥ 60s). Also bounds how fast a revoked session's open stream is closed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -306,6 +307,72 @@ reasoning isn't forwarded. polyrouter keeps streaming responses alive on its own
 Limits: keepalives reset **idle** timers, not a hard cap on total request time, and
 **non-streaming** requests can't carry them — use `stream: true` for calls that may take
 longer than your proxy's limit.
+
+### Batch bridge
+
+The [batch bridge](./batch-bridge.md) serves an interactive request that names an opted-in,
+batch-only tier through one real provider batch job. It is off until an owner turns it on for a
+tier, so none of the settings below changes a deployment that does not use it: they only size and
+bound it once it is on. Each is validated at boot against its bound, and a value out of bounds
+fails boot with an error that names the variable and never its value. A millisecond or count
+setting also has a ceiling of 2147483647.
+
+| Variable                        | Default    | Bound                                 | Purpose                                                                                                                                                                                                                |
+| ------------------------------- | ---------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BRIDGE_NONSTREAM_HOLD_MS`      | `50000`    | 1000 up to, not including, 60000      | The longest a request that is not streaming, or a stream held like one, waits before it is answered `429 batch_pending`. It stays under the 60 s intermediary idle-reap floor so a reverse proxy never drops it first. |
+| `BRIDGE_RETRY_AFTER_S`          | `10`       | 1–60                                  | Whole seconds in the `Retry-After` of a retryable bridge answer. 60 is the largest delay common SDKs and Claude Code honour.                                                                                           |
+| `BRIDGE_WAKE_POLL_MS`           | `5000`     | 500–30000                             | How often a waiting request re-reads its job row, as a backstop to the in-process wake that normally ends its wait.                                                                                                    |
+| `BRIDGE_REDELIVERY_GRACE_MS`    | `900000`   | at least 0                            | How long after its first delivery a result keeps being redelivered to an identical retry, so a response cut mid-write is not lost.                                                                                     |
+| `BRIDGE_CLAIM_TTL_MS`           | `86400000` | at least `BRIDGE_REDELIVERY_GRACE_MS` | How long after a job turns terminal its result keeps answering retries if it was never delivered.                                                                                                                      |
+| `BRIDGE_SUBMISSION_UNKNOWN_MS`  | `600000`   | above 120000 and below 21600000 (6 h) | How long an ambiguous create, one whose answer was lost, holds its claim before the claim is released.                                                                                                                 |
+| `BRIDGE_RESUBMIT_WINDOW_MS`     | `3600000`  | at least 1                            | The window of the per-fingerprint resubmission cap. It is also how long after its claim closes a request's digest is erased.                                                                                           |
+| `BRIDGE_MAX_RESUBMITS`          | `3`        | at least 1                            | The most closed claims one fingerprint may have per `BRIDGE_RESUBMIT_WINDOW_MS`, so a retry loop cannot buy unbounded batch work. Over it, `429 bridge_capacity`.                                                      |
+| `BRIDGE_MAX_OPEN_PER_AGENT`     | `16`       | at least 1                            | The most open bridged jobs one agent may have.                                                                                                                                                                         |
+| `BRIDGE_MAX_HELD`               | `256`      | at least 1                            | The most connections one instance holds open for waiting bridged requests.                                                                                                                                             |
+| `BRIDGE_IDENTICAL_SLOTS`        | `4`        | 1–16                                  | How many concurrent open claims one fingerprint may have, for clients that send the same call several times at once.                                                                                                   |
+| `BATCH_BRIDGE_POLL_INTERVAL_MS` | `10000`    | at least 1000                         | How often the bridged poll lane checks open bridged jobs. It is separate from `BATCH_POLL_INTERVAL_MS`, which paces `/v1/batches` jobs.                                                                                |
+
+> **Compose pass-through.** The repo's `docker-compose.yml` forwards only the keys on its app
+> service's `environment:` allowlist, as described above, and the twelve bridge settings are not on
+> it. A value in `.env` is silently ignored by a checkout or installer install until you add the
+> key there (a bare `BRIDGE_MAX_HELD:` line passes it through). The prebuilt-image example passes
+> every variable in `.env` through.
+
+- **Upgrade:** one additive migration runs on boot, with no backfill: every existing tier stays
+  at `refuse`, every existing agent stays not bridge-ready, and every existing batch job stays a
+  `/v1/batches` job. Nothing is bridged until an owner opts a tier in and marks an agent ready.
+- **Deploys:** a bridged request still waiting for its result carries no model output, so at the
+  start of a shutdown it is released at once, before the 15 s stream drain: with a `503`,
+  `Retry-After: PROXY_DRAIN_RETRY_AFTER_S` and `x-should-retry: true` before any header, or one
+  in-stream error frame after an early commit. **Its job keeps running at the provider** and is
+  never cancelled. After the restart the poller resumes it from Postgres and the client's retry
+  attaches to it. A bridged result that is already being written drains like any other stream.
+  Buffered bridged requests no longer hold the shutdown until Compose's 45 s `SIGKILL`.
+- **Privacy:** the digest the bridge stores, how long it lives and what keeps it alive are in
+  [Operations](#operations), beside the backup note.
+- **Rollback:** an older image ignores the new columns. A tier left opted in gets the older
+  `batch_reserved_tier` refusal, and open bridged jobs keep being polled and settled by the older
+  sweep as ordinary batch rows, without delivery. One thing needs your hand **before** you
+  downgrade: an older image does not know the `bridge_echo_unverified` flag, so it would settle,
+  and honour an owner's cancel on, a job polyrouter adopted by matching it to a provider's batch
+  list whose identity it never confirmed, and that batch may not be ours. Fail those non-terminal
+  rows first:
+
+  ```sql
+  UPDATE batch_job
+     SET status = 'failed',
+         error_kind = 'submit_unresolved',
+         settled_cost_micros = 0,
+         terminal_at = now(),
+         stalled_since = NULL,
+         updated_at = now()
+   WHERE bridge_echo_unverified
+     AND status NOT IN ('completed', 'failed', 'expired', 'cancelled');
+  ```
+
+  A budget reservation the failed rows held is recomputed from the remaining open rows at the next
+  reconcile. Digests stay on their rows until a newer image's sweep runs again. To remove them
+  now, run `UPDATE batch_job SET bridge_key = NULL;`. The row and every other column stay.
 
 ### Optional: the semantic embedder (Layer 2 foundation)
 
@@ -477,7 +544,8 @@ informational summary at the target, with the page link on its own line.
 
 - **Upgrade:** pull/re-download the source, then `docker compose -p polyrouter-selfhost up -d --build` — or, on the prebuilt image, `docker compose -p polyrouter-selfhost pull && docker compose -p polyrouter-selfhost up -d`. Migrations run on boot either way.
 - **Backup:** the `polyrouter-pg` volume is the data; `docker compose exec postgres pg_dump -U polyrouter polyrouter > backup.sql`.
-- **Stop/restart:** in-flight streaming responses are drained on `docker stop` — new inference is refused and the app waits up to **15s** for open streams to finish (`streamDrainDeadlineMs`), aborting any still running at that deadline; Compose separately allows 45s (`stop_grace_period`) before SIGKILL. Deploys don't sever live completions that finish within the drain window. Every refused request (a batch results read included) is a `503` carrying `Retry-After` (`PROXY_DRAIN_RETRY_AFTER_S`, default 60) and `x-should-retry: true`, so SDKs and agent harnesses retry after the restart instead of failing the turn.
+- **Backups, WAL and the bridge digest:** a [batch-bridge](./batch-bridge.md#privacy) request is found again by a keyed HMAC-SHA256 digest of its body (`batch_job.bridge_key`), the one prompt-derived value polyrouter stores. It is erased (set to NULL) one resubmission window, `BRIDGE_RESUBMIT_WINDOW_MS` (1 hour by default), after the job's claim closes, so it lives about 75 minutes after delivery and at most about two days from submission. Erasing the column does not rewrite a Postgres write-ahead log, a replica or a backup taken earlier: **the digest stays in WAL, replicas and backups for as long as your retention keeps them.** polyrouter never writes it to a log line, a metric label, an error or an API response. The exception is yours to avoid: Postgres `log_statement`, `log_min_duration_statement` and `auto_explain` record bind parameters, the digest included, when you turn them on. All three are off by default; leave them off, or treat the Postgres log as holding digests, if you enable one.
+- **Stop/restart:** in-flight streaming responses are drained on `docker stop` — new inference is refused and the app waits up to **15s** for open streams to finish (`streamDrainDeadlineMs`), aborting any still running at that deadline; Compose separately allows 45s (`stop_grace_period`) before SIGKILL. Deploys don't sever live completions that finish within the drain window. Every refused request (a batch results read included) is a `503` carrying `Retry-After` (`PROXY_DRAIN_RETRY_AFTER_S`, default 60) and `x-should-retry: true`, so SDKs and agent harnesses retry after the restart instead of failing the turn. A [batch-bridge](#batch-bridge) request still waiting for its result is released at drain start rather than drained, and its job is never cancelled.
 - **One app replica only:** boot migrations take no advisory lock — do not `--scale app`. The dashboard's live event stream also fans out **in-process** for this reason; multi-instance fanout (Redis pub/sub) is a documented graduation, not a supported topology today.
 - **Reverse proxies must not buffer `/api/events`.** The dashboard receives live updates over Server-Sent Events on that one path. polyrouter already sends `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` and heartbeats every 25s (under the usual ~60s idle-reap), but if you front it with nginx/Traefik/Cloudflare you may need to disable response buffering and raise the read timeout for it (nginx: `proxy_buffering off;`). If the stream is blocked the dashboard says **Polling** instead of **Live** and keeps working on its normal refresh — you lose push, never function.
 - **Verify an install:** `scripts/selfhost-smoke.sh` runs the end-to-end smoke pass (health, admin bootstrap, live-stream drain, metadata-only persistence) against a throwaway stack.

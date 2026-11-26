@@ -1,4 +1,11 @@
-import type { AttemptFailureEntry, HarnessType, RouteLeg, RuleMatchType } from '@polyrouter/shared';
+import type {
+  AttemptFailureEntry,
+  BatchJobOrigin,
+  HarnessType,
+  RouteLeg,
+  RuleMatchType,
+  TierInteractiveMode,
+} from '@polyrouter/shared';
 import { API_BASE, PROXY_BASE } from './catalog';
 import { validBudgetProgressIds, type BudgetProgressResponse } from '@polyrouter/shared';
 
@@ -82,6 +89,10 @@ export interface AgentDto {
   prefix: string;
   lastUsedAt: string | null;
   createdAt: string;
+  /** The owner's attestation that this agent's client is set up for the batch bridge's long
+   * waits (add-batch-bridge). It describes the client's settings, not its credential, and a
+   * new agent starts off. */
+  bridgeReady: boolean;
 }
 
 /** Create/rotate carry the raw key + snippet ONCE — held transiently, never stored. */
@@ -353,6 +364,12 @@ export type EffectivePriceSource =
 export interface EffectivePrice {
   inputPricePer1m: number;
   outputPricePer1m: number;
+  /** The cache rates of the SAME source that resolved the pair above (add-batch-bridge): the
+   * synchronous cache rates on `effectivePrice`, the batch cache rates on
+   * `batchEffectivePrice`. Null where no source states one: never `0`, and never the other
+   * mode's rate standing in for it. The batch-bridge confirm dialog reads them. */
+  cacheReadPricePer1m: number | null;
+  cacheWritePricePer1m: number | null;
   isFree: boolean;
   source: EffectivePriceSource;
   estimated: boolean;
@@ -430,6 +447,12 @@ export interface TierDto {
   displayName: string | null;
   description: string | null;
   createdAt: string;
+  /** What a synchronous request naming this tier gets when every entry is reserved for batch
+   * (add-batch-bridge): `refuse` keeps the `batch_reserved_tier` refusal and is every tier's
+   * default, `bridge` serves it through the batch API. A stored `bridge` on a tier whose chain
+   * is no longer wholly reserved still reads `bridge`: it is inert, and the dashboard derives
+   * "inactive" from the chain. */
+  interactiveMode: TierInteractiveMode;
 }
 
 export interface TierEntryModel {
@@ -470,6 +493,16 @@ export interface CreateTierInput {
 export interface UpdateTierInput {
   displayName?: string;
   description?: string;
+  /** Opting in (`bridge`) is judged against the stored chain: a tier that is not wholly
+   * reserved for batch, the seeded `default`, or one whose first reserved entry has no batch
+   * API is refused with a 4xx that names the unmet condition. Opting out is always accepted. */
+  interactiveMode?: TierInteractiveMode;
+}
+
+/** The tier PATCH answer. A PATCH to `refuse` also says how many of the tier's bridged jobs are
+ * still open: they keep being delivered to the requests waiting on them (add-batch-bridge). */
+export interface TierUpdateDto extends TierDto {
+  openBridgedJobs?: number;
 }
 
 /** The CANONICAL routing constants, re-exported from the browser-safe shared
@@ -1176,7 +1209,19 @@ export interface RequestsQuery {
  */
 export interface BatchJobDto {
   id: string;
+  /** Null while a bridged job's provider match is unverified (add-batch-bridge): the id may
+   * name another client's batch on a shared upstream key, so the read withholds it and
+   * `upstreamIdWithheld` says why. Also null before the provider has returned one. */
   upstreamBatchId: string | null;
+  /** Where the job came from: `api` is a `/v1/batches` job the caller polls itself, `bridge`
+   * is the one-item job the batch bridge submitted for an interactive request. */
+  origin: BatchJobOrigin;
+  /** True while `upstreamBatchId` is withheld because the provider match is unverified. */
+  upstreamIdWithheld: boolean;
+  /** Whether the agent's retries still reach this job: true while a bridged job's claim is
+   * open, false once it closed and on every `/v1/batches` job. The only claim state a read
+   * carries. */
+  claimOpen: boolean;
   status: string;
   terminal: boolean;
   endpoint: string;
@@ -1269,6 +1314,10 @@ export interface ApiClient {
   signInSocial(provider: string, callbackURL: string): Promise<{ url: string }>;
   listAgents(): Promise<AgentDto[]>;
   createAgent(input: { name: string; harness: HarnessType }): Promise<AgentReveal>;
+  /** Mark an agent's client as set up (or not) for the batch bridge (`PATCH /agents/:id`,
+   * add-batch-bridge). It changes that flag and nothing else, and answers the agent view
+   * without a key. */
+  patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
   listProviders(): Promise<ProviderDto[]>;
@@ -1312,8 +1361,11 @@ export interface ApiClient {
   removeModel(id: string): Promise<void>;
   listTiers(): Promise<TierDto[]>;
   createTier(input: CreateTierInput): Promise<TierDto>;
-  updateTier(id: string, patch: UpdateTierInput): Promise<TierDto>;
-  deleteTier(id: string): Promise<{ deleted: boolean }>;
+  updateTier(id: string, patch: UpdateTierInput): Promise<TierUpdateDto>;
+  /** `openBridgedJobs` is how many of the tier's batch-bridged jobs were still open when it
+   * was deleted (add-batch-bridge): they still run, settle and are recorded, but a request
+   * naming the deleted key can no longer reach them. */
+  deleteTier(id: string): Promise<{ deleted: boolean; openBridgedJobs: number }>;
   listTierEntries(tierId: string): Promise<TierEntryDto[]>;
   replaceTierEntries(tierId: string, entries: readonly TierEntryInput[]): Promise<TierEntryDto[]>;
   listRules(): Promise<RuleDto[]>;
@@ -1481,6 +1533,8 @@ export const realClient: ApiClient = {
     ),
   listAgents: () => http<AgentDto[]>(`${API_BASE}/agents`),
   createAgent: (input) => http<AgentReveal>(`${API_BASE}/agents`, jsonInit('POST', input)),
+  patchAgent: (id, patch) =>
+    http<AgentDto>(`${API_BASE}/agents/${encodeURIComponent(id)}`, jsonInit('PATCH', patch)),
   rotateAgentKey: (id) =>
     http<AgentReveal>(
       `${API_BASE}/agents/${encodeURIComponent(id)}/rotate-key`,
@@ -1559,11 +1613,15 @@ export const realClient: ApiClient = {
   listTiers: () => http<TierDto[]>(`${API_BASE}/routing/tiers`),
   createTier: (input) => http<TierDto>(`${API_BASE}/routing/tiers`, jsonInit('POST', input)),
   updateTier: (id, patch) =>
-    http<TierDto>(`${API_BASE}/routing/tiers/${encodeURIComponent(id)}`, jsonInit('PATCH', patch)),
+    http<TierUpdateDto>(
+      `${API_BASE}/routing/tiers/${encodeURIComponent(id)}`,
+      jsonInit('PATCH', patch),
+    ),
   deleteTier: (id) =>
-    http<{ deleted: boolean }>(`${API_BASE}/routing/tiers/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    http<{ deleted: boolean; openBridgedJobs: number }>(
+      `${API_BASE}/routing/tiers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
   listTierEntries: (tierId) =>
     http<TierEntryDto[]>(`${API_BASE}/routing/tiers/${encodeURIComponent(tierId)}/entries`),
   replaceTierEntries: (tierId, entries) =>

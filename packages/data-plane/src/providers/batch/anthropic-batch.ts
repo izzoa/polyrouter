@@ -214,6 +214,8 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
       customIdPattern: ANTHROPIC_CUSTOM_ID,
       completionWindowMs: COMPLETION_WINDOW_MS,
       textOnly: false,
+      // A Message Batch echoes nothing polyrouter attached: only a match can find a job.
+      echoesJobId: false,
     },
 
     async submit(input, ctx) {
@@ -298,7 +300,9 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
           const id = rec !== null ? asString(rec['id']) : null;
           if (rec === null || id === null) continue;
           const counts = parseCounts(asRecord(rec['request_counts']));
-          // No metadata echo on a Message Batch: a job cannot be matched by id here.
+          // No metadata echo on a Message Batch: a job cannot be matched by id here. The
+          // creation instant and the item total are what a one-item job is matched by
+          // (add-batch-bridge D10); either is null when the listing omits or malforms it.
           out.push({
             upstreamId: id,
             jobId: null,
@@ -307,6 +311,15 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
               counts,
               asDate(rec['cancel_initiated_at']) !== null,
             ),
+            createdAt: asDate(rec['created_at']),
+            total:
+              counts !== null
+                ? counts.processing +
+                  counts.succeeded +
+                  counts.errored +
+                  counts.canceled +
+                  counts.expired
+                : null,
           });
         }
         return out;

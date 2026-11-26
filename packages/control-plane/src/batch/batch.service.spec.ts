@@ -459,3 +459,85 @@ describe('BatchService.submitOne', () => {
     });
   });
 });
+
+describe('BatchService.awaitCreates (add-batch-bridge task 10.1, design D14)', () => {
+  /** Puts a create in the in-flight set the way a claimed submission does, and hands back its
+   * `finished`: the set is private, and what is under test is the wait over it. */
+  function inFlight(svc: BatchService, jobId: string): () => void {
+    let finished!: () => void;
+    (svc as unknown as { creates: Map<string, Promise<void>> }).creates.set(
+      jobId,
+      new Promise<void>((resolve) => {
+        finished = resolve;
+      }),
+    );
+    return () => {
+      (svc as unknown as { creates: Map<string, Promise<void>> }).creates.delete(jobId);
+      finished();
+    };
+  }
+
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('is true at once when nothing is in flight', async () => {
+    const { svc } = rig();
+    await expect(svc.awaitCreates(5_000)).resolves.toBe(true);
+  });
+
+  it('waits for a create that returns inside the bound, and says so', async () => {
+    const { svc } = rig();
+    const finish = inFlight(svc, 'job-1');
+    let result: boolean | null = null;
+    void svc.awaitCreates(5_000).then((v) => {
+      result = v;
+    });
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(result).toBeNull();
+    finish();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(result).toBe(true);
+  });
+
+  it('gives up at the bound, never cancelling the create, and says so', async () => {
+    const { svc } = rig();
+    inFlight(svc, 'job-1');
+    let result: boolean | null = null;
+    void svc.awaitCreates(5_000).then((v) => {
+      result = v;
+    });
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(result).toBeNull();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(result).toBe(false);
+    // The create is still in the set: nothing here cancels or forgets it.
+    expect(svc.inFlightCreateIds().has('job-1')).toBe(true);
+  });
+
+  it('waits for a create that starts during the wait, inside the same deadline', async () => {
+    const { svc } = rig();
+    const first = inFlight(svc, 'job-1');
+    let result: boolean | null = null;
+    void svc.awaitCreates(5_000).then((v) => {
+      result = v;
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    const second = inFlight(svc, 'job-2');
+    first();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(result).toBeNull();
+    second();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(result).toBe(true);
+  });
+
+  it('leaves no timer behind', async () => {
+    const { svc } = rig();
+    const finish = inFlight(svc, 'job-1');
+    const done = svc.awaitCreates(5_000);
+    finish();
+    await jest.advanceTimersByTimeAsync(0);
+    await done;
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});

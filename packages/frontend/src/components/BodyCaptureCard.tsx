@@ -205,6 +205,15 @@ export function BodyCaptureCard() {
               </For>
             </div>
 
+            {/* The one request class no mode captures (add-batch-bridge, `body-capture`): a request
+                served through the batch bridge is handed over before capture is armed, and its
+                result is read from the provider at each delivery, so an owner who turns capture
+                on is never left believing those bodies are stored. */}
+            <div class="t-caption" style="color:var(--text3)" data-testid="capture-bridge-note">
+              Requests served through the batch bridge are never captured, whatever the mode or an
+              agent’s override.
+            </div>
+
             <div
               class="rs-grid-label t-dense"
               style="display:grid;gap:8px 16px;color:var(--text2);align-items:center"

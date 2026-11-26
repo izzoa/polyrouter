@@ -13,7 +13,12 @@ import {
 import type { Principal } from '@polyrouter/shared/server';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { CreateTierDto, ReplaceEntriesDto, UpdateTierDto } from './routing-config.dto';
-import { RoutingConfigService, type SafeEntry, type SafeTier } from './routing-config.service';
+import {
+  RoutingConfigService,
+  type SafeEntry,
+  type SafeTier,
+  type SafeTierUpdate,
+} from './routing-config.service';
 
 /** `/api/routing/tiers` — session-guarded (global guard), tenant-scoped through
  * the service. Includes the nested ordered-entry chain under `:tierId/entries`. */
@@ -43,7 +48,7 @@ export class TiersController {
     @CurrentPrincipal() principal: Principal,
     @Param('id') id: string,
     @Body() dto: UpdateTierDto,
-  ): Promise<SafeTier> {
+  ): Promise<SafeTierUpdate> {
     return this.svc.updateTier(principal, id, dto);
   }
 
@@ -51,7 +56,7 @@ export class TiersController {
   remove(
     @CurrentPrincipal() principal: Principal,
     @Param('id') id: string,
-  ): Promise<{ deleted: boolean }> {
+  ): Promise<{ deleted: boolean; openBridgedJobs: number }> {
     return this.svc.deleteTier(principal, id);
   }
 

@@ -1,4 +1,5 @@
 import {
+  explicitTierOf,
   resolveRoute,
   resolveBandTarget,
   resolveTarget,
@@ -10,6 +11,7 @@ import {
   type RouteModel,
   type RouteRule,
   type RouteEntry,
+  type RouteTier,
   type RoutingSnapshot,
   bandRuleIsScoped,
 } from './resolve';
@@ -25,6 +27,14 @@ const model = (
   externalModelId,
   variant,
 });
+
+/** A refusing tier with no drain hint: what every tier is until an owner opts one in to the
+ * batch bridge (add-batch-bridge). The two fields are required on `RouteTier`. */
+const routeTier = (
+  id: string,
+  key: string,
+  over: Partial<Pick<RouteTier, 'interactiveMode' | 'bridgeDrainUntil'>> = {},
+): RouteTier => ({ id, key, interactiveMode: 'refuse', bridgeDrainUntil: null, ...over });
 
 const rule = (over: Partial<RouteRule>): RouteRule => ({
   id: over.id ?? 'r1',
@@ -48,10 +58,7 @@ function snap(over: Partial<RoutingSnapshot> = {}): RoutingSnapshot {
     ['t_fast', [{ modelId: 'm_fast', position: 0, mode: 'any' }]],
   ]);
   return {
-    tiers: [
-      { id: 't_default', key: 'default' },
-      { id: 't_fast', key: 'fast' },
-    ],
+    tiers: [routeTier('t_default', 'default'), routeTier('t_fast', 'fast')],
     entriesByTierId: over.entriesByTierId ?? entries,
     rules: over.rules ?? [],
     models: over.models ?? [model('m_def', 'p1', 'gpt-4o-mini'), model('m_fast', 'p1', 'gpt-4o')],
@@ -101,10 +108,7 @@ describe('resolveRoute — phase 1 (model field)', () => {
 
   it('resolves a name that is both a model id and a tier key to the model', () => {
     const s = snap({
-      tiers: [
-        { id: 't_default', key: 'default' },
-        { id: 't_clash', key: 'clash' },
-      ],
+      tiers: [routeTier('t_default', 'default'), routeTier('t_clash', 'clash')],
       models: [model('m_def', 'p1', 'x'), model('m_clash', 'p1', 'clash')],
       entriesByTierId: new Map([
         ['t_default', [{ modelId: 'm_def', position: 0, mode: 'any' }]],
@@ -296,10 +300,7 @@ describe('resolveRoute — tier-header precedence (add-tier-header-precedence)',
   // other-header rule or default.
   it('an empty explicitly-asked tier errors even when an other-header rule matches', () => {
     const s = snap({
-      tiers: [
-        { id: 't_default', key: 'default' },
-        { id: 't_empty', key: 'empty' },
-      ],
+      tiers: [routeTier('t_default', 'default'), routeTier('t_empty', 'empty')],
       entriesByTierId: new Map([['t_default', [{ modelId: 'm_def', position: 0, mode: 'any' }]]]),
       rules: [
         rule({ headerName: 'x-env', headerValue: 'prod', target: 'tier:default', priority: 999 }),
@@ -544,7 +545,7 @@ describe('resolveRoute — typed errors', () => {
   });
 
   it('no_default when there is no default tier', () => {
-    const s = snap({ tiers: [{ id: 't_fast', key: 'fast' }] });
+    const s = snap({ tiers: [routeTier('t_fast', 'fast')] });
     expect(resolveRoute(s, parse(''))).toEqual({ error: 'no_default' });
   });
 
@@ -574,10 +575,7 @@ describe('resolveWorkloadTarget (add-workload-routing)', () => {
   });
   const chainSnap = () =>
     snap({
-      tiers: [
-        { id: 't_default', key: 'default' },
-        { id: 't_coding', key: 'coding' },
-      ],
+      tiers: [routeTier('t_default', 'default'), routeTier('t_coding', 'coding')],
       entriesByTierId: new Map([
         ['t_default', [{ modelId: 'm_def', position: 0, mode: 'any' }]],
         [
@@ -681,10 +679,10 @@ describe('resolveBandTarget with a workload SCOPE (add-workload-scoped-bands)', 
   const twoTiers = () =>
     snap({
       tiers: [
-        { id: 't_default', key: 'default' },
-        { id: 't_fast', key: 'fast' },
-        { id: 't_code', key: 'strong-code' },
-        { id: 't_empty', key: 'empty' },
+        routeTier('t_default', 'default'),
+        routeTier('t_fast', 'fast'),
+        routeTier('t_code', 'strong-code'),
+        routeTier('t_empty', 'empty'),
       ],
       entriesByTierId: new Map([
         ['t_default', [{ modelId: 'm_def', position: 0, mode: 'any' }]],
@@ -999,9 +997,9 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
 
   describe('batch_reserved_tier — every Layer-0 path to a wholly reserved tier', () => {
     const tiers = [
-      { id: 't_default', key: 'default' },
-      { id: 't_fast', key: 'fast' },
-      { id: 't_bo', key: 'batchonly' },
+      routeTier('t_default', 'default'),
+      routeTier('t_fast', 'fast'),
+      routeTier('t_bo', 'batchonly'),
     ];
     const pathModels = [
       model('m_def', 'p1', 'gpt-4o-mini'),
@@ -1091,10 +1089,7 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
   describe('batch_reserved_tier — the smart layers degrade, Layer 0 refuses', () => {
     const smartSnap = (rules: RouteRule[]) =>
       snap({
-        tiers: [
-          { id: 't_default', key: 'default' },
-          { id: 't_bo', key: 'batchonly' },
-        ],
+        tiers: [routeTier('t_default', 'default'), routeTier('t_bo', 'batchonly')],
         models: [model('m_def', 'p1', 'gpt-4o-mini'), model('m_a', 'p1', 'alpha')],
         rules,
         entriesByTierId: new Map([
@@ -1147,5 +1142,125 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
       'batch_only_model',
       'batch_reserved_tier',
     ]);
+  });
+});
+
+describe('explicitTierOf — the phase-1 precedence the batch bridge shares (add-batch-bridge)', () => {
+  // A bridged tier is the case that matters: an opted-in tier whose key a model also answers
+  // to must never be reached as a tier.
+  const bridged = (id: string, key: string): RouteTier =>
+    routeTier(id, key, { interactiveMode: 'bridge' });
+  const base = model('m_base', 'p1', 'gpt-4o');
+  const twin = model('m_twin', 'p1', 'gpt-4o:batch', 'batch');
+
+  it('selects the tier for a pure tier key', () => {
+    const s = snap({ tiers: [routeTier('t_default', 'default'), bridged('t_night', 'overnight')] });
+    expect(explicitTierOf(s, 'overnight')).toEqual({
+      kind: 'tier',
+      tier: expect.objectContaining({ id: 't_night', key: 'overnight' }),
+    });
+    expect(explicitTierOf(s, 'default')).toMatchObject({ kind: 'tier' });
+  });
+
+  it('selects the model for a bare id even when a tier carries the same key', () => {
+    const s = snap({
+      tiers: [routeTier('t_default', 'default'), bridged('t_clash', 'gpt-4o')],
+      models: [base],
+    });
+    expect(explicitTierOf(s, 'gpt-4o')).toEqual({
+      kind: 'model',
+      models: [base],
+      qualified: false,
+    });
+    // ...and resolution agrees: it serves the model, never the tier.
+    expect(resolveRoute(s, parse('gpt-4o'))).toMatchObject({
+      modelId: 'm_base',
+      decisionLayer: 'explicit',
+    });
+  });
+
+  it('selects the model for a provider-qualified id matching an owned row', () => {
+    const s = snap({
+      tiers: [routeTier('t_default', 'default'), bridged('t_clash', 'p1:gpt-4o')],
+      models: [base],
+    });
+    expect(explicitTierOf(s, 'p1:gpt-4o')).toEqual({
+      kind: 'model',
+      models: [base],
+      qualified: true,
+    });
+    expect(resolveRoute(s, parse('p1:gpt-4o'))).toMatchObject({ modelId: 'm_base' });
+  });
+
+  it('selects the model for a NON-routable colliding id, which is refused by name, never bridged', () => {
+    const s = snap({
+      tiers: [routeTier('t_default', 'default'), bridged('t_clash', 'gpt-4o:batch')],
+      models: [base, twin],
+    });
+    expect(explicitTierOf(s, 'gpt-4o:batch')).toEqual({
+      kind: 'model',
+      models: [twin],
+      qualified: false,
+    });
+    expect(explicitTierOf(s, 'p1:gpt-4o:batch')).toEqual({
+      kind: 'model',
+      models: [twin],
+      qualified: true,
+    });
+    expect(resolveRoute(s, parse('gpt-4o:batch'))).toMatchObject({ error: 'batch_only_model' });
+    expect(resolveRoute(s, parse('p1:gpt-4o:batch'))).toMatchObject({ error: 'batch_only_model' });
+  });
+
+  it('selects the model for an AMBIGUOUS colliding id, carrying every owned match', () => {
+    const second = model('m_second', 'p2', 'gpt-4o');
+    const s = snap({
+      tiers: [routeTier('t_default', 'default'), bridged('t_clash', 'gpt-4o')],
+      models: [base, second],
+    });
+    expect(explicitTierOf(s, 'gpt-4o')).toEqual({
+      kind: 'model',
+      models: [base, second],
+      qualified: false,
+    });
+    expect(resolveRoute(s, parse('gpt-4o'))).toMatchObject({ error: 'ambiguous_model' });
+  });
+
+  it('falls through a colon that is part of a bare id, and selects a tier whose key is that string', () => {
+    // `acme:fast` matches no (providerId, externalId) pair, no bare id and no tier here.
+    const s = snap({ tiers: [routeTier('t_default', 'default'), bridged('t_night', 'overnight')] });
+    expect(explicitTierOf(s, 'acme:fast')).toBeNull();
+    // A bare external id containing a colon is still found by the bare-id pass.
+    const colon = model('m_colon', 'p1', 'llama3:8b');
+    expect(explicitTierOf(snap({ models: [colon] }), 'llama3:8b')).toEqual({
+      kind: 'model',
+      models: [colon],
+      qualified: false,
+    });
+  });
+
+  it('selects nothing for auto, an empty field or an unknown name', () => {
+    const s = snap();
+    expect(explicitTierOf(s, 'auto')).toBeNull();
+    expect(explicitTierOf(s, '')).toBeNull();
+    expect(explicitTierOf(s, 'no-such-model')).toBeNull();
+    // resolution keeps its own outcome for each: auto/empty fall through, unknown is an error.
+    expect(resolveRoute(s, parse('no-such-model'))).toEqual({
+      error: 'unknown_model',
+      detail: 'no-such-model',
+    });
+  });
+
+  it('RouteTier carries the bridge mode and drain hint through untouched', () => {
+    const until = new Date('2026-12-01T00:00:00Z');
+    const t = routeTier('t_night', 'overnight', {
+      interactiveMode: 'bridge',
+      bridgeDrainUntil: until,
+    });
+    const sel = explicitTierOf(
+      snap({ tiers: [routeTier('t_default', 'default'), t] }),
+      'overnight',
+    );
+    expect(sel).toEqual({ kind: 'tier', tier: t });
+    expect(sel !== null && sel.kind === 'tier' ? sel.tier.bridgeDrainUntil : null).toBe(until);
   });
 });

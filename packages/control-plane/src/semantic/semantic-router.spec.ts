@@ -24,8 +24,8 @@ const snapshot = (withTargets: boolean): RoutingSnapshot =>
   ({
     tiers: withTargets
       ? [
-          { id: 't-strong', key: 'strong' },
-          { id: 't-cheap', key: 'cheap' },
+          { id: 't-strong', key: 'strong', interactiveMode: 'refuse', bridgeDrainUntil: null },
+          { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
         ]
       : [],
     entriesByTierId: new Map(

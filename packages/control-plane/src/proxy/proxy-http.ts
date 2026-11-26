@@ -1,4 +1,6 @@
 import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
+import { BRIDGE_BATCH_ID_HEADER, type HoldControl } from '../bridge/bridge.types';
+import type { BridgeService } from '../bridge/bridge.service';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import type { ClientProtocol } from './proxy-errors';
@@ -14,9 +16,26 @@ export interface ProxyHttpDeps {
   /** `/v1` stream keepalive + early response commit (add-stream-keepalive). Absent =
    * both disabled (today's wire behavior, headers aside). */
   readonly keepalive?: StreamKeepaliveConfig;
+  /** The batch bridge (add-batch-bridge D3). Absent = a proxy assembled without it (the
+   * hand-wired harnesses): no hook is passed, nothing catches a hand-off, and every request
+   * behaves exactly as it did. */
+  readonly bridge?: BridgeService;
 }
 
 const KEEPALIVE_DISABLED: StreamKeepaliveConfig = { heartbeatMs: 0, earlyCommitMs: 0 };
+
+/**
+ * Sets (or, with `null`, removes) `x-polyrouter-batch-id` on the response, and ONLY while its
+ * headers are unsent: after the first byte the header can no longer change, and a bridge that
+ * believed it had set it would be wrong. True only when it did (add-batch-bridge D3, D13). The
+ * value is a server-generated job id, never request bytes.
+ */
+function setBatchIdHeader(res: Response, jobId: string | null): boolean {
+  if (res.headersSent) return false;
+  if (jobId === null) res.removeHeader(BRIDGE_BATCH_ID_HEADER);
+  else res.setHeader(BRIDGE_BATCH_ID_HEADER, jobId);
+  return true;
+}
 
 /** Branch streaming vs buffered on the request body's `stream` flag. Throws a
  * ProxyError (rendered by the exception filter) on any pre-commit failure. */
@@ -36,13 +55,16 @@ export async function handleInference(
   const agentCalibration =
     (req as { agentCalibration?: AgentCalibrationAttachment }).agentCalibration ?? null;
   const streaming = (body as { stream?: unknown } | null)?.stream === true;
+  // Every hold bound is measured from here (add-batch-bridge D11).
+  const arrivedAt = new Date();
   if (!streaming) {
     // Wire client disconnect to an abort so a buffered fallback walk stops.
     const abort = new AbortController();
     const onClose = (): void => abort.abort();
     res.on('close', onClose);
     try {
-      const wire = await deps.svc.completion(
+      const bridge = deps.bridge;
+      const served = deps.svc.completion(
         principal,
         protocol,
         body,
@@ -50,14 +72,44 @@ export async function handleInference(
         agentId,
         abort.signal,
         agentCalibration,
+        bridge?.hook,
       );
+      // A buffered attempt has no early commit, so `cancelEarlyCommit` has nothing to cancel;
+      // the waiter's binding still decides `x-polyrouter-batch-id` through the same control
+      // (add-batch-bridge D3, U6 Q3), and any error the `/v1` filter renders afterwards carries
+      // it beside the error's own headers.
+      const wire = await (bridge !== undefined && agentId !== null
+        ? served.catch((e: unknown) =>
+            bridge.serve(
+              e,
+              {
+                principal,
+                agentId,
+                bridgeReady: (req as { bridgeReady?: boolean }).bridgeReady === true,
+                protocol,
+                headers: req.headers,
+                wireBody: body,
+                signal: abort.signal,
+                arrivedAt,
+              },
+              {
+                cancelEarlyCommit: () => false,
+                headersSent: () => res.headersSent,
+                setBatchIdHeader: (jobId) => setBatchIdHeader(res, jobId),
+                onFinish: (callback) => {
+                  res.once('finish', callback);
+                },
+              },
+            ),
+          )
+        : served);
       res.status(200).json(wire); // a completion is 200, not Nest's POST-default 201
     } finally {
       res.off('close', onClose);
     }
     return;
   }
-  await pumpSse(deps, protocol, principal, body, req, res, agentId, agentCalibration);
+  await pumpSse(deps, protocol, principal, body, req, res, agentId, agentCalibration, arrivedAt);
 }
 
 async function pumpSse(
@@ -69,6 +121,7 @@ async function pumpSse(
   res: Response,
   agentId: string | null,
   agentCalibration: AgentCalibrationAttachment | null,
+  arrivedAt: Date,
 ): Promise<void> {
   if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
   const ka = deps.keepalive ?? KEEPALIVE_DISABLED;
@@ -116,7 +169,8 @@ async function pumpSse(
     // fallback/cascade continue — and (b) the abort signal, so a client close or a
     // shutdown-drain abort ends the response at once instead of waiting on an
     // upstream that may ignore cancellation (invariant 12).
-    const streamP = deps.svc.stream(
+    const bridge = deps.bridge;
+    const served = deps.svc.stream(
       principal,
       protocol,
       body,
@@ -124,7 +178,48 @@ async function pumpSse(
       abort.signal,
       agentId,
       agentCalibration,
+      bridge?.hook,
     );
+    // The batch bridge's two controls (add-batch-bridge D3): cancel the pending early commit
+    // when the attempt is held pre-header, and put the caller's job id on the headers the early
+    // commit (or the first frame) will send. Nothing else in this pump changes.
+    const hold: HoldControl = {
+      // The early commit has already sent the preamble: the bridge then holds the stream open
+      // with an in-stream bound instead of a pre-header one (design D11).
+      headersSent: () => res.headersSent,
+      cancelEarlyCommit: () => {
+        if (earlyTimer === undefined) return false;
+        clearTimeout(earlyTimer);
+        earlyTimer = undefined;
+        return true;
+      },
+      setBatchIdHeader: (jobId) => setBatchIdHeader(res, jobId),
+      // The response's own `finish`: a stream whose last frame was written and ended, never one
+      // the client cut or the drain deadline destroyed (add-batch-bridge D6, D13).
+      onFinish: (callback) => {
+        res.once('finish', callback);
+      },
+    };
+    const streamP =
+      bridge !== undefined && agentId !== null
+        ? served.catch((e: unknown) =>
+            bridge.serveStream(
+              e,
+              {
+                principal,
+                agentId,
+                bridgeReady: (req as { bridgeReady?: boolean }).bridgeReady === true,
+                protocol,
+                headers: req.headers,
+                wireBody: body,
+                signal: abort.signal,
+                arrivedAt,
+                keepalive: ka,
+              },
+              hold,
+            ),
+          )
+        : served;
     const outcome = await new Promise<
       | { readonly kind: 'ok'; readonly frames: AsyncGenerator<string> }
       | { readonly kind: 'error'; readonly error: unknown }

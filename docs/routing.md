@@ -31,6 +31,16 @@ Naming a reserved model directly still works, because a reservation steers routi
 not an access control. Batch work goes to `POST /v1/batches`, which sends it to the tier's
 lowest-position reserved entry only.
 
+**Batch bridge.** One exception to that refusal is opt-in per tier. A batch-only tier whose
+bridge is turned on (the control in the tier's header on the Routing page) serves a request that
+names the tier's key in the `model` field as a single-item batch job on its lowest-position
+reserved entry, and the agent waits for the result. Nothing else reaches it: the
+`x-polyrouter-tier` header, a header or default rule, `auto`, a band, workload or cascade target
+and the `default` tier are still refused or skipped as above, a tier left at its default still
+answers `400 batch_reserved_tier`, and the `default` tier can never be bridged. Only agents you
+mark bridge-ready on the Agents page can start a bridged request. See
+[Batch bridge](./batch-bridge.md) for the terms, the client settings and the errors.
+
 ## Workload routing
 
 Beside the complexity bands, every `auto` request that Layer 1 evaluates records a

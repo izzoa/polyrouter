@@ -18,6 +18,7 @@ import {
 } from '../batch';
 import { bytesOf, scanTopLevelObject } from './json-stream';
 import {
+  asEpochSeconds,
   asNumber,
   asRecord,
   asString,
@@ -201,6 +202,8 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
       customIdPattern: null,
       completionWindowMs: COMPLETION_WINDOW_MS,
       textOnly: true,
+      // OpenRouter echoes nothing polyrouter attached: only a match can find a job.
+      echoesJobId: false,
     },
 
     async submit(input, ctx) {
@@ -288,11 +291,15 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
           const id = rec !== null ? asString(rec['id']) : null;
           if (rec === null || id === null) continue;
           // OpenRouter echoes nothing polyrouter attached: reconciliation cannot
-          // match a job by id here (D6's bounded window applies).
+          // match a job by id here (D6's bounded window applies). The creation instant and the
+          // item total are what a one-item job is matched by (add-batch-bridge D10); either is
+          // null when the listing omits or malforms it.
           out.push({
             upstreamId: id,
             jobId: null,
             status: mapUpstreamStatus(OPENROUTER_STATUS_MAP, rec['status']),
+            createdAt: asEpochSeconds(rec['created_at']),
+            total: asNumber(asRecord(rec['request_counts'])?.['total']),
           });
         }
         return out;

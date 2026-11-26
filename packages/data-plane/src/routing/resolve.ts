@@ -8,6 +8,7 @@ import {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
+  type TierInteractiveMode,
   batchReservedEntries,
   isNonRoutableVariant,
   isWhollyBatchReserved,
@@ -18,6 +19,17 @@ import {
 export interface RouteTier {
   readonly id: string;
   readonly key: string;
+  /** How an interactive request that would use this tier's batch-reserved entry is answered
+   * (add-batch-bridge): `refuse` (the default, today's `batch_reserved_tier`) or `bridge`.
+   * REQUIRED, like `RouteEntry.mode`, and for the same reason: a snapshot builder or a fixture
+   * that omitted it would silently read as `refuse` and quietly disable a tier the owner
+   * opted in. */
+  readonly interactiveMode: TierInteractiveMode;
+  /** The latest instant an open bridged claim on this tier could still answer a lookup, or
+   * null when none can (add-batch-bridge D5, D7). A tier switched back to `refuse` keeps
+   * re-attaching to work already bought until then. REQUIRED-nullable for the same reason as
+   * `interactiveMode`. */
+  readonly bridgeDrainUntil: Date | null;
 }
 export interface RouteEntry {
   readonly modelId: string;
@@ -464,6 +476,54 @@ export function resolveWorkloadTarget(
   return isRouteError(decision) ? null : decision;
 }
 
+/** What a non-empty, non-`auto` `model` field SELECTS in phase 1 (add-batch-bridge D3):
+ * an owned model (or several sharing the bare id) or a tier. */
+export type ExplicitSelection =
+  | {
+      readonly kind: 'model';
+      /** Every owned model the field names, routable or not: exactly one for a
+       * provider-qualified id, one or more for a bare external id. */
+      readonly models: readonly RouteModel[];
+      /** True when the field was a provider-qualified `<providerId>:<externalId>` naming
+       * this exact row. */
+      readonly qualified: boolean;
+    }
+  | { readonly kind: 'tier'; readonly tier: RouteTier };
+
+/**
+ * The pure phase-1 precedence — the ONE place a `model` field is read as a model or a tier.
+ * An owned model id wins, bare or provider-qualified, routable or not: a name that is both a
+ * model and a tier selects the model (a non-routable twin is refused by name, an ambiguous id
+ * by `ambiguous_model`, never silently rerouted to the tier). Only a name no owned model
+ * answers to selects the tier whose key equals it. Empty, `auto` and an unrecognized name
+ * select nothing (null).
+ *
+ * `resolveRoute` calls it, and the batch bridge reads it to learn whether a request reaches
+ * a tier at all, so a tier whose key collides with an owned model id is never bridged and the
+ * two can never drift apart.
+ */
+export function explicitTierOf(
+  snap: RoutingSnapshot,
+  modelField: string,
+): ExplicitSelection | null {
+  if (modelField.length === 0 || modelField === AUTO_ALIAS) return null;
+  // provider-qualified "<providerId>:<externalId>" (providerId is a UUID → no colon)
+  const colon = modelField.indexOf(':');
+  if (colon > 0) {
+    const providerId = modelField.slice(0, colon);
+    const externalModelId = modelField.slice(colon + 1);
+    const qualified = snap.models.find(
+      (m) => m.providerId === providerId && m.externalModelId === externalModelId,
+    );
+    if (qualified) return { kind: 'model', models: [qualified], qualified: true };
+    // else: the colon was part of a bare model id — fall through.
+  }
+  const matches = snap.models.filter((m) => m.externalModelId === modelField);
+  if (matches.length > 0) return { kind: 'model', models: matches, qualified: false };
+  const tier = snap.tiers.find((t) => t.key === modelField);
+  return tier === undefined ? null : { kind: 'tier', tier };
+}
+
 export function resolveRoute(
   snap: RoutingSnapshot,
   parsed: ParsedRoute,
@@ -474,40 +534,34 @@ export function resolveRoute(
   // first), so only the tier phases need it.
   const resolutionMode: ResolutionMode = parsed.mode ?? 'sync';
 
-  // Phase 1 — an explicit selection in the `model` field terminates here.
+  // Phase 1 — an explicit selection in the `model` field terminates here. WHAT the field
+  // selects is decided by `explicitTierOf`, the one precedence the batch bridge shares, so
+  // the bridge and this resolution can never disagree about what a name selects.
   if (mf.length > 0 && mf !== AUTO_ALIAS) {
-    // provider-qualified "<providerId>:<externalId>" (providerId is a UUID → no colon)
-    const colon = mf.indexOf(':');
-    if (colon > 0) {
-      const providerId = mf.slice(0, colon);
-      const externalModelId = mf.slice(colon + 1);
-      const qualified = snap.models.find(
-        (m) => m.providerId === providerId && m.externalModelId === externalModelId,
-      );
-      if (qualified) {
-        // The exact row decides — even if a routable model elsewhere shares the
-        // bare id, a qualified ask names THIS one (add-model-variant-detection).
-        if (!isRoutable(qualified)) return batchOnlyError(snap, qualified);
-        return modelDecision(qualified, 'explicit', `explicit model ${externalModelId}`);
-      }
-      // else: the colon was part of a bare model id — fall through.
+    const selected = explicitTierOf(snap, mf);
+    // non-empty, unrecognized → a clear error, never a silent default
+    if (selected === null) return { error: 'unknown_model', detail: mf };
+    // tier key (a name that is both a model and a tier resolved to the model above)
+    if (selected.kind === 'tier') {
+      return resolveTier(snap, selected.tier, 'explicit', `explicit tier ${mf}`, resolutionMode);
+    }
+    if (selected.qualified) {
+      // The exact row decides — even if a routable model elsewhere shares the
+      // bare id, a qualified ask names THIS one (add-model-variant-detection).
+      const qualified = selected.models[0]!;
+      if (!isRoutable(qualified)) return batchOnlyError(snap, qualified);
+      return modelDecision(qualified, 'explicit', `explicit model ${qualified.externalModelId}`);
     }
     // Bare external id. Ambiguity is counted over ROUTABLE matches only, so this
     // phase and `GET /v1/models` (which advertises only routable ids) can never
     // disagree about whether an advertised id resolves.
-    const matches = snap.models.filter((m) => m.externalModelId === mf);
-    const routable = matches.filter(isRoutable);
+    const routable = selected.models.filter(isRoutable);
     if (routable.length === 1)
       return modelDecision(routable[0]!, 'explicit', `explicit model ${mf}`);
     if (routable.length > 1) return { error: 'ambiguous_model', detail: mf };
     // No routable match, but the id IS a model the tenant owns: refuse by name
     // rather than send them to qualify an id that cannot serve under any provider.
-    if (matches.length > 0) return batchOnlyError(snap, matches[0]!);
-    // tier key (a name that is both a model and a tier resolved to the model above)
-    const tier = snap.tiers.find((t) => t.key === mf);
-    if (tier) return resolveTier(snap, tier, 'explicit', `explicit tier ${mf}`, resolutionMode);
-    // non-empty, unrecognized → a clear error, never a silent default
-    return { error: 'unknown_model', detail: mf };
+    return batchOnlyError(snap, selected.models[0]!);
   }
 
   // Phase 1 made no selection (empty or `auto`): fall through to header/default.

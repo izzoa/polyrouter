@@ -137,4 +137,105 @@ describe('ProxyMetrics (#21)', () => {
     expect(await a.metricsText()).toContain('provider="only-a"');
     expect(await b.metricsText()).not.toContain('provider="only-a"');
   });
+
+  // add-batch-bridge design D19: the bridge series, on a closed label set and batch-scale buckets.
+  describe('the bridge series (add-batch-bridge, design D19)', () => {
+    const OUTCOMES = [
+      'submitted',
+      'attached',
+      'delivered',
+      'redelivered',
+      'pending',
+      'released',
+      'aborted',
+      'refused',
+      'capacity',
+    ] as const;
+
+    it('counts each outcome under its one label, and nothing else', async () => {
+      const m = new ProxyMetrics();
+      for (const outcome of OUTCOMES) m.recordBridge(outcome);
+      m.recordBridge('pending');
+      const text = await m.metricsText();
+      for (const outcome of OUTCOMES) {
+        const n = outcome === 'pending' ? 2 : 1;
+        expect(text).toContain(
+          `polyrouter_bridge_requests_total{outcome="${outcome}"} ${String(n)}`,
+        );
+      }
+      // The one label is the outcome: no provider, model, tier, agent, job or digest.
+      const series = text
+        .split('\n')
+        .filter((l) => l.startsWith('polyrouter_bridge_requests_total{'));
+      expect(series).toHaveLength(OUTCOMES.length);
+      for (const line of series) {
+        expect(line).toMatch(/^polyrouter_bridge_requests_total\{outcome="[a-z]+"\} \d+$/);
+      }
+    });
+
+    it('reads the open bridged jobs as a gauge, never below zero', async () => {
+      const m = new ProxyMetrics();
+      m.setBridgeOpenJobs(2);
+      expect(await m.metricsText()).toContain('polyrouter_bridge_open_jobs 2');
+      m.setBridgeOpenJobs(-4);
+      expect(await m.metricsText()).toContain('polyrouter_bridge_open_jobs 0');
+    });
+
+    it('keeps `batch_active` and `bridge_open_jobs` as two series, so no job counts twice', async () => {
+      const m = new ProxyMetrics();
+      m.observeBatchSweep(1, []);
+      m.setBridgeOpenJobs(2);
+      const text = await m.metricsText();
+      expect(text).toContain('polyrouter_batch_active 1');
+      expect(text).toContain('polyrouter_bridge_open_jobs 2');
+    });
+
+    it('buckets a turnaround on a batch scale: a 90-minute job lands in a finite bucket, not +Inf', async () => {
+      const m = new ProxyMetrics();
+      m.observeBridgeTurnaround('openai-prod', 90 * 60);
+      const text = await m.metricsText();
+      const bucket = (le: string): string =>
+        `polyrouter_bridge_turnaround_seconds_bucket{le="${le}",provider="openai-prod"}`;
+      expect(text).toContain(`${bucket('60')} 0`);
+      expect(text).toContain(`${bucket('3600')} 0`);
+      expect(text).toContain(`${bucket('7200')} 1`);
+      expect(text).toContain(`${bucket('172800')} 1`);
+      expect(text).toContain(
+        'polyrouter_bridge_turnaround_seconds_count{provider="openai-prod"} 1',
+      );
+      // The ladder spans one minute to forty-eight hours, and carries only the provider.
+      const les = [
+        ...text.matchAll(/polyrouter_bridge_turnaround_seconds_bucket\{le="([^"]+)"/g),
+      ].map((x) => x[1]!);
+      expect(les).toEqual([
+        '60',
+        '300',
+        '900',
+        '1800',
+        '3600',
+        '7200',
+        '14400',
+        '28800',
+        '43200',
+        '86400',
+        '172800',
+        '+Inf',
+      ]);
+    });
+
+    it('counts undelivered paid work per provider', async () => {
+      const m = new ProxyMetrics();
+      m.recordBridgeUndelivered('openai-prod');
+      m.recordBridgeUndelivered('openai-prod');
+      expect(await m.metricsText()).toContain(
+        'polyrouter_bridge_undelivered_total{provider="openai-prod"} 2',
+      );
+    });
+
+    it('swallows a bad observation instead of throwing into a request', () => {
+      const m = new ProxyMetrics();
+      expect(() => m.observeBridgeTurnaround('p', Number.NaN)).not.toThrow();
+      expect(() => m.recordBridge('bogus' as never)).not.toThrow();
+    });
+  });
 });

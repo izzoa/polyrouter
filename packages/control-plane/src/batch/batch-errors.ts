@@ -6,7 +6,7 @@
  * Budget-exceeded (402) and enforcement-unavailable (503) reuse the proxy's own
  * constructors; a failed submit reuses the provider-error taxonomy.
  */
-import { ProxyError, type ClientProtocol } from '../proxy/proxy-errors';
+import { BATCH_UNBOUNDED_MESSAGE, ProxyError, type ClientProtocol } from '../proxy/proxy-errors';
 import type { BudgetHit } from '../budgets/budget-service';
 
 export type BatchErrorKind =
@@ -54,8 +54,9 @@ export const BATCH_ERROR_MAP: Readonly<Record<BatchErrorKind, Mapped>> = {
   },
   batch_unbounded: {
     status: 400,
-    message:
-      'the batch cost cannot be bounded under a block budget: set max_tokens on every item or use a model with a known batch rate and output cap',
+    // Declared in `proxy-errors.ts`, which the batch bridge's mapping also reads, so the two
+    // surfaces share one message (add-batch-bridge).
+    message: BATCH_UNBOUNDED_MESSAGE,
     type: 'invalid_request_error',
   },
   batch_not_found: {

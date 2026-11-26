@@ -42,6 +42,8 @@ function model(id: string, over: Partial<Model> = {}): Model {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -63,10 +65,38 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
   return {
     rules: [],
     tiers: [
-      { id: 't-coding', key: 'coding', displayName: null, description: null, createdAt: T0 },
-      { id: 't-empty', key: 'empty', displayName: null, description: null, createdAt: T0 },
-      { id: 't-batch', key: 'batchonly', displayName: null, description: null, createdAt: T0 },
-      { id: 't-default', key: 'default', displayName: null, description: null, createdAt: T0 },
+      {
+        interactiveMode: 'refuse',
+        id: 't-coding',
+        key: 'coding',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 't-empty',
+        key: 'empty',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 't-batch',
+        key: 'batchonly',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 't-default',
+        key: 'default',
+        displayName: null,
+        description: null,
+        createdAt: T0,
+      },
     ],
     tierEntries: {
       't-coding': [

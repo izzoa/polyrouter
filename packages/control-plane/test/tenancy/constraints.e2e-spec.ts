@@ -1,3 +1,4 @@
+import { BATCH_JOB_NON_TERMINAL_STATUSES } from '@polyrouter/shared';
 import type {
   BatchJobInsertInput,
   BatchJobsCursor,
@@ -377,6 +378,293 @@ describe('batch_job (add-batch-inference, task 2.1): metadata only, invariants i
       ]),
       'request_log_batch_price_mode_compat',
     );
+  });
+});
+
+describe('batch bridge columns (add-batch-bridge, task 2.2): checks and the claim index in the database', () => {
+  /** Raw SQL throughout: the accessors are not under test here (task 4.2 builds them), the
+   * CHECKs and the claim index are, so nothing above the database can pre-empt them. */
+  const rejects = async (p: Promise<unknown>, constraint: string): Promise<void> => {
+    const err: unknown = await p.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ code: '23514', constraint });
+  };
+  const hex = (n: number): string => n.toString(16).padStart(64, '0');
+  const NON_TERMINAL = BATCH_JOB_NON_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', ');
+
+  const insertTier = (
+    owner_user_id: string,
+    key: string,
+    over: Record<string, unknown> = {},
+  ): Promise<unknown> => {
+    const row: Record<string, unknown> = { id: crypto.randomUUID(), owner_user_id, key, ...over };
+    const cols = Object.keys(row);
+    return harness.pool.query(
+      `INSERT INTO tier (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols
+        .map((_, i) => `$${String(i + 1)}`)
+        .join(', ')})`,
+      cols.map((c) => row[c]),
+    );
+  };
+
+  /** A row whose `undefined` overrides are DROPPED, so a case can omit a column entirely
+   * (what an older image does) rather than write NULL to it. */
+  const jobRow = (
+    owner_user_id: string,
+    over: Record<string, unknown> = {},
+  ): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(baseJob(owner_user_id, over)).filter(([, value]) => value !== undefined),
+    );
+  const baseJob = (
+    owner_user_id: string,
+    over: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id: crypto.randomUUID(),
+    owner_user_id,
+    agent_id: 'agent-1',
+    provider_id: 'prov-1',
+    model_id: 'model-1',
+    endpoint: '/v1/chat/completions',
+    protocol: 'openai_compatible',
+    status: 'submitting',
+    item_count: 1,
+    estimated_input_tokens: 100,
+    price_mode: 'batch',
+    completion_window_ms: 86_400_000,
+    origin: 'bridge',
+    ...over,
+  });
+  const insertJob = (
+    owner_user_id: string,
+    over: Record<string, unknown> = {},
+  ): Promise<unknown> => {
+    const row = jobRow(owner_user_id, over);
+    const cols = Object.keys(row);
+    return harness.pool.query(
+      `INSERT INTO batch_job (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols
+        .map((_, i) => `$${String(i + 1)}`)
+        .join(', ')})`,
+      cols.map((c) => row[c]),
+    );
+  };
+
+  /** The statement the bridge's inserter will issue (task 4.2): a claim that loses the race
+   * writes nothing and raises nothing, so Postgres prints no `Key (…)=(…)` line. */
+  const claim = async (
+    owner_user_id: string,
+    over: Record<string, unknown> = {},
+  ): Promise<string[]> => {
+    const row = jobRow(owner_user_id, { bridge_key: hex(1), bridge_slot: 0, ...over });
+    const cols = Object.keys(row);
+    const res = await harness.pool.query<{ id: string }>(
+      `INSERT INTO batch_job (${cols.map((c) => `"${c}"`).join(', ')})
+       VALUES (${cols.map((_, i) => `$${String(i + 1)}`).join(', ')})
+       ON CONFLICT (owner_user_id, agent_id, bridge_key, bridge_slot)
+         WHERE bridge_key IS NOT NULL AND bridge_closed_at IS NULL AND status IN (${NON_TERMINAL})
+       DO NOTHING RETURNING id`,
+      cols.map((c) => row[c]),
+    );
+    return res.rows.map((r) => r.id);
+  };
+  const openClaimRows = async (owner_user_id: string): Promise<number> =>
+    (
+      await harness.pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM batch_job WHERE owner_user_id = $1`,
+        [owner_user_id],
+      )
+    ).rows[0]!.n;
+
+  it('every tier mode CHECK rejects its write by name, and the default tier can never be bridged', async () => {
+    const fresh = await harness.createTestPrincipal('bridge-tier-checks');
+    // The column defaults to `refuse`, and the legal values are accepted.
+    await insertTier(fresh.userId, 'default');
+    await insertTier(fresh.userId, 'plain');
+    await insertTier(fresh.userId, 'overnight', { interactive_mode: 'bridge' });
+    await insertTier(fresh.userId, 'explicit-refuse', { interactive_mode: 'refuse' });
+    const modes = await harness.pool.query<{ key: string; interactive_mode: string }>(
+      `SELECT key, interactive_mode FROM tier WHERE owner_user_id = $1 ORDER BY key`,
+      [fresh.userId],
+    );
+    expect(Object.fromEntries(modes.rows.map((r) => [r.key, r.interactive_mode]))).toEqual({
+      default: 'refuse',
+      plain: 'refuse',
+      overnight: 'bridge',
+      'explicit-refuse': 'refuse',
+    });
+    // A value outside the set.
+    await rejects(
+      insertTier(fresh.userId, 'x1', { interactive_mode: 'both' }),
+      'tier_interactive_mode_valid',
+    );
+    // NULL is refused by NOT NULL, not by the CHECK (a CHECK passes NULL).
+    await expect(insertTier(fresh.userId, 'x2', { interactive_mode: null })).rejects.toMatchObject({
+      code: '23502',
+    });
+    // `bridge` on the key `default`, by insert and by update.
+    const other = await harness.createTestPrincipal('bridge-tier-checks-2');
+    await rejects(
+      insertTier(other.userId, 'default', { interactive_mode: 'bridge' }),
+      'tier_default_never_bridged',
+    );
+    await rejects(
+      harness.pool.query(
+        `UPDATE tier SET interactive_mode = 'bridge' WHERE owner_user_id = $1 AND key = 'default'`,
+        [fresh.userId],
+      ),
+      'tier_default_never_bridged',
+    );
+    // A non-default tier can be switched both ways, and the hint is a plain nullable timestamp.
+    await harness.pool.query(
+      `UPDATE tier SET interactive_mode = 'bridge', bridge_drain_until = now() + interval '1 day'
+       WHERE owner_user_id = $1 AND key = 'plain'`,
+      [fresh.userId],
+    );
+    await harness.pool.query(
+      `UPDATE tier SET interactive_mode = 'refuse' WHERE owner_user_id = $1 AND key = 'plain'`,
+      [fresh.userId],
+    );
+  });
+
+  it('the origin CHECK and the api-has-no-bridge-state CHECK reject every violating write', async () => {
+    const fresh = await harness.createTestPrincipal('bridge-job-checks');
+    // A job that omits every new column is an `api` job with no bridge state.
+    await insertJob(fresh.userId, { origin: undefined });
+    const row = await harness.pool.query(
+      `SELECT origin, bridge_key, bridge_echo_unverified FROM batch_job WHERE owner_user_id = $1`,
+      [fresh.userId],
+    );
+    expect(row.rows).toEqual([{ origin: 'api', bridge_key: null, bridge_echo_unverified: false }]);
+
+    await rejects(insertJob(fresh.userId, { origin: 'bridg' }), 'batch_job_origin_valid');
+    await expect(insertJob(fresh.userId, { origin: null })).rejects.toMatchObject({
+      code: '23502',
+    });
+    // Each bridge column on an `api` row, one at a time.
+    const state: Array<[string, unknown]> = [
+      ['bridge_key', hex(2)],
+      ['bridge_slot', 0],
+      ['requested_max_tokens', 1024],
+      ['bridge_delivered_at', new Date()],
+      ['bridge_closed_at', new Date()],
+      ['bridge_echo_unverified', true],
+    ];
+    for (const [column, value] of state) {
+      await rejects(
+        insertJob(fresh.userId, { origin: 'api', [column]: value }),
+        'batch_job_api_has_no_bridge_state',
+      );
+    }
+    // An update that gives a live `api` job bridge state is refused the same way.
+    const id = crypto.randomUUID();
+    await insertJob(fresh.userId, { id, origin: 'api' });
+    await rejects(
+      harness.pool.query(`UPDATE batch_job SET bridge_key = $2 WHERE id = $1`, [id, hex(3)]),
+      'batch_job_api_has_no_bridge_state',
+    );
+    await rejects(
+      harness.pool.query(`UPDATE batch_job SET bridge_echo_unverified = true WHERE id = $1`, [id]),
+      'batch_job_api_has_no_bridge_state',
+    );
+    // A bridge row carries all of it, and nothing about its digest is constrained in shape
+    // (the inserter validates; a CHECK would print the failing row to the server log).
+    await insertJob(fresh.userId, {
+      origin: 'bridge',
+      bridge_key: hex(4),
+      bridge_slot: 3,
+      requested_max_tokens: 4096,
+      bridge_echo_unverified: true,
+    });
+    await insertJob(fresh.userId, {
+      origin: 'bridge',
+      bridge_key: 'not-a-digest',
+      bridge_slot: 40,
+    });
+  });
+
+  it('one open claim per slot: a duplicate claim writes one row and raises nothing', async () => {
+    const a = await harness.createTestPrincipal('bridge-claim-a');
+    const b = await harness.createTestPrincipal('bridge-claim-b');
+    // Two claims for the same owner, agent, key and slot: the first writes, the second
+    // is a silent no-op that returns no row.
+    expect(await claim(a.userId)).toHaveLength(1);
+    expect(await claim(a.userId)).toHaveLength(0);
+    expect(await claim(a.userId)).toHaveLength(0);
+    expect(await openClaimRows(a.userId)).toBe(1);
+
+    // Each of these differs in one respect and never conflicts.
+    expect(await claim(a.userId, { bridge_slot: 1 })).toHaveLength(1); // another slot
+    expect(await claim(a.userId, { agent_id: 'agent-2' })).toHaveLength(1); // another agent
+    expect(await claim(a.userId, { bridge_key: hex(9) })).toHaveLength(1); // another key
+    expect(await claim(b.userId)).toHaveLength(1); // another owner
+    expect(await openClaimRows(a.userId)).toBe(4);
+    expect(await openClaimRows(b.userId)).toBe(1);
+
+    // A closed claim and a terminal row sit outside the predicate: the same key and slot
+    // can be claimed beside any number of them.
+    const c = await harness.createTestPrincipal('bridge-claim-c');
+    await insertJob(c.userId, { bridge_key: hex(1), bridge_slot: 0, bridge_closed_at: new Date() });
+    await insertJob(c.userId, {
+      bridge_key: hex(1),
+      bridge_slot: 0,
+      status: 'completed',
+      terminal_at: new Date(),
+    });
+    await insertJob(c.userId, {
+      bridge_key: hex(1),
+      bridge_slot: 0,
+      status: 'failed',
+      terminal_at: new Date(),
+      bridge_closed_at: new Date(),
+    });
+    expect(await claim(c.userId)).toHaveLength(1);
+    expect(await claim(c.userId)).toHaveLength(0); // and now the open one holds it again
+    // Every non-terminal status holds the claim.
+    for (const [i, status] of BATCH_JOB_NON_TERMINAL_STATUSES.entries()) {
+      const d = await harness.createTestPrincipal(`bridge-claim-status-${status}`);
+      expect(await claim(d.userId, { status, bridge_key: hex(100 + i) })).toHaveLength(1);
+      expect(await claim(d.userId, { bridge_key: hex(100 + i) })).toHaveLength(0);
+    }
+    // A row with no key never conflicts, however many there are.
+    const e = await harness.createTestPrincipal('bridge-claim-null-key');
+    for (let i = 0; i < 3; i++) {
+      await insertJob(e.userId, { origin: 'bridge', bridge_key: null, bridge_slot: 0 });
+    }
+    expect(await openClaimRows(e.userId)).toBe(3);
+
+    // Concurrent claims for one slot: exactly one wins, none raises.
+    const f = await harness.createTestPrincipal('bridge-claim-race');
+    const raced = await Promise.all(
+      Array.from({ length: 6 }, () => claim(f.userId, { bridge_key: hex(7) })),
+    );
+    expect(raced.filter((ids) => ids.length === 1)).toHaveLength(1);
+    expect(await openClaimRows(f.userId)).toBe(1);
+  });
+
+  it('erasing a digest keeps the row and every other column, and frees the claim', async () => {
+    const fresh = await harness.createTestPrincipal('bridge-erasure');
+    const [id] = await claim(fresh.userId, { requested_max_tokens: 512 });
+    expect(id).toBeDefined();
+    expect(await claim(fresh.userId)).toHaveLength(0); // held
+    const before = (await harness.pool.query(`SELECT * FROM batch_job WHERE id = $1`, [id]))
+      .rows[0] as Record<string, unknown>;
+
+    await harness.pool.query(`UPDATE batch_job SET bridge_key = NULL WHERE id = $1`, [id]);
+
+    const after = (await harness.pool.query(`SELECT * FROM batch_job WHERE id = $1`, [id]))
+      .rows[0] as Record<string, unknown>;
+    expect(after).toEqual({ ...before, bridge_key: null });
+    expect(after).toMatchObject({ origin: 'bridge', bridge_slot: 0, requested_max_tokens: 512 });
+    // The row left the claim, lookup and erasure indexes, so the same key and slot claims anew.
+    expect(await claim(fresh.userId)).toHaveLength(1);
+    expect(await openClaimRows(fresh.userId)).toBe(2);
+    const indexed = await harness.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM batch_job WHERE owner_user_id = $1 AND bridge_key IS NOT NULL`,
+      [fresh.userId],
+    );
+    expect(indexed.rows[0]!.n).toBe(1);
   });
 });
 

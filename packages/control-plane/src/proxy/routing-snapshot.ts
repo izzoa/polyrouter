@@ -38,7 +38,15 @@ export async function loadRoutingSnapshot(
     }),
   );
   const snapshot: RoutingSnapshot = {
-    tiers: tiers.map((t) => ({ id: t.id, key: t.key })),
+    tiers: tiers.map((t) => ({
+      id: t.id,
+      key: t.key,
+      // add-batch-bridge: both ride the SAME `tiers.list` read (no extra query on the hot
+      // path). Anything but an explicit `bridge` reads as `refuse`, so a stale or unknown
+      // value fails closed to today's refusal rather than opting a tier in.
+      interactiveMode: t.interactiveMode === 'bridge' ? 'bridge' : 'refuse',
+      bridgeDrainUntil: t.bridgeDrainUntil ?? null,
+    })),
     entriesByTierId,
     rules: rules.map((r) => ({
       id: r.id,

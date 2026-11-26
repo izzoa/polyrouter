@@ -1386,9 +1386,18 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
   const TYPE_OF = (column: string): string =>
     column === 'cache_write_1h_tokens' ? 'integer' : 'double precision';
   /** Columns a LATER migration adds to these tables (the folder is migrated in full).
-   * A change that adds a `request_log`/`request_attempt` column after this one lists it
-   * here, so this describe keeps judging only its own migration. Empty today. */
-  const LATER: string[] = [];
+   * A change that adds a `request_log`/`request_attempt`/`batch_job` column after this one
+   * lists it here, so this describe keeps judging only its own migration. Today: the batch
+   * bridge's `batch_job` columns (add-batch-bridge). */
+  const LATER: string[] = [
+    'origin',
+    'bridge_key',
+    'bridge_slot',
+    'requested_max_tokens',
+    'bridge_delivered_at',
+    'bridge_closed_at',
+    'bridge_echo_unverified',
+  ];
 
   /** The migrations folder truncated just before this change's migration (journal + SQL
    * files only — the migrator reads nothing else). */
@@ -1797,6 +1806,374 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
     await runMigrations(drizzle(pool));
     expect(await appliedCount()).toBe(applied);
     for (const table of TABLES) {
+      expect(await columnsOf(table)).toEqual(cols[table]);
+      expect(await rowsOf(table)).toEqual(rows[table]);
+    }
+  }, 60_000);
+});
+
+describe('batch bridge columns migration (database-schema, add-batch-bridge)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_bridge_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  const OWNER = 'u-mig-bridge';
+  const MARKER = 'ADD COLUMN "bridge_ready"';
+
+  /** Exactly the columns this migration adds, per table, with the type, nullability and
+   * default each must carry (the spec's "columns carry their types, defaults and
+   * constraints" scenario). */
+  const ADDED: Record<
+    string,
+    Record<string, { type: string; nullable: boolean; dflt: string | null }>
+  > = {
+    tier: {
+      interactive_mode: { type: 'text', nullable: false, dflt: "'refuse'::text" },
+      bridge_drain_until: { type: 'timestamp with time zone', nullable: true, dflt: null },
+    },
+    agent: { bridge_ready: { type: 'boolean', nullable: false, dflt: 'false' } },
+    batch_job: {
+      origin: { type: 'text', nullable: false, dflt: "'api'::text" },
+      bridge_key: { type: 'text', nullable: true, dflt: null },
+      bridge_slot: { type: 'smallint', nullable: true, dflt: null },
+      requested_max_tokens: { type: 'integer', nullable: true, dflt: null },
+      bridge_delivered_at: { type: 'timestamp with time zone', nullable: true, dflt: null },
+      bridge_closed_at: { type: 'timestamp with time zone', nullable: true, dflt: null },
+      bridge_echo_unverified: { type: 'boolean', nullable: false, dflt: 'false' },
+    },
+  };
+  const TABLES = Object.keys(ADDED);
+  /** Tables the migration must leave exactly as they were. */
+  const UNTOUCHED = ['request_log', 'request_attempt'];
+  const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('batch bridge migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-bridge-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const columnsOf = async (table: string): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 ORDER BY column_name`,
+        [table],
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+  /** A row with this migration's columns set aside, for "no other value changed". */
+  const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+    );
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    // `DROP DATABASE … WITH (FORCE)` in afterAll terminates any connection still closing; the
+    // resulting `57P01` on an idle client must not surface as an uncaught exception.
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('adds defaulted columns to three tables without touching a single pre-existing row or column', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    for (const table of TABLES) {
+      for (const column of addedColumns(table)) {
+        expect(await columnsOf(table)).not.toContain(column); // the "before" world
+      }
+    }
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-bridge@example.test')`,
+      [OWNER],
+    );
+    // Tiers: the seeded `default` and two configured ones.
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key, display_name, description)
+       VALUES ('T-default', $1, 'default', 'Default', NULL),
+              ('T-fast', $1, 'fast', 'Fast', 'cheap and quick'),
+              ('T-overnight', $1, 'overnight', NULL, NULL)`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-1', $1, 'one', 'h1', 'poly_aaaa1111', 'claude_code'),
+              ('A-2', $1, 'two', 'h2', 'poly_bbbb2222', 'generic')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-api', $1, 'P-api', 'api_key', 'anthropic_compatible')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          usage_estimated, cost, billed, duration_ms, status)
+       VALUES ('L-1', $1, 'default', 'default tier', 100, 4, false, 0.001, true, 5, 'success')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens, cost,
+          status, usage_estimated)
+       VALUES ('RA-1', 'L-1', $1, 0, 100, 4, 0.001, 'success', false)`,
+      [OWNER],
+    );
+    // Batch jobs in every status, each with its submit-time snapshot.
+    for (const status of BATCH_JOB_STATUSES) {
+      await pool.query(
+        `INSERT INTO batch_job
+           (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+            item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+            output_price_snapshot, price_version_id, price_source, completion_window_ms,
+            terminal_at, upstream_batch_id)
+         VALUES ($1, $2, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible', $3,
+                 4, 400, 'batch', 1, 5, 'MP-1', 'bundled', 86400000, $4, $5)`,
+        [
+          `J-${status}`,
+          OWNER,
+          status,
+          isBatchJobTerminal(status) ? new Date() : null,
+          `batch_${status}`,
+        ],
+      );
+    }
+
+    const colsBefore: Record<string, string[]> = {};
+    const rowsBefore: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      colsBefore[table] = await columnsOf(table);
+      rowsBefore[table] = await rowsOf(table);
+    }
+    expect(rowsBefore['tier']).toHaveLength(3);
+    expect(rowsBefore['agent']).toHaveLength(2);
+    expect(rowsBefore['batch_job']).toHaveLength(BATCH_JOB_STATUSES.length);
+
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+
+    for (const table of TABLES) {
+      // Each new column: the right type, nullability and default.
+      const cols = await pool.query<{
+        column_name: string;
+        data_type: string;
+        is_nullable: string;
+        column_default: string | null;
+      }>(
+        `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)
+         ORDER BY column_name`,
+        [table, addedColumns(table)],
+      );
+      expect(cols.rows).toEqual(
+        addedColumns(table)
+          .sort()
+          .map((column_name) => ({
+            column_name,
+            data_type: ADDED[table]![column_name]!.type,
+            is_nullable: ADDED[table]![column_name]!.nullable ? 'YES' : 'NO',
+            column_default: ADDED[table]![column_name]!.dflt,
+          })),
+      );
+      // The table holds exactly its old columns plus these.
+      expect(await columnsOf(table)).toEqual(
+        [...colsBefore[table]!, ...addedColumns(table)].sort(),
+      );
+      // No other value on any row changed.
+      const after = await rowsOf(table);
+      expect(after).toHaveLength(rowsBefore[table]!.length);
+      expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
+    }
+
+    // Every tier refuses with no drain hint (the seeded `default` included), every agent is
+    // unready, and every job is an `api` job with no bridge state.
+    for (const row of await rowsOf('tier')) {
+      expect(row).toMatchObject({ interactive_mode: 'refuse', bridge_drain_until: null });
+    }
+    expect((await rowsOf('tier')).map((r) => r['key'])).toEqual(
+      expect.arrayContaining(['default', 'fast', 'overnight']),
+    );
+    for (const row of await rowsOf('agent')) expect(row['bridge_ready']).toBe(false);
+    for (const row of await rowsOf('batch_job')) {
+      expect(row).toMatchObject({
+        origin: 'api',
+        bridge_key: null,
+        bridge_slot: null,
+        requested_max_tokens: null,
+        bridge_delivered_at: null,
+        bridge_closed_at: null,
+        bridge_echo_unverified: false,
+      });
+    }
+    // The ledger tables gain no column at all.
+    for (const table of UNTOUCHED) {
+      expect(await columnsOf(table)).toEqual(colsBefore[table]);
+      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+    }
+  }, 120_000);
+
+  it('carries each CHECK and each of the six indexes, with every partial predicate, DESC and NULLS FIRST', async () => {
+    const checks = new Map(
+      (
+        await pool.query<{ name: string; def: string }>(
+          `SELECT c.conname AS name, pg_get_constraintdef(c.oid) AS def FROM pg_constraint c
+           JOIN pg_class t ON t.oid = c.conrelid
+           WHERE t.relname IN ('tier', 'batch_job') AND c.contype = 'c'`,
+        )
+      ).rows.map((r) => [r.name, r.def]),
+    );
+    expect(checks.get('tier_interactive_mode_valid')).toContain("'refuse'");
+    expect(checks.get('tier_interactive_mode_valid')).toContain("'bridge'");
+    expect(checks.get('tier_default_never_bridged')).toMatch(/key.*<>.*'default'/);
+    expect(checks.get('batch_job_origin_valid')).toContain("'api'");
+    expect(checks.get('batch_job_origin_valid')).toContain("'bridge'");
+    const noState = checks.get('batch_job_api_has_no_bridge_state') ?? '';
+    for (const column of [
+      'bridge_key',
+      'bridge_slot',
+      'requested_max_tokens',
+      'bridge_delivered_at',
+      'bridge_closed_at',
+      'bridge_echo_unverified',
+    ]) {
+      expect(noState).toContain(column);
+    }
+
+    const indexes = new Map(
+      (
+        await pool.query<{ indexname: string; indexdef: string }>(
+          `SELECT indexname, indexdef FROM pg_indexes
+           WHERE schemaname = 'public' AND tablename = 'batch_job'`,
+        )
+      ).rows.map((r) => [r.indexname, r.indexdef]),
+    );
+    const NON_TERMINAL =
+      "'submitting'::text, 'submission_unknown'::text, 'validating'::text, 'in_progress'::text, 'finalizing'::text, 'cancelling'::text";
+    // The claim: unique, partial on a digest, an open claim and the non-terminal statuses.
+    const claim = indexes.get('batch_job_bridge_claim_unique') ?? '';
+    expect(claim).toContain('CREATE UNIQUE INDEX');
+    expect(claim).toContain('(owner_user_id, agent_id, bridge_key, bridge_slot)');
+    expect(claim).toContain('bridge_key IS NOT NULL');
+    expect(claim).toContain('bridge_closed_at IS NULL');
+    expect(claim).toContain(NON_TERMINAL);
+    // The lookup: newest first.
+    const lookup = indexes.get('batch_job_bridge_lookup_idx') ?? '';
+    expect(lookup).toContain('(owner_user_id, agent_id, bridge_key, submitted_at DESC)');
+    expect(lookup).toContain('WHERE (bridge_key IS NOT NULL)');
+    // Open-count and lane: bridged and non-terminal only.
+    for (const name of ['batch_job_bridge_open_idx', 'batch_job_bridge_lane_idx']) {
+      const def = indexes.get(name) ?? '';
+      expect(def).toContain("origin = 'bridge'::text");
+      expect(def).toContain(
+        "'completed'::text, 'failed'::text, 'expired'::text, 'cancelled'::text",
+      );
+    }
+    expect(indexes.get('batch_job_bridge_open_idx')).toContain('(owner_user_id, agent_id)');
+    expect(indexes.get('batch_job_bridge_lane_idx')).toContain('(last_polled_at NULLS FIRST)');
+    expect(indexes.get('batch_job_bridge_erasure_idx')).toContain('(terminal_at)');
+    expect(indexes.get('batch_job_bridge_erasure_idx')).toContain('WHERE (bridge_key IS NOT NULL)');
+    // The upstream-id index spans every owner and origin: its only restriction is non-NULL.
+    const upstream = indexes.get('batch_job_upstream_batch_idx') ?? '';
+    expect(upstream).toContain('(upstream_batch_id)');
+    expect(upstream).toContain('WHERE (upstream_batch_id IS NOT NULL)');
+    expect(upstream).not.toContain('owner_user_id');
+    expect(upstream).not.toContain('origin');
+  }, 60_000);
+
+  it('an older image that never names the new columns writes a refusing tier and an api job', async () => {
+    // The INSERTs below are exactly what the previous release issues: no column of this
+    // migration appears, so every one must be defaulted.
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key) VALUES ('T-old', $1, 'legacy-written')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-old', $1, 'old', 'h3', 'poly_cccc3333', 'generic')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO batch_job
+         (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+          item_count, estimated_input_tokens, price_mode, completion_window_ms)
+       VALUES ('J-old', $1, 'A-old', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible',
+               'submitting', 1, 10, 'batch', 86400000)`,
+      [OWNER],
+    );
+    expect(
+      (await pool.query(`SELECT interactive_mode, bridge_drain_until FROM tier WHERE id = 'T-old'`))
+        .rows,
+    ).toEqual([{ interactive_mode: 'refuse', bridge_drain_until: null }]);
+    expect((await pool.query(`SELECT bridge_ready FROM agent WHERE id = 'A-old'`)).rows).toEqual([
+      { bridge_ready: false },
+    ]);
+    expect(
+      (
+        await pool.query(
+          `SELECT origin, bridge_key, bridge_slot, requested_max_tokens, bridge_delivered_at,
+                  bridge_closed_at, bridge_echo_unverified FROM batch_job WHERE id = 'J-old'`,
+        )
+      ).rows,
+    ).toEqual([
+      {
+        origin: 'api',
+        bridge_key: null,
+        bridge_slot: null,
+        requested_max_tokens: null,
+        bridge_delivered_at: null,
+        bridge_closed_at: null,
+        bridge_echo_unverified: false,
+      },
+    ]);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols: Record<string, string[]> = {};
+    const rows: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      cols[table] = await columnsOf(table);
+      rows[table] = await rowsOf(table);
+    }
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    for (const table of [...TABLES, ...UNTOUCHED]) {
       expect(await columnsOf(table)).toEqual(cols[table]);
       expect(await rowsOf(table)).toEqual(rows[table]);
     }

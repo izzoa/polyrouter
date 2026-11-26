@@ -113,6 +113,26 @@ export const CLIENT_IDENTITY_CONFIRM = '[role="dialog"][aria-label^="Imitate "]'
 /** The plan-pause Resume confirmation, named by its title (`Resume <provider>?`). */
 export const PLAN_RESUME_CONFIRM = '[role="dialog"][aria-label^="Resume "]';
 
+/** The batch-bridge confirm dialog (add-batch-bridge task 14.6), opened from the Routing page's
+ * `?bridge=1` fixture. Deliberately NOT a member of `SURFACES`: that matrix is pinned number by
+ * number by `overlayBaseline.spec.ts`, and a surface joins it only through a recorded capture. The
+ * dialog is exercised by name in `overlayContract.spec.ts`, `modalReach.spec.ts` and
+ * `indigoBudget.spec.ts` instead. The tier is the fixture's `nightly-reprocessing-batch-queue`:
+ * wholly reserved, stored `refuse`, OpenRouter's host, so the dialog carries all eight terms. */
+export const BRIDGE_QUERY = '?bridge=1';
+export const BRIDGE_CONFIRM = '[role="dialog"][aria-label^="Turn on the bridge for "]';
+export const BRIDGE_TIER = '[data-tier-id="t-queue"]';
+export const BRIDGE_SWITCH = `${BRIDGE_TIER} [data-testid="tier-bridge-control"] [role="switch"]`;
+
+/** Opens it the way a user does: the tier header's real switch, which sends nothing. */
+export async function openBridgeConfirm(page: Page): Promise<void> {
+  await store(page, 'go', 'routing');
+  const sw = page.locator(BRIDGE_SWITCH);
+  await sw.scrollIntoViewIfNeeded();
+  await sw.click();
+  await page.waitForSelector(BRIDGE_CONFIRM);
+}
+
 export const MODAL_KINDS = [
   'newAgent',
   'newProvider',

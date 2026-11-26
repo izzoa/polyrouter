@@ -29,7 +29,15 @@ import {
 } from '../batch';
 import { joinUrl } from '../http';
 import { bytesOf, readJsonLines } from './json-stream';
-import { asNumber, asRecord, asString, batchCall, kindForStatus, malformed } from './support';
+import {
+  asEpochSeconds,
+  asNumber,
+  asRecord,
+  asString,
+  batchCall,
+  kindForStatus,
+  malformed,
+} from './support';
 import type { BatchFactory, BatchTransport } from './transport';
 
 /** Every status the OpenAPI document declares for a batch. */
@@ -85,6 +93,8 @@ interface OpenAiBatchMeta {
   readonly outputFileId: string | null;
   readonly errorFileId: string | null;
   readonly jobId: string | null;
+  /** The batch's creation instant (`created_at`, Unix seconds), or null when absent/malformed. */
+  readonly createdAt: Date | null;
 }
 
 export function parseOpenAiBatch(raw: unknown): OpenAiBatchMeta {
@@ -104,6 +114,7 @@ export function parseOpenAiBatch(raw: unknown): OpenAiBatchMeta {
     outputFileId: asString(rec['output_file_id']),
     errorFileId: asString(rec['error_file_id']),
     jobId: metadata !== null ? asString(metadata[OPENAI_JOB_ID_KEY]) : null,
+    createdAt: asEpochSeconds(rec['created_at']),
   };
 }
 
@@ -270,6 +281,8 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       customIdPattern: null,
       completionWindowMs: COMPLETION_WINDOW_MS,
       textOnly: false,
+      // The create carries `metadata.polyrouter_job_id`, and the listing echoes it back.
+      echoesJobId: true,
     },
 
     async submit(input, ctx) {
@@ -373,7 +386,14 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
           const rec = asRecord(raw);
           if (rec === null || asString(rec['id']) === null) continue;
           const meta = parseOpenAiBatch(rec);
-          out.push({ upstreamId: meta.id, jobId: meta.jobId, status: meta.status });
+          out.push({
+            upstreamId: meta.id,
+            jobId: meta.jobId,
+            status: meta.status,
+            createdAt: meta.createdAt,
+            // The listing's own item total (`request_counts.total`), null when it states none.
+            total: asNumber(asRecord(rec['request_counts'])?.['total']),
+          });
         }
         return out;
       } finally {

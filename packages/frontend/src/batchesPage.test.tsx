@@ -19,6 +19,8 @@ import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { ApiError, type BatchJobDto } from './data/api';
+import { BATCH_POLL_MS } from './data/batchBand';
+import { cancelBody } from './pages/Batches';
 import { PAGE_ICONS } from './components/PageIcon';
 import { PAGES } from './state/route';
 import { createAppStore, type AppStore } from './state/appState';
@@ -32,6 +34,9 @@ const flush = async (): Promise<void> => {
 
 const HOUR = 3_600_000;
 const job = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id,
   upstreamBatchId: `up-${id}`,
   status: 'in_progress',
@@ -585,6 +590,225 @@ describe('cancelling is destructive, and behaves like it (7.2)', () => {
       await flush();
       expect(h.host.querySelector('.confirm-card')).toBeNull();
       expect(fake.callLog.some((c) => c.method === 'cancelBatch')).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+/* ── Bridged jobs (add-batch-bridge task 14.5) ──────────────────────────────────────────────
+ *
+ * A bridged job is an agent's interactive request. Cancelling it decides what that agent's next
+ * retry does, so the confirmation says so in plain words, and which words depend on whether the
+ * bridge still holds the request for its agent (`claimOpen`), never on the status or on whether
+ * the provider id is withheld. The word "claim" is the bridge's bookkeeping and never appears. */
+
+const bridged = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto =>
+  job(id, {
+    origin: 'bridge',
+    counts: { total: 1, completed: 0, failed: 0 },
+    claimOpen: true,
+    ...over,
+  });
+
+/** The cancel confirmation of one row, opened the way a user does. */
+async function cancelDialogOf(h: { host: HTMLElement }, id: string): Promise<HTMLElement> {
+  const trigger = [...rowFor(h.host, id).querySelectorAll<HTMLButtonElement>('button')].find(
+    (b) => b.textContent?.trim() === 'Cancel',
+  )!;
+  trigger.focus();
+  trigger.click();
+  await flush();
+  const dialog = h.host.querySelector<HTMLElement>('.confirm-card');
+  expect(dialog, 'Cancel opened no dialog').not.toBeNull();
+  return dialog!;
+}
+const bodyOf = (dialog: HTMLElement): string =>
+  (dialog.querySelector('.t-dense')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+const dismiss = async (dialog: HTMLElement): Promise<void> => {
+  dialog.querySelector<HTMLButtonElement>('button.btn-cancel')!.click();
+  await flush();
+};
+
+const AGENT_HELD =
+  'The agent’s waiting request, if there still is one, and any retry of it get a failure instead of a result, and polyrouter starts no new paid job.';
+const AGENT_RELEASED =
+  'The agent’s request is no longer held for it. If the agent retries, the retry starts a new paid batch job.';
+const PROVIDER_STOPS =
+  'Cancelling asks the provider to stop; anything it already completed is still recorded and still charged. The reserved budget is released once that settles.';
+
+describe('a bridged job is marked, and its cancel names the consequence (14.5)', () => {
+  it('marks a bridged row in words, and an api row not at all', async () => {
+    const fake = new FakeApiClient({ batchJobs: [bridged('br1'), job('ap1')] });
+    const h = await mount(fake);
+    try {
+      const marker = rowFor(h.host, 'br1').querySelector('[data-testid="batch-bridged"]');
+      expect(marker?.textContent).toBe('Bridged');
+      expect(rowFor(h.host, 'ap1').querySelector('[data-testid="batch-bridged"]')).toBeNull();
+      expect(rowFor(h.host, 'ap1').textContent).not.toContain('Bridged');
+      // The marker is the only thing this page adds: still ten columns, in the same order.
+      expect([...h.host.querySelectorAll('.rs-table-batches .table-head > *')]).toHaveLength(10);
+      // It sits inside the status cell, which stays ONE grid item (a second child of a priority
+      // cell would be placed on top of the first).
+      const statusCell = [...rowFor(h.host, 'br1').querySelectorAll<HTMLElement>('.rs-cell')].find(
+        (c) => c.classList.contains('rs-col-status'),
+      )!;
+      expect(statusCell.querySelector('.rs-cell-label')?.nextElementSibling).toBe(
+        statusCell.lastElementChild,
+      );
+      expect(statusCell.textContent).toContain('In progress');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('while its agent is still held: the waiting request and its retries get a failure, no new paid job', async () => {
+    const fake = new FakeApiClient({ batchJobs: [bridged('br2', { claimOpen: true })] });
+    const h = await mount(fake);
+    try {
+      const dialog = await cancelDialogOf(h, 'br2');
+      expect(dialog.getAttribute('aria-label')).toBe('Cancel batch');
+      expect(dialog.querySelector('.section-title')?.textContent).toBe('Cancel this batch?');
+      expect(bodyOf(dialog)).toBe(`${AGENT_HELD} ${PROVIDER_STOPS}`);
+      expect(bodyOf(dialog)).not.toMatch(/claim/i);
+      // A single turn, so the page does not claim "1 of 1 requests have not run yet".
+      expect(bodyOf(dialog)).not.toContain('requests have not run yet');
+      // Nothing happened until it is committed.
+      expect(fake.callLog.some((c) => c.method === 'cancelBatch')).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('once its agent is no longer held: a retry is a new paid batch job, and it never says retries fail', async () => {
+    const fake = new FakeApiClient({ batchJobs: [bridged('br3', { claimOpen: false })] });
+    const h = await mount(fake);
+    try {
+      const dialog = await cancelDialogOf(h, 'br3');
+      expect(bodyOf(dialog)).toBe(`${AGENT_RELEASED} ${PROVIDER_STOPS}`);
+      expect(bodyOf(dialog)).toContain('the retry starts a new paid batch job');
+      expect(bodyOf(dialog)).not.toMatch(/failure|fail\b|claim/i);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('with an unverified provider match: it cannot be cancelled at the provider, in either wording', async () => {
+    for (const claimOpen of [true, false]) {
+      const fake = new FakeApiClient({
+        batchJobs: [bridged('br4', { claimOpen, upstreamIdWithheld: true, upstreamBatchId: null })],
+      });
+      const h = await mount(fake);
+      try {
+        const dialog = await cancelDialogOf(h, 'br4');
+        const body = bodyOf(dialog);
+        expect(body, `claimOpen ${String(claimOpen)}`).toBe(
+          `${claimOpen ? AGENT_HELD : AGENT_RELEASED} polyrouter can’t cancel this job at the provider, where it runs to its end. Anything it completes is still recorded and still charged. The reserved budget is released once it ends.`,
+        );
+        // Never a promise that the provider-side job is stopped or cancelled.
+        expect(body).not.toContain('asks the provider to stop');
+        expect(body).not.toMatch(
+          /asks the provider|provider to (stop|cancel)|cancelled at the provider/i,
+        );
+        expect(body).not.toMatch(/claim/i);
+        // The failure wording rides the open case only, the new-paid-job wording the closed one.
+        expect(body.includes('get a failure')).toBe(claimOpen);
+        expect(body.includes('starts a new paid batch job')).toBe(!claimOpen);
+      } finally {
+        h.dispose();
+        document.body.innerHTML = '';
+      }
+    }
+  });
+
+  it('keeps an api job’s confirmation as it was, whatever else the row carries', async () => {
+    const fake = new FakeApiClient({
+      batchJobs: [
+        job('ap2', { counts: { total: 50, completed: 12, failed: 3 }, claimOpen: false }),
+      ],
+    });
+    const h = await mount(fake);
+    try {
+      const dialog = await cancelDialogOf(h, 'ap2');
+      expect(bodyOf(dialog)).toBe(`35 of 50 requests have not run yet. ${PROVIDER_STOPS}`);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('words the confirmation from claimOpen alone: not the status, and not the withheld id', () => {
+    const base = bridged('x');
+    // Same status and id state, opposite claimOpen: the wording flips.
+    expect(cancelBody({ ...base, claimOpen: true })).toContain('get a failure');
+    expect(cancelBody({ ...base, claimOpen: false })).toContain('starts a new paid batch job');
+    // A withheld id changes only the provider-side sentence, never the agent-side one.
+    expect(cancelBody({ ...base, claimOpen: false, upstreamIdWithheld: true })).toContain(
+      AGENT_RELEASED,
+    );
+    expect(cancelBody({ ...base, claimOpen: true, upstreamIdWithheld: true })).toContain(
+      AGENT_HELD,
+    );
+    // The status never picks the wording.
+    for (const status of ['in_progress', 'submission_unknown', 'cancelling']) {
+      expect(cancelBody({ ...base, status, claimOpen: false })).toContain(AGENT_RELEASED);
+    }
+  });
+
+  it('follows a poll that flips claimOpen from true to false, with no remount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const fake = new FakeApiClient({ batchJobs: [bridged('br5', { claimOpen: true })] });
+    const store = createAppStore(fake);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const dispose = render(
+      () => (
+        <AppProvider store={store}>
+          <App live={true} />
+        </AppProvider>
+      ),
+      host,
+    );
+    try {
+      await flush();
+      store.go('batches');
+      await flush();
+      await flush();
+      const first = await cancelDialogOf({ host }, 'br5');
+      expect(bodyOf(first)).toContain('get a failure');
+      await dismiss(first);
+
+      // The bridge stops holding the request; the page's own poll picks the new row up.
+      const reads = fake.callLog.filter((c) => c.method === 'batches').length;
+      fake.batchJobs = fake.batchJobs.map((b) => ({ ...b, claimOpen: false }));
+      await vi.advanceTimersByTimeAsync(BATCH_POLL_MS + 100);
+      await flush();
+      expect(
+        fake.callLog.filter((c) => c.method === 'batches').length,
+        'the poll did not read the batches again',
+      ).toBeGreaterThan(reads);
+
+      const second = await cancelDialogOf({ host }, 'br5');
+      expect(bodyOf(second)).toBe(`${AGENT_RELEASED} ${PROVIDER_STOPS}`);
+      // No extra read was made for the wording: only the poll's own reads happened.
+      await dismiss(second);
+    } finally {
+      dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
+  });
+
+  it('commits a bridged cancel through the same endpoint, once', async () => {
+    const fake = new FakeApiClient({ batchJobs: [bridged('br6')] });
+    const h = await mount(fake);
+    try {
+      const dialog = await cancelDialogOf(h, 'br6');
+      dialog.querySelector<HTMLButtonElement>('button.btn-destructive')!.click();
+      await flush();
+      await flush();
+      expect(fake.callLog.filter((c) => c.method === 'cancelBatch').map((c) => c.args[0])).toEqual([
+        'br6',
+      ]);
     } finally {
       h.dispose();
     }

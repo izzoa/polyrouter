@@ -14,6 +14,14 @@ const MAX_MARGIN_MS = 7 * 86_400_000;
  * and Anthropic 256 MB per batch; an operator who wants that raises this. */
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
 
+/** A `submitting` row older than this has no upstream id and no answer: it moves to
+ * `submission_unknown` for reconciliation rather than being failed on a guess. Lives here,
+ * beside the batch config, because the batch poller AND the bridge's config bound read it
+ * (add-batch-bridge): the poller imports the bridge sweeps, which read `bridge.config.ts`, so
+ * defining it in the poller would make a CommonJS cycle that can read it as `undefined` while
+ * the bridge's zod schema is being built. */
+export const SUBMITTING_GRACE_MS = 120_000;
+
 /**
  * Batch-inference config (add-batch-inference). Exported so the parse/default/
  * validation contract is unit-testable without the global registry.

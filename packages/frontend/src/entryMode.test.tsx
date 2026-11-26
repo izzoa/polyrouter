@@ -28,6 +28,7 @@ const flush = async (): Promise<void> => {
 };
 
 const TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: null,
@@ -375,6 +376,7 @@ describe('the aggregator twin shortcut (task 5.3)', () => {
 const FLAT_TIME = '2026-01-01T00:00:00.000Z';
 
 const tierRow = (id: string, key: string): TierDto => ({
+  interactiveMode: 'refuse',
   id,
   key,
   displayName: null,

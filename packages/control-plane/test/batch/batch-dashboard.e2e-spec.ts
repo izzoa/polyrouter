@@ -5,6 +5,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BatchPoller } from '../../src/batch/batch.poller';
 import { completeStubBatch } from '../proxy/stub-upstream';
+import { addTier, backdate, bridgeTenant, jobsOf, post, runtime, wire } from '../bridge/support';
 import {
   createBatchHarness,
   doc,
@@ -32,7 +33,9 @@ describe('dashboard batch surface — Phase B §4 (add-batch-inference)', () => 
     request(server).get(path).set('x-test-user', t.userId);
 
   beforeAll(async () => {
-    h = await createBatchHarness({ withPoller: true });
+    // `withBridge` (add-batch-bridge task 6.4): the bridged jobs the view cases read are made over
+    // HTTP, through the bridge.
+    h = await createBatchHarness({ withPoller: true, withBridge: true });
     server = h.app.getHttpServer();
     poller = h.poller!;
     owner = await seedTenant(h.port, h.pool, 'dash-owner', h.stub.url, null);
@@ -130,6 +133,83 @@ describe('dashboard batch surface — Phase B §4 (add-batch-inference)', () => 
     expect(cancel.status).toBe(201);
     expect(cancel.body.status).toBe('cancelling');
     expect((await h.port.batchJobs.findById(owner.principal, id))!.cancelRequested).toBe(true);
+  });
+
+  it('shows a bridged job with its origin and claimOpen and no claim column, and an api job reads claimOpen false', async () => {
+    const t = await bridgeTenant(h, userIds, 'dash-bridged');
+    const stranger = await bridgeTenant(h, userIds, 'dash-bridged-stranger');
+    const open = await addTier(h, t, { tier: 't-open', shape: 'or', model: 'dash-open-model' });
+    const lost = await addTier(h, t, {
+      tier: 't-lost',
+      shape: 'ant',
+      model: 'dash-lost-createdrop',
+    });
+    await post(server, t, 'openai', wire('openai', open.tier));
+    await post(server, t, 'openai', wire('openai', lost.tier));
+    const apiId = (await submit(t, [item('api-1')])).body.id as string;
+    const jobs = await jobsOf(h, t);
+    const openJob = jobs.find((j) => j.origin === 'bridge' && j.upstreamBatchId !== null)!;
+    const lostJob = jobs.find((j) => j.origin === 'bridge' && j.upstreamBatchId === null)!;
+
+    // The release window closes the unadopted job's claim while the job is still active.
+    await backdate(h, lostJob.id, runtime.submissionUnknownMs + 60_000);
+    expect(await h.sweeps!.releaseUnadopted()).toContain(lostJob.id);
+
+    const list = await asOwner(t, '/api/batches?limit=50');
+    expect(list.status).toBe(200);
+    const byId = new Map(
+      (list.body.rows as Record<string, unknown>[]).map((r) => [r['id'] as string, r]),
+    );
+    expect(byId.get(openJob.id)).toMatchObject({
+      origin: 'bridge',
+      claimOpen: true,
+      terminal: false,
+      upstreamIdWithheld: false,
+    });
+    // Active, but its claim was released: the agent's retries no longer reach it.
+    expect(byId.get(lostJob.id)).toMatchObject({
+      origin: 'bridge',
+      claimOpen: false,
+      terminal: false,
+    });
+    expect(byId.get(apiId)).toMatchObject({ origin: 'api', claimOpen: false });
+
+    // No claim column beyond `claimOpen`, and the digest appears nowhere in any view.
+    const digests = (
+      await h.pool.query<{ bridge_key: string }>(
+        `SELECT bridge_key FROM batch_job WHERE owner_user_id = $1 AND bridge_key IS NOT NULL`,
+        [t.userId],
+      )
+    ).rows.map((r) => r.bridge_key);
+    expect(digests.length).toBeGreaterThan(0);
+    for (const view of byId.values()) {
+      for (const column of [
+        'bridgeKey',
+        'bridgeSlot',
+        'bridgeClosedAt',
+        'bridgeDeliveredAt',
+        'requestedMaxTokens',
+      ]) {
+        expect(view).not.toHaveProperty(column);
+      }
+      for (const digest of digests) expect(JSON.stringify(view)).not.toContain(digest);
+    }
+
+    // An owner's cancel of the open one never closes its claim: the returned view still reads open.
+    const cancelled = await request(server)
+      .post(`/api/batches/${openJob.id}/cancel`)
+      .set('x-test-user', t.userId);
+    expect(cancelled.status).toBe(201);
+    expect(cancelled.body).toMatchObject({ origin: 'bridge', claimOpen: true });
+
+    // Another tenant reads or cancels none of it: a 404 on every surface.
+    for (const id of [openJob.id, lostJob.id]) {
+      expect((await asOwner(stranger, `/api/batches/${id}`)).status).toBe(404);
+      const foreign = await request(server)
+        .post(`/api/batches/${id}/cancel`)
+        .set('x-test-user', stranger.userId);
+      expect(foreign.status).toBe(404);
+    }
   });
 
   it('requires a session on the /api plane while leaving /v1 to the agent key', async () => {

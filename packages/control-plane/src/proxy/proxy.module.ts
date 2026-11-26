@@ -18,6 +18,7 @@ import { SubscriptionOauthModule } from '../subscription-oauth/subscription-oaut
 import { ObservabilityModule } from '../observability/observability.module';
 import { ProducersModule } from '../producers/producers.module';
 import { BodyCaptureModule } from '../body-capture/body-capture.module';
+import { BridgeModule } from '../bridge/bridge.module';
 import { RecordingModule } from '../recording/recording.module';
 import { SemanticModule } from '../semantic/semantic.module';
 import { RedisModule } from '../redis/redis.module';
@@ -102,6 +103,10 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     // deadline, and the batch surface reaches the registry without importing this module.
     ProxyRuntimeModule,
     StreamDrainModule,
+    // The batch bridge (add-batch-bridge): the two inference controllers inject its service
+    // `@Optional()` and pass its hook to the proxy. The edge points one way: the bridge never
+    // imports this module.
+    BridgeModule,
   ],
   controllers: [ChatCompletionsController, MessagesController, ModelsController],
   providers: [

@@ -90,6 +90,9 @@ const BUDGET: BudgetDto = {
 };
 
 const job = (id: string, status: string): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id,
   upstreamBatchId: `up-${id}`,
   status,

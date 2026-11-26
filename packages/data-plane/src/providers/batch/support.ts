@@ -136,6 +136,15 @@ export function asDate(v: unknown): Date | null {
   return Number.isNaN(ms) ? null : new Date(ms);
 }
 
+/** A Unix timestamp in SECONDS (OpenAI's and OpenRouter's `created_at`) → Date, or null when it
+ * is absent, not a finite number, or outside the range a Date can hold. Never a default. */
+export function asEpochSeconds(v: unknown): Date | null {
+  const seconds = asNumber(v);
+  if (seconds === null) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /** The taxonomy kind for a per-item failure that carries an HTTP status: the
  * SAME classifier the synchronous path uses (only its kind is kept — the
  * message, which may quote the body, is discarded). */

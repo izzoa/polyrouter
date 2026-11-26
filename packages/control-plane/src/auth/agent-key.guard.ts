@@ -78,8 +78,14 @@ export class AgentApiKeyGuard implements CanActivate {
     const authed = req as AuthedRequest & {
       agentId?: string;
       agentCalibration?: AgentCalibrationAttachment;
+      bridgeReady?: boolean;
     };
     authed.agentId = record.id;
+    // add-batch-bridge: the owner's "this client is set up for long waits" flag rides the
+    // record the guard already read, beside the calibration pair, so the hot path gains no
+    // query (invariant 9). The bridge reads it only for a NEW claim: re-attaching to a job
+    // the agent already holds is never gated on it.
+    authed.bridgeReady = record.bridgeReady === true;
     // add-per-agent-calibration: the pair rides the record the guard already
     // read. Attaching it here is what lets the structural router resolve the
     // three-level chain without a second query — the same argument the tenant

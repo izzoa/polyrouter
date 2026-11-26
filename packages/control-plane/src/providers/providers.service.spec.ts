@@ -1148,6 +1148,123 @@ describe('listModels — native-family display batch (add-native-price-fallback)
   });
 });
 
+describe('listModels — cache rates ride each effective price (add-batch-bridge task 14.1)', () => {
+  const provider = {
+    id: 'p-anth',
+    ownerUserId: 'u1',
+    orgId: null,
+    name: 'Anthropic',
+    kind: 'api_key',
+    protocol: 'anthropic_compatible',
+    baseUrl: 'https://api.anthropic.com',
+    encryptedCredentials: null,
+    status: 'ok',
+    oauthPreset: null,
+    credentialExpiresAt: null,
+    credentialError: null,
+    createdAt: new Date(),
+  };
+  const model = (id: string, externalModelId: string) => ({
+    id,
+    providerId: 'p-anth',
+    externalModelId,
+    displayName: null,
+    isFree: false,
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedIsFree: false,
+    listedPriceCapturedAt: null,
+    listedSupportsTools: null,
+    listedSupportsVision: null,
+    listedSupportsReasoning: null,
+    listedContextWindow: null,
+    listedCapabilitiesCapturedAt: null,
+    variant: null,
+    lastSyncedAt: null,
+  });
+  const catalogRow = (modelKey: string, over: Record<string, unknown> = {}) => ({
+    id: `v-${modelKey}`,
+    modelKey,
+    inputPricePer1m: 3,
+    outputPricePer1m: 15,
+    cacheReadPricePer1m: 0.3,
+    cacheWritePricePer1m: 3.75,
+    cacheWrite1hPricePer1m: null,
+    isFree: false,
+    batchInputPricePer1m: 1.5,
+    batchOutputPricePer1m: 7.5,
+    batchCacheReadPricePer1m: 0.15,
+    batchCacheWritePricePer1m: null,
+    batchCacheWrite1hPricePer1m: null,
+    source: 'bundled',
+    validFrom: new Date('2026-07-01T00:00:00Z'),
+    createdAt: new Date('2026-07-01T00:00:00Z'),
+    ...over,
+  });
+
+  it('carries both rates on the synchronous and the batch price, adding no port call', async () => {
+    const providersList = jest.fn(() => Promise.resolve([provider]));
+    const listForPrincipal = jest.fn(() =>
+      Promise.resolve([
+        model('m-cached', 'claude-sonnet-4-5'),
+        // No batch pair at all: the batch price stays null, the synchronous one rides on.
+        model('m-nobatch', 'claude-haiku-4-5'),
+      ]),
+    );
+    const priceAtMany = jest.fn((keys: string[]) =>
+      Promise.resolve(
+        [
+          catalogRow('anthropic:claude-sonnet-4-5'),
+          catalogRow('anthropic:claude-haiku-4-5', {
+            batchInputPricePer1m: null,
+            batchOutputPricePer1m: null,
+            batchCacheReadPricePer1m: null,
+          }),
+        ].filter((r) => keys.includes(r.modelKey)),
+      ),
+    );
+    // A Proxy that throws on any port member the read is not already known to use:
+    // an added query would surface as a failed read, not a silently different count.
+    const known = {
+      providers: { list: providersList },
+      models: { listForPrincipal },
+      pricing: { priceAtMany },
+    };
+    const port = new Proxy(known, {
+      get: (t, k: string) => {
+        if (!(k in t)) throw new Error(`unexpected port access: ${k}`);
+        return t[k as keyof typeof t];
+      },
+    }) as unknown as PersistencePort;
+    const svc = mkProvidersService(port, factory(), runtime('selfhosted'));
+    const out = await svc.listModels(principal, {});
+
+    const cached = out.find((m) => m.id === 'm-cached')!;
+    expect(cached.effectivePrice).toMatchObject({
+      inputPricePer1m: 3,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+    });
+    expect(cached.batchEffectivePrice).toMatchObject({
+      inputPricePer1m: 1.5,
+      cacheReadPricePer1m: 0.15,
+      // The batch pair states no write rate: null, never the synchronous 3.75.
+      cacheWritePricePer1m: null,
+    });
+    const nobatch = out.find((m) => m.id === 'm-nobatch')!;
+    expect(nobatch.effectivePrice).toMatchObject({ cacheReadPricePer1m: 0.3 });
+    expect(nobatch.batchEffectivePrice).toBeNull();
+
+    // The same one providers read, one models read and one key-filtered catalog read
+    // as before: the rates sit on rows already fetched.
+    expect(providersList).toHaveBeenCalledTimes(1);
+    expect(listForPrincipal).toHaveBeenCalledTimes(1);
+    expect(priceAtMany).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('ProvidersService — max-tokens spelling resolution (add-max-tokens-spelling)', () => {
   function trackingSvc() {
     const { port } = makePort();

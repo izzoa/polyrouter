@@ -225,7 +225,14 @@ describe('batch seam attachment by family (add-batch-inference task 2.10)', () =
 
   it('honours an injected batch factory (the test seam) over the family rule', () => {
     const fake = {
-      limits: { maxItems: 1, maxBytes: 1, customIdPattern: null, completionWindowMs: 1 },
+      limits: {
+        maxItems: 1,
+        maxBytes: 1,
+        customIdPattern: null,
+        completionWindowMs: 1,
+        textOnly: false,
+        echoesJobId: false,
+      },
     } as unknown as import('./batch').BatchAdapter;
     const adapter = createProviderAdapter(
       { ...api, protocol: 'openai_compatible', baseUrl: 'https://api.deepseek.com' },

@@ -22,6 +22,7 @@ const flush = async (): Promise<void> => {
 
 const NOW = '2026-07-15T00:00:00.000Z';
 const TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: 'Default',
@@ -43,6 +44,8 @@ function mkModel(id: string): ModelDto {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,

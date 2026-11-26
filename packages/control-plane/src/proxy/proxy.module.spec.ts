@@ -1,7 +1,7 @@
 // add-subscription-quota-display task 5.4: the production PROXY_BREAKER factory receives the ONE
 // plan-usage recorder, so the breaker, the recorder and an injected consumer of the store all
 // share one instance (and with it one per-instance fallback).
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, type Type } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
 import {
   CircuitBreaker,
@@ -10,6 +10,12 @@ import {
   type PlanUsageStore,
 } from '@polyrouter/data-plane';
 import { REDIS_CLIENT } from '@polyrouter/shared/server';
+import { AppModule } from '../app.module';
+import { BatchModule } from '../batch/batch.module';
+import { BRIDGE_RUNTIME } from '../bridge/bridge.config';
+import { BridgeModule } from '../bridge/bridge.module';
+import { BridgeService } from '../bridge/bridge.service';
+import { BridgeWaiterRegistry } from '../bridge/bridge-waiter.registry';
 import { ObservabilityModule } from '../observability/observability.module';
 import { RedisModule } from '../redis/redis.module';
 import { PlanCooldownModule } from '../plan-cooldown/plan-cooldown.module';
@@ -19,7 +25,8 @@ import {
   PlanUsageModule,
 } from '../plan-usage/plan-usage.module';
 import { PROXY_BREAKER } from './proxy.config';
-import { PROXY_BREAKER_PROVIDER } from './proxy.module';
+import { PROXY_BREAKER_PROVIDER, ProxyModule } from './proxy.module';
+import { StreamDrainModule } from './stream-drain.module';
 
 @Injectable()
 class StoreConsumer {
@@ -100,5 +107,61 @@ describe('ProxyModule plan-usage wiring', () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(recorder.generationOf('prov-9')).toBe(7);
     expect(breaker.planUsageGeneration('prov-9')).toBe(7);
+  });
+});
+
+// add-batch-bridge task 5.3: the module graph keeps one direction and the bridge has ONE provider.
+// Read from Nest's module metadata (no database, no Redis), like `stream-drain.module.spec.ts`.
+describe('ProxyModule and the batch bridge (module graph)', () => {
+  const meta = (key: string, target: unknown): unknown[] =>
+    (Reflect.getMetadata(key, target as object) as unknown[] | undefined) ?? [];
+  const classOf = (e: unknown): Type<unknown> =>
+    (typeof e === 'object' && e !== null && 'module' in e
+      ? (e as { module: Type<unknown> }).module
+      : e) as Type<unknown>;
+  const tokenOf = (p: unknown): unknown =>
+    typeof p === 'object' && p !== null && 'provide' in p ? (p as { provide: unknown }).provide : p;
+
+  /** Every module in the static import graph that declares `token` as a provider. */
+  function providersInGraph(root: unknown, token: unknown): string[] {
+    const found: string[] = [];
+    const seen = new Set<unknown>();
+    const walk = (entry: unknown): void => {
+      const resolved =
+        typeof entry === 'object' && entry !== null && 'forwardRef' in entry
+          ? (entry as { forwardRef: () => unknown }).forwardRef()
+          : entry;
+      const cls = classOf(resolved);
+      if (seen.has(cls)) return;
+      seen.add(cls);
+      if (meta('providers', cls).some((p) => tokenOf(p) === token)) found.push(cls.name);
+      for (const child of meta('imports', cls)) walk(child);
+    };
+    walk(root);
+    return found;
+  }
+
+  it('the proxy imports the bridge, the bridge imports the batch module and the drain module, never the reverse', () => {
+    expect(meta('imports', ProxyModule)).toContain(BridgeModule);
+    expect(meta('imports', BridgeModule)).toContain(BatchModule);
+    expect(meta('imports', BridgeModule)).toContain(StreamDrainModule);
+    expect(meta('imports', BridgeModule)).not.toContain(ProxyModule);
+    expect(meta('imports', BatchModule)).not.toContain(BridgeModule);
+    expect(meta('imports', BatchModule)).not.toContain(ProxyModule);
+  });
+
+  it('exactly one module provides the bridge service, and it is exported to the proxy', () => {
+    expect(providersInGraph(AppModule, BridgeService)).toEqual(['BridgeModule']);
+    expect(providersInGraph(AppModule, BridgeWaiterRegistry)).toEqual(['BridgeModule']);
+    // The runtime has a module of its own, which the bridge AND the batch poller import: the
+    // poller runs the bridged lane and must not import `BridgeModule` (task 8.2).
+    expect(providersInGraph(AppModule, BRIDGE_RUNTIME)).toEqual(['BridgeRuntimeModule']);
+    expect(meta('exports', BridgeModule)).toContain(BridgeService);
+    // The proxy module itself provides none of it.
+    expect(meta('providers', ProxyModule).map(tokenOf)).not.toContain(BridgeService);
+  });
+
+  it('declares no controller of its own: the proxy’s controllers hand the bridge its attempts', () => {
+    expect(meta('controllers', BridgeModule)).toEqual([]);
   });
 });

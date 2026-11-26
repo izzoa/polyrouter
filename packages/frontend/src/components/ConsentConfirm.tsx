@@ -36,6 +36,9 @@ export function ConsentConfirm(props: {
   failure?: string | null;
   /** Where focus returns on close, when the layer's own opener is not the right control. */
   restoreTo?: () => HTMLElement | null;
+  /** An extra class on the card, for a confirmation whose body is long enough that the card has
+   * to scroll inside the window (`.confirm-card--long`, add-batch-bridge). */
+  cardClass?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -77,7 +80,7 @@ export function ConsentConfirm(props: {
   return (
     <div class="overlay" style={{ 'z-index': String(surface.z().backdrop) }}>
       <div
-        class="panel card confirm-card"
+        class={`panel card confirm-card${props.cardClass !== undefined ? ` ${props.cardClass}` : ''}`}
         {...surface.props}
         ref={(el: HTMLDivElement) => {
           card = el;

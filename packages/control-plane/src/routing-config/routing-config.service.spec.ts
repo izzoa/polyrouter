@@ -22,6 +22,8 @@ function tier(key: string, over: Partial<TierRow> = {}): TierRow {
     key,
     displayName: null,
     description: null,
+    interactiveMode: 'refuse',
+    bridgeDrainUntil: null,
     createdAt: over.createdAt ?? new Date('2026-01-01T00:00:00Z'),
     ...over,
   };
@@ -79,6 +81,18 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
   // Model ids the locking rule writes report as gone, though `models.findById` still
   // finds them: a prune that wins the race between the service's check and its write.
   const lockGone = new Set<string>();
+  // A batch-capable OpenRouter provider by default, so the existing cases are unaffected;
+  // a test may add a provider that carries no batch seam (add-batch-bridge).
+  const providerRows: { id: string; kind: string; protocol: string; baseUrl: string | null }[] = [
+    {
+      id: 'p1',
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+    },
+  ];
+  const openBridged = new Map<string, number>();
+  const openCountCalls: string[] = [];
   const targetGone = (target: string | undefined): boolean => {
     const id = target?.startsWith('model:') ? target.slice('model:'.length) : null;
     return id !== null && (lockGone.has(id) || !models.some((m) => m.id === id));
@@ -151,15 +165,17 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
     // The seam check reads providers (add-batch-mode-routing): a batch-capable
     // OpenRouter provider by default, so the existing cases are unaffected.
     providers: {
-      list: () =>
-        Promise.resolve([
-          {
-            id: 'p1',
-            kind: 'api_key',
-            protocol: 'openai_compatible',
-            baseUrl: 'https://openrouter.ai/api/v1',
-          },
-        ]),
+      list: () => Promise.resolve(providerRows),
+      findById: (_p: Principal, id: string) =>
+        Promise.resolve(providerRows.find((r) => r.id === id) ?? null),
+    },
+    // add-batch-bridge: the open-bridged-job count a switch-off and a delete report. The
+    // fake records what it was asked, so a test can pin the tier KEY and the principal.
+    bridge: {
+      openCountForTier: (_p: Principal, tierKey: string) => {
+        openCountCalls.push(tierKey);
+        return Promise.resolve(openBridged.get(tierKey) ?? 0);
+      },
     },
     models: {
       listForPrincipal: () => Promise.resolve([...models]),
@@ -205,7 +221,16 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
       },
     },
   };
-  return { port: port as unknown as PersistencePort, tiers, rules, lockGone };
+  return {
+    port: port as unknown as PersistencePort,
+    tiers,
+    rules,
+    lockGone,
+    providerRows,
+    openBridged,
+    openCountCalls,
+    entriesByTier,
+  };
 }
 
 function svcWith(seed: Parameters<typeof makePort>[0]) {
@@ -238,7 +263,10 @@ describe('RoutingConfigService — tiers', () => {
     await expect(svc.deleteTier(P, 't_default')).rejects.toBeInstanceOf(
       UnprocessableEntityException,
     );
-    await expect(svc.deleteTier(P, 't_fast')).resolves.toEqual({ deleted: true });
+    await expect(svc.deleteTier(P, 't_fast')).resolves.toEqual({
+      deleted: true,
+      openBridgedJobs: 0,
+    });
   });
 });
 
@@ -574,5 +602,175 @@ describe('a reservation on an aggregator needs a batch tier for THAT model', () 
     await expect(
       svc.replaceEntries(P, 't_t1', [{ modelId: 'm-bare', mode: 'batch' }]),
     ).rejects.toThrow(/cannot be reserved for batch/);
+  });
+});
+
+describe('tier interactive mode (add-batch-bridge task 5.2)', () => {
+  const NO_SEAM = 'p_plain';
+  const seed = () => ({
+    tiers: [tier('default'), tier('nightly')],
+    // On an aggregator a reservation also needs the model's own batch twin (the provider's
+    // record of which models it sells a batch tier for).
+    models: [
+      model('m1'),
+      model('m1_twin', 'batch', 'm1:batch'),
+      model('m2'),
+      model('m2_twin', 'batch', 'm2:batch'),
+      { ...model('m_plain'), providerId: NO_SEAM },
+    ],
+  });
+  /** A tier wholly reserved for batch, led by `m1` on the seam-bearing provider. */
+  async function reserved(
+    built: ReturnType<typeof svcWith>,
+    tierId: string,
+    ids: readonly string[] = ['m1'],
+  ): Promise<void> {
+    await built.svc.replaceEntries(
+      P,
+      tierId,
+      ids.map((modelId) => ({ modelId, mode: 'batch' as const })),
+    );
+  }
+  const withPlainProvider = (built: ReturnType<typeof svcWith>): void => {
+    built.providerRows.push({
+      id: NO_SEAM,
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://plain.example.test/v1',
+    });
+  };
+
+  it('every tier read carries interactiveMode, and a new tier is created refusing', async () => {
+    const built = svcWith(seed());
+    const created = await built.svc.createTier(P, { key: 'fresh' });
+    expect(created.interactiveMode).toBe('refuse');
+    const listed = await built.svc.listTiers(P);
+    expect(listed.every((t) => t.interactiveMode === 'refuse')).toBe(true);
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('refuse');
+  });
+
+  it('an unknown stored value reads as refuse (fail closed), never as bridge', async () => {
+    const built = svcWith({
+      tiers: [tier('default'), tier('odd', { interactiveMode: 'maybe' })],
+      models: [model('m1')],
+    });
+    expect((await built.svc.getTier(P, 't_odd')).interactiveMode).toBe('refuse');
+  });
+
+  it('opts a wholly reserved, seam-led tier in and reads it back as bridge', async () => {
+    const built = svcWith(seed());
+    await reserved(built, 't_nightly', ['m1', 'm2']);
+    const out = await built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' });
+    expect(out.interactiveMode).toBe('bridge');
+    // Opting IN reports no open count: that is what a switch-off states.
+    expect(out.openBridgedJobs).toBeUndefined();
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('bridge');
+    expect(built.openCountCalls).toEqual([]);
+  });
+
+  it('refuses an empty tier, naming the condition, and changes nothing', async () => {
+    const built = svcWith(seed());
+    await expect(
+      built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge', displayName: 'X' }),
+    ).rejects.toThrow(/no entries/);
+    const after = await built.svc.getTier(P, 't_nightly');
+    expect(after.interactiveMode).toBe('refuse');
+    // Not even a display name sent in the same body is written by a refused opt-in.
+    expect(after.displayName).toBeNull();
+  });
+
+  it('refuses a mixed tier (one unreserved entry), naming the condition', async () => {
+    const built = svcWith(seed());
+    await built.svc.replaceEntries(P, 't_nightly', [
+      { modelId: 'm1', mode: 'batch' },
+      { modelId: 'm2', mode: 'any' },
+    ]);
+    await expect(
+      built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' }),
+    ).rejects.toThrow(/reserved for batch/);
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('refuse');
+  });
+
+  it('refuses a tier whose lowest-position reserved entry has no batch seam', async () => {
+    const built = svcWith(seed());
+    withPlainProvider(built);
+    // The PUT itself refuses a reservation on a seam-less provider, so seed the stored chain
+    // directly: the point here is what the PATCH decides about it. The plain model leads
+    // (position 0), so the seam-bearing m1 behind it is not the candidate.
+    built.entriesByTier.set('t_nightly', [
+      { id: 'e1', tierId: 't_nightly', modelId: 'm_plain', position: 0, mode: 'batch' },
+      { id: 'e2', tierId: 't_nightly', modelId: 'm1', position: 1, mode: 'batch' },
+    ] as never);
+    await expect(
+      built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' }),
+    ).rejects.toThrow(/no batch API/);
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('refuse');
+  });
+
+  it('reads the candidate by POSITION, not by the order storage returns the entries in', async () => {
+    const built = svcWith(seed());
+    withPlainProvider(built);
+    // Storage returns the seam-bearing entry first, but the plain one holds position 0.
+    built.entriesByTier.set('t_nightly', [
+      { id: 'e2', tierId: 't_nightly', modelId: 'm1', position: 1, mode: 'batch' },
+      { id: 'e1', tierId: 't_nightly', modelId: 'm_plain', position: 0, mode: 'batch' },
+    ] as never);
+    await expect(
+      built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' }),
+    ).rejects.toThrow(/no batch API/);
+  });
+
+  it('refuses the default tier even when every entry is reserved', async () => {
+    const built = svcWith(seed());
+    await reserved(built, 't_default');
+    await expect(
+      built.svc.updateTier(P, 't_default', { interactiveMode: 'bridge' }),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    expect((await built.svc.getTier(P, 't_default')).interactiveMode).toBe('refuse');
+  });
+
+  it("another tenant's (missing) tier is a 404 before any content is judged", async () => {
+    const built = svcWith(seed());
+    await expect(
+      built.svc.updateTier(P, 'nope', { interactiveMode: 'bridge' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('accepts refuse on any chain and reports the open count, read by the tier KEY', async () => {
+    const built = svcWith(seed());
+    built.openBridged.set('nightly', 3);
+    // Not bridged, empty chain: refuse is still always accepted.
+    const out = await built.svc.updateTier(P, 't_nightly', { interactiveMode: 'refuse' });
+    expect(out.interactiveMode).toBe('refuse');
+    expect(out.openBridgedJobs).toBe(3);
+    expect(built.openCountCalls).toEqual(['nightly']);
+  });
+
+  it('a chain edit never fails on the mode: an emptied or mixed bridge tier stays bridge', async () => {
+    const built = svcWith(seed());
+    await reserved(built, 't_nightly');
+    await built.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' });
+    // Add an unreserved entry, then empty the chain: both accepted under the chain rules.
+    await built.svc.replaceEntries(P, 't_nightly', [
+      { modelId: 'm1', mode: 'batch' },
+      { modelId: 'm2', mode: 'any' },
+    ]);
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('bridge');
+    await built.svc.replaceEntries(P, 't_nightly', []);
+    expect((await built.svc.getTier(P, 't_nightly')).interactiveMode).toBe('bridge');
+  });
+
+  it('a delete states the open bridged jobs it ends, read before the delete', async () => {
+    const built = svcWith(seed());
+    built.openBridged.set('nightly', 2);
+    await expect(built.svc.deleteTier(P, 't_nightly')).resolves.toEqual({
+      deleted: true,
+      openBridgedJobs: 2,
+    });
+    expect(built.openCountCalls).toEqual(['nightly']);
+    // The default tier is still refused, and reports nothing.
+    await expect(built.svc.deleteTier(P, 't_default')).rejects.toBeInstanceOf(
+      UnprocessableEntityException,
+    );
   });
 });

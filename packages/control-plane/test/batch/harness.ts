@@ -30,6 +30,7 @@ import {
   createProviderAdapter,
 } from '@polyrouter/data-plane';
 import type { BatchFactory } from '@polyrouter/data-plane';
+import { Queue } from 'bullmq';
 import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { configureApp } from '../../src/app.setup';
@@ -41,7 +42,7 @@ import { BatchController } from '../../src/batch/batch.controller';
 import type { AuthedRequest } from '../../src/auth/principal.decorator';
 import { BatchService } from '../../src/batch/batch.service';
 import { BatchSettlement } from '../../src/batch/batch-settlement';
-import { BatchPoller } from '../../src/batch/batch.poller';
+import { BRIDGE_QUEUE_NAME, BRIDGE_SCHEDULER_ID, BatchPoller } from '../../src/batch/batch.poller';
 import {
   BATCH_ADAPTER_FACTORY,
   BATCH_CONFIG,
@@ -50,7 +51,14 @@ import {
   resolveBatchConfig,
   type BatchAdapterFactory,
 } from '../../src/batch/batch.config';
+import { BRIDGE_RUNTIME, loadBridgeRuntime } from '../../src/bridge/bridge.config';
+import { BridgeService } from '../../src/bridge/bridge.service';
+import { BridgeSweeps } from '../../src/bridge/bridge-sweeps';
+import { BridgeWaiterRegistry } from '../../src/bridge/bridge-waiter.registry';
+import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from '../../src/batch/bridge-wake.bus';
+import { InflightRegistry } from '../../src/inflight/inflight-registry';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
+import { MessagesController } from '../../src/proxy/messages.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import {
   PROXY_ADAPTER_FACTORY,
@@ -67,6 +75,8 @@ import {
 } from '../../src/calibration/calibration.config';
 import { ProxyService } from '../../src/proxy/proxy.service';
 import { RequestRecorder } from '../../src/recording/request-recorder';
+import { LogWriter } from '../../src/recording/log-writer';
+import { RecordingModule } from '../../src/recording/recording.module';
 import { BodyCaptureService } from '../../src/body-capture/body-capture.service';
 import { ObservabilityModule } from '../../src/observability/observability.module';
 import { ProxyMetrics } from '../../src/observability/proxy-metrics';
@@ -93,6 +103,7 @@ import '../../src/redis/redis.config';
 import '../../src/auth/auth.config';
 import '../../src/budgets/budgets.config';
 import '../../src/batch/batch.config';
+import '../../src/bridge/bridge.config';
 import '../../src/pricing/pricing.config';
 
 /**
@@ -122,7 +133,7 @@ export const BATCH_LIMIT = 262_144;
 
 export interface Tenant {
   /** Provider ids the mode/servicing tests address directly. */
-  providers?: { ant: string; plain: string; or: string };
+  providers?: { ant: string; plain: string; or: string; oai: string };
   principal: Principal;
   userId: string;
   key: string;
@@ -302,7 +313,7 @@ export async function seedTenant(
     key: minted.key,
     agentId,
     models,
-    providers: { ant: ant.id, plain: plain.id, or: or.id },
+    providers: { ant: ant.id, plain: plain.id, or: or.id, oai: oai.id },
   };
 }
 
@@ -328,14 +339,83 @@ export interface BatchHarness {
   /** Present only when `withPoller` was requested. */
   poller?: BatchPoller;
   settlement?: BatchSettlement;
+  /** Present only when `withBridge` was requested (add-batch-bridge). */
+  bridge?: BridgeService;
+  /** The bridge's maintenance sweeps, built over this harness's own services (task 6.2). */
+  sweeps?: BridgeSweeps;
+  waiters?: BridgeWaiterRegistry;
+  /** The live in-flight registry, so a test can assert a bridged refusal published nothing. */
+  inflight?: InflightRegistry;
+  /** Present only when `withBodyCapture` was requested: the real log writer, to flush. */
+  writer?: LogWriter;
   stalls: StallRecord[];
   close(userIds: string[]): Promise<void>;
 }
 
+/**
+ * Removes the bridged lane's scheduler (and any occurrence it already queued), once the poller has
+ * installed it, so no background occurrence of the lane races a suite that drives it by hand.
+ * The poller installs its schedulers asynchronously after boot, and BullMQ runs a repeating job's
+ * first occurrence at once, so this waits for the scheduler to exist, removes it, and lets an
+ * occurrence that already started finish.
+ */
+async function quiesceBridgeLane(redis: Redis): Promise<void> {
+  const connection = redis.duplicate({ maxRetriesPerRequest: null });
+  connection.on('error', () => {});
+  const queue = new Queue(BRIDGE_QUEUE_NAME, { connection });
+  try {
+    const installBy = Date.now() + 15_000;
+    while (Date.now() < installBy) {
+      if ((await queue.getJobScheduler(BRIDGE_SCHEDULER_ID)) !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await queue.removeJobScheduler(BRIDGE_SCHEDULER_ID);
+    const idleBy = Date.now() + 30_000;
+    while (Date.now() < idleBy) {
+      const c = await queue.getJobCounts('active', 'waiting', 'delayed', 'prioritized');
+      if (
+        (c['active'] ?? 0) + (c['waiting'] ?? 0) + (c['delayed'] ?? 0) + (c['prioritized'] ?? 0) ===
+        0
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  } finally {
+    await queue.close();
+    connection.disconnect();
+  }
+}
+
 /** Boot the batch surface. `withPoller` additionally wires the real poller +
- * settlement (its BullMQ scheduler is never started — tests drive `sweep()`). */
+ * settlement (its BullMQ scheduler is never started — tests drive `sweep()`).
+ * `withBridge` (add-batch-bridge) additionally wires the batch bridge's services and the
+ * `/v1/messages` controller beside `/v1/chat/completions`, both passing the bridge to the
+ * proxy exactly as production's `ProxyModule` does, plus the real in-flight registry so a test
+ * can prove a refused bridged request published nothing. Without it the proxy is assembled
+ * WITHOUT the bridge (the controllers inject it `@Optional()`), as the existing suites expect. */
 export async function createBatchHarness(
-  opts: { withPoller?: boolean; failOpen?: boolean } = {},
+  opts: {
+    withPoller?: boolean;
+    withBridge?: boolean;
+    /**
+     * Wire the REAL recorder, log writer and body capture (`RecordingModule`) instead of the
+     * stubs that record nothing and never capture, so a suite can prove what a bridged request
+     * does and does not leave in `request_body` beside a synchronous one (add-batch-bridge
+     * task 11.2). The `/api/body-capture` controller then answers through `TestSessionGuard`.
+     */
+    withBodyCapture?: boolean;
+    failOpen?: boolean;
+    /**
+     * The bridged poll lane's interval (`BATCH_BRIDGE_POLL_INTERVAL_MS`) AND a request that the
+     * lane's scheduler keep running. Left out, the harness removes the lane's scheduler once the
+     * poller has installed it (the worker stays up), so a suite that drives bridged rows by hand
+     * (`sweepBridged`) is never raced by a background occurrence that advances, releases or closes
+     * rows under it, which BullMQ would otherwise run once at boot and then every interval. A
+     * suite about the lane itself passes the interval it needs (at least 1 000).
+     */
+    bridgePollMs?: number;
+  } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
   process.env['MODE'] = 'selfhosted';
@@ -346,6 +426,8 @@ export async function createBatchHarness(
   process.env['PROXY_MAX_BODY_BYTES'] = String(PROXY_LIMIT);
   process.env['BATCH_MAX_BODY_BYTES'] = String(BATCH_LIMIT);
   process.env['BATCH_MAX_ITEMS'] = '2000';
+  process.env['BATCH_BRIDGE_POLL_INTERVAL_MS'] = String(opts.bridgePollMs ?? 3_600_000);
+  const bridgeLaneScheduled = opts.bridgePollMs !== undefined;
   const stub = await startStubUpstream();
 
   const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
@@ -374,8 +456,14 @@ export async function createBatchHarness(
       DatabaseMaintenanceModule,
       RedisModule,
       ObservabilityModule,
+      ...(opts.withBodyCapture === true ? [RecordingModule] : []),
     ],
-    controllers: [BatchController, BatchAdminController, ChatCompletionsController],
+    controllers: [
+      BatchController,
+      BatchAdminController,
+      ChatCompletionsController,
+      ...(opts.withBridge === true ? [MessagesController] : []),
+    ],
     providers: [
       AgentApiKeyGuard,
       BatchService,
@@ -403,18 +491,22 @@ export async function createBatchHarness(
         },
       },
       StreamDrainRegistry,
-      {
-        provide: BodyCaptureService,
-        useValue: {
-          maxBytes: 262_144,
-          contextFor: () =>
-            Promise.resolve({ mode: 'off', override: null, retentionDays: null, epoch: 0 }),
-        },
-      },
-      {
-        provide: RequestRecorder,
-        useValue: { record: () => undefined, recordAttempt: () => undefined },
-      },
+      ...(opts.withBodyCapture === true
+        ? []
+        : [
+            {
+              provide: BodyCaptureService,
+              useValue: {
+                maxBytes: 262_144,
+                contextFor: () =>
+                  Promise.resolve({ mode: 'off', override: null, retentionDays: null, epoch: 0 }),
+              },
+            },
+            {
+              provide: RequestRecorder,
+              useValue: { record: () => undefined, recordAttempt: () => undefined },
+            },
+          ]),
       WorkloadRouter,
       {
         provide: StructuralRouter,
@@ -443,6 +535,16 @@ export async function createBatchHarness(
       { provide: APP_FILTER, useClass: ProxyExceptionFilter },
       { provide: APP_GUARD, useClass: TestSessionGuard },
       ...(opts.withPoller === true ? [BatchSettlement, BatchPoller] : []),
+      // The module graph's `BatchModule` provides the wake bus and `BridgeRuntimeModule` the
+      // runtime; this harness flattens both, as it flattens every other module. The poller reads
+      // both (it runs the bridged lane), so a poller without the bridge needs them too.
+      ...(opts.withBridge === true || opts.withPoller === true
+        ? [
+            { provide: BRIDGE_WAKE_BUS, useClass: InProcessBridgeWakeBus },
+            { provide: BRIDGE_RUNTIME, useFactory: loadBridgeRuntime },
+          ]
+        : []),
+      ...(opts.withBridge === true ? [BridgeWaiterRegistry, BridgeService, InflightRegistry] : []),
     ],
   }).compile();
   const app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false });
@@ -456,6 +558,9 @@ export async function createBatchHarness(
   const counter = app.get(SpendCounter);
   await counter.waitReady();
   const redis = app.get<Redis>(REDIS_CLIENT);
+  // Before the heartbeat, so the seconds it can take (a loaded machine) are not taken out of the
+  // window the heartbeat keeps block-budget enforcement fresh for.
+  if (opts.withPoller === true && !bridgeLaneScheduled) await quiesceBridgeLane(redis);
   await redis.set(HEARTBEAT, String(Date.now()));
 
   return {
@@ -470,6 +575,23 @@ export async function createBatchHarness(
     stub,
     ...(opts.withPoller === true
       ? { poller: app.get(BatchPoller), settlement: app.get(BatchSettlement) }
+      : {}),
+    ...(opts.withBodyCapture === true ? { writer: app.get(LogWriter) } : {}),
+    ...(opts.withBridge === true
+      ? {
+          bridge: app.get(BridgeService),
+          // The scheduler that runs the sweeps in production builds them from what it holds;
+          // the suites build them the same way and call them directly with back-dated rows.
+          sweeps: new BridgeSweeps({
+            db: app.get<PersistencePort>(PERSISTENCE_PORT),
+            maintenance: app.get<PersistenceMaintenance>(PERSISTENCE_MAINTENANCE),
+            batch: app.get(BatchService),
+            rt: app.get(BRIDGE_RUNTIME),
+            metrics: app.get(ProxyMetrics),
+          }),
+          waiters: app.get(BridgeWaiterRegistry),
+          inflight: app.get(InflightRegistry),
+        }
       : {}),
     stalls,
     async close(userIds: string[]) {

@@ -64,6 +64,17 @@ import { AnalyticsModule } from '../../src/analytics/analytics.module';
 import { BodyCaptureModule } from '../../src/body-capture/body-capture.module';
 import { BodyCaptureService } from '../../src/body-capture/body-capture.service';
 import { COMPOSE_HINT } from '../tenancy/harness';
+import { HEARTBEAT, createBatchHarness, type BatchHarness } from '../batch/harness';
+import {
+  SUBMISSION_HOLD,
+  addTier,
+  bridgeTenant,
+  jobOf,
+  jobsOf,
+  post as bridgePost,
+  settle,
+  wire,
+} from '../bridge/support';
 import '../../src/database/database.config';
 import '../../src/auth/auth.config';
 import '../../src/pricing/pricing.config';
@@ -567,5 +578,94 @@ describe('body-capture e2e', () => {
     expect((await svc.contextFor(principal, agentId)).mode).toBe('off');
     await expect(svc.update(principal, { mode: 'all' })).rejects.toThrow(/selfhosted/);
     await api(userId).patch('/api/body-capture', { mode: 'off' }).expect(200);
+  });
+});
+
+// add-batch-bridge task 11.2 (`body-capture` delta): a bridged request is excluded from capture
+// whatever the mode. The slim stack above has no batch graph (the batch module needs the Better
+// Auth stack), so this suite boots the batch harness with the REAL recorder, log writer and body
+// capture beside the bridge, and compares a synchronous request with a bridged one.
+describe('body capture excludes bridged requests (add-batch-bridge task 11.2)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withBridge: true, withPoller: true, withBodyCapture: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+  });
+
+  const api = (user: string) => ({
+    patch: (p: string, b: object) => request(server).patch(p).set('x-test-user', user).send(b),
+  });
+  const bodies = async (owner: string) =>
+    (
+      await h.pool.query<{ request_log_id: string; direction: string }>(
+        'SELECT request_log_id, direction FROM request_body WHERE owner_user_id = $1',
+        [owner],
+      )
+    ).rows;
+
+  it('stores a synchronous request under mode all with override always, and a bridged one never, request nor result nor redelivery', async () => {
+    const t = await bridgeTenant(h, userIds, 'capture');
+    await api(t.userId).patch('/api/body-capture', { mode: 'all' }).expect(200);
+    await api(t.userId)
+      .patch(`/api/body-capture/agents/${t.agentId}/override`, { override: 'always' })
+      .expect(200);
+
+    // The agent's synchronous request stores its two bodies (so capture is armed).
+    const sync = await bridgePost(server, t, 'openai', wire('openai', 'gpt-4o'));
+    expect(sync.status).toBe(200);
+    await h.writer!.flush();
+    const syncBodies = await bodies(t.userId);
+    expect(syncBodies.map((b) => b.direction).sort()).toEqual(['request', 'response']);
+
+    // The bridged request: claimed, completed, delivered, redelivered.
+    const tier = await addTier(h, t, { tier: 't-capture', shape: 'or', model: 'capture-model' });
+    const body = wire('openai', tier.tier, { messages: [{ role: 'user', content: 'bridged!' }] });
+    const first = await bridgePost(server, t, 'openai', body, SUBMISSION_HOLD);
+    expect(first.status).toBe(429);
+    const [job] = await jobsOf(h, t);
+    await settle(h, t, job!.id);
+    for (let i = 0; i < 2; i += 1) {
+      const delivered = await bridgePost(server, t, 'openai', body, SUBMISSION_HOLD);
+      expect(delivered.status).toBe(200);
+    }
+    await h.writer!.flush();
+    expect((await jobOf(h, t, job!.id)).bridgeDeliveredAt).not.toBeNull();
+    // Still exactly the synchronous request's two bodies: nothing for the bridged request, its
+    // job row or its one request-log row.
+    expect(await bodies(t.userId)).toEqual(syncBodies);
+    const rowIds = (
+      await h.pool.query<{ id: string }>('SELECT id FROM request_log WHERE batch_id = $1', [
+        job!.id,
+      ])
+    ).rows;
+    expect(rowIds).toHaveLength(1);
+    expect((await bodies(t.userId)).some((b) => b.request_log_id === rowIds[0]!.id)).toBe(false);
+
+    // A request naming a stored-`bridge` tier that gained an unreserved entry, with no open job,
+    // is captured exactly as before: the bridge passes it over.
+    const stored = (await h.port.tiers.list(t.principal)).find((x) => x.key === tier.tier)!;
+    // The old job's claim must not answer it: close it, as its window would.
+    await h.pool.query('UPDATE batch_job SET bridge_closed_at = now() WHERE id = $1', [job!.id]);
+    await h.port.routingEntries.replaceForTier(t.principal, stored.id, [
+      { modelId: tier.modelId, mode: 'batch' },
+      { modelId: t.models['gpt-4o']! },
+    ]);
+    const passed = await bridgePost(server, t, 'openai', wire('openai', tier.tier));
+    expect(passed.status).toBe(200);
+    await h.writer!.flush();
+    expect((await bodies(t.userId)).length).toBe(syncBodies.length + 2);
+    expect(await jobsOf(h, t)).toHaveLength(1);
   });
 });

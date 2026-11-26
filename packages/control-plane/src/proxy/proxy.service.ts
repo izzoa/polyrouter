@@ -17,6 +17,7 @@ import {
   AUTO_ALIAS,
   PERSISTENCE_PORT,
   deriveModelKey,
+  isWhollyBatchReserved,
   type ModelRow,
   type PersistencePort,
   type Principal,
@@ -29,6 +30,7 @@ import {
   ProviderError,
   chainBillingEvidence,
   declaredStructuredOutput,
+  explicitTierOf,
   getAdapter,
   isRouteError,
   openStreamChain,
@@ -67,6 +69,7 @@ import {
   ProviderAdapterBuilder,
   type BuiltAdapterConfig,
 } from '../providers/adapter-builder';
+import type { BridgeHandoff, BridgeHook } from '../bridge/bridge.types';
 import { attemptHealthHook, type AttemptHealthState } from './attempt-health';
 import { keyPresetForRow } from '../subscription-presets/key-presets';
 import { planUsageHook } from '../plan-usage/plan-usage-hook';
@@ -79,6 +82,7 @@ import {
 import { buildCatalog, type CatalogEntry } from './models-catalog';
 import type { ClientProtocol } from './proxy-errors';
 import {
+  BridgeRequired,
   badRequest,
   budgetBlocked,
   budgetEnforcementUnavailable,
@@ -374,19 +378,83 @@ export class ProxyService {
 
   /** Block-budget gate (#16). Reject a request at/over a `block` budget BEFORE any
    * routing/upstream work — streaming throws pre-commit so it renders cleanly. A
-   * fail-closed enforcement fault maps to 503; the read is bounded, never stalls. */
-  private async enforceBudgets(principal: Principal, agentId: string | null): Promise<void> {
+   * fail-closed enforcement fault maps to 503; the read is bounded, never stalls.
+   *
+   * `probe` (add-batch-bridge D7) runs ONLY on a refusal, before it is notified or thrown: a
+   * budget saturated by a bridged job's own pending reservation must not turn that job's retry
+   * away, and must not alert the owner about a request that is about to attach. It throws a
+   * `BridgeRequired` hand-off when an open claim answers the request, and otherwise returns, so
+   * the original refusal stands. The hot path (no refusal) never runs it. */
+  private async enforceBudgets(
+    principal: Principal,
+    agentId: string | null,
+    probe?: () => Promise<void>,
+  ): Promise<void> {
     let hit;
     try {
       hit = await this.budgets.checkBlocked(principal, agentId);
     } catch (err) {
-      if (err instanceof BudgetEnforcementUnavailableError) throw budgetEnforcementUnavailable();
+      if (err instanceof BudgetEnforcementUnavailableError) {
+        await probe?.();
+        throw budgetEnforcementUnavailable();
+      }
       throw err;
     }
     if (hit !== null) {
+      await probe?.();
       this.budgets.notifyBlocked(principal, hit); // fire-and-forget
       throw budgetBlocked(hit);
     }
+  }
+
+  /**
+   * The budget-refusal probe (add-batch-bridge D7): for the tier the body's `model` field names
+   * (read through the same `explicitTierOf` the resolver uses, so a tier key that collides with
+   * an owned model is never probed), the claim lookup. A hit throws `BridgeRequired{attach}`; a
+   * miss, a tier that is not bridge-active, or ANY fault inside the probe returns, and the
+   * original refusal stands: a probe can never replace the refusal it was asked about.
+   * Undefined without a hook, and for a caller with no agent (the session plane has no claims).
+   */
+  private budgetRefusalProbe(
+    bridge: BridgeHook | undefined,
+    principal: Principal,
+    protocol: ClientProtocol,
+    wireBody: unknown,
+    headers: NodeJS.Dict<string | string[]>,
+    agentId: string | null,
+  ): (() => Promise<void>) | undefined {
+    if (bridge === undefined || agentId === null) return undefined;
+    return async () => {
+      const field = (wireBody as { model?: unknown } | null)?.model;
+      if (typeof field !== 'string') return;
+      try {
+        const { snapshot } = await this.loadSnapshot(principal);
+        const selected = explicitTierOf(snapshot, field);
+        if (selected === null || selected.kind !== 'tier') return;
+        const tier = selected.tier;
+        const entries = snapshot.entriesByTierId.get(tier.id) ?? [];
+        if (!bridge.isActive(tier, entries, new Date())) return;
+        const found = await bridge.lookup({
+          principal,
+          agentId,
+          tierKey: tier.key,
+          protocol,
+          wireBody,
+          headers,
+        });
+        if (found.kind === 'attach') {
+          throw new BridgeRequired<BridgeHandoff>({
+            kind: 'attach',
+            tier,
+            job: found.decision.row,
+            decision: found.decision,
+          });
+        }
+      } catch (err) {
+        if (err instanceof BridgeRequired) throw err;
+        // Swallowed on purpose: the refusal the caller is about to get is the answer.
+      }
+    };
   }
 
   /** A per-request breaker-open listener that emits `provider_down` (#15b) for
@@ -431,8 +499,16 @@ export class ProxyService {
      * pair. Optional so the session-plane and every existing caller are
      * unchanged; there is no new read and no new await on this path. */
     agentCalibration: AgentCalibrationAttachment | null = null,
+    /** The batch bridge's per-call hook (add-batch-bridge D3): optional and trailing, NOT a
+     * constructor dependency, so the hand-wired harnesses that list this class's
+     * dependencies are untouched. Absent = exactly today's behaviour. */
+    bridge?: BridgeHook,
   ): Promise<unknown> {
-    await this.enforceBudgets(principal, agentId);
+    await this.enforceBudgets(
+      principal,
+      agentId,
+      this.budgetRefusalProbe(bridge, principal, protocol, wireBody, headers, agentId),
+    );
     const p = await this.prepare(
       principal,
       protocol,
@@ -441,6 +517,7 @@ export class ProxyService {
       agentId,
       signal,
       agentCalibration,
+      bridge,
     );
     // Publish in-flight presence (add-inflight-requests): fire-and-forget after
     // routing, settled via `onSettle` when the parent row records. The catch is a
@@ -501,8 +578,14 @@ export class ProxyService {
     signal: AbortSignal,
     agentId: string | null,
     agentCalibration: AgentCalibrationAttachment | null = null,
+    /** The batch bridge's per-call hook; see `completion`. */
+    bridge?: BridgeHook,
   ): Promise<AsyncGenerator<string>> {
-    await this.enforceBudgets(principal, agentId);
+    await this.enforceBudgets(
+      principal,
+      agentId,
+      this.budgetRefusalProbe(bridge, principal, protocol, wireBody, headers, agentId),
+    );
     const p = await this.prepare(
       principal,
       protocol,
@@ -511,6 +594,7 @@ export class ProxyService {
       agentId,
       signal,
       agentCalibration,
+      bridge,
     );
     const lease = this.beginInflight(p);
     try {
@@ -1326,6 +1410,7 @@ export class ProxyService {
     agentId: string | null,
     signal: AbortSignal,
     agentCalibration: AgentCalibrationAttachment | null = null,
+    bridge?: BridgeHook,
   ): Promise<Prepared> {
     // #21 `routing` span: covers route resolution, the structural/cascade
     // evaluation, and chain building. A no-op when tracing is off.
@@ -1339,6 +1424,7 @@ export class ProxyService {
         agentId,
         signal,
         agentCalibration,
+        bridge,
       );
       span.setAttributes({
         'polyrouter.decision_layer': p.decision.decisionLayer,
@@ -1348,10 +1434,83 @@ export class ProxyService {
       });
       return p;
     } catch (err) {
-      span.setStatus({ code: SpanStatusCode.ERROR });
+      if (err instanceof BridgeRequired) {
+        // A hand-off to the batch bridge is a decision, not a failure (add-batch-bridge D3,
+        // D19): the span records where the request went and stays unset, so a bridged turn
+        // never reads as a routing error in a trace.
+        const handoff = err.payload as BridgeHandoff;
+        span.setAttributes({
+          'polyrouter.tier': handoff.tier.key,
+          'polyrouter.bridge.handoff': handoff.kind,
+        });
+      } else {
+        span.setStatus({ code: SpanStatusCode.ERROR });
+      }
       throw err;
     } finally {
       span.end();
+    }
+  }
+
+  /**
+   * The hand-off to the batch bridge (add-batch-bridge D3, D7). Phase 1 of the resolver decides
+   * what the `model` field names, through `explicitTierOf` (the same pure function the resolver
+   * calls, so the two cannot disagree): a tier key that is also an owned model id selects the
+   * model and is never looked up or claimed. When the field names a tier that is bridge-active
+   * (stored `bridge` with a wholly reserved STORED chain, or its drain hint still ahead of now),
+   * the claim lookup runs BEFORE the synchronous walk is chosen, so a retry of work already
+   * bought is never paid twice by a tier that has since been switched off or edited.
+   *
+   * - A hit throws `BridgeRequired{attach}`.
+   * - A miss throws `BridgeRequired{claim}` only for a tier that is `bridge`, wholly reserved
+   *   and thereby eligible for NEW work; an inert stored `bridge` (its chain gained an
+   *   unreserved entry, or was emptied) falls through to today's code.
+   * - Everything else falls through: the synchronous walk, `batch_reserved_tier`, `empty_tier`,
+   *   or the model of the same name. Nothing has been recorded, published or captured yet.
+   */
+  private async bridgeBranch(
+    bridge: BridgeHook,
+    principal: Principal,
+    agentId: string,
+    protocol: ClientProtocol,
+    wireBody: unknown,
+    headers: NodeJS.Dict<string | string[]>,
+    ir: NormalizedRequest,
+    requestChars: number,
+    snapshot: RoutingSnapshot,
+  ): Promise<void> {
+    const selected = explicitTierOf(snapshot, ir.model);
+    if (selected === null || selected.kind !== 'tier') return;
+    const tier = selected.tier;
+    const entries = snapshot.entriesByTierId.get(tier.id) ?? [];
+    if (!bridge.isActive(tier, entries, new Date())) return;
+    const found = await bridge.lookup({
+      principal,
+      agentId,
+      tierKey: tier.key,
+      protocol,
+      wireBody,
+      headers,
+    });
+    if (found.kind === 'attach') {
+      throw new BridgeRequired<BridgeHandoff>({
+        kind: 'attach',
+        tier,
+        job: found.decision.row,
+        decision: found.decision,
+      });
+    }
+    if (tier.interactiveMode === 'bridge' && isWhollyBatchReserved(entries)) {
+      throw new BridgeRequired<BridgeHandoff>({
+        kind: 'claim',
+        tier,
+        entries,
+        protocol,
+        wireBody,
+        request: ir,
+        chars: requestChars,
+        slot: found.slot,
+      });
     }
   }
 
@@ -1363,6 +1522,7 @@ export class ProxyService {
     agentId: string | null,
     signal: AbortSignal,
     agentCalibration: AgentCalibrationAttachment | null = null,
+    bridge?: BridgeHook,
   ): Promise<Prepared> {
     const startedAt = Date.now();
     // Pre-allocate the row id at admission so the in-flight registry entry and the
@@ -1387,6 +1547,22 @@ export class ProxyService {
     const requestChars = safeChars(wireBody);
 
     const { snapshot, models } = await this.loadSnapshot(principal);
+    // The batch bridge's branch point (add-batch-bridge D3): ahead of the sync-or-bridge
+    // decision, and ONLY for a caller with an agent and a model field that reaches a
+    // bridge-active tier. Every other request pays nothing here.
+    if (bridge !== undefined && agentId !== null) {
+      await this.bridgeBranch(
+        bridge,
+        principal,
+        agentId,
+        protocol,
+        wireBody,
+        headers,
+        ir,
+        requestChars,
+        snapshot,
+      );
+    }
     let decision = resolveRoute(snapshot, {
       modelField: ir.model,
       headers: normalizeHeaders(headers),

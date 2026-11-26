@@ -171,9 +171,9 @@ describe('custom/local model pricing (#18)', () => {
     const model = await port.models.createForProvider(principal, provider.id, {
       externalModelId: 'glm-4.5',
     });
-    expect((await patch(alice, model!.id, { inputPricePer1m: 7, outputPricePer1m: 9 })).status).toBe(
-      200,
-    );
+    expect(
+      (await patch(alice, model!.id, { inputPricePer1m: 7, outputPricePer1m: 9 })).status,
+    ).toBe(200);
     // Kind change custom → api_key: the stale user prices are cleared in the same flow.
     const kindChange = await request(server)
       .patch(`/api/providers/${provider.id}`)
@@ -236,5 +236,90 @@ describe('custom/local model pricing (#18)', () => {
     );
     expect(Number(row.rows[0]!.cost)).toBeCloseTo(0.002, 9);
     expect(Number(row.rows[0]!.input_price_snapshot)).toBe(1);
+  });
+
+  it("exposes each effective price's own cache rates on the model read (add-batch-bridge 14.1)", async () => {
+    const principal = userPrincipal(alice);
+    const at = new Date('2020-01-01T00:00:00.000Z');
+    const tag = randomUUID().slice(0, 8);
+    const provider = await port.providers.insert(principal, {
+      name: `cache-rates-${tag}`,
+      kind: 'api_key',
+      protocol: 'anthropic_compatible',
+      baseUrl: 'https://api.anthropic.com',
+      encryptedCredentials: null,
+    });
+    // The catalog is global and append-only, so each model gets a key of its own.
+    const sync = {
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+    };
+    const ext = {
+      withRates: `claude-e2e-a-${tag}`,
+      noBatchCache: `claude-e2e-b-${tag}`,
+      noBatch: `claude-e2e-c-${tag}`,
+    };
+    await port.pricing.insertVersion({
+      ...sync,
+      modelKey: `anthropic:${ext.withRates}`,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+      batchCacheReadPricePer1m: 0.15, // a read rate, and no write rate
+      source: 'manual',
+      validFrom: at,
+    });
+    await port.pricing.insertVersion({
+      ...sync,
+      modelKey: `anthropic:${ext.noBatchCache}`,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5, // a pair with NO batch cache rate at all
+      source: 'manual',
+      validFrom: at,
+    });
+    await port.pricing.insertVersion({
+      ...sync,
+      modelKey: `anthropic:${ext.noBatch}`, // synchronous only
+      source: 'manual',
+      validFrom: at,
+    });
+    for (const externalModelId of Object.values(ext)) {
+      await port.models.createForProvider(principal, provider.id, { externalModelId });
+    }
+
+    const list = await request(server)
+      .get(`/api/models?providerId=${provider.id}`)
+      .set('x-test-user', alice);
+    expect(list.status).toBe(200);
+    const by = new Map<string, Record<string, unknown>>(
+      (list.body as { externalModelId: string }[]).map((m) => [m.externalModelId, m]),
+    );
+
+    const withRates = by.get(ext.withRates)!;
+    expect(withRates['effectivePrice']).toMatchObject({
+      inputPricePer1m: 3,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+    });
+    expect(withRates['batchEffectivePrice']).toMatchObject({
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 7.5,
+      cacheReadPricePer1m: 0.15,
+      // The batch pair states no write rate: null on the wire, not 3.75 and not 0.
+      cacheWritePricePer1m: null,
+    });
+
+    const noBatchCache = by.get(ext.noBatchCache)!;
+    expect(noBatchCache['effectivePrice']).toMatchObject({ cacheReadPricePer1m: 0.3 });
+    expect(noBatchCache['batchEffectivePrice']).toMatchObject({
+      inputPricePer1m: 1.5,
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+    });
+
+    const noBatch = by.get(ext.noBatch)!;
+    expect(noBatch['effectivePrice']).toMatchObject({ cacheReadPricePer1m: 0.3 });
+    expect(noBatch['batchEffectivePrice']).toBeNull();
   });
 });

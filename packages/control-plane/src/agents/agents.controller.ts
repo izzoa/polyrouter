@@ -7,6 +7,7 @@ import {
   Inject,
   NotFoundException,
   Param,
+  Patch,
   Post,
 } from '@nestjs/common';
 import { connectionSnippet, type HarnessType } from '@polyrouter/shared';
@@ -19,7 +20,7 @@ import {
 import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { mintAgentKey } from './agent-keys';
-import { CreateAgentDto } from './agents.dto';
+import { CreateAgentDto, PatchAgentDto } from './agents.dto';
 
 interface SafeAgent {
   id: string;
@@ -28,6 +29,9 @@ interface SafeAgent {
   prefix: string;
   lastUsedAt: Date | null;
   createdAt: Date;
+  /** The owner's attestation that this agent's client is set up for the batch bridge's long
+   * waits (add-batch-bridge). Describes the client's settings, not its credential. */
+  bridgeReady: boolean;
 }
 
 function toSafe(a: AgentRow): SafeAgent {
@@ -38,6 +42,7 @@ function toSafe(a: AgentRow): SafeAgent {
     prefix: a.apiKeyPrefix,
     lastUsedAt: a.lastUsedAt,
     createdAt: a.createdAt,
+    bridgeReady: a.bridgeReady,
   };
 }
 
@@ -78,6 +83,21 @@ export class AgentsController {
       key: minted.key,
       snippet: connectionSnippet(dto.harness, this.baseUrl, minted.key),
     };
+  }
+
+  /** Mark an agent's client as set up (or not) for the batch bridge. Owner-scoped through the
+   * port: another tenant's id is a 404 that changes nothing. It touches no other column, so
+   * it can never rotate or expose a key. */
+  @Patch(':id')
+  @Header('Cache-Control', 'no-store')
+  async update(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+    @Body() dto: PatchAgentDto,
+  ): Promise<SafeAgent> {
+    const agent = await this.db.agents.update(principal, id, { bridgeReady: dto.bridgeReady });
+    if (!agent) throw new NotFoundException();
+    return toSafe(agent);
   }
 
   @Post(':id/rotate-key')

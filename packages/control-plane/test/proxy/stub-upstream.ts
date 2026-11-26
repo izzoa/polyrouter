@@ -35,6 +35,10 @@ export interface StubUpstream {
   readonly requests: StubRequestRecord[];
   /** The stub's batch jobs by upstream id (add-batch-inference e2e). */
   readonly batches: Map<string, StubBatch>;
+  /** The batch creates parked by a `*createhold*` model (add-batch-bridge): `count()` of them
+   * are waiting, `release()` lets every parked create answer. The job already EXISTS upstream
+   * while its create is parked, as it does for a slow real create. */
+  readonly heldCreates: { count(): number; release(): void };
   /** SSE frames fully handed to the socket by the `bigframes` model. The writer
    * is drain-aware (awaits `res.write() === false` → `'drain'`), so this counter
    * is a sound observable of end-to-end backpressure: it stalls when the proxy
@@ -307,6 +311,9 @@ export interface StubBatch {
   cancel_initiated: boolean;
   /** polyrouter's job id, echoed by the upstreams that carry metadata (OpenAI). */
   jobId?: string | null;
+  /** The upstream no longer knows this job (add-batch-bridge): every lookup by id (status,
+   * cancel, results, files) is a 404 and the listing omits it. */
+  gone?: boolean;
 }
 
 export interface StubBatchResult {
@@ -416,7 +423,24 @@ export function completeStubBatch(b: StubBatch, over: Partial<StubBatch> = {}): 
   Object.assign(b, over);
 }
 
+/** Rewrites the `custom_id` every result of a completed stub batch echoes (add-batch-bridge): a
+ * batch whose results do not carry the job's derived token, as a stranger's one-item batch does. */
+export function echoStubCustomIds(b: StubBatch, customId: string): void {
+  for (const r of b.results ?? []) r.custom_id = customId;
+}
+
 const pathOnlyOf = (path: string): string => path.split('?')[0]!;
+
+/** The create-behaviour markers (add-batch-bridge), read from the batch's external model id: the
+ * upstream answers the create with this status BEFORE any job exists (`create429` also carries a
+ * `Retry-After` of 37, which a bridged answer must never forward). */
+const CREATE_REJECTIONS = [
+  { marker: 'create429', status: 429, type: 'rate_limit_error' },
+  { marker: 'create529', status: 529, type: 'overloaded_error' },
+  { marker: 'create400', status: 400, type: 'invalid_request_error' },
+] as const;
+const rejectionOf = (model: string): (typeof CREATE_REJECTIONS)[number] | undefined =>
+  CREATE_REJECTIONS.find((r) => model.includes(r.marker));
 
 /** Extract the JSONL payload from the streamed multipart envelope polyrouter
  * uploads — the stub's half of the file plane, and proof the parts arrived. */
@@ -434,7 +458,7 @@ function jsonlFromMultipart(body: string): string {
  * request. `*batchreject*` in a model refuses the CREATE; a batch whose id
  * contains `oaifail` returns a 500 on the create instead.
  */
-function serveOpenAiBatch(
+async function serveOpenAiBatch(
   pathOnly: string,
   method: string,
   raw: string,
@@ -443,8 +467,9 @@ function serveOpenAiBatch(
     batches: Map<string, StubBatch>;
     files: Map<string, string>;
     nextId: () => number;
+    hold: () => Promise<void>;
   },
-): boolean {
+): Promise<boolean> {
   const json = (status: number, payload: unknown): true => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload));
@@ -494,6 +519,23 @@ function serveOpenAiBatch(
         error: { message: 'stub refused the batch', type: 'invalid_request_error' },
       });
     }
+    const rejection = rejectionOf(model);
+    if (rejection !== undefined) {
+      res.writeHead(rejection.status, {
+        'content-type': 'application/json',
+        ...(rejection.status === 429 ? { 'retry-after': '37' } : {}),
+      });
+      res.end(
+        JSON.stringify({ error: { message: 'stub rejected the create', type: rejection.type } }),
+      );
+      return true;
+    }
+    // `*createlost*` → the connection dies BEFORE the upstream makes a job: the create never
+    // landed, and polyrouter cannot tell (add-batch-bridge).
+    if (model.includes('createlost')) {
+      res.socket?.destroy();
+      return true;
+    }
     const b: StubBatch = {
       id: `batch_oai_${String(ctx.nextId())}`,
       model,
@@ -506,13 +548,21 @@ function serveOpenAiBatch(
       jobId: doc.metadata?.['polyrouter_job_id'] ?? null,
     };
     ctx.batches.set(b.id, b);
+    // `*createdrop*` → the upstream ACCEPTED the create, then the connection dies before the
+    // answer: the job exists upstream and polyrouter never learns its id (an ambiguous create).
+    if (model.includes('createdrop')) {
+      res.socket?.destroy();
+      return true;
+    }
+    // `*createhold*` → the answer is parked until the test releases it (a slow create).
+    if (model.includes('createhold')) await ctx.hold();
     return json(200, object(b));
   }
   if (pathOnly === '/oai/batches' && method === 'GET') {
     return json(200, {
       object: 'list',
       data: [...ctx.batches.values()]
-        .filter((b) => b.id.startsWith('batch_oai_'))
+        .filter((b) => b.id.startsWith('batch_oai_') && b.gone !== true)
         .reverse()
         .map(object),
       first_id: null,
@@ -525,7 +575,7 @@ function serveOpenAiBatch(
     const id = file[1]!;
     const wantErrors = id.startsWith('file-err-');
     const b = ctx.batches.get(id.replace(/^file-(?:out|err)-/, ''));
-    if (b === undefined || b.results === null)
+    if (b === undefined || b.gone === true || b.results === null)
       return json(404, { error: { message: 'no such file' } });
     const lines = b.results
       .filter((r) =>
@@ -562,7 +612,8 @@ function serveOpenAiBatch(
   const one = /^\/oai\/batches\/([^/]+)(?:\/(cancel))?$/.exec(pathOnly);
   if (one !== null) {
     const b = ctx.batches.get(one[1]!);
-    if (b === undefined) return json(404, { error: { message: 'batch not found' } });
+    if (b === undefined || b.gone === true)
+      return json(404, { error: { message: 'batch not found' } });
     if (one[2] === 'cancel' && method === 'POST') {
       b.cancel_initiated = true;
       if (!['completed', 'failed', 'expired', 'cancelled'].includes(b.status))
@@ -578,6 +629,11 @@ export async function startStubUpstream(): Promise<StubUpstream> {
   const requests: StubUpstream['requests'] = [];
   const batches = new Map<string, StubBatch>();
   const openAiFiles = new Map<string, string>();
+  const parked: (() => void)[] = [];
+  const holdCreate = (): Promise<void> => new Promise<void>((resolve) => parked.push(resolve));
+  const releaseCreates = (): void => {
+    for (const resolve of parked.splice(0)) resolve();
+  };
   let batchSeq = 0;
   let resultLinesSent = 0;
   let bigFramesSent = 0;
@@ -621,13 +677,14 @@ export async function startStubUpstream(): Promise<StubUpstream> {
       // --- OpenAI's FILE plane (add-batch-inference Phase C) -----------------
       // Mounted under `/oai` so one stub can serve all three upstream shapes.
       if (pathOnlyOf(path).startsWith('/oai/')) {
-        const handled = serveOpenAiBatch(pathOnlyOf(path), req.method ?? 'GET', raw, res, {
+        const handled = await serveOpenAiBatch(pathOnlyOf(path), req.method ?? 'GET', raw, res, {
           batches,
           files: openAiFiles,
           nextId: () => {
             batchSeq += 1;
             return batchSeq;
           },
+          hold: holdCreate,
         });
         if (handled) return;
       }
@@ -675,6 +732,27 @@ export async function startStubUpstream(): Promise<StubUpstream> {
                 : { error: { message: 'Batch API is text-only: stub refused', code: 400 } },
             );
           }
+          // `*create429*` / `*create529*` / `*create400*` → the upstream answers the create with
+          // that status and makes no job (add-batch-bridge).
+          const rejection = rejectionOf(batchModel);
+          if (rejection !== undefined) {
+            res.writeHead(rejection.status, {
+              'content-type': 'application/json',
+              ...(rejection.status === 429 ? { 'retry-after': '37' } : {}),
+            });
+            return res.end(
+              JSON.stringify(
+                isAnthropic
+                  ? { type: 'error', error: { type: rejection.type, message: 'stub rejected' } }
+                  : { error: { message: 'stub rejected the create', code: rejection.status } },
+              ),
+            );
+          }
+          // `*createlost*` → the connection dies BEFORE a job is made: the create never landed.
+          if (batchModel.includes('createlost')) {
+            res.socket?.destroy();
+            return;
+          }
           batchSeq += 1;
           // The upstream id carries any behaviour marker in the batch-level model
           // name, so a test can drive the results route it cannot otherwise name.
@@ -690,10 +768,21 @@ export async function startStubUpstream(): Promise<StubUpstream> {
             cancel_initiated: false,
           };
           batches.set(b.id, b);
+          // `*createdrop*` → the job exists upstream, but the connection dies before the answer.
+          if (batchModel.includes('createdrop')) {
+            res.socket?.destroy();
+            return;
+          }
+          // `*createhold*` → the answer is parked until `heldCreates.release()`.
+          if (batchModel.includes('createhold')) await holdCreate();
+          if (res.destroyed) return;
           return json(isAnthropic ? 200 : 202, render(b, false));
         }
         if (req.method === 'GET' && id === undefined) {
-          const data = [...batches.values()].reverse().map((b) => render(b, false));
+          const data = [...batches.values()]
+            .filter((b) => b.gone !== true)
+            .reverse()
+            .map((b) => render(b, false));
           return json(
             200,
             isAnthropic
@@ -707,7 +796,7 @@ export async function startStubUpstream(): Promise<StubUpstream> {
           );
         }
         const b = id !== undefined ? batches.get(id) : undefined;
-        if (b === undefined) {
+        if (b === undefined || b.gone === true) {
           return json(
             404,
             isAnthropic
@@ -948,10 +1037,12 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     url: `http://127.0.0.1:${port}`,
     requests,
     batches,
+    heldCreates: { count: () => parked.length, release: releaseCreates },
     resultLinesSent: () => resultLinesSent,
     framesSent: () => bigFramesSent,
     close: () =>
       new Promise((resolve) => {
+        releaseCreates();
         server.close(() => resolve());
         for (const socket of sockets) socket.destroy();
       }),

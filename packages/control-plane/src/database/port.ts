@@ -50,7 +50,7 @@ import {
 import { parseRoutingTarget } from '@polyrouter/shared';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { createAnalyticsAccessor } from './analytics.queries';
-import { createBatchJobAccessor } from './batch-jobs.queries';
+import { createBatchJobAccessor, createBridgeClaimAccessor } from './batch-jobs.queries';
 import { createBodyCaptureAccessor } from './body-capture.queries';
 import type { Db } from './database.internal';
 import { Pool } from 'pg';
@@ -1632,6 +1632,7 @@ export function buildPersistencePort(db: Db): PersistencePort {
     semanticLearningEvents: createSemanticLearningEventsAccessor(db),
     pricing: createPricingCatalog(db),
     batchJobs: createBatchJobAccessor(db),
+    bridge: createBridgeClaimAccessor(db),
     planUsageSamples: createPlanUsageSampleAccessor(db),
     users: {
       async count() {

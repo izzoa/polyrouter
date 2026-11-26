@@ -19,8 +19,8 @@ function snapshot(
 ): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-code', key: 'coding' },
-      { id: 't-empty', key: 'empty' },
+      { id: 't-code', key: 'coding', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
     ],
     entriesByTierId:
       entries ??

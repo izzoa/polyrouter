@@ -33,6 +33,7 @@ export {
   STRUCTURAL_WORKLOAD_CLASSES,
   STRUCTURAL_WORKLOAD_CLASSIFIER_VERSION,
   TIER_HEADER_NAME,
+  TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
   WORKLOAD_CLASSES,
   WORKLOAD_NONE,
@@ -43,6 +44,7 @@ export type {
   RuleMatchType,
   SemanticWorkloadClass,
   StructuralWorkloadClass,
+  TierInteractiveMode,
   WorkloadClass,
   WorkloadSource,
   WorkloadVerdictClass,
@@ -60,6 +62,29 @@ export { BASE_CONFIG_NAMESPACE, baseConfigSchema } from './config/base';
 export type { AppConfig, BaseConfig } from './config/base';
 export { HARNESS_TYPES, HARNESS_LABELS, connectionSnippet, isHarnessType } from './harness';
 export type { HarnessType } from './harness';
+export {
+  BRIDGE_CLIENT_CONTRACT,
+  BRIDGE_CODEX_NOTE,
+  BRIDGE_CONTRACT_KEY,
+  BRIDGE_RECIPES,
+  BRIDGE_RECIPE_IDS,
+  BRIDGE_TEXT_ONLY_HOSTS,
+  BRIDGE_TEXT_ONLY_PROVIDERS,
+  HARNESS_BRIDGE_RECIPE,
+  bridgeRecipeKeyFor,
+  bridgeRecipeSettings,
+  bridgeSettingText,
+} from './bridge-recipes';
+export type {
+  BridgeClientContract,
+  BridgeRecipe,
+  BridgeRecipeGroup,
+  BridgeRecipeId,
+  BridgeRecipeKey,
+  BridgeSetting,
+  BridgeSettingKind,
+  BridgeTextOnlyProvider,
+} from './bridge-recipes';
 export { ATTEMPT_FAILURES_MAX } from './attempt-failures';
 export {
   ROUTE_CAPABILITIES,
@@ -73,6 +98,8 @@ export {
   BATCH_COMPLETION_WINDOW_TEXT,
   BATCH_ENDPOINTS,
   BATCH_JOB_ERROR_KINDS,
+  BATCH_JOB_NON_TERMINAL_STATUSES,
+  BATCH_JOB_ORIGINS,
   BATCH_JOB_STATUSES,
   BATCH_JOB_TERMINAL_STATUSES,
   isBatchJobTerminal,
@@ -80,6 +107,7 @@ export {
 export type {
   BatchEndpoint,
   BatchJobErrorKind,
+  BatchJobOrigin,
   BatchJobStatus,
   BatchJobTerminalStatus,
 } from './batch-jobs';

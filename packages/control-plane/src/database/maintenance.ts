@@ -1,4 +1,18 @@
-import { and, asc, eq, gt, gte, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  gte,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import { BATCH_JOB_TERMINAL_STATUSES } from '@polyrouter/shared';
 import {
   batchJobs,
@@ -59,15 +73,156 @@ const notTerminal = () => sql`${batchJobs.status} NOT IN (${TERMINAL_LIST})`;
  * acts on what it swept, under the principal it derives from each row. */
 function createBatchJobMaintenance(db: Db): BatchJobMaintenance {
   return {
-    async listNonTerminal(limit) {
+    async listNonTerminal(limit, opts = {}) {
+      const conds: SQL[] = [notTerminal()];
+      if (opts.bridgedPolledBefore !== undefined) {
+        assertInstant(opts.bridgedPolledBefore, 'bridgedPolledBefore');
+        // The main sweep leaves a bridged row to its own lane while that lane keeps up
+        // (design D12): a never-polled row counts from its submission, so a lane that never
+        // started still has every row picked up once it is old enough.
+        conds.push(
+          sql`(${batchJobs.origin} <> 'bridge' OR COALESCE(${batchJobs.lastPolledAt}, ${batchJobs.submittedAt}) < ${opts.bridgedPolledBefore.toISOString()}::timestamptz)`,
+        );
+      }
       return db
         .select()
         .from(batchJobs)
-        .where(notTerminal())
+        .where(and(...conds))
         .orderBy(asc(batchJobs.updatedAt), asc(batchJobs.id))
         .limit(Math.max(0, limit));
     },
+
+    // add-batch-bridge (design D12): the bridged lane's read. The predicate is exactly
+    // `batch_job_bridge_lane_idx`'s, and the ordering is that index's (`NULLS FIRST` is spelled
+    // out because ascending order defaults to NULLS LAST): never-polled rows, then the
+    // longest-unpolled. `id` makes the order total.
+    async bridgeLaneRows(limit) {
+      return db
+        .select()
+        .from(batchJobs)
+        .where(and(eq(batchJobs.origin, 'bridge'), notTerminal()))
+        .orderBy(sql`${batchJobs.lastPolledAt} ASC NULLS FIRST`, asc(batchJobs.id))
+        .limit(Math.max(0, limit));
+    },
+
+    // Design D6, *Windows*: a terminal claim answers until `bridge_delivered_at + grace`, or
+    // `terminal_at + ttl` if it was never delivered, either capped at `results_expire_at`.
+    // Measured against the caller's `now`, so one sweep and its test share a clock.
+    async bridgeCloseExpiredClaims(now, graceMs, ttlMs) {
+      assertInstant(now, 'now');
+      assertDuration(graceMs, 'graceMs');
+      assertDuration(ttlMs, 'ttlMs');
+      const closesAt = sql`LEAST(
+        CASE WHEN ${batchJobs.bridgeDeliveredAt} IS NOT NULL
+          THEN ${batchJobs.bridgeDeliveredAt} + (${graceMs}::double precision * interval '1 millisecond')
+          ELSE ${batchJobs.terminalAt} + (${ttlMs}::double precision * interval '1 millisecond')
+        END,
+        COALESCE(${batchJobs.resultsExpireAt}, 'infinity'::timestamptz)
+      )`;
+      const rows = await db
+        .update(batchJobs)
+        .set({ bridgeClosedAt: now })
+        .where(
+          and(
+            eq(batchJobs.origin, 'bridge'),
+            isNull(batchJobs.bridgeClosedAt),
+            sql`${batchJobs.status} IN (${TERMINAL_LIST})`,
+            sql`${closesAt} <= ${now.toISOString()}::timestamptz`,
+          ),
+        )
+        .returning({
+          id: batchJobs.id,
+          ownerUserId: batchJobs.ownerUserId,
+          providerId: batchJobs.providerId,
+          // Paid work nobody received: the job completed an item and no response ever carried
+          // it. (A RETURNING list reads the updated row; neither column is touched.)
+          undeliveredSuccess: sql<boolean>`(${batchJobs.status} = 'completed' AND ${batchJobs.completedCount} > 0 AND ${batchJobs.bridgeDeliveredAt} IS NULL)`,
+        });
+      return rows;
+    },
+
+    // Design D10: a still-unadopted bridged row whose create is no longer in flight, and whose
+    // open claim carries no owner's cancel, loses its claim at `submitted_at + window`. The row
+    // itself stays as it is (still `submission_unknown`, still reserved).
+    async bridgeReleaseUnadopted(now, windowMs, inFlight) {
+      assertInstant(now, 'now');
+      assertDuration(windowMs, 'windowMs');
+      const cutoff = new Date(now.getTime() - windowMs);
+      const conds: SQL[] = [
+        eq(batchJobs.origin, 'bridge'),
+        isNull(batchJobs.bridgeClosedAt),
+        isNull(batchJobs.upstreamBatchId),
+        notTerminal(),
+        // `cancel_requested` on an OPEN claim is always the owner's (the bridge's own cancel
+        // closes its claim as it sets the flag), so this is the owner's-cancel skip (U6 Q1).
+        eq(batchJobs.cancelRequested, false),
+        sql`${batchJobs.submittedAt} <= ${cutoff.toISOString()}::timestamptz`,
+      ];
+      if (inFlight.size > 0) conds.push(notInArray(batchJobs.id, [...inFlight]));
+      return db
+        .update(batchJobs)
+        .set({ bridgeClosedAt: now })
+        .where(and(...conds))
+        .returning({
+          id: batchJobs.id,
+          ownerUserId: batchJobs.ownerUserId,
+          providerId: batchJobs.providerId,
+        });
+    },
+
+    // Design D6, *Erasure*: the digest outlives its claim by one resubmission window, which is
+    // exactly how long the resubmission cap counts a closed claim, so no erased row was still
+    // being counted. The row and every other column stay.
+    async bridgeEraseDigests(now, windowMs) {
+      assertInstant(now, 'now');
+      assertDuration(windowMs, 'windowMs');
+      const cutoff = new Date(now.getTime() - windowMs);
+      const rows = await db
+        .update(batchJobs)
+        .set({ bridgeKey: null })
+        .where(
+          and(
+            eq(batchJobs.origin, 'bridge'),
+            isNotNull(batchJobs.bridgeKey),
+            isNotNull(batchJobs.bridgeClosedAt),
+            sql`${batchJobs.bridgeClosedAt} <= ${cutoff.toISOString()}::timestamptz`,
+          ),
+        )
+        .returning({ id: batchJobs.id });
+      return rows.length;
+    },
+
+    // Design D10: the all-owner already-held test. It selects a constant and returns a boolean,
+    // so no row, id or owner ever leaves this function. A terminal row still carrying the
+    // unverified-echo flag never acts on its upstream id again (no poll, cancel or results
+    // read) and the id may be a stranger's, so it does not hold (U5 A3, U6 Q4).
+    async upstreamIdHeld(upstreamId) {
+      if (typeof upstreamId !== 'string' || upstreamId.length === 0) return false;
+      const rows = await db
+        .select({ held: sql<number>`1` })
+        .from(batchJobs)
+        .where(
+          and(
+            eq(batchJobs.upstreamBatchId, upstreamId),
+            sql`NOT (${batchJobs.status} IN (${TERMINAL_LIST}) AND ${batchJobs.bridgeEchoUnverified})`,
+          ),
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
   };
+}
+
+function assertInstant(value: Date, name: string): void {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    throw new TypeError(`${name} must be a valid date`);
+  }
+}
+
+function assertDuration(value: number, name: string): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new TypeError(`${name} must be a non-negative number of milliseconds`);
+  }
 }
 
 /** The reconciler's pending read (spend-limits D8): Σ reserved ceilings of one

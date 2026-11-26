@@ -8,6 +8,10 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { EventsModule } from './events/events.module';
 import { AuthModule } from './auth/auth.module';
 import { BatchModule } from './batch/batch.module';
+// add-batch-bridge: imported for its side effect, which registers the BRIDGE_* and
+// BATCH_BRIDGE_POLL_INTERVAL_MS knobs with the config registry so that an out-of-bound value
+// fails boot by name even before the bridge module (which reads them) is wired in.
+import './bridge/bridge.config';
 import { BatchPollerModule } from './batch/batch-poller.module';
 import { BodyCaptureModule } from './body-capture/body-capture.module';
 import { BudgetsModule } from './budgets/budgets.module';

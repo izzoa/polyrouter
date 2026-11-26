@@ -177,6 +177,8 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       customIdPattern: null,
       completionWindowMs: 86_400_000,
       textOnly: false,
+      // The create carries `metadata.polyrouter_job_id` and the listing echoes it.
+      echoesJobId: true,
     });
   });
 
@@ -418,13 +420,67 @@ describe('OpenAI batch adapter — status, results, list, cancel (task 6.2)', ()
 
   it('lists with the job id echoed from metadata — the one upstream reconciliation can match by id', async () => {
     const { batch, calls } = build(() => jsonResponse(list));
+    // `created_at` is Unix SECONDS; `total` is the listing's own `request_counts.total`.
     expect(await batch.list()).toEqual([
-      { upstreamId: 'batch_abc123', jobId: 'job-1', status: 'in_progress' },
-      { upstreamId: 'batch_nometa', jobId: null, status: 'completed' },
-      { upstreamId: 'batch_novel', jobId: 'job-9', status: null },
+      {
+        upstreamId: 'batch_abc123',
+        jobId: 'job-1',
+        status: 'in_progress',
+        createdAt: new Date(1782097200 * 1000),
+        total: 2,
+      },
+      {
+        upstreamId: 'batch_nometa',
+        jobId: null,
+        status: 'completed',
+        createdAt: new Date(1782090000 * 1000),
+        total: 1,
+      },
+      {
+        upstreamId: 'batch_novel',
+        jobId: 'job-9',
+        status: null,
+        createdAt: new Date(1782095000 * 1000),
+        total: 4,
+      },
     ]);
     expect(calls[0]!.url).toBe(`${BATCHES}?limit=100`);
     expect(OPENAI_JOB_ID_KEY).toBe('polyrouter_job_id');
+  });
+
+  it('a listing entry that omits or malforms its creation time or total reports null, never zero or a guess', async () => {
+    const entry = (id: string, over: Record<string, unknown>): Record<string, unknown> => ({
+      id,
+      object: 'batch',
+      status: 'in_progress',
+      created_at: 1782097200,
+      request_counts: { total: 1, completed: 0, failed: 0 },
+      metadata: null,
+      ...over,
+    });
+    const { batch } = build(() =>
+      jsonResponse({
+        data: [
+          entry('ok', {}),
+          entry('no_time', { created_at: undefined }),
+          entry('string_time', { created_at: '1782097200' }),
+          entry('huge_time', { created_at: 1e30 }),
+          entry('no_counts', { request_counts: undefined }),
+          entry('no_total', { request_counts: { completed: 0, failed: 0 } }),
+          entry('string_total', { request_counts: { total: '1', completed: 0, failed: 0 } }),
+        ],
+      }),
+    );
+    const byId = new Map((await batch.list()).map((e) => [e.upstreamId, e]));
+    expect(byId.get('ok')).toMatchObject({ createdAt: new Date(1782097200 * 1000), total: 1 });
+    for (const id of ['no_time', 'string_time', 'huge_time']) {
+      expect(byId.get(id)!.createdAt).toBeNull();
+      expect(byId.get(id)!.total).toBe(1);
+    }
+    for (const id of ['no_counts', 'no_total', 'string_total']) {
+      expect(byId.get(id)!.total).toBeNull();
+      expect(byId.get(id)!.createdAt).toEqual(new Date(1782097200 * 1000));
+    }
   });
 
   it('cancels through the id route, and a 404 on status/results/cancel is not-found', async () => {

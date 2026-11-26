@@ -9,11 +9,19 @@
  * caught it, three minutes into the run. This catches it in milliseconds.
  */
 import 'reflect-metadata';
+import { BRIDGE_RUNTIME } from '../bridge/bridge.config';
+import { BridgeModule } from '../bridge/bridge.module';
+import { BridgeService } from '../bridge/bridge.service';
+import { ObservabilityModule } from '../observability/observability.module';
+import { ProxyMetrics } from '../observability/proxy-metrics';
+import { BridgeRuntimeModule } from '../bridge/bridge-runtime.module';
+import { ProxyModule } from '../proxy/proxy.module';
 import { BATCH_CONFIG } from './batch.config';
 import { BatchModule } from './batch.module';
 import { BatchPollerModule } from './batch-poller.module';
 import { BatchPoller } from './batch.poller';
 import { BatchService } from './batch.service';
+import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from './bridge-wake.bus';
 
 const exportsOf = (m: unknown): unknown[] =>
   (Reflect.getMetadata('exports', m as object) as unknown[] | undefined) ?? [];
@@ -37,6 +45,52 @@ describe('batch module wiring', () => {
     // scoped port only. The poller is allowed the maintenance accessor precisely because
     // it serves no request.
     expect(Reflect.getMetadata('controllers', BatchPollerModule) ?? []).toEqual([]);
+  });
+});
+
+describe('the batch module and the batch bridge (add-batch-bridge, design D3)', () => {
+  const providerTokens = (m: unknown): unknown[] =>
+    ((Reflect.getMetadata('providers', m as object) as unknown[] | undefined) ?? []).map((p) =>
+      typeof p === 'object' && p !== null && 'provide' in p
+        ? (p as { provide: unknown }).provide
+        : p,
+    );
+
+  it('imports neither the inference proxy nor the bridge, so the graph keeps one direction', () => {
+    // The bridge imports this module (the submission service, the config and the wake bus), and
+    // the proxy imports the bridge: an edge back up would be a cycle.
+    expect(importsOf(BatchModule)).not.toContain(ProxyModule);
+    expect(importsOf(BatchModule)).not.toContain(BridgeModule);
+    expect(importsOf(BatchPollerModule)).not.toContain(BridgeModule);
+    expect(importsOf(BatchPollerModule)).not.toContain(ProxyModule);
+    expect(importsOf(BridgeModule)).toContain(BatchModule);
+  });
+
+  it('gives the poller the bridge runtime and the wake bus it injects, without importing the bridge', () => {
+    // The poller runs the bridged lane (design D12): it reads the bridge's intervals and windows
+    // through a module of their own, which the bridge imports too, so both read ONE runtime.
+    const params =
+      (Reflect.getMetadata('self:paramtypes', BatchPoller) as
+        { index: number; param: unknown }[] | undefined) ?? [];
+    const injected = params.map((p) => p.param);
+    expect(injected).toContain(BRIDGE_RUNTIME);
+    expect(injected).toContain(BRIDGE_WAKE_BUS);
+    expect(importsOf(BatchPollerModule)).toContain(BridgeRuntimeModule);
+    expect(importsOf(BridgeModule)).toContain(BridgeRuntimeModule);
+    expect(exportsOf(BridgeRuntimeModule)).toContain(BRIDGE_RUNTIME);
+    expect(importsOf(BridgeRuntimeModule)).toEqual([]);
+  });
+
+  it('provides and exports the wake bus the poller publishes on and the bridge subscribes to', () => {
+    expect(providerTokens(BatchModule)).toContain(BRIDGE_WAKE_BUS);
+    expect(exportsOf(BatchModule)).toContain(BRIDGE_WAKE_BUS);
+    const entry = (Reflect.getMetadata('providers', BatchModule) as unknown[]).find(
+      (p) =>
+        typeof p === 'object' &&
+        p !== null &&
+        (p as { provide?: unknown }).provide === BRIDGE_WAKE_BUS,
+    ) as { useClass?: unknown };
+    expect(entry.useClass).toBe(InProcessBridgeWakeBus);
   });
 });
 
@@ -78,5 +132,15 @@ describe('the servicing seam is selected by purpose (add-batch-mode-routing task
     // connect-time SSRF and credential resolution, so rewriting it to a job's
     // recorded value would change semantics far beyond the batch seam.
     expect(calls[0]!.kind).toBe('local');
+  });
+
+  it('hands the bridge the metrics registry its series are emitted on (add-batch-bridge task 13.1)', () => {
+    // `ProxyMetrics` is an OPTIONAL constructor argument of `BridgeService`, so a wiring slip
+    // (a type-only import erased from the decorator metadata, or a module that does not import
+    // the registry) would not fail boot: it would silently emit nothing, which no test that builds
+    // its own module can see.
+    const types = (Reflect.getMetadata('design:paramtypes', BridgeService) as unknown[]) ?? [];
+    expect(types).toContain(ProxyMetrics);
+    expect(importsOf(BridgeModule)).toContain(ObservabilityModule);
   });
 });

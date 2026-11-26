@@ -299,9 +299,55 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
     const entries = await batch.list();
     expect(calls[0]!.url).toBe(`${BATCHES}?limit=100`);
     expect(entries).toEqual([
-      { upstreamId: 'batch_9f2c1e', jobId: null, status: 'completed' },
-      { upstreamId: 'batch_paused', jobId: null, status: null },
+      {
+        upstreamId: 'batch_9f2c1e',
+        jobId: null,
+        status: 'completed',
+        createdAt: new Date(1787836000 * 1000),
+        total: 100,
+      },
+      {
+        upstreamId: 'batch_paused',
+        jobId: null,
+        status: null,
+        createdAt: new Date(1787836100 * 1000),
+        total: 3,
+      },
     ]);
+  });
+
+  it('a listing entry that omits or malforms its creation time or total reports null, never zero or a guess', async () => {
+    const entry = (id: string, over: Record<string, unknown>): Record<string, unknown> => ({
+      id,
+      object: 'batch',
+      status: 'in_progress',
+      created_at: 1787836000,
+      request_counts: { total: 1, completed: 0, failed: 0 },
+      ...over,
+    });
+    const { batch } = build(() =>
+      jsonResponse({
+        data: [
+          entry('ok', {}),
+          entry('no_time', { created_at: undefined }),
+          entry('string_time', { created_at: '1787836000' }),
+          entry('huge_time', { created_at: 1e30 }),
+          entry('no_counts', { request_counts: undefined }),
+          entry('no_total', { request_counts: { completed: 0, failed: 0 } }),
+          entry('string_total', { request_counts: { total: '1', completed: 0, failed: 0 } }),
+        ],
+      }),
+    );
+    const byId = new Map((await batch.list()).map((e) => [e.upstreamId, e]));
+    expect(byId.get('ok')).toMatchObject({ createdAt: new Date(1787836000 * 1000), total: 1 });
+    for (const id of ['no_time', 'string_time', 'huge_time']) {
+      expect(byId.get(id)!.createdAt).toBeNull();
+      expect(byId.get(id)!.total).toBe(1);
+    }
+    for (const id of ['no_counts', 'no_total', 'string_total']) {
+      expect(byId.get(id)!.total).toBeNull();
+      expect(byId.get(id)!.createdAt).toEqual(new Date(1787836000 * 1000));
+    }
   });
 
   it('cancels through the id route and treats a 404 on status/results/cancel as not-found', async () => {
@@ -340,6 +386,8 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
       // prepare-bridge-seams: the golden `rejected-text-only.json` is the upstream's
       // own refusal of an image item. OpenRouter lifting the limit is one boolean here.
       textOnly: true,
+      // OpenRouter echoes nothing polyrouter attached.
+      echoesJobId: false,
     });
   });
 });

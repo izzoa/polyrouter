@@ -197,6 +197,7 @@ const LONG_EMAIL = 'alexandra.hartmann@enterprise-customer.example.com';
 
 const AGENTS: AgentDto[] = [
   {
+    bridgeReady: false,
     id: 'a1',
     name: 'claude-code-production-worker',
     harness: 'claude-code',
@@ -205,6 +206,7 @@ const AGENTS: AgentDto[] = [
     createdAt: '2026-08-01T09:00:00.000Z',
   },
   {
+    bridgeReady: false,
     id: 'a2',
     name: 'nightly-batch',
     harness: 'custom',
@@ -319,6 +321,9 @@ const BATCH_ONLY_ENTRIES = [...TIER_ENTRIES].reverse().map((e, i) => ({
 // retention date, no action), and one lost submission (the "nothing charged" note).
 const BATCH_JOBS: BatchJobDto[] = [
   {
+    origin: 'api',
+    upstreamIdWithheld: false,
+    claimOpen: false,
     id: 'bj-active',
     upstreamBatchId: 'batch_01HZX9K2QRSTUVWXYZ0123456',
     status: 'in_progress',
@@ -340,6 +345,9 @@ const BATCH_JOBS: BatchJobDto[] = [
     errorKind: null,
   },
   {
+    origin: 'api',
+    upstreamIdWithheld: false,
+    claimOpen: false,
     id: 'bj-reconciling',
     upstreamBatchId: null,
     status: 'submission_unknown',
@@ -361,6 +369,9 @@ const BATCH_JOBS: BatchJobDto[] = [
     errorKind: null,
   },
   {
+    origin: 'api',
+    upstreamIdWithheld: false,
+    claimOpen: false,
     id: 'bj-done',
     upstreamBatchId: 'msgbatch_01HZX9K2QRSTUVWXYZ0123456',
     status: 'completed',
@@ -382,6 +393,9 @@ const BATCH_JOBS: BatchJobDto[] = [
     errorKind: null,
   },
   {
+    origin: 'api',
+    upstreamIdWithheld: false,
+    claimOpen: false,
     id: 'bj-lost',
     upstreamBatchId: null,
     status: 'failed',
@@ -424,14 +438,66 @@ const BATCH_STATE_JOBS: BatchJobDto[] = [
   },
 ];
 
+// Batch-bridge fixture (add-batch-bridge task 14.6), opt-in via `?bridge=1` so the default harness
+// stays byte-identical for every other suite. Two bridged jobs head the Batches list, each with the
+// long model id and provider label: one whose agent is still held (`claimOpen`), and one whose
+// agent is not and whose provider match is unverified (the withheld id), so the cancel
+// confirmation's longest wording is measured beside its shortest. The Routing page carries four
+// bridge states (see the block that follows the targets fixture).
+const BRIDGE_JOBS: BatchJobDto[] = [
+  {
+    ...BATCH_JOBS[0]!,
+    origin: 'bridge',
+    claimOpen: true,
+    id: 'bj-bridged-held',
+    upstreamBatchId: 'batch_01HZX9K2QRSTUVWXYZ0BRIDGED',
+    counts: { total: 1, completed: 0, failed: 0 },
+    tierAssigned: 'nightly-reprocessing-batch-queue',
+  },
+  {
+    ...BATCH_JOBS[0]!,
+    origin: 'bridge',
+    claimOpen: false,
+    upstreamIdWithheld: true,
+    id: 'bj-bridged-released',
+    upstreamBatchId: null,
+    counts: { total: 1, completed: 0, failed: 0 },
+    tierAssigned: 'nightly-reprocessing-batch-queue',
+  },
+];
+
 /** The chain fixture's models, so the reservation control has a capability to read
  * (add-batch-mode-routing task 5.5). Without these the entries reference ids absent
  * from the catalog and the control renders only where a reservation is already
  * stored — a real state, but not the one the geometry checks need to measure. */
 const CHAIN_PRICES = [
-  { inputPricePer1m: 3, outputPricePer1m: 15, isFree: false, source: 'bundled', estimated: false },
-  { inputPricePer1m: 0, outputPricePer1m: 0, isFree: true, source: 'local', estimated: false },
-  { inputPricePer1m: 0.3, outputPricePer1m: 1.1, isFree: false, source: 'listed', estimated: true },
+  {
+    inputPricePer1m: 3,
+    outputPricePer1m: 15,
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
+    isFree: false,
+    source: 'bundled',
+    estimated: false,
+  },
+  {
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
+    isFree: true,
+    source: 'local',
+    estimated: false,
+  },
+  {
+    inputPricePer1m: 0.3,
+    outputPricePer1m: 1.1,
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
+    isFree: false,
+    source: 'listed',
+    estimated: true,
+  },
   null,
 ] as const;
 const CHAIN_MODELS = TIER_ENTRIES.map((e, i) => ({
@@ -531,7 +597,10 @@ const client = new FakeApiClient({
   agents: AGENTS,
   adminUsers: ADMIN_USERS,
   adminInvites: INVITES,
-  batchJobs: params.get('batches') === 'states' ? [...BATCH_STATE_JOBS, ...BATCH_JOBS] : BATCH_JOBS,
+  batchJobs: [
+    ...(params.get('bridge') === '1' ? BRIDGE_JOBS : []),
+    ...(params.get('batches') === 'states' ? [...BATCH_STATE_JOBS, ...BATCH_JOBS] : BATCH_JOBS),
+  ],
   ...(params.get('chain') === '1' || batchOnlyChain
     ? {
         tierEntries: { 'tier-default': batchOnlyChain ? BATCH_ONLY_ENTRIES : TIER_ENTRIES },
@@ -550,6 +619,7 @@ const client = new FakeApiClient({
             displayName: 'Nightly reprocessing',
             description: null,
             createdAt: '2026-08-01T09:00:00.000Z',
+            interactiveMode: 'refuse' as const,
           },
         ],
       }
@@ -1163,6 +1233,7 @@ if (params.get('targets') === '1' || params.get('targets') === 'batch') {
     displayName: null,
     description: null,
     createdAt: '2026-08-01T09:00:00.000Z',
+    interactiveMode: 'refuse' as const,
   });
   client.tiers = [
     tier('tier-default', 'default'),
@@ -1239,6 +1310,143 @@ if (batchOnlyChain) {
       createdAt: '2026-08-01T09:00:00.000Z',
     },
   ];
+}
+
+// Batch-bridge Routing fixture (add-batch-bridge task 14.6), opt-in via `?bridge=1`. One provider
+// whose host is OpenRouter's, so the confirm dialog carries its longest term (the text-only
+// disclosure), and five tiers that show every state of the tier header's bridge control:
+//   - `nightly-reprocessing-batch-queue`: wholly reserved, stored `refuse`: the switch is OFF and
+//     turning it on opens the dialog, over three reserved entries with a long unbroken model id
+//     first (the serving entry), a second with no batch cache-read rate, and a third with no batch
+//     rate at all, so every rate status and the break-even share are on screen;
+//   - `overnight-agents`: stored `bridge`, wholly reserved: ON, with the card's active statement;
+//   - `staging-agents`: stored `bridge`, one entry unreserved: ON with the word "inactive";
+//   - `legacy-batch`: wholly reserved, its first reserved entry on a provider with no batch API:
+//     the switch is the inert "unavailable" drawing and the card says why.
+// The `default` tier is wholly reserved too and carries no control, as it never can.
+if (params.get('bridge') === '1') {
+  const pid = 'p-bridge';
+  client.providers = [
+    {
+      id: pid,
+      name: LONG_PROVIDER,
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      status: 'ok',
+      maxTokensSpelling: 'auto',
+      hasCredential: true,
+      oauthPreset: null,
+      credentialExpiresAt: null,
+      credentialError: null,
+      firstByteTimeoutMs: null,
+      idleTimeoutMs: null,
+      autoPruneUnlisted: true,
+      imitateClientIdentity: false,
+      clientIdentity: null,
+      createdAt: '2026-08-01T09:00:00.000Z',
+      ...UNRECORDED_HEALTH,
+    },
+  ];
+  const price = (over: Record<string, unknown>) => ({
+    inputPricePer1m: 3,
+    outputPricePer1m: 15,
+    cacheReadPricePer1m: 0.3,
+    cacheWritePricePer1m: 3.75,
+    isFree: false,
+    source: 'bundled' as const,
+    estimated: false,
+    ...over,
+  });
+  const bridgeModel = (
+    id: string,
+    externalModelId: string,
+    over: Record<string, unknown> = {},
+  ) => ({
+    id,
+    providerId: pid,
+    externalModelId,
+    displayName: null,
+    supportsTools: false,
+    supportsVision: false,
+    supportsReasoning: false,
+    isFree: false,
+    inputPricePer1m: 3,
+    outputPricePer1m: 15,
+    effectivePrice: price({}),
+    listedPrice: null,
+    variant: null,
+    baseExternalModelId: null,
+    batchCapable: true,
+    batchEffectivePrice: price({
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 7.5,
+      cacheReadPricePer1m: 0.15,
+      cacheWritePricePer1m: null,
+    }),
+    lastSyncedAt: null,
+    unlistedSince: null,
+    ...over,
+  });
+  client.models = {
+    [pid]: [
+      bridgeModel('bm-0', UNBROKEN_MODEL_ID),
+      bridgeModel('bm-1', 'gemini-4-neon-preview-20261101', {
+        batchEffectivePrice: price({
+          inputPricePer1m: 0.5,
+          outputPricePer1m: 2.5,
+          cacheReadPricePer1m: null,
+          cacheWritePricePer1m: null,
+        }),
+      }),
+      bridgeModel('bm-2', 'gpt-6.2-sol', { batchEffectivePrice: null }),
+      bridgeModel('bm-3', 'llama-3.3-70b', { batchCapable: false, batchEffectivePrice: null }),
+    ],
+  };
+  const tier = (id: string, key: string, interactiveMode: 'refuse' | 'bridge' = 'refuse') => ({
+    id,
+    key,
+    displayName: null,
+    description: null,
+    createdAt: '2026-08-01T09:00:00.000Z',
+    interactiveMode,
+  });
+  client.tiers = [
+    tier('tier-default', 'default'),
+    tier('t-queue', 'nightly-reprocessing-batch-queue'),
+    tier('t-overnight', 'overnight-agents', 'bridge'),
+    tier('t-staging', 'staging-agents', 'bridge'),
+    tier('t-legacy', 'legacy-batch'),
+  ];
+  const entries = (tierId: string, spec: readonly (readonly [string, 'any' | 'batch'])[]) =>
+    spec.map(([modelId, mode], i) => ({
+      id: `${tierId}-e${String(i)}`,
+      tierId,
+      modelId,
+      position: i,
+      mode,
+      model: null,
+    }));
+  client.tierEntries = {
+    'tier-default': entries('tier-default', [['bm-2', 'batch']]),
+    't-queue': entries('t-queue', [
+      ['bm-0', 'batch'],
+      ['bm-1', 'batch'],
+      ['bm-2', 'batch'],
+    ]),
+    't-overnight': entries('t-overnight', [
+      ['bm-0', 'batch'],
+      ['bm-1', 'batch'],
+    ]),
+    't-staging': entries('t-staging', [
+      ['bm-0', 'batch'],
+      ['bm-1', 'any'],
+    ]),
+    't-legacy': entries('t-legacy', [
+      ['bm-3', 'batch'],
+      ['bm-0', 'batch'],
+    ]),
+  };
 }
 
 // Client-identity fixture (allow-preset-client-identity task 8.5), opt-in via `?identity=1` so

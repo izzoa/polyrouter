@@ -25,6 +25,8 @@ const flush = async (): Promise<void> => {
 };
 
 const price = (i: number, o: number, over: Partial<EffectivePrice> = {}): EffectivePrice => ({
+  cacheReadPricePer1m: null,
+  cacheWritePricePer1m: null,
   inputPricePer1m: i,
   outputPricePer1m: o,
   isFree: false,
@@ -105,6 +107,7 @@ describe('the figures are sourced, never invented', () => {
 });
 
 const TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: null,

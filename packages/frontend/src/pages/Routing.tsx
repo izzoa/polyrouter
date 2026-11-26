@@ -18,6 +18,7 @@ import { RangeSelector } from '../components/RangeSelector';
 import { Segmented } from '../components/Segmented';
 import { Toggle } from '../components/Toggle';
 import { BatchModeHelp } from '../components/BatchModeHelp';
+import { BridgeTermsDialog } from '../components/BridgeTermsDialog';
 import type { RuleDto, TierDto, TierEntryDto } from '../data/api';
 import {
   layerSwitchState,
@@ -45,6 +46,7 @@ import {
   type StatusTone,
 } from '../data/pipeline';
 import type { BandTargetState } from '../data/bandTargets';
+import { bridgeControlState, isBridgeActive, type BridgeControlState } from '../data/bridgeTerms';
 import {
   toTargetsMatrixVm,
   type TargetCellVm,
@@ -2773,6 +2775,9 @@ function CautionLine(props: { path: ImplicitPath }) {
 function TierBatchNotes(props: {
   reservation: TierReservation;
   labelOf: (e: TierEntryDto) => string;
+  /** The tier is stored as `bridge` and wholly reserved (add-batch-bridge): the statement says
+   * how an interactive request naming it is served, in place of the refusal. */
+  bridgeActive: boolean;
 }) {
   const first = (): string => {
     const f = props.reservation.firstReserved;
@@ -2782,9 +2787,25 @@ function TierBatchNotes(props: {
     <>
       <Show when={props.reservation.batchOnly}>
         <div class="chain-statement t-caption" data-testid="tier-batch-statement">
-          Interactive requests to this tier are refused — every entry is reserved for batch. Batches
-          sent to <span class="mono">POST /v1/batches</span> use <span class="mono">{first()}</span>{' '}
-          only.
+          <Show
+            when={props.bridgeActive}
+            fallback={
+              <>
+                Interactive requests to this tier are refused — every entry is reserved for batch.
+              </>
+            }
+          >
+            {/* Active bridge: still batch only, so the chip stays. The sentence names the
+                bridge, the entry that serves and the bridge-ready requirement, and says every
+                other way to reach the tier is refused (no header or rule ever bridges). */}
+            Interactive requests that name this tier in the <span class="mono">model</span> field
+            are served through the batch bridge by <span class="mono">{first()}</span>, for agents
+            marked bridge-ready. A request that reaches it by an{' '}
+            <span class="mono">x-polyrouter-tier</span> value, a rule or the default fall-through is
+            still refused.
+          </Show>{' '}
+          Batches sent to <span class="mono">POST /v1/batches</span> use{' '}
+          <span class="mono">{first()}</span> only.
         </div>
       </Show>
       <div role="status" class="chain-caution" data-testid="tier-cautions">
@@ -2792,6 +2813,100 @@ function TierBatchNotes(props: {
           {(path) => <CautionLine path={path()} />}
         </Index>
       </div>
+    </>
+  );
+}
+
+/** What the bridge control last did on one tier card, kept for the card's own lifetime. */
+type TierBridgeNote =
+  /** Turned off: how many bridged jobs the server reports still open (null = not reported). */
+  | { kind: 'off'; openBridgedJobs: number | null }
+  /** The server refused the write, with the reason it gave. */
+  | { kind: 'failed'; turning: 'on' | 'off'; message: string };
+
+/** What the bridge control means on a tier card (add-batch-bridge, `dashboard-config`): the
+ * stored-but-ineligible and not-offered statements, and the count after a turn-off. Everything
+ * is words, never colour alone.
+ *
+ * The status region is rendered on EVERY tier card, empty on most, for the reason the caution
+ * region is: a live region inserted already holding its text is often not announced, so it has to
+ * be in the accessibility tree before a change fills it, and while empty it takes no space
+ * (`.chain-bridge-notes`). A refusal is its own alert, so it is announced at once and apart from
+ * the quieter status lines. */
+function TierBridgeNotes(props: {
+  state: BridgeControlState;
+  note: TierBridgeNote | undefined;
+  onOpenBatches: () => void;
+  reasonId: string;
+}) {
+  const reason = (): string | null =>
+    props.state.kind === 'not_offered' ? props.state.reason : null;
+  const off = (): { openBridgedJobs: number | null } | null =>
+    props.note?.kind === 'off' ? props.note : null;
+  const failure = (): { turning: 'on' | 'off'; message: string } | null =>
+    props.note?.kind === 'failed' ? props.note : null;
+  return (
+    <>
+      <div role="status" class="chain-bridge-notes" data-testid="tier-bridge-notes">
+        <Show when={props.state.kind === 'inactive'}>
+          <div
+            id={props.reasonId}
+            class="chain-bridge-line"
+            data-testid="tier-bridge-note"
+            data-note="inactive"
+          >
+            Bridge inactive. Requests that name this tier aren’t bridged while any entry is
+            unreserved. Reserve every entry for batch to bridge them again.
+          </div>
+        </Show>
+        <Show when={reason()}>
+          {(why) => (
+            <div
+              id={props.reasonId}
+              class="chain-bridge-line"
+              data-testid="tier-bridge-note"
+              data-note="not-offered"
+            >
+              Bridge unavailable. {why()}
+            </div>
+          )}
+        </Show>
+        <Show when={off()}>
+          {(n) => (
+            <div class="chain-bridge-line" data-testid="tier-bridge-note" data-note="off">
+              Bridge turned off.{' '}
+              <Show when={n().openBridgedJobs !== null}>
+                <Show
+                  when={n().openBridgedJobs !== 0}
+                  fallback={<>No bridged jobs are still open.</>}
+                >
+                  {n().openBridgedJobs === 1
+                    ? '1 bridged job is still open. polyrouter still delivers it to its agent, and you can cancel it from the Batches page.'
+                    : `${String(n().openBridgedJobs)} bridged jobs are still open. polyrouter still delivers them to their agents, and you can cancel them from the Batches page.`}{' '}
+                  {/* The link ends the note instead of sitting inside the sentence: below
+                      `narrow` a `.link-accent` takes the 44px comfort height as its own flex
+                      row, which would split a sentence it was set in. */}
+                  <button type="button" class="link-accent" onClick={() => props.onOpenBatches()}>
+                    Open Batches
+                  </button>
+                </Show>
+              </Show>
+            </div>
+          )}
+        </Show>
+      </div>
+      <Show when={failure()}>
+        {(f) => (
+          <div
+            role="alert"
+            class="chain-bridge-line chain-bridge-line--failure"
+            data-testid="tier-bridge-note"
+            data-note="failed"
+          >
+            Couldn’t turn the bridge {f().turning}. {f().message}
+          </div>
+        )}
+      </Show>
     </>
   );
 }
@@ -2828,6 +2943,43 @@ function TierChains() {
   // Scoped to the tier it happened in: every tier renders its own live region, so a
   // page-global message would announce the same move once per tier.
   const [announce, setAnnounce] = createSignal<{ tierId: string; message: string } | null>(null);
+
+  // The batch bridge control (add-batch-bridge). One write at a time per tier: the switch is
+  // `aria-disabled` while its PATCH runs (D3) and the dialog's commit reads busy. What the last
+  // write did lives here, with the cards, so it goes when the tab is left.
+  const bridging = createBusyMap();
+  const [bridgeConfirm, setBridgeConfirm] = createSignal<string | null>(null);
+  const [bridgeNotes, setBridgeNotes] = createSignal<Record<string, TierBridgeNote | undefined>>(
+    {},
+  );
+  const setBridgeNote = (tierId: string, note: TierBridgeNote | undefined): void => {
+    setBridgeNotes((prev) => ({ ...prev, [tierId]: note }));
+  };
+  const bridgeStateOf = (t: TierDto): BridgeControlState =>
+    bridgeControlState(t, entries(t.id), state.allModels);
+  const bridgeSwitchOf = (tierId: string): HTMLElement | null =>
+    document.querySelector<HTMLElement>(
+      `[data-tier-id="${tierId}"] [data-testid="tier-bridge-control"] [role="switch"]`,
+    );
+  /** Both directions go through here, so one tier never has two writes in flight. A refusal
+   * leaves the switch where it was and says why in the card; the server's state is what shows
+   * either way. The dialog closes when its write settles. */
+  const changeBridge = (t: TierDto, mode: 'bridge' | 'refuse'): Promise<void> =>
+    bridging.run(t.id, async () => {
+      setBridgeNote(t.id, undefined);
+      const result = await app.setTierInteractiveMode(t, mode);
+      if (mode === 'bridge') setBridgeConfirm(null);
+      if (result.ok) {
+        if (mode === 'refuse')
+          setBridgeNote(t.id, { kind: 'off', openBridgedJobs: result.openBridgedJobs });
+      } else if (result.message !== '') {
+        setBridgeNote(t.id, {
+          kind: 'failed',
+          turning: mode === 'bridge' ? 'on' : 'off',
+          message: result.message,
+        });
+      }
+    });
 
   // A drag that never completes (chains torn down mid-drag) must not leave the store
   // holding this tier's reconciliation for the rest of the session. `revert`, not a bare
@@ -2994,6 +3146,55 @@ function TierChains() {
                       Batch only
                     </span>
                   </Show>
+                  {/* The batch bridge control (add-batch-bridge): the locked switch, named for the
+                      tier, on a tier that is wholly reserved or stored as `bridge`, and never on
+                      the `default` tier. Turning it ON opens the terms first and sends nothing
+                      until they are accepted; turning it OFF needs no confirmation (it is always
+                      accepted and strands nothing). Where the serving entry has no batch API the
+                      switch is the inert "unavailable" drawing and the card says why. The state is
+                      in words as well: "inactive" is written, and the card's notes say the rest. */}
+                  <Show when={bridgeStateOf(t).kind !== 'hidden'}>
+                    <span class="chain-bridge" data-testid="tier-bridge-control">
+                      <Toggle
+                        on={['on', 'inactive'].includes(bridgeStateOf(t).kind)}
+                        unavailable={bridgeStateOf(t).kind === 'not_offered'}
+                        locked={bridging.busy(t.id)}
+                        label={`Batch bridge for ${t.key}`}
+                        describedBy={
+                          ['inactive', 'not_offered'].includes(bridgeStateOf(t).kind)
+                            ? `bridge-note-${t.id}`
+                            : undefined
+                        }
+                        onToggle={() => {
+                          const kind = bridgeStateOf(t).kind;
+                          if (kind === 'off') setBridgeConfirm(t.id);
+                          else if (kind === 'on' || kind === 'inactive')
+                            void changeBridge(t, 'refuse');
+                        }}
+                      />
+                      <span class="t-caption" style="color:var(--text2)" aria-hidden="true">
+                        Bridge
+                      </span>
+                      <Show when={bridgeStateOf(t).kind === 'inactive'}>
+                        <span
+                          class="t-caption"
+                          style="color:var(--text3)"
+                          data-testid="tier-bridge-state"
+                        >
+                          inactive
+                        </span>
+                      </Show>
+                      <Show when={bridgeStateOf(t).kind === 'not_offered'}>
+                        <span
+                          class="t-caption"
+                          style="color:var(--text3)"
+                          data-testid="tier-bridge-state"
+                        >
+                          unavailable
+                        </span>
+                      </Show>
+                    </span>
+                  </Show>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
                   <span class="chain-hint t-caption" style="color:var(--text3)">
@@ -3023,7 +3224,36 @@ function TierChains() {
                   </Show>
                 </div>
               </div>
-              <TierBatchNotes reservation={reservationOf(t)} labelOf={entryLabel} />
+              <TierBatchNotes
+                reservation={reservationOf(t)}
+                labelOf={entryLabel}
+                bridgeActive={isBridgeActive(t, entries(t.id))}
+              />
+              <TierBridgeNotes
+                state={bridgeStateOf(t)}
+                note={bridgeNotes()[t.id]}
+                reasonId={`bridge-note-${t.id}`}
+                onOpenBatches={() => app.go('batches')}
+              />
+              {/* The terms the bridge is turned on under. Rendered only while the switch is off
+                  and eligible, so a tier that stopped being eligible under an open dialog takes
+                  it away rather than offering a commit the server would refuse. */}
+              <Show when={bridgeConfirm() === t.id && bridgeStateOf(t).kind === 'off'}>
+                <BridgeTermsDialog
+                  tier={t}
+                  entries={entries(t.id)}
+                  models={state.allModels}
+                  providers={state.providers}
+                  busy={bridging.busy(t.id)}
+                  restoreTo={() => bridgeSwitchOf(t.id)}
+                  onCancel={() => setBridgeConfirm(null)}
+                  onConfirm={() => void changeBridge(t, 'bridge')}
+                  onOpenRecipes={() => {
+                    setBridgeConfirm(null);
+                    app.go('agents');
+                  }}
+                />
+              </Show>
               {/* THE GRID (fix-batch-capability-and-chain-alignment). The tracks
                   belong to the chain, not to the row: a grid declared per row sizes its
                   tracks from that row's own content, which is the ragged layout this

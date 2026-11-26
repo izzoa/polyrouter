@@ -5,13 +5,16 @@ import type { PersistencePort, Principal } from '@polyrouter/shared/server';
 
 describe('loadRoutingSnapshot', () => {
   const principal = { userId: 'u1', orgId: null } as unknown as Principal;
-  const build = (entryMode?: string) => {
+  const build = (
+    entryMode?: string,
+    tierRows: Record<string, unknown>[] = [{ id: 't1', key: 'default' }],
+  ) => {
     const touched: string[] = [];
     const port = {
       tiers: {
         list: () => {
           touched.push('tiers');
-          return Promise.resolve([{ id: 't1', key: 'default' }]);
+          return Promise.resolve(tierRows);
         },
       },
       routingRules: {
@@ -78,5 +81,52 @@ describe('loadRoutingSnapshot', () => {
     await loadRoutingSnapshot(port, principal);
     expect(touched).not.toContain('providers');
     expect(new Set(touched)).toEqual(new Set(['tiers', 'rules', 'models', 'entries']));
+  });
+
+  describe('the batch bridge fields (add-batch-bridge)', () => {
+    const until = new Date('2026-12-01T00:00:00Z');
+
+    it("maps each tier's interactive mode and drain hint from the one tiers read", async () => {
+      const { port } = build('any', [
+        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't2', key: 'overnight', interactiveMode: 'bridge', bridgeDrainUntil: until },
+        // switched back to `refuse` while a claim is still open: the hint survives the mode.
+        { id: 't3', key: 'drained', interactiveMode: 'refuse', bridgeDrainUntil: until },
+      ]);
+      const { snapshot } = await loadRoutingSnapshot(port, principal);
+      expect(snapshot.tiers).toEqual([
+        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't2', key: 'overnight', interactiveMode: 'bridge', bridgeDrainUntil: until },
+        { id: 't3', key: 'drained', interactiveMode: 'refuse', bridgeDrainUntil: until },
+      ]);
+    });
+
+    it('reads a row without the columns, or with an unknown mode, as refusing with no hint', async () => {
+      // The columns are NOT NULL / nullable with defaults, so this is only reachable from a
+      // stale read; both fields are REQUIRED on RouteTier, and an undefined mode must never
+      // read as an opt-in.
+      const { port } = build('any', [
+        { id: 't1', key: 'default' },
+        { id: 't2', key: 'odd', interactiveMode: 'both', bridgeDrainUntil: undefined },
+      ]);
+      const { snapshot } = await loadRoutingSnapshot(port, principal);
+      expect(snapshot.tiers).toEqual([
+        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't2', key: 'odd', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      ]);
+    });
+
+    it('adds no call to the port: one tiers read, one rules read, one models read, one entries read per tier', async () => {
+      const { port, touched } = build('any', [
+        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't2', key: 'overnight', interactiveMode: 'bridge', bridgeDrainUntil: until },
+      ]);
+      await loadRoutingSnapshot(port, principal);
+      expect(touched.filter((t) => t === 'tiers')).toHaveLength(1);
+      expect(touched.filter((t) => t === 'rules')).toHaveLength(1);
+      expect(touched.filter((t) => t === 'models')).toHaveLength(1);
+      expect(touched.filter((t) => t === 'entries')).toHaveLength(2);
+      expect(touched).toHaveLength(5);
+    });
   });
 });

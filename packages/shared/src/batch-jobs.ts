@@ -31,6 +31,21 @@ export function isBatchJobTerminal(status: BatchJobStatus): status is BatchJobTe
   return (BATCH_JOB_TERMINAL_STATUSES as readonly string[]).includes(status);
 }
 
+/** The states in which a job still holds work (and a reservation): every status that is not
+ * terminal. DERIVED from the two lists above, never a second hand-typed copy, so the bridge's
+ * claim index (`batch_job_bridge_claim_unique`) and every other partial predicate over a live
+ * row can only ever agree with `BATCH_JOB_TERMINAL_STATUSES` (add-batch-bridge). */
+export const BATCH_JOB_NON_TERMINAL_STATUSES = BATCH_JOB_STATUSES.filter(
+  (s): s is Exclude<BatchJobStatus, BatchJobTerminalStatus> => !isBatchJobTerminal(s),
+);
+
+/** Where a job came from (add-batch-bridge): `api` is a `/v1/batches` job the caller
+ * created and polls itself; `bridge` is the one-item job the batch bridge submits on behalf
+ * of an interactive request. Closed at the database (`batch_job_origin_valid`); an `api` row
+ * carries no bridge state (`batch_job_api_has_no_bridge_state`). */
+export const BATCH_JOB_ORIGINS = ['api', 'bridge'] as const;
+export type BatchJobOrigin = (typeof BATCH_JOB_ORIGINS)[number];
+
 /** The shape of every item in a batch — the caller's protocol. */
 export const BATCH_ENDPOINTS = ['/v1/chat/completions', '/v1/messages'] as const;
 export type BatchEndpoint = (typeof BATCH_ENDPOINTS)[number];

@@ -10,7 +10,7 @@ import { APP_FILTER } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { SpanStatusCode } from '@opentelemetry/api';
+import { SpanStatusCode, context, propagation, trace } from '@opentelemetry/api';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
@@ -62,6 +62,17 @@ import { PricingModule } from '../../src/pricing/pricing.module';
 import { DatabaseModule } from '../../src/database/database.module';
 import { SemanticModule } from '../../src/semantic/semantic.module';
 import { COMPOSE_HINT } from '../tenancy/harness';
+import { HEARTBEAT, createBatchHarness, type BatchHarness } from '../batch/harness';
+import type { ProxyRuntime as ProxyRt } from '../../src/proxy/proxy.config';
+import { completeStubBatch } from '../proxy/stub-upstream';
+import { liveJob, untilTerminal } from '../bridge/delivery-support';
+import {
+  SUBMISSION_HOLD,
+  bridgeTenant,
+  eventually,
+  post as bridgePost,
+  rawCall,
+} from '../bridge/support';
 import '../../src/database/database.config';
 import '../../src/auth/auth.config';
 import '../../src/pricing/pricing.config';
@@ -304,5 +315,150 @@ describe('tracing e2e', () => {
       expect(dump).not.toContain(key);
       expect(dump).not.toContain('Hello from stub'); // no response bodies either
     }
+  });
+});
+
+// add-batch-bridge task 13.1 (`observability` delta): a bridged attempt's trace. The request is
+// handed to the bridge, so the trace shows the hand-off and the hold, never a provider walk. This
+// suite registers its own provider after the one above released the global registration.
+describe('bridged tracing e2e (add-batch-bridge task 13.1)', () => {
+  let bridgeExporter: InMemorySpanExporter;
+  let bridgeProvider: NodeTracerProvider;
+  let h: BatchHarness;
+  let bridgeServer: App;
+  const userIds: string[] = [];
+  const saved = { keepalive: { heartbeatMs: 0, earlyCommitMs: 0 } };
+
+  const proxyRt = (): { -readonly [K in keyof ProxyRt]: ProxyRt[K] } =>
+    h.app.get<ProxyRt>(PROXY_RUNTIME);
+
+  beforeAll(async () => {
+    // The previous describe's registration is released: register this one's exporter.
+    trace.disable();
+    context.disable();
+    propagation.disable();
+    bridgeExporter = new InMemorySpanExporter();
+    bridgeProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(bridgeExporter)],
+    });
+    bridgeProvider.register();
+    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    await h.app.listen(0, '127.0.0.1');
+    bridgeServer = h.app.getHttpServer();
+    saved.keepalive = { ...proxyRt().streamKeepalive };
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+    await bridgeProvider.shutdown();
+    trace.disable();
+    context.disable();
+    propagation.disable();
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    bridgeExporter.reset();
+  });
+
+  afterEach(() => {
+    proxyRt().streamKeepalive = saved.keepalive;
+  });
+
+  const finished = (): ReadableSpan[] => bridgeExporter.getFinishedSpans();
+  const named = (name: string): ReadableSpan[] => finished().filter((x) => x.name === name);
+  const childrenOf = (root: ReadableSpan): ReadableSpan[] =>
+    finished().filter((x) => x.parentSpanContext?.spanId === root.spanContext().spanId);
+
+  it('a buffered claim whose hold ends pending: auth, a routing span naming the claim (not an error), the create, one hold span, and no provider walk', async () => {
+    const t = await bridgeTenant(h, userIds, 'trace-claim');
+    const j = await liveJob(h, bridgeServer, t, 'trace-claim', { protocol: 'openai' });
+    // The claim and its create ran inside `liveJob`'s own request: that is the trace.
+    await eventually(
+      () => named('proxy.request').length >= 1 && named('bridge.hold').length >= 1,
+      'the trace to complete',
+    );
+    const root = named('proxy.request')[0]!;
+    const traceId = root.spanContext().traceId;
+    const inTrace = finished().filter((x) => x.spanContext().traceId === traceId);
+    const kids = childrenOf(root).map((x) => x.name);
+    expect(kids).toEqual(expect.arrayContaining(['auth', 'routing', 'bridge.hold']));
+    const routing = childrenOf(root).find((x) => x.name === 'routing')!;
+    expect(routing.attributes['polyrouter.bridge.handoff']).toBe('claim');
+    expect(routing.attributes['polyrouter.tier']).toBe(j.tier.tier);
+    // A hand-off is a decision, not a failure.
+    expect(routing.status.code).not.toBe(SpanStatusCode.ERROR);
+    // The create is the batch seam's own span, in the same trace.
+    expect(
+      inTrace.some(
+        (x) => x.name === 'upstream.batch' && x.attributes['polyrouter.batch.op'] === 'submit',
+      ),
+    ).toBe(true);
+    // Exactly one hold span for the attempt, with its mode and outcome.
+    const holds = inTrace.filter((x) => x.name === 'bridge.hold');
+    expect(holds).toHaveLength(1);
+    expect(holds[0]!.attributes).toEqual({
+      'polyrouter.bridge.hold_mode': 'buffered',
+      'polyrouter.bridge.outcome': 'pending',
+    });
+    // No provider walk and no recorder enqueue for a bridged attempt.
+    expect(inTrace.some((x) => x.name === 'upstream')).toBe(false);
+    expect(inTrace.some((x) => x.name === 'recording.enqueue')).toBe(false);
+    // No span carries the request digest, an upstream batch id, the job id or prompt content.
+    const digest = (
+      await h.pool.query<{ bridge_key: string }>('SELECT bridge_key FROM batch_job WHERE id = $1', [
+        j.job.id,
+      ])
+    ).rows[0]!.bridge_key;
+    const dump = JSON.stringify(finished().map((x) => x.attributes));
+    for (const secret of [
+      digest,
+      j.job.upstreamBatchId ?? '',
+      j.upstream.id,
+      j.job.id,
+      'trace-claim',
+    ]) {
+      if (secret !== '' && secret !== 'trace-claim') expect(dump).not.toContain(secret);
+    }
+  });
+
+  it('a streaming re-attach on the default long hold: an attach hand-off, one hold span ending delivered, and no create span', async () => {
+    const t = await bridgeTenant(h, userIds, 'trace-attach');
+    const j = await liveJob(h, bridgeServer, t, 'trace-attach', { protocol: 'openai' });
+    completeStubBatch(j.upstream);
+    await untilTerminal(h, t, j.job.id);
+    proxyRt().streamKeepalive = { heartbeatMs: 100, earlyCommitMs: 300 };
+    bridgeExporter.reset();
+    const streamed = await rawCall(bridgeServer, t, 'openai', { ...j.body, stream: true }).done;
+    expect(streamed.status).toBe(200);
+    expect(streamed.text).toContain('data:');
+    await eventually(
+      () => named('proxy.request').length >= 1 && named('bridge.hold').length >= 1,
+      'the trace to complete',
+    );
+
+    const root = named('proxy.request')[0]!;
+    const routing = childrenOf(root).find((x) => x.name === 'routing')!;
+    expect(routing.attributes['polyrouter.bridge.handoff']).toBe('attach');
+    expect(routing.status.code).not.toBe(SpanStatusCode.ERROR);
+    const holds = named('bridge.hold');
+    expect(holds).toHaveLength(1);
+    expect(holds[0]!.attributes).toEqual({
+      'polyrouter.bridge.hold_mode': 'stream_long',
+      'polyrouter.bridge.outcome': 'delivered',
+    });
+    // A re-attach creates nothing: no create span (the result's re-read is a `results` span).
+    expect(
+      finished().some(
+        (x) => x.name === 'upstream.batch' && x.attributes['polyrouter.batch.op'] === 'submit',
+      ),
+    ).toBe(false);
+    expect(named('upstream')).toHaveLength(0);
+    expect(named('recording.enqueue')).toHaveLength(0);
+    // The buffered retry of a delivered job is a redelivery.
+    bridgeExporter.reset();
+    expect((await bridgePost(bridgeServer, t, 'openai', j.body, SUBMISSION_HOLD)).status).toBe(200);
+    await eventually(() => named('bridge.hold').length >= 1, 'the redelivery span');
+    expect(named('bridge.hold')[0]!.attributes['polyrouter.bridge.outcome']).toBe('redelivered');
   });
 });

@@ -6,7 +6,14 @@ const T0 = '2026-07-01T00:00:00.000Z';
 const T1 = '2026-07-02T00:00:00.000Z';
 
 function tier(key: string): TierDto {
-  return { id: `t-${key}`, key, displayName: null, description: null, createdAt: T0 };
+  return {
+    id: `t-${key}`,
+    key,
+    displayName: null,
+    description: null,
+    createdAt: T0,
+    interactiveMode: 'refuse',
+  };
 }
 
 function rule(over: Partial<RuleDto>): RuleDto {

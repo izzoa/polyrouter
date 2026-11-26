@@ -47,6 +47,7 @@ const flush = async (): Promise<void> => {
 const NOW = '2026-09-24T12:00:00.000Z';
 
 const AGENT: AgentDto = {
+  bridgeReady: false,
   id: 'a1',
   name: 'openclaw',
   harness: 'other',
@@ -150,6 +151,9 @@ const INVITE: AdminInviteDto = {
 };
 
 const ACTIVE_JOB: BatchJobDto = {
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id: 'j1',
   upstreamBatchId: 'up-j1',
   status: 'in_progress',

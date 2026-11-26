@@ -465,6 +465,11 @@ export interface BatchJobSystemPatch {
   lastPolledAt?: Date | null;
   stalledSince?: Date | null;
   resultsExpireAt?: Date | null;
+  /** Set when a bridged row adopts an upstream batch by MATCH (a listing that echoes no job id),
+   * cleared once settlement verifies the item's `custom_id` echo (add-batch-bridge, design D10).
+   * While it is set no upstream cancel is sent for the id, no read exposes it and nothing is
+   * settled from it. Only ever written on a bridged row (the `api` CHECK forbids it). */
+  bridgeEchoUnverified?: boolean;
 }
 
 /** The one write that ends a job: counts, the summed settled cost, the terminal
@@ -477,6 +482,16 @@ export interface BatchJobSettlement {
   terminalAt: Date;
   errorKind?: BatchJobErrorKind | null;
   resultsExpireAt?: Date | null;
+  /**
+   * A bridged job whose outcome is transient asks for its claim to close in the SAME write that
+   * makes it terminal (add-batch-bridge, design D6), stamped with `terminalAt`, so no lookup can
+   * ever see a terminal row whose claim is still open. The store keeps two rules the caller
+   * cannot get wrong: a claim that is already closed keeps its earlier stamp, and a claim that
+   * carries its owner's recorded cancel (`cancel_requested` on an open claim) is never closed
+   * here, whatever the outcome, because it closes on the fixed windows after this transition
+   * (U5 A2). Ignored for a `/v1/batches` job, which carries no claim.
+   */
+  closeClaim?: boolean;
 }
 
 /** Keyset cursor over the job listing's order — active first (non-terminal before
@@ -545,6 +560,118 @@ export interface BatchJobAccessor {
    * provably lost submission): terminal `failed` from any non-terminal state, with
    * the taxonomy kind and a zero settled cost. Null when already terminal. */
   fail(principal: Principal, id: string, errorKind: BatchJobErrorKind): Promise<BatchJobRow | null>;
+}
+
+/** The caps and windows one bridged claim is admitted under (add-batch-bridge, D5). They come
+ * from the bridge's configuration; the store applies them, it does not read configuration. */
+export interface BridgeClaimLimits {
+  /** `BRIDGE_MAX_OPEN_PER_AGENT`: open bridged jobs one agent may hold. */
+  readonly maxOpenPerAgent: number;
+  /** `BRIDGE_MAX_RESUBMITS`: CLOSED claims of one fingerprint per `resubmitWindowMs`. An open
+   * claim never counts, so concurrent identical calls are not resubmissions. */
+  readonly maxResubmits: number;
+  /** `BRIDGE_RESUBMIT_WINDOW_MS`. */
+  readonly resubmitWindowMs: number;
+  /** `BRIDGE_IDENTICAL_SLOTS`: concurrent open claims one fingerprint may hold. */
+  readonly identicalSlots: number;
+  /** `BRIDGE_RETRY_AFTER_S`: the `Retry-After` of a per-agent or slot-cap refusal. */
+  readonly retryAfterS: number;
+  /** How far ahead the tier's drain hint is raised when the claim commits: the completion
+   * window plus `BATCH_WINDOW_MARGIN_MS` plus `BRIDGE_CLAIM_TTL_MS` plus
+   * `BRIDGE_REDELIVERY_GRACE_MS`, the longest a claim can stay answerable when its job ends
+   * within its window (D5). */
+  readonly drainHorizonMs: number;
+}
+
+/** One bridged claim to insert: the job row (the claim IS the row, D5) plus the digest, its
+ * slot and the caps it is admitted under. */
+export interface BridgeClaimInput {
+  /** The row's ordinary columns, `id` pre-allocated like any submit. `tierAssigned` is the
+   * tier KEY the request named: it is required, because the claim raises that tier's drain
+   * hint. */
+  readonly job: BatchJobInsertInput;
+  /** The fingerprint: 64 lowercase hex characters. It is the one prompt-derived value polyrouter
+   * stores and it must never be logged, labelled or thrown (invariant 8). */
+  readonly bridgeKey: string;
+  /** 0 .. `identicalSlots - 1`. A slot at or past `identicalSlots` is the slot cap. */
+  readonly bridgeSlot: number;
+  /** The output budget the client asked for, outside the digest; null when it sent none. */
+  readonly requestedMaxTokens: number | null;
+  readonly limits: BridgeClaimLimits;
+}
+
+/** What a claim attempt answers, as a VALUE: a throw inside the claim's locked transaction
+ * would roll it back (`withAdvisoryLock` is a transaction), and a lost race is not an error. */
+export type BridgeClaimResult =
+  /** The claim committed: this row is the caller's job. */
+  | { readonly row: BatchJobRow }
+  /** Another claim holds this (owner, agent, fingerprint, slot): nothing was written and the
+   * database raised nothing. The caller looks up again and applies the lookup rule. */
+  | { readonly lost: true }
+  /** A cap refused new work; nothing was written. `retryAfterS` is a whole number of seconds. */
+  | { readonly refused: 'bridge_capacity'; readonly retryAfterS: number };
+
+/**
+ * The batch bridge's claim store (add-batch-bridge, design D5, D6). Owner-scoped like every
+ * accessor (invariant 5): every method takes the principal, and another tenant's row is
+ * invisible.
+ *
+ * `claim` and `lookupOpen` take the fingerprint digest, so every failure of either rejects
+ * with a `BridgePersistenceError` that carries only a SQLSTATE: no query text, parameter,
+ * driver message or cause, because a drizzle error message embeds every bound parameter and
+ * the codebase flattens error messages into log lines (D5 *Errors carry no digest*).
+ */
+export interface BridgeClaimAccessor {
+  /**
+   * The open claims (`bridge_closed_at IS NULL`) of `agentId` under any of `keys` (the current
+   * fingerprint and, inside a version's grace period, the previous one), non-terminal rows
+   * first and newest first within each, at most `limit`.
+   */
+  lookupOpen(
+    principal: Principal,
+    agentId: string,
+    keys: readonly string[],
+    limit: number,
+  ): Promise<BatchJobRow[]>;
+  /**
+   * Admits and inserts one claim, in one transaction under an advisory lock on the owner and
+   * agent: a request whose slot already holds an open claim answers `{ lost: true }` (it
+   * attaches; it is not new work); otherwise it is refused `bridge_capacity` when its slot is
+   * at or past the slot cap, the agent holds `maxOpenPerAgent` open bridged rows, or the
+   * fingerprint's closed claims inside the window have reached `maxResubmits`; otherwise the
+   * row is inserted `ON CONFLICT DO NOTHING` (a lost race writes nothing and raises nothing),
+   * the tier's drain hint is raised, and `onInserted(row)` runs.
+   *
+   * `onInserted` is the waiter binding: it runs INSIDE the transaction, last, before the
+   * commit. If it throws, or the commit fails, the transaction rolls back (neither the row nor
+   * the hint persists) and `claim` rejects, so the caller must treat a binding made in
+   * `onInserted` as undone on ANY rejection. It must be synchronous and must not throw.
+   */
+  claim(
+    principal: Principal,
+    input: BridgeClaimInput,
+    onInserted: (row: BatchJobRow) => void,
+  ): Promise<BridgeClaimResult>;
+  /** Stamps `bridge_delivered_at` once, when the first delivery's response finishes. True only
+   * for the call that stamped it. */
+  stampDelivered(principal: Principal, jobId: string): Promise<boolean>;
+  /** Stamps `bridge_closed_at`: the claim stops answering lookups. True only for the call that
+   * closed it. */
+  closeClaim(principal: Principal, jobId: string): Promise<boolean>;
+  /** The owner's open claims (`bridge_closed_at IS NULL`) whose `tier_assigned` is `tierKey`,
+   * terminal rows still answering included: what the tier's switch-to-refuse reports. */
+  openCountForTier(principal: Principal, tierKey: string): Promise<number>;
+  /** Raises the tier's `bridge_drain_until` to `until` if that is later; never lowers it. */
+  raiseDrainHint(principal: Principal, tierKey: string, until: Date): Promise<void>;
+  /** Moves the tier's `bridge_drain_until` to `now + horizonMs` only when it is unset or less
+   * than `aheadMs` ahead of now, so a long-running job keeps the hint ahead while writing about
+   * once per `aheadMs`. True when it wrote. */
+  keepDrainHintAhead(
+    principal: Principal,
+    tierKey: string,
+    aheadMs: number,
+    horizonMs: number,
+  ): Promise<boolean>;
 }
 
 /** A request-attempt ledger row ready to insert (id pre-allocated; owner forced
@@ -1452,6 +1579,8 @@ export interface PersistencePort {
   pricing: PricingCatalog;
   /** Owner-scoped batch jobs (add-batch-inference). */
   batchJobs: BatchJobAccessor;
+  /** The batch bridge's owner-scoped claim store (add-batch-bridge). */
+  bridge: BridgeClaimAccessor;
   /** The owner-scoped read of a provider's plan-usage history (add-subscription-usage-history). */
   planUsageSamples: PlanUsageSampleAccessor;
   /** Idempotent, race-safe `default`-tier provisioning (spec §5); #3 calls this at user creation. */
@@ -1500,8 +1629,74 @@ export interface PlanUsageSampleAccessor {
  * principal it acts under FROM THE ROW and performs every write through the
  * owner-scoped `batchJobs`/`requestLogs` accessors. No by-id read exists here. */
 export interface BatchJobMaintenance {
-  /** Oldest-updated first (fairness across a slow job), bounded by `limit`. */
-  listNonTerminal(limit: number): Promise<BatchJobRow[]>;
+  /**
+   * Oldest-updated first (fairness across a slow job), bounded by `limit`.
+   *
+   * With `opts.bridgedPolledBefore` a bridged row (`origin = 'bridge'`) is returned only when it
+   * was last polled before that instant, or never polled and submitted before it: the main
+   * sweep's backstop (add-batch-bridge, design D12), which leaves a bridged row to its own lane
+   * while that lane keeps up. `/v1/batches` rows are unaffected. Without the option every
+   * non-terminal row is returned, as before.
+   */
+  listNonTerminal(limit: number, opts?: { bridgedPolledBefore?: Date }): Promise<BatchJobRow[]>;
+  /**
+   * The bridged poll lane's read (add-batch-bridge, design D12): the non-terminal
+   * `origin = 'bridge'` rows of every owner, never-polled first and then the longest-unpolled,
+   * through the lane index, bounded by `limit`. Like `listNonTerminal`, each row carries its own
+   * owner and the lane derives the principal it acts under from the row.
+   */
+  bridgeLaneRows(limit: number): Promise<BatchJobRow[]>;
+  /**
+   * Closes every terminal bridged claim that has outlived its window (design D6): `graceMs`
+   * after `bridge_delivered_at`, or `ttlMs` after `terminal_at` when it was never delivered,
+   * each capped at `results_expire_at`. Stamps `bridge_closed_at = now` and returns what it
+   * closed, once: a closed claim is never returned again.
+   */
+  bridgeCloseExpiredClaims(now: Date, graceMs: number, ttlMs: number): Promise<BridgeClosedClaim[]>;
+  /**
+   * Releases the claims of bridged rows still unadopted `windowMs` after `submitted_at`
+   * (design D10): no upstream id, not terminal, claim open. It skips every id in `inFlight` (a
+   * create still running in this process) and every row whose open claim carries its owner's
+   * recorded cancel, which are left untouched and not returned. Stamps `bridge_closed_at = now`
+   * and returns what it closed, with each row's provider, so the caller can mark the rows on an
+   * adapter that echoes the job id. The row itself stays as it is.
+   */
+  bridgeReleaseUnadopted(
+    now: Date,
+    windowMs: number,
+    inFlight: ReadonlySet<string>,
+  ): Promise<BridgeReleasedClaim[]>;
+  /**
+   * Erases the digest of every claim closed longer than `windowMs` (design D6): `bridge_key`
+   * becomes NULL and the row, with every other column, stays. Resolves the number of rows
+   * erased.
+   */
+  bridgeEraseDigests(now: Date, windowMs: number): Promise<number>;
+  /**
+   * Whether ANY row of the instance, of any owner, provider row or origin, holds this upstream
+   * batch id (design D10, the match-adoption test). Returns only a boolean: never a row, an id
+   * or an owner. A terminal row still carrying `bridge_echo_unverified` does not hold: it never
+   * acts on its upstream id again, and the id may be a stranger's. A non-terminal row, or a
+   * terminal row whose flag is clear, holds.
+   */
+  upstreamIdHeld(upstreamId: string): Promise<boolean>;
+}
+
+/** A claim `bridgeCloseExpiredClaims` closed. `undeliveredSuccess` is true when the job
+ * completed an item that no response ever delivered: paid work nobody received. */
+export interface BridgeClosedClaim {
+  readonly id: string;
+  readonly ownerUserId: string;
+  readonly providerId: string;
+  readonly undeliveredSuccess: boolean;
+}
+
+/** A claim `bridgeReleaseUnadopted` released: the ids the caller needs to act on the row under
+ * its owner, and nothing prompt-shaped (no digest, slot or budget). */
+export interface BridgeReleasedClaim {
+  readonly id: string;
+  readonly ownerUserId: string;
+  readonly providerId: string;
 }
 
 /** The reconciler's pending read (spend-limits): Σ reserved ceilings of one

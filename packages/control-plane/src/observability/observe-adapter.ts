@@ -72,7 +72,16 @@ export function observeAdapter(
   };
 }
 
-function observeBatch(batch: BatchAdapter, opts: ObserveAdapterOptions): BatchAdapter {
+/** What the batch seam's spans read: the attribution label and whether the caller left. */
+export type ObserveBatchOptions = Pick<ObserveAdapterOptions, 'provider' | 'clientAborted'>;
+
+/**
+ * Wrap a batch seam so every call is an `upstream.batch` span (add-batch-inference D4). Exported
+ * for `BatchService`, whose adapters are built by the batch factory and never pass through
+ * {@link observeAdapter}: a bridged claim's create (add-batch-bridge, design D19) is this span, in
+ * the trace of the request that made it. Batch calls carry no upstream metric (D10).
+ */
+export function observeBatch(batch: BatchAdapter, opts: ObserveBatchOptions): BatchAdapter {
   const spanned = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
     const span = trace
       .getTracer(TRACER_NAME)
@@ -108,7 +117,7 @@ function observeBatch(batch: BatchAdapter, opts: ObserveAdapterOptions): BatchAd
  * and the wrapper touches only the outcome objects, never their bodies. */
 async function* observeResults(
   inner: AsyncIterable<BatchItemOutcome>,
-  opts: ObserveAdapterOptions,
+  opts: ObserveBatchOptions,
 ): AsyncGenerator<BatchItemOutcome> {
   const span = trace
     .getTracer(TRACER_NAME)

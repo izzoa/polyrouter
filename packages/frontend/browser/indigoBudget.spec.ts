@@ -25,7 +25,15 @@
  * are counted as ONE view (add-docked-inspector design D16).
  */
 import { expect, test, type Page } from '@playwright/test';
-import { INSPECTOR_SURFACES, SURFACES, harnessUrl, viewportOf } from './overlays';
+import {
+  BRIDGE_CONFIRM,
+  BRIDGE_QUERY,
+  INSPECTOR_SURFACES,
+  SURFACES,
+  harnessUrl,
+  openBridgeConfirm,
+  viewportOf,
+} from './overlays';
 
 async function open(page: Page, url: string): Promise<void> {
   await page.goto(url);
@@ -185,6 +193,20 @@ async function* views(page: Page): AsyncGenerator<string> {
   await open(page, '/browser-harness.html?chain=batch#/routing');
   await store(page, 'setRoutingSection', 'tiers');
   yield 'routing / Tiers & headers (a batch-only tier)';
+  // add-batch-bridge (task 14.6): the tier header's bridge control in each of its four states
+  // (off, active, inactive, unavailable), the notes under it and the active batch-only statement
+  // spend no indigo: the locked switch is Ink, and the one primary is the dialog's commit.
+  await open(page, `/browser-harness.html${BRIDGE_QUERY}#/routing`);
+  await store(page, 'setRoutingSection', 'tiers');
+  yield 'routing / Tiers & headers (the bridge states)';
+  // ...a bridged Batches row, whose marker is a chip in words, not a second series...
+  await open(page, `/browser-harness.html${BRIDGE_QUERY}#/batches`);
+  yield 'batches (bridged rows)';
+  // ...and the Agents page with a recipes panel open under the first agent.
+  await open(page, '/browser-harness.html#/agents');
+  await page.locator('button[aria-label^="Client recipes for "]').first().click();
+  await page.waitForSelector('.br-panel');
+  yield 'agents (a recipes panel open)';
   // ...and so do the Targets matrix cells that target one.
   for (const query of ['', '?semantic=1', '?targets=batch']) {
     await open(page, `/browser-harness.html${query}#/routing`);
@@ -226,7 +248,7 @@ for (const theme of ['light', 'dark'] as const) {
         for (const m of a.measures) measures.add(m);
         seen += 1;
       }
-      expect(seen).toBeGreaterThanOrEqual(16);
+      expect(seen).toBeGreaterThanOrEqual(19);
       // Not vacuous: every focal measure D11 names was actually counted somewhere.
       expect([...measures].sort()).toEqual([
         'batch-progress',
@@ -235,6 +257,39 @@ for (const theme of ['light', 'dark'] as const) {
         'request-mix',
         'requests',
       ]);
+    });
+
+    test('the bridge terms dialog and a bridged job’s cancel confirmations, counted in their own boxes', async ({
+      page,
+    }) => {
+      // add-batch-bridge task 14.6. These dialogs are not members of the pinned `SURFACES` matrix
+      // (`overlays.ts`), so each is counted by name: the terms dialog's one indigo is its commit,
+      // and the two cancel confirmations are the destructive dialog, whose commit is red.
+      await open(page, `/browser-harness.html${BRIDGE_QUERY}#/routing`);
+      await setTheme(page, theme);
+      await openBridgeConfirm(page);
+      await page.waitForTimeout(250);
+      const terms = await audit(page, BRIDGE_CONFIRM);
+      expectWithinBudget(terms, 'bridge terms dialog');
+      expect.soft(terms.primaries, 'bridge terms dialog: its one primary').toHaveLength(1);
+
+      for (const job of ['bj-bridged-held', 'bj-bridged-released']) {
+        await open(page, `/browser-harness.html${BRIDGE_QUERY}#/batches`);
+        await setTheme(page, theme);
+        await page
+          .locator(`[data-batch-job="${job}"] button[aria-label^="Cancel batch on "]`)
+          .click();
+        await page.waitForSelector('[aria-label="Cancel batch"]');
+        await page.waitForTimeout(250);
+        const cancel = await audit(page, '[aria-label="Cancel batch"]');
+        expectWithinBudget(cancel, `cancel confirmation of ${job}`);
+        expect
+          .soft(cancel.primaries, `${job}: an indigo primary in a destructive dialog`)
+          .toEqual([]);
+        // Dismissed, so the next row's trigger is not behind this dialog's backdrop.
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('[aria-label="Cancel batch"]', { state: 'detached' });
+      }
     });
 
     test('every overlay surface, counted in its own box', async ({ page }) => {

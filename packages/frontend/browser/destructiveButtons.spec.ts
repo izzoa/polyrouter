@@ -312,6 +312,11 @@ async function agentsPage(page: Page): Promise<Locator> {
   });
   const triggers = page.locator('main button.btn-ghost--destructive', { hasText: 'Delete' });
   await expect(triggers, 'the harness lists two agents').toHaveCount(2);
+  // Each agent card carries a second line (the bridge-ready switch and the client recipes), so
+  // on a 684px-tall phone the second Delete starts below the fold and a coordinate click would
+  // miss the page. Bring it into view before any test reads its box; the sheet-commit geometry
+  // is still asserted by `underTheCommit`.
+  await triggers.nth(1).scrollIntoViewIfNeeded();
   return triggers;
 }
 

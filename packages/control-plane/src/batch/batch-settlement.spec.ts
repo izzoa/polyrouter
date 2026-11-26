@@ -84,10 +84,19 @@ function make(): {
   metrics: ProxyMetrics;
   recordCost: jest.SpyInstance;
   recordBatchItem: jest.SpyInstance;
+  /** The writes settlement made to the job row itself (the echo mark's clearing). */
+  jobUpdates: Array<{ id: string; patch: unknown }>;
 } {
   const rows: RequestLogInsertInput[] = [];
   const have = new Set<string>();
+  const jobUpdates: Array<{ id: string; patch: unknown }> = [];
   const db = {
+    batchJobs: {
+      update: jest.fn((_p: unknown, id: string, patch: unknown) => {
+        jobUpdates.push({ id, patch });
+        return Promise.resolve(null);
+      }),
+    },
     requestLogs: {
       insertManyReturning: jest.fn((_p: unknown, chunk: RequestLogInsertInput[]) => {
         const fresh = chunk.filter((r) => !have.has(r.id));
@@ -104,6 +113,7 @@ function make(): {
     metrics,
     recordCost: jest.spyOn(metrics, 'recordCost'),
     recordBatchItem: jest.spyOn(metrics, 'recordBatchItem'),
+    jobUpdates,
   };
 }
 
@@ -434,5 +444,145 @@ describe('BatchSettlement cost metrics (add-batch-cache-pricing D7)', () => {
     expect(recordBatchItem).toHaveBeenCalledTimes(3);
     expect(recordCost).toHaveBeenCalledTimes(3);
     expect(rows).toHaveLength(3);
+  });
+});
+
+// add-batch-bridge task 6.4: a bridged job's item must echo its derived `custom_id`, whatever way
+// its upstream id was adopted; until it does, nothing is settled, recorded or kept.
+describe('BatchSettlement echo verification for a bridged job (add-batch-bridge task 6.4)', () => {
+  const bridged = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
+    ({
+      ...job,
+      id: 'job-b',
+      itemCount: 1,
+      estimatedInputTokens: 100,
+      origin: 'bridge',
+      bridgeEchoUnverified: true,
+      ...over,
+    }) as unknown as BatchJobRow;
+  const settleOf = (j: BatchJobRow, items: BatchItemOutcome[]) => {
+    const rig = make();
+    return {
+      ...rig,
+      run: () => rig.settlement.settle(j, stream(items), SETTLED_AT, 'Stub'),
+    };
+  };
+
+  it('a verified echo settles the item and clears the unverified mark', async () => {
+    const j = bridged();
+    const { run, rows, jobUpdates } = settleOf(j, [
+      success('pr-job-b', { inputTokens: 10, outputTokens: 4 }),
+    ]);
+    const out = await run();
+    expect(out).toMatchObject({ completed: 1, failed: 0, inserted: 1, echoMismatch: false });
+    expect(rows.map((r) => r.id)).toEqual([itemRowId('job-b', 'pr-job-b')]);
+    expect(jobUpdates).toEqual([{ id: 'job-b', patch: { bridgeEchoUnverified: false } }]);
+  });
+
+  it('an echo that was already verified settles without touching the job row again', async () => {
+    const { run, rows, jobUpdates } = settleOf(bridged({ bridgeEchoUnverified: false }), [
+      success('pr-job-b', { inputTokens: 10, outputTokens: 4 }),
+    ]);
+    expect((await run()).echoMismatch).toBe(false);
+    expect(rows).toHaveLength(1);
+    expect(jobUpdates).toEqual([]);
+  });
+
+  it('a mismatched echo settles, records and counts nothing, and keeps the mark', async () => {
+    const { run, rows, jobUpdates, recordCost, recordBatchItem } = settleOf(bridged(), [
+      success('someone-elses-token', { inputTokens: 10, outputTokens: 4 }),
+    ]);
+    const out = await run();
+    expect(out).toEqual({
+      seen: 0,
+      completed: 0,
+      failed: 0,
+      settledCostMicros: 0,
+      failedItemKind: null,
+      inserted: 0,
+      echoMismatch: true,
+    });
+    expect(rows).toEqual([]);
+    expect(jobUpdates).toEqual([]);
+    expect(recordCost).not.toHaveBeenCalled();
+    expect(recordBatchItem).not.toHaveBeenCalled();
+  });
+
+  it('a stream that carries the right item and then a wrong one writes nothing at all', async () => {
+    const { run, rows } = settleOf(bridged(), [
+      success('pr-job-b', { inputTokens: 10, outputTokens: 4 }),
+      success('a-second-line', { inputTokens: 1, outputTokens: 1 }),
+    ]);
+    expect((await run()).echoMismatch).toBe(true);
+    // A bridged job inserts only at the end of its stream, after every line verified.
+    expect(rows).toEqual([]);
+  });
+
+  it('an empty result stream verifies nothing: no item, no mismatch, the mark stays', async () => {
+    const { run, rows, jobUpdates } = settleOf(bridged(), []);
+    expect(await run()).toMatchObject({ seen: 0, echoMismatch: false });
+    expect(rows).toEqual([]);
+    expect(jobUpdates).toEqual([]);
+  });
+
+  it('a /v1/batches job keeps its client-authored custom_id and is never checked against a token', async () => {
+    const api = { ...job, id: 'job-api', origin: 'api', itemCount: 1 } as unknown as BatchJobRow;
+    const { run, rows } = settleOf(api, [
+      success('my-own-id', { inputTokens: 1, outputTokens: 1 }),
+    ]);
+    expect((await run()).echoMismatch).toBe(false);
+    expect(rows).toHaveLength(1);
+  });
+});
+
+describe('BatchSettlement rows of a bridged job (add-batch-bridge task 11.1, design D15)', () => {
+  const usage: NormalizedUsage = { inputTokens: 100, outputTokens: 20, cacheWriteTokens: 500 };
+  const bridgedJob = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
+    ({
+      ...job,
+      id: 'job-br',
+      itemCount: 1,
+      estimatedInputTokens: 100,
+      origin: 'bridge',
+      tierAssigned: 'batch',
+      bridgeEchoUnverified: false,
+      ...over,
+    }) as unknown as BatchJobRow;
+
+  it('a settled bridged item reads "explicit tier <key> batch bridge", decision explicit, with no walk trail', async () => {
+    const { settlement, rows } = make();
+    const j = bridgedJob();
+    await settlement.settle(j, stream([success('pr-job-br', usage)]), SETTLED_AT, 'p');
+    const r = rowOf(rows, j, 'pr-job-br');
+    expect(r).toMatchObject({
+      routingReason: 'explicit tier batch batch bridge',
+      decisionLayer: 'explicit',
+      priceMode: 'batch',
+      batchId: 'job-br',
+    });
+    expect(r).not.toHaveProperty('attemptFailures');
+    expect(r).not.toHaveProperty('routeLegs');
+    expect(r).not.toHaveProperty('committedMs');
+  });
+
+  it('a /v1/batches item keeps its plain " batch" fragment', async () => {
+    const { settlement, rows } = make();
+    const api = { ...job, id: 'job-plain', origin: 'api', tierAssigned: 'nightly' } as BatchJobRow;
+    await settlement.settle(api, stream([success('x', usage)]), SETTLED_AT, 'p');
+    expect(rowOf(rows, api, 'x').routingReason).toBe('explicit tier nightly batch');
+  });
+
+  it('prices a bridged OpenAI-protocol cache write with no write rate at the input rate (U7)', async () => {
+    const { settlement, rows } = make();
+    const j = bridgedJob({ protocol: 'openai_compatible' } as Partial<BatchJobRow>);
+    await settlement.settle(j, stream([success('pr-job-br', usage)]), SETTLED_AT, 'p');
+    expect(rowOf(rows, j, 'pr-job-br').cost).toBeCloseTo((100 * 1 + 20 * 2 + 500 * 1) / 1e6, 12);
+  });
+
+  it('leaves a bridged Anthropic-protocol cache write with no write rate an unknown cost (U7)', async () => {
+    const { settlement, rows } = make();
+    const j = bridgedJob({ protocol: 'anthropic_compatible' } as Partial<BatchJobRow>);
+    await settlement.settle(j, stream([success('pr-job-br', usage)]), SETTLED_AT, 'p');
+    expect(rowOf(rows, j, 'pr-job-br')).toMatchObject({ billed: true, cost: null });
   });
 });

@@ -17,9 +17,11 @@ import {
 import {
   MAX_MODELS_PER_TIER,
   RULE_MATCH_TYPES,
+  TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
   WORKLOAD_CLASSES,
   type RuleMatchType,
+  type TierInteractiveMode,
   type WorkloadClass,
 } from '@polyrouter/shared/server';
 
@@ -57,7 +59,11 @@ export class CreateTierDto {
   description?: string;
 }
 
-// No `key` — a tier key is immutable after creation.
+// No `key` — a tier key is immutable after creation. And no `interactiveMode` on the CREATE
+// DTO above either, on purpose (add-batch-bridge, U5 A8): a tier is always created
+// `refuse`, so a create body that names it is rejected 400 by the global whitelist
+// (`forbidNonWhitelisted`), creating nothing. Opting in needs the tier's chain, which a
+// brand-new tier does not have, so the PATCH below is the only way in.
 export class UpdateTierDto {
   @IsOptional()
   @IsString()
@@ -68,6 +74,15 @@ export class UpdateTierDto {
   @IsString()
   @MaxLength(500)
   description?: string;
+
+  /** What a synchronous request naming this tier gets when every stored entry is reserved
+   * for batch: `refuse` keeps `batch_reserved_tier`, `bridge` hands it to the batch bridge.
+   * `@IfDefined`, not `@IsOptional`, so an explicit `null` is a clean 400 rather than being
+   * read as "not sent". Whether `bridge` is ALLOWED depends on the stored chain, so the
+   * service decides that. */
+  @IfDefined()
+  @IsIn(TIER_INTERACTIVE_MODES)
+  interactiveMode?: TierInteractiveMode;
 }
 
 /** One member of a chain replacement in the canonical body. */

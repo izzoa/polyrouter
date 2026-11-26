@@ -55,8 +55,8 @@ function rule(
 function snapshot(rules: RouteRule[]): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-prem', key: 'premium' },
-      { id: 't-cheap', key: 'cheap' },
+      { id: 't-prem', key: 'premium', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
     ],
     entriesByTierId: new Map([
       ['t-prem', [{ modelId: 'm-prem', position: 0, mode: 'any' as const }]],
@@ -562,7 +562,11 @@ describe('StructuralRouter — class-scoped band resolution (add-workload-scoped
     const base = snapshot(rules);
     return {
       ...base,
-      tiers: [...base.tiers, { id: 't-code', key: 'strong-code' }, { id: 't-empty', key: 'empty' }],
+      tiers: [
+        ...base.tiers,
+        { id: 't-code', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      ],
       entriesByTierId: new Map([
         ...base.entriesByTierId,
         ['t-code', [{ modelId: 'm-prem', position: 0, mode: 'any' as const }]],

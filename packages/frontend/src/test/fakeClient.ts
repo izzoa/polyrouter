@@ -50,6 +50,7 @@ import type {
   RuleDto,
   SessionInfo,
   TierDto,
+  TierUpdateDto,
   TierEntryDto,
   TimeoutDefaults,
   TimeseriesBucket,
@@ -851,6 +852,7 @@ export class FakeApiClient implements ApiClient {
         displayName: 'Default',
         description: null,
         createdAt: NOW,
+        interactiveMode: 'refuse',
       },
     ];
     this.tierEntries = opts.tierEntries ?? {};
@@ -1081,9 +1083,23 @@ export class FakeApiClient implements ApiClient {
       prefix: key.slice(0, 9),
       lastUsedAt: null,
       createdAt: NOW,
+      bridgeReady: false,
     };
     this.agents = [agent, ...this.agents];
     return Promise.resolve({ ...agent, key, snippet: `# snippet for ${key}` });
+  }
+
+  /** When set, `patchAgent` rejects with this error and changes nothing (a failed write). */
+  patchAgentFailure: ApiError | null = null;
+
+  patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto> {
+    this.record('patchAgent', id, patch);
+    if (this.patchAgentFailure) return Promise.reject(this.patchAgentFailure);
+    const existing = this.agents.find((a) => a.id === id);
+    if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
+    const updated: AgentDto = { ...existing, bridgeReady: patch.bridgeReady };
+    this.agents = this.agents.map((a) => (a.id === id ? updated : a));
+    return Promise.resolve(updated);
   }
 
   rotateAgentKey(id: string): Promise<AgentReveal> {
@@ -1515,6 +1531,8 @@ export class FakeApiClient implements ApiClient {
                 effectivePrice: {
                   inputPricePer1m: 0,
                   outputPricePer1m: 0,
+                  cacheReadPricePer1m: null,
+                  cacheWritePricePer1m: null,
                   isFree: true,
                   source: 'model',
                   estimated: false,
@@ -1528,6 +1546,8 @@ export class FakeApiClient implements ApiClient {
                 effectivePrice: {
                   inputPricePer1m: body.inputPricePer1m,
                   outputPricePer1m: body.outputPricePer1m,
+                  cacheReadPricePer1m: null,
+                  cacheWritePricePer1m: null,
                   isFree: false,
                   source: 'model',
                   estimated: false,
@@ -1554,32 +1574,46 @@ export class FakeApiClient implements ApiClient {
       displayName: input.displayName ?? null,
       description: input.description ?? null,
       createdAt: NOW,
+      // A tier is always created `refuse`; opting in needs a chain, so it is a PATCH.
+      interactiveMode: 'refuse',
     };
     this.tiers = [...this.tiers, tier];
     this.tierEntries[tier.id] = [];
     return Promise.resolve(tier);
   }
 
-  updateTier(id: string, patch: UpdateTierInput): Promise<TierDto> {
+  /** When set, `updateTier` rejects with this error and changes nothing (the server refusing an
+   * opt-in: not wholly reserved, no batch API on the first entry, the default tier). */
+  updateTierFailure: ApiError | null = null;
+  /** The open bridged jobs a PATCH to `refuse` reports, as the server states them. */
+  openBridgedJobs = 0;
+
+  updateTier(id: string, patch: UpdateTierInput): Promise<TierUpdateDto> {
     this.record('updateTier', id, patch);
+    if (this.updateTierFailure) return Promise.reject(this.updateTierFailure);
     const existing = this.tiers.find((t) => t.id === id);
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'tier not found'));
     const updated: TierDto = {
       ...existing,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
       ...(patch.description !== undefined ? { description: patch.description } : {}),
+      ...(patch.interactiveMode !== undefined ? { interactiveMode: patch.interactiveMode } : {}),
     };
     this.tiers = this.tiers.map((t) => (t.id === id ? updated : t));
-    return Promise.resolve(updated);
+    return Promise.resolve(
+      patch.interactiveMode === 'refuse'
+        ? { ...updated, openBridgedJobs: this.openBridgedJobs }
+        : updated,
+    );
   }
 
-  deleteTier(id: string): Promise<{ deleted: boolean }> {
+  deleteTier(id: string): Promise<{ deleted: boolean; openBridgedJobs: number }> {
     this.record('deleteTier', id);
     this.tiers = this.tiers.filter((t) => t.id !== id);
     const rest: Record<string, TierEntryDto[]> = {};
     for (const [k, v] of Object.entries(this.tierEntries)) if (k !== id) rest[k] = v;
     this.tierEntries = rest;
-    return Promise.resolve({ deleted: true });
+    return Promise.resolve({ deleted: true, openBridgedJobs: 0 });
   }
 
   listTierEntries(tierId: string): Promise<TierEntryDto[]> {

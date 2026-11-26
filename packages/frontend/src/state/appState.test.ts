@@ -77,6 +77,8 @@ function mkModel(id: string): ModelDto {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -134,7 +136,14 @@ function mkChannel(id: string, kind: 'smtp' | 'apprise'): ChannelDto {
 /** A fake seeded with a `default` tier holding m1..m3 and 6 available models. */
 function routingFake(): FakeApiClient {
   const tiers: TierDto[] = [
-    { id: 't1', key: 'default', displayName: 'Default', description: null, createdAt: NOW },
+    {
+      interactiveMode: 'refuse',
+      id: 't1',
+      key: 'default',
+      displayName: 'Default',
+      description: null,
+      createdAt: NOW,
+    },
   ];
   return new FakeApiClient({
     session: DEFAULT_SESSION,
@@ -161,6 +170,7 @@ afterEach(() => {
 describe('auth bootstrap & gate', () => {
   it('me 200 → ready and loads the realized slices', async () => {
     const agent: AgentDto = {
+      bridgeReady: false,
       id: 'a1',
       name: 'openclaw',
       harness: 'openclaw',
@@ -1380,6 +1390,7 @@ describe('E12.4 — the setup guide does not wipe an existing default-tier chain
   it('appends the new model, preserving the existing chain (not a single-element replace)', async () => {
     const tiers: TierDto[] = [
       {
+        interactiveMode: 'refuse',
         id: 'tier-default',
         key: 'default',
         displayName: 'Default',
@@ -2466,6 +2477,7 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
   });
 
   const D_AGENT: AgentDto = {
+    bridgeReady: false,
     id: 'a1',
     name: 'ci-bot',
     harness: 'curl',
@@ -2522,6 +2534,9 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
     },
   ];
   const D_JOB: BatchJobDto = {
+    origin: 'api',
+    upstreamIdWithheld: false,
+    claimOpen: false,
     id: 'j1',
     upstreamBatchId: 'up-j1',
     status: 'in_progress',

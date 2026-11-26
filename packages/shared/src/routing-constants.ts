@@ -5,6 +5,14 @@
 /** The always-present, seeded tier every tenant has (spec §5). */
 export const DEFAULT_TIER_KEY = 'default';
 
+/** How a tier answers an interactive request whose batch-reserved entry it would have to use
+ * (add-batch-bridge): `refuse` is today's `batch_reserved_tier` refusal and the default for
+ * every tier; `bridge` serves it through the batch API. Closed at the database
+ * (`tier_interactive_mode_valid`), and the seeded `default` tier is never `bridge`
+ * (`tier_default_never_bridged`). */
+export const TIER_INTERACTIVE_MODES = ['refuse', 'bridge'] as const;
+export type TierInteractiveMode = (typeof TIER_INTERACTIVE_MODES)[number];
+
 /** Default header a `header` RoutingRule matches on to force a tier (spec §7.2).
  * Stored lower-cased; HTTP header names are case-insensitive. */
 export const TIER_HEADER_NAME = 'x-polyrouter-tier';

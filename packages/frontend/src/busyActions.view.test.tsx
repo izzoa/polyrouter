@@ -96,6 +96,7 @@ const MODEL: ModelDto = {
   unlistedSince: null,
 };
 const AGENT: AgentDto = {
+  bridgeReady: false,
   id: 'a1',
   name: 'claude-code',
   harness: 'claude_code',
@@ -163,8 +164,22 @@ function baseOptions(): FakeOptions {
       scheduler: { ...DEFAULT_PRICING_STATUS.scheduler, modePermitted: true },
     },
     tiers: [
-      { id: 'tier-default', key: 'default', displayName: null, description: null, createdAt: NOW },
-      { id: 'tier-heavy', key: 'heavy', displayName: null, description: null, createdAt: NOW },
+      {
+        interactiveMode: 'refuse',
+        id: 'tier-default',
+        key: 'default',
+        displayName: null,
+        description: null,
+        createdAt: NOW,
+      },
+      {
+        interactiveMode: 'refuse',
+        id: 'tier-heavy',
+        key: 'heavy',
+        displayName: null,
+        description: null,
+        createdAt: NOW,
+      },
     ],
     rules: [
       {

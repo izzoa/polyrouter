@@ -28,6 +28,9 @@ const flush = async (): Promise<void> => {
 };
 
 const job = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id,
   upstreamBatchId: `up-${id}`,
   status: 'in_progress',

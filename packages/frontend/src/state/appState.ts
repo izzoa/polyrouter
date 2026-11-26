@@ -5,6 +5,7 @@ import {
   WORKLOAD_CLASSES,
   type WorkloadClass,
   isNonRoutableVariant,
+  type TierInteractiveMode,
 } from '@polyrouter/shared';
 import {
   createEventStream,
@@ -200,6 +201,12 @@ export interface DestructiveSecondary {
   run: () => Promise<void>;
 }
 
+/** How a tier's bridge write ended (add-batch-bridge). `openBridgedJobs` is the count the server
+ * reports when a tier is turned off: bridged jobs still open, still delivered to their agents. A
+ * refusal carries the server's reason, which names the unmet condition. */
+export type TierBridgeResult =
+  { ok: true; openBridgedJobs: number | null } | { ok: false; message: string };
+
 /** One request to the shared destructive confirmation (`components/ConfirmDialog.tsx`,
  * adopt-red-destructive-actions D6), opened with `app.confirmDestructive`. */
 export interface DestructiveRequest {
@@ -341,6 +348,12 @@ export interface AppState {
   // realized data slices — initialize EMPTY, loaded from the API on `ready`
   agents: Agent[];
   agentsError: string | null;
+  /** Per-agent bridge-ready write status (add-batch-bridge), keyed by agent id: `saving` while
+   * its PATCH is in flight (the switch is locked, so a double press cannot send two), and
+   * `failed` after one the server did not accept, until the next try. In place only: the
+   * row says the change was not saved, and no toast repeats it. */
+  agentBridgeSaving: Record<string, boolean>;
+  agentBridgeFailed: Record<string, boolean>;
   /** Per-agent recent (24h) request count + spend, keyed by agent id — the `agent`
    * analytics breakdown, loaded on the Agents page. `agentStatsLoaded` distinguishes a
    * genuine zero (loaded, no activity) from figures not loaded yet; once set it stays set
@@ -721,6 +734,7 @@ function toAgent(a: AgentDto): Agent {
     prefix: a.prefix,
     lastUsedAt: a.lastUsedAt,
     createdAt: a.createdAt,
+    bridgeReady: a.bridgeReady,
   };
 }
 
@@ -1091,6 +1105,8 @@ function initialState(): AppState {
 
     agents: [],
     agentsError: null,
+    agentBridgeSaving: {},
+    agentBridgeFailed: {},
     agentStats: {},
     agentStatsLoaded: false,
     agentStatsLoading: false,
@@ -1398,6 +1414,10 @@ export interface AppStore {
   loadAgentStats: () => Promise<void>;
   createAgent: () => Promise<void>;
   rotateKey: (agent: Agent) => Promise<void>;
+  /** Mark an agent's client as set up (or not) for the batch bridge (add-batch-bridge). The
+   * switch shows the requested state while the PATCH runs, then the server's answer; a write
+   * the server did not accept returns it to the state it had and flags the row. */
+  setAgentBridgeReady: (agent: Agent, ready: boolean) => Promise<void>;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
   loadProviders: () => Promise<void>;
@@ -1502,6 +1522,11 @@ export interface AppStore {
   addTierModel: (tierId: string, modelId: string, mode?: EntryMode) => void;
   /** Reserve or unreserve one entry, leaving every other entry's mode alone. */
   setTierEntryMode: (tierId: string, modelId: string, mode: EntryMode) => void;
+  /** Turn a tier's batch bridge on (`bridge`) or off (`refuse`) with the tier PATCH
+   * (add-batch-bridge). It never throws: the answer says whether the server accepted it and,
+   * for `refuse`, how many bridged jobs are still open. The tier shows the state the server
+   * returned, and a refused opt-in leaves it as it was. */
+  setTierInteractiveMode: (tier: TierDto, mode: TierInteractiveMode) => Promise<TierBridgeResult>;
   removeTierModel: (tierId: string, modelId: string) => void;
   setPrimaryTierModel: (tierId: string, modelId: string) => void;
   createTier: () => Promise<void>;
@@ -2051,6 +2076,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.budgetsError = null;
         s.agents = [];
         s.agentsError = null;
+        s.agentBridgeSaving = {};
+        s.agentBridgeFailed = {};
         // The per-agent figures are one account's data: the ONLY place `agentStatsLoaded` is
         // cleared (adopt-figure-states D5). `loadAgentStats` checks `identityGen`, so a read
         // begun as the previous account cannot commit under the next.
@@ -4059,6 +4086,40 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         sayFailure(err(e));
       }
     },
+    setAgentBridgeReady: async (agent, ready) => {
+      const id = agent.id;
+      if (state.agentBridgeSaving[id]) return; // one write at a time per agent
+      const gen = identityGen;
+      // Read BEFORE the optimistic write: `agent` is the store's own row, so it would read
+      // the requested value back afterwards, and a failure would "restore" the new state.
+      const previous = agent.bridgeReady;
+      setState(
+        produce((s) => {
+          s.agentBridgeSaving[id] = true;
+          s.agentBridgeFailed[id] = false;
+          const row = s.agents.find((a) => a.id === id);
+          if (row) row.bridgeReady = ready;
+        }),
+      );
+      try {
+        const updated = await client.patchAgent(id, { bridgeReady: ready });
+        if (gen !== identityGen) return;
+        // The server's state, not the requested one: they differ only if the write raced
+        // another, and the dashboard must show what is stored.
+        setState('agents', (a) => a.id === id, 'bridgeReady', updated.bridgeReady);
+      } catch {
+        if (gen !== identityGen) return;
+        setState(
+          produce((s) => {
+            const row = s.agents.find((a) => a.id === id);
+            if (row) row.bridgeReady = previous;
+            s.agentBridgeFailed[id] = true;
+          }),
+        );
+      } finally {
+        if (gen === identityGen) setState('agentBridgeSaving', id, false);
+      }
+    },
     deleteAgent: async (agent, call) => {
       try {
         await client.deleteAgent(agent.id);
@@ -4738,6 +4799,27 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         tierId,
         entries.map((e) => (e.modelId === modelId ? { modelId, mode } : e)),
       );
+    },
+    setTierInteractiveMode: async (tier, mode) => {
+      const gen = identityGen;
+      try {
+        const updated = await client.updateTier(tier.id, { interactiveMode: mode });
+        // Completed under a previous principal: inert, and nothing of it is this session's.
+        if (gen !== identityGen) return { ok: false, message: '' };
+        // A routing load that began before this write would put the old mode back.
+        bumpRouting();
+        // The server's state, not the requested one.
+        setState(
+          'routingTiers',
+          (t) => t.id === tier.id,
+          'interactiveMode',
+          updated.interactiveMode,
+        );
+        return { ok: true, openBridgedJobs: updated.openBridgedJobs ?? null };
+      } catch (e) {
+        if (gen !== identityGen) return { ok: false, message: '' };
+        return { ok: false, message: err(e) };
+      }
     },
     removeTierModel: (tierId, modelId) => {
       applyTierOrder(

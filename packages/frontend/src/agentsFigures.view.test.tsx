@@ -20,6 +20,7 @@ const flush = async (): Promise<void> => {
 };
 
 const agent = (id: string, name: string): AgentDto => ({
+  bridgeReady: false,
   id,
   name,
   harness: 'claude-code',

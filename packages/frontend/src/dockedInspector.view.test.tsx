@@ -840,6 +840,9 @@ describe('the retained record (tasks 3.1, 3.2, design D7)', () => {
 
 /** A live batch job for the Requests band. */
 const bandJob = (over: Partial<BatchJobDto> = {}): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id: 'bj-band',
   upstreamBatchId: 'up-bj-band',
   status: 'in_progress',

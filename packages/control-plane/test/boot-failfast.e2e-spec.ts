@@ -23,6 +23,26 @@ function runFixture(env: NodeJS.ProcessEnv): Promise<SpawnResult> {
   });
 }
 
+/** One out-of-bound value per bridge knob (add-batch-bridge, design D21): each must stop boot
+ * before the port binds, naming the variable and never the value. The values are distinct from
+ * every bound, so a leak cannot hide behind a bound's digits. */
+const BRIDGE_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
+  ['BRIDGE_NONSTREAM_HOLD_MS', '987654'], // at or above the 60 000 reap floor
+  ['BRIDGE_NONSTREAM_HOLD_MS', '37'], // below 1 000
+  ['BRIDGE_RETRY_AFTER_S', '424242'],
+  ['BRIDGE_WAKE_POLL_MS', '777777'],
+  ['BRIDGE_REDELIVERY_GRACE_MS', '-424242'],
+  ['BRIDGE_CLAIM_TTL_MS', '12345'], // below the default 900 000 redelivery grace
+  ['BRIDGE_SUBMISSION_UNKNOWN_MS', '4242'], // at or below the 120 000 submitting grace
+  ['BRIDGE_SUBMISSION_UNKNOWN_MS', '99999999'], // at or above 6 h
+  ['BRIDGE_RESUBMIT_WINDOW_MS', '-424242'],
+  ['BRIDGE_MAX_RESUBMITS', '-424242'],
+  ['BRIDGE_MAX_OPEN_PER_AGENT', '-424242'],
+  ['BRIDGE_MAX_HELD', '-424242'],
+  ['BRIDGE_IDENTICAL_SLOTS', '424242'],
+  ['BATCH_BRIDGE_POLL_INTERVAL_MS', '424'],
+];
+
 describe('fail-fast boot (app-config)', () => {
   beforeAll(() => {
     if (!existsSync(fixture)) {
@@ -50,4 +70,20 @@ describe('fail-fast boot (app-config)', () => {
     expect(stderr).toContain('MODE');
     expect(stderr).not.toContain(suppliedValue);
   });
+
+  it.each(BRIDGE_OUT_OF_BOUND)(
+    'a bridge knob out of bound fails boot naming the variable and not the value (%s=%s)',
+    async (variable, value) => {
+      const { code, stderr } = await runFixture({
+        PATH: process.env['PATH'],
+        TEST_REQUIRED_TOKEN: 'present',
+        [variable]: value,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toContain('Invalid configuration');
+      expect(stderr).toContain(variable);
+      expect(stderr).not.toContain(value);
+    },
+    30_000,
+  );
 });

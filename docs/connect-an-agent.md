@@ -75,6 +75,15 @@ Prefer to keep the key out of the YAML? Hermes supports env substitution — use
 `api_key: ${POLYROUTER_KEY}` in `~/.hermes/config.yaml` and put `POLYROUTER_KEY=poly_your_key`
 in `~/.hermes/.env`.
 
+### Unattended agents on the batch bridge
+
+An agent that can wait minutes to hours for an answer can be served by a provider's discounted
+batch API instead of a live call: name a batch-only tier with its bridge turned on as the `model`,
+and mark the agent **bridge-ready** on the Agents page. The client has to be set up to keep
+waiting, and the settings differ by client. [Batch bridge](./batch-bridge.md#client-recipes)
+lists them for Claude Code, the OpenAI and Anthropic SDKs, LangChain and the Vercel AI SDK, and
+the Agents page shows the same recipes beside each agent's switch. Codex cannot use the bridge.
+
 ### Max-tokens field for OpenAI-compatible providers
 
 Each **OpenAI-compatible** provider has a `maxTokensSpelling` setting (DB `max_tokens_spelling`)

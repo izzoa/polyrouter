@@ -23,6 +23,28 @@ const BREAKER_STATE_VALUE: Record<BreakerState, number> = {
 const LLM_DURATION_BUCKETS = [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600];
 
 /**
+ * Batch-scale turnaround buckets (add-batch-bridge, design D19): one minute to forty-eight
+ * hours, in seconds. A bridged job's turnaround is minutes to a day; the LLM-scale buckets above
+ * top out at ten minutes and would put almost every observation in `+Inf`.
+ */
+const BATCH_TURNAROUND_BUCKETS = [
+  60, 300, 900, 1_800, 3_600, 7_200, 14_400, 28_800, 43_200, 86_400, 172_800,
+];
+
+/** What one bridge event is (add-batch-bridge, design D19): the ONLY label of
+ * `polyrouter_bridge_requests_total`, a small closed set so no id, key or digest can ride it. */
+export type BridgeOutcome =
+  | 'submitted'
+  | 'attached'
+  | 'delivered'
+  | 'redelivered'
+  | 'pending'
+  | 'released'
+  | 'aborted'
+  | 'refused'
+  | 'capacity';
+
+/**
  * The proxy's Prometheus registry (#21, spec §3.2.6). One registry PER Nest app
  * (never prom-client's global default — Jest builds many apps per process, and a
  * shared registry would collide on re-registration). Every emit method is
@@ -131,7 +153,34 @@ export class ProxyMetrics {
   });
   private readonly batchActive = new Gauge({
     name: 'polyrouter_batch_active',
-    help: 'Non-terminal batch jobs observed by the most recent poller sweep',
+    help: 'Non-terminal /v1/batches jobs observed by the most recent poller sweep (bridged jobs are polyrouter_bridge_open_jobs)',
+    registers: [this.registry],
+  });
+  /** Bridge events (add-batch-bridge D19). Bridged requests never touch `requests_total`, its
+   * histogram or the upstream series: no recorder finalizes them and their upstream calls are
+   * batch-seam calls. The one label is the event, never an id, key, model, tier or digest. */
+  private readonly bridgeRequests = new Counter({
+    name: 'polyrouter_bridge_requests_total',
+    help: 'Batch-bridge events: submitted, attached, delivered, redelivered, pending, released, aborted, refused, capacity',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
+  private readonly bridgeOpenJobs = new Gauge({
+    name: 'polyrouter_bridge_open_jobs',
+    help: 'Non-terminal bridged jobs observed by the most recent bridged poll-lane sweep',
+    registers: [this.registry],
+  });
+  private readonly bridgeTurnaround = new Histogram({
+    name: 'polyrouter_bridge_turnaround_seconds',
+    help: 'Seconds from a bridged job submission to its completed terminal transition',
+    labelNames: ['provider'] as const,
+    buckets: BATCH_TURNAROUND_BUCKETS,
+    registers: [this.registry],
+  });
+  private readonly bridgeUndelivered = new Counter({
+    name: 'polyrouter_bridge_undelivered_total',
+    help: 'Bridged jobs whose item settled successfully and whose claim closed with nothing delivered',
+    labelNames: ['provider'] as const,
     registers: [this.registry],
   });
   private readonly batchPollLag = new Histogram({
@@ -244,6 +293,26 @@ export class ProxyMetrics {
    * router served, and it must never enter the synchronous latency histogram. */
   recordBatchItem(provider: string, status: string): void {
     this.safe(() => this.batchItems.inc({ provider, status }));
+  }
+
+  /** One bridge event (add-batch-bridge D19), counted when it happens. */
+  recordBridge(outcome: BridgeOutcome): void {
+    this.safe(() => this.bridgeRequests.inc({ outcome }));
+  }
+
+  /** The non-terminal bridged jobs the bridged lane's latest sweep saw. */
+  setBridgeOpenJobs(n: number): void {
+    this.safe(() => this.bridgeOpenJobs.set(Math.max(0, n)));
+  }
+
+  /** A bridged job reached `completed`: submission to that transition, once per job. */
+  observeBridgeTurnaround(provider: string, seconds: number): void {
+    this.safe(() => this.bridgeTurnaround.observe({ provider }, Math.max(0, seconds)));
+  }
+
+  /** A bridged job's claim closed with a successful item nobody received, once per claim. */
+  recordBridgeUndelivered(provider: string): void {
+    this.safe(() => this.bridgeUndelivered.inc({ provider }));
   }
 
   /** The live job count and the observed lag of one poller sweep. */

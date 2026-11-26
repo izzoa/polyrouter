@@ -12,7 +12,9 @@ import {
   MAX_MODELS_PER_TIER,
   PERSISTENCE_PORT,
   TIER_HEADER_NAME,
+  batchReservedEntries,
   deriveProviderFamily,
+  isWhollyBatchReserved,
   isNonRoutableVariant,
   modelBatchCapable,
   parseModelVariant,
@@ -26,6 +28,7 @@ import {
   type RoutingRuleRow,
   type RuleMatchType,
   type TierInsertInput,
+  type TierInteractiveMode,
   type TierPatch,
   type TierRow,
   WORKLOAD_CLASSES,
@@ -46,7 +49,17 @@ export interface SafeTier {
   displayName: string | null;
   description: string | null;
   createdAt: Date;
+  /** What a synchronous request naming this tier gets when every stored entry is reserved
+   * for batch (add-batch-bridge): `refuse` (the default) keeps the `batch_reserved_tier`
+   * refusal, `bridge` hands it to the batch bridge. Returned on every tier read. A stored
+   * `bridge` on a tier whose chain is no longer wholly reserved reads `bridge` still: it is
+   * inert, not changed (the dashboard derives that state from the chain). */
+  interactiveMode: TierInteractiveMode;
 }
+
+/** The PATCH answer. A PATCH to `refuse` also states how many of the tier's bridged jobs are
+ * still open: they keep being delivered to the requests that wait on them (add-batch-bridge). */
+export type SafeTierUpdate = SafeTier & { openBridgedJobs?: number };
 
 export interface SafeEntryModel {
   id: string;
@@ -101,6 +114,9 @@ function toSafeTier(t: TierRow): SafeTier {
     displayName: t.displayName,
     description: t.description,
     createdAt: t.createdAt,
+    // Anything but an explicit `bridge` reads as `refuse`: the CHECK admits nothing else, and
+    // a stale or unknown value must fail closed to today's refusal, never opt a tier in.
+    interactiveMode: t.interactiveMode === 'bridge' ? 'bridge' : 'refuse',
   };
 }
 
@@ -226,27 +242,80 @@ export class RoutingConfigService {
     }
   }
 
-  async updateTier(principal: Principal, id: string, dto: UpdateTierDto): Promise<SafeTier> {
+  async updateTier(principal: Principal, id: string, dto: UpdateTierDto): Promise<SafeTierUpdate> {
     // `key` is intentionally absent — a tier key is immutable after creation.
+    // Opting IN is judged against the stored chain BEFORE anything is written, so a refusal
+    // changes nothing (not even a display name sent in the same body). Opting OUT is always
+    // accepted: switching the bridge off must never be blocked (add-batch-bridge D7).
+    if (dto.interactiveMode === 'bridge') await this.assertBridgeable(principal, id);
     const patch: TierPatch = {
       ...(dto.displayName !== undefined ? { displayName: dto.displayName } : {}),
       ...(dto.description !== undefined ? { description: dto.description } : {}),
+      ...(dto.interactiveMode !== undefined ? { interactiveMode: dto.interactiveMode } : {}),
     };
     const row = await this.db.tiers.update(principal, id, patch);
     if (!row) throw new NotFoundException();
-    return toSafeTier(row);
+    const safe = toSafeTier(row);
+    if (dto.interactiveMode !== 'refuse') return safe;
+    // The jobs a switch-off leaves open keep being delivered (the tier's drain hint keeps the
+    // lookup running), so the owner is told how many there are, owner-scoped like every read.
+    return { ...safe, openBridgedJobs: await this.db.bridge.openCountForTier(principal, row.key) };
   }
 
-  async deleteTier(principal: Principal, id: string): Promise<{ deleted: boolean }> {
+  /** The conditions for a tier to opt into the batch bridge (add-batch-bridge D1(b)): not the
+   * seeded `default`, a non-empty STORED chain that is wholly reserved for batch (the one
+   * shared predicate the proxy and the dashboard read), and a lowest-position reserved entry
+   * on a provider that carries the batch seam. Each unmet condition is a 4xx that names it.
+   * Ownership is settled first (invariant 5), so another tenant's tier is a plain 404. */
+  private async assertBridgeable(principal: Principal, id: string): Promise<void> {
+    const tier = await this.db.tiers.findById(principal, id);
+    if (!tier) throw new NotFoundException();
+    if (tier.key === DEFAULT_TIER_KEY) {
+      throw new UnprocessableEntityException('the default tier cannot be bridged');
+    }
+    const entries = await this.db.routingEntries.listForTier(principal, id);
+    if (entries.length === 0) {
+      throw new UnprocessableEntityException(
+        'a tier with no entries cannot be bridged: reserve a batch model for it first',
+      );
+    }
+    if (!isWhollyBatchReserved(entries)) {
+      throw new UnprocessableEntityException(
+        'every entry in a bridged tier must be reserved for batch',
+      );
+    }
+    // The candidate is the lowest-position reserved entry: the one a batch naming this tier
+    // resolves to, and so the one a bridged request is submitted to.
+    const first = batchReservedEntries(entries)[0];
+    const model =
+      first === undefined ? null : await this.db.models.findById(principal, first.modelId);
+    const provider =
+      model === null ? null : await this.db.providers.findById(principal, model.providerId);
+    if (provider === null || !providerCanBatch(provider)) {
+      throw new UnprocessableEntityException(
+        "the provider of the tier's first batch entry has no batch API",
+      );
+    }
+  }
+
+  async deleteTier(
+    principal: Principal,
+    id: string,
+  ): Promise<{ deleted: boolean; openBridgedJobs: number }> {
     const tier = await this.db.tiers.findById(principal, id);
     if (!tier) throw new NotFoundException();
     if (tier.key === DEFAULT_TIER_KEY) {
       throw new UnprocessableEntityException('the default tier cannot be deleted');
     }
+    // Read BEFORE the delete: deleting the tier ends re-attach for its open bridged jobs (a
+    // request naming the deleted key no longer reaches them), though they still run, settle
+    // and are recorded. The owner is told how many that is. Refusing the delete was rejected:
+    // a completed-but-undelivered claim cannot be cancelled, so it could block for a day.
+    const openBridgedJobs = await this.db.bridge.openCountForTier(principal, tier.key);
     // ON DELETE CASCADE clears the tier's routing entries.
     const deleted = await this.db.tiers.remove(principal, id);
     if (!deleted) throw new NotFoundException();
-    return { deleted };
+    return { deleted, openBridgedJobs };
   }
 
   // --- entries ---

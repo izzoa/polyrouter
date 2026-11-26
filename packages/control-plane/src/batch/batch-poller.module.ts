@@ -4,6 +4,7 @@ import { DatabaseModule } from '../database/database.module';
 import { DatabaseMaintenanceModule } from '../database/maintenance.module';
 import { EventsBusModule } from '../events/events-bus.module';
 import { ObservabilityModule } from '../observability/observability.module';
+import { BridgeRuntimeModule } from '../bridge/bridge-runtime.module';
 import { ProducersModule } from '../producers/producers.module';
 import { RedisModule } from '../redis/redis.module';
 import { BatchModule } from './batch.module';
@@ -15,6 +16,10 @@ import { BatchSettlement } from './batch-settlement';
  * may import the persistence module's maintenance half — a request-handling
  * module never does. It consumes `BatchService` (the adapter seam) and the
  * budget service through their modules' exports.
+ *
+ * It also runs the bridged poll lane (add-batch-bridge, design D12), so it reads the bridge's
+ * intervals and windows through `BridgeRuntimeModule` and publishes on the wake bus `BatchModule`
+ * exports. It never imports `BridgeModule`, which imports `BatchModule`.
  */
 @Module({
   imports: [
@@ -26,6 +31,7 @@ import { BatchSettlement } from './batch-settlement';
     ObservabilityModule,
     EventsBusModule,
     RedisModule,
+    BridgeRuntimeModule,
   ],
   providers: [BatchPoller, BatchSettlement],
   exports: [BatchSettlement],

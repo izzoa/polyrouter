@@ -59,6 +59,8 @@ function mkModel(id: string): ModelDto {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -78,6 +80,7 @@ function mkEntry(modelId: string, position: number, mode: 'any' | 'batch' = 'any
   return { id: `e-${modelId}`, tierId: 't1', modelId, position, mode, model: null };
 }
 const DEFAULT_TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: 'Default',
@@ -326,6 +329,8 @@ describe('dashboard shell (auth-gated)', () => {
       displayName: `${id}-model`,
       isFree: true,
       effectivePrice: {
+        cacheReadPricePer1m: null,
+        cacheWritePricePer1m: null,
         inputPricePer1m: 0,
         outputPricePer1m: 0,
         isFree: true,
@@ -902,6 +907,7 @@ describe('dashboard shell (auth-gated)', () => {
       ...over,
     });
     const premium: TierDto = {
+      interactiveMode: 'refuse',
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -992,6 +998,7 @@ describe('dashboard shell (auth-gated)', () => {
       ...over,
     });
     const premium: TierDto = {
+      interactiveMode: 'refuse',
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1172,6 +1179,7 @@ describe('dashboard shell (auth-gated)', () => {
 
   it('Workload targets: reserved rows go LIVE when the semantic workload source is effective; the missing half is named otherwise (add-semantic-workloads)', async () => {
     const premium: TierDto = {
+      interactiveMode: 'refuse',
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1307,6 +1315,7 @@ describe('dashboard shell (auth-gated)', () => {
       ...over,
     });
     const premium: TierDto = {
+      interactiveMode: 'refuse',
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1314,6 +1323,7 @@ describe('dashboard shell (auth-gated)', () => {
       createdAt: NOW,
     };
     const empty: TierDto = {
+      interactiveMode: 'refuse',
       id: 't-empty',
       key: 'empty',
       displayName: null,

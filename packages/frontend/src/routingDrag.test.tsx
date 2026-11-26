@@ -39,6 +39,8 @@ function mkModel(id: string): ModelDto {
     inputPricePer1m: 1,
     outputPricePer1m: 2,
     effectivePrice: {
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -63,6 +65,7 @@ function mkEntry(
   return { id: `e-${tierId}-${modelId}`, tierId, modelId, position, mode, model: null };
 }
 const TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: 'Default',
@@ -70,6 +73,7 @@ const TIER: TierDto = {
   createdAt: NOW,
 };
 const TIER2: TierDto = {
+  interactiveMode: 'refuse',
   id: 't2',
   key: 'heavy',
   displayName: 'Heavy',

@@ -171,6 +171,8 @@ describe('Anthropic batch adapter — create', () => {
       customIdPattern: ANTHROPIC_CUSTOM_ID,
       completionWindowMs: 86_400_000,
       textOnly: false,
+      // A Message Batch echoes nothing polyrouter attached.
+      echoesJobId: false,
     });
     expect(ANTHROPIC_CUSTOM_ID.test('req_2')).toBe(true);
     expect(ANTHROPIC_CUSTOM_ID.test('a'.repeat(64))).toBe(true);
@@ -351,11 +353,37 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
         JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'nope' } }),
       );
     });
+    // Each entry also carries its creation instant and its item total (the sum of the five
+    // counts), which a one-item job is matched by (add-batch-bridge D10).
     expect(await batch.list()).toEqual([
-      { upstreamId: 'msgbatch_canceling', jobId: null, status: 'cancelling' },
-      { upstreamId: 'msgbatch_cancelled', jobId: null, status: 'cancelled' },
-      { upstreamId: 'msgbatch_expired', jobId: null, status: 'expired' },
-      { upstreamId: 'msgbatch_novel', jobId: null, status: null },
+      {
+        upstreamId: 'msgbatch_canceling',
+        jobId: null,
+        status: 'cancelling',
+        createdAt: new Date('2026-09-05T18:00:00.000Z'),
+        total: 8,
+      },
+      {
+        upstreamId: 'msgbatch_cancelled',
+        jobId: null,
+        status: 'cancelled',
+        createdAt: new Date('2026-09-05T16:00:00.000Z'),
+        total: 100,
+      },
+      {
+        upstreamId: 'msgbatch_expired',
+        jobId: null,
+        status: 'expired',
+        createdAt: new Date('2026-09-04T15:00:00.000Z'),
+        total: 7,
+      },
+      {
+        upstreamId: 'msgbatch_novel',
+        jobId: null,
+        status: null,
+        createdAt: new Date('2026-09-05T18:40:00.000Z'),
+        total: 1,
+      },
     ]);
     expect(calls[0]!.url).toBe(`${BATCHES}?limit=100`);
     await batch.cancel('msgbatch_x');
@@ -367,6 +395,46 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
         for await (const _ of batch.results('msgbatch_gone')) void _;
       })(),
     ).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+  });
+
+  it('a listing entry that omits or malforms its creation time or counts reports null, never zero or a guess', async () => {
+    const entry = (id: string, over: Record<string, unknown>): Record<string, unknown> => ({
+      id,
+      type: 'message_batch',
+      processing_status: 'in_progress',
+      request_counts: { processing: 1, succeeded: 0, errored: 0, canceled: 0, expired: 0 },
+      created_at: '2026-09-05T18:00:00.000000Z',
+      ...over,
+    });
+    const { batch } = build(() =>
+      jsonResponse({
+        data: [
+          entry('ok', {}),
+          entry('no_time', { created_at: undefined }),
+          entry('bad_time', { created_at: 'yesterday' }),
+          entry('number_time', { created_at: 1782097200 }),
+          entry('no_counts', { request_counts: undefined }),
+          // One count missing: the total cannot be stated, so it is null rather than a partial sum.
+          entry('partial_counts', { request_counts: { processing: 1, succeeded: 0 } }),
+          entry('string_count', {
+            request_counts: { processing: '1', succeeded: 0, errored: 0, canceled: 0, expired: 0 },
+          }),
+        ],
+      }),
+    );
+    const byId = new Map((await batch.list()).map((e) => [e.upstreamId, e]));
+    expect(byId.get('ok')).toMatchObject({
+      createdAt: new Date('2026-09-05T18:00:00.000Z'),
+      total: 1,
+    });
+    for (const id of ['no_time', 'bad_time', 'number_time']) {
+      expect(byId.get(id)!.createdAt).toBeNull();
+      expect(byId.get(id)!.total).toBe(1);
+    }
+    for (const id of ['no_counts', 'partial_counts', 'string_count']) {
+      expect(byId.get(id)!.total).toBeNull();
+      expect(byId.get(id)!.createdAt).toEqual(new Date('2026-09-05T18:00:00.000Z'));
+    }
   });
 
   it('a malformed results line is a typed failure, and a 529 overload classifies as unavailable', async () => {

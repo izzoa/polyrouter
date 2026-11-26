@@ -38,6 +38,15 @@ export type EffectivePriceSource =
 export interface EffectivePrice {
   inputPricePer1m: number;
   outputPricePer1m: number;
+  /** The cache-read / cache-write rates of the SAME source that resolved the
+   * input/output pair (add-batch-bridge): the synchronous cache rates for a
+   * synchronous price, the batch cache rates for a batch-mode price, the captured
+   * listed rates for a `listed` estimate. Null when that source states none —
+   * never `0` (a missing rate is not a free one) and never the other mode's rate
+   * standing in for it. Display only, and deliberately off the `/v1/models` wire
+   * (`models-catalog.ts` renders a fixed field set). */
+  cacheReadPricePer1m: number | null;
+  cacheWritePricePer1m: number | null;
   isFree: boolean;
   source: EffectivePriceSource;
   estimated: boolean;
@@ -89,6 +98,10 @@ export function toEffectivePrice(
   return {
     inputPricePer1m: snap.inputPricePer1m,
     outputPricePer1m: snap.outputPricePer1m,
+    // Straight off the snapshot: the resolver already resolved both rates from the
+    // one source that supplied the pair, so a rate it leaves null stays null here.
+    cacheReadPricePer1m: snap.cacheReadPricePer1m,
+    cacheWritePricePer1m: snap.cacheWritePricePer1m,
     isFree: snap.isFree,
     source: snap.source,
     // Both the native-family (adjacent channel) and listed (provider's own

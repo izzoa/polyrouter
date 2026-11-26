@@ -41,6 +41,9 @@ const LIVE: InflightRow[] = [
 ];
 
 const job = (id: string, agentId: string | null): BatchJobDto => ({
+  origin: 'api',
+  upstreamIdWithheld: false,
+  claimOpen: false,
   id,
   upstreamBatchId: `up_${id}`,
   status: 'in_progress',

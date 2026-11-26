@@ -56,6 +56,26 @@ import { PricingModule } from '../../src/pricing/pricing.module';
 import { DatabaseModule } from '../../src/database/database.module';
 import { SemanticModule } from '../../src/semantic/semantic.module';
 import { COMPOSE_HINT } from '../tenancy/harness';
+import { HEARTBEAT, createBatchHarness, doc, item, type BatchHarness } from '../batch/harness';
+import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from '../../src/batch/bridge-wake.bus';
+import { BRIDGE_RUNTIME, type BridgeRuntime } from '../../src/bridge/bridge.config';
+import type { ProxyRuntime as ProxyRt } from '../../src/proxy/proxy.config';
+import { completeStubBatch } from '../proxy/stub-upstream';
+import { liveJob, untilTerminal } from '../bridge/delivery-support';
+import {
+  SUBMISSION_HOLD,
+  addTier,
+  bridgeTenant,
+  eventually,
+  gate,
+  holdReservations,
+  jobsOf,
+  post as bridgePost,
+  rawCall,
+  sweepAll,
+  wire,
+  type RawCall,
+} from '../bridge/support';
 import '../../src/database/database.config';
 import '../../src/auth/auth.config';
 import '../../src/pricing/pricing.config';
@@ -329,5 +349,341 @@ describe('/metrics e2e', () => {
     } finally {
       delete process.env['METRICS_ENABLED'];
     }
+  });
+});
+
+// add-batch-bridge task 13.1 (`observability` delta): the bridge series, scraped from the same
+// registry `/metrics` serves, over the real batch surface with the bridge and the real poller.
+describe('bridge series e2e (add-batch-bridge task 13.1)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+  const open: RawCall[] = [];
+  const saved = {
+    nonstreamHoldMs: 0,
+    wakePollMs: 0,
+    keepalive: { heartbeatMs: 0, earlyCommitMs: 0 },
+  };
+
+  const bridgeRt = (): { -readonly [K in keyof BridgeRuntime]: BridgeRuntime[K] } =>
+    h.app.get<BridgeRuntime>(BRIDGE_RUNTIME);
+  const proxyRt = (): { -readonly [K in keyof ProxyRt]: ProxyRt[K] } =>
+    h.app.get<ProxyRt>(PROXY_RUNTIME);
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    saved.nonstreamHoldMs = bridgeRt().nonstreamHoldMs;
+    saved.wakePollMs = bridgeRt().wakePollMs;
+    saved.keepalive = { ...proxyRt().streamKeepalive };
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    for (const b of h.stub.batches.values()) b.gone = true;
+    await h.pool.query(
+      `UPDATE batch_job SET status = 'failed', error_kind = 'submit_lost', settled_cost_micros = 0, terminal_at = now()
+       WHERE origin = 'bridge' AND owner_user_id = ANY($1)
+         AND status IN ('submitting','submission_unknown','validating','in_progress','finalizing','cancelling')`,
+      [userIds],
+    );
+    bridgeRt().nonstreamHoldMs = 8_000;
+    bridgeRt().wakePollMs = 150;
+  });
+
+  afterEach(() => {
+    for (const c of open.splice(0)) c.abort();
+    h.stub.heldCreates.release();
+    bridgeRt().nonstreamHoldMs = saved.nonstreamHoldMs;
+    bridgeRt().wakePollMs = saved.wakePollMs;
+    proxyRt().streamKeepalive = saved.keepalive;
+    jest.restoreAllMocks();
+  });
+
+  const tenant = (label: string, budget: { amount: number } | null = null) =>
+    bridgeTenant(h, userIds, label, { budget });
+
+  const scrape = async (): Promise<string> => (await request(server).get('/metrics')).text;
+
+  /** One series' value, or 0 when it has none yet. */
+  const valueOf = (text: string, series: string): number => {
+    const line = text.split('\n').find((l) => l.startsWith(`${series} `));
+    return line === undefined ? 0 : Number(line.slice(series.length + 1));
+  };
+  const bridgeCount = (text: string, outcome: string): number =>
+    valueOf(text, `polyrouter_bridge_requests_total{outcome="${outcome}"}`);
+  const OUTCOMES = [
+    'submitted',
+    'attached',
+    'delivered',
+    'redelivered',
+    'pending',
+    'released',
+    'aborted',
+    'refused',
+    'capacity',
+  ] as const;
+  const countsOf = (text: string): Record<string, number> =>
+    Object.fromEntries(OUTCOMES.map((o) => [o, bridgeCount(text, o)]));
+  const deltas = (before: string, after: string): Record<string, number> => {
+    const b = countsOf(before);
+    const a = countsOf(after);
+    return Object.fromEntries(OUTCOMES.map((o) => [o, a[o]! - b[o]!]));
+  };
+  /** Every synchronous-request series line: they must never move for bridged traffic. */
+  const syncLines = (text: string): string =>
+    text
+      .split('\n')
+      .filter((l) =>
+        /^polyrouter_(requests_total|request_duration_seconds|upstream_requests_total|upstream_duration_seconds)/.test(
+          l,
+        ),
+      )
+      .join('\n');
+
+  const call = (
+    t: Awaited<ReturnType<typeof tenant>>,
+    body: object,
+    headers: Record<string, string>,
+  ) => {
+    const c = rawCall(server, t, 'openai', body, headers);
+    open.push(c);
+    return c;
+  };
+
+  it('counts claim, pending, attach and delivery once each, one finite turnaround, and leaves the synchronous series alone', async () => {
+    const t = await tenant('metrics-flow');
+    const before = await scrape();
+    const itemsBefore = valueOf(
+      before,
+      'polyrouter_batch_items_total{provider="openrouter-metrics-flow",status="success"}',
+    );
+
+    // The claim, and its hold ending in `batch_pending`.
+    const j = await liveJob(h, server, t, 'metrics-flow', { protocol: 'openai' });
+    const afterClaim = await scrape();
+    expect(deltas(before, afterClaim)).toMatchObject({
+      submitted: 1,
+      pending: 1,
+      attached: 0,
+      delivered: 0,
+    });
+
+    // The retry re-attaches and waits; the job completes and it is delivered to that retry.
+    const retry = call(t, j.body, { 'x-polyrouter-bridge-hold': '20' });
+    await eventually(() => h.waiters!.held > 0, 'the retry to hold');
+    completeStubBatch(j.upstream);
+    await untilTerminal(h, t, j.job.id);
+    expect((await retry.done).status).toBe(200);
+    await eventually(
+      async () =>
+        (await h.port.batchJobs.findById(t.principal, j.job.id))?.bridgeDeliveredAt !== null,
+      'the delivery',
+    );
+
+    const after = await scrape();
+    expect(deltas(before, after)).toMatchObject({
+      submitted: 1,
+      pending: 1,
+      attached: 1,
+      delivered: 1,
+      redelivered: 0,
+      released: 0,
+      aborted: 0,
+      refused: 0,
+      capacity: 0,
+    });
+    // One turnaround for the serving provider, in a finite bucket (the job took seconds).
+    expect(
+      valueOf(
+        after,
+        'polyrouter_bridge_turnaround_seconds_count{provider="openrouter-metrics-flow"}',
+      ),
+    ).toBe(1);
+    expect(
+      valueOf(
+        after,
+        'polyrouter_bridge_turnaround_seconds_bucket{le="60",provider="openrouter-metrics-flow"}',
+      ),
+    ).toBe(1);
+    // The job's item counts as a batch item, and the synchronous series did not move.
+    expect(
+      valueOf(
+        after,
+        'polyrouter_batch_items_total{provider="openrouter-metrics-flow",status="success"}',
+      ),
+    ).toBe(itemsBefore + 1);
+    expect(syncLines(after)).toBe(syncLines(before));
+    // No bridge series names a job, agent, tier, model or digest.
+    const bridgeText = after
+      .split('\n')
+      .filter((l) => l.startsWith('polyrouter_bridge_'))
+      .join('\n');
+    for (const secret of [j.job.id, t.agentId, t.userId, j.tier.tier, j.tier.model]) {
+      expect(bridgeText).not.toContain(secret);
+    }
+  });
+
+  it('a redelivery counts `redelivered`, and a later sweep of the same claim adds nothing', async () => {
+    const t = await tenant('metrics-redeliver');
+    const j = await liveJob(h, server, t, 'metrics-redeliver', { protocol: 'openai' });
+    completeStubBatch(j.upstream);
+    await untilTerminal(h, t, j.job.id);
+    expect((await bridgePost(server, t, 'openai', j.body, SUBMISSION_HOLD)).status).toBe(200);
+    await eventually(
+      async () =>
+        (await h.port.batchJobs.findById(t.principal, j.job.id))?.bridgeDeliveredAt !== null,
+      'the first delivery',
+    );
+    const before = await scrape();
+    expect((await bridgePost(server, t, 'openai', j.body, SUBMISSION_HOLD)).status).toBe(200);
+    expect(deltas(before, await scrape())).toMatchObject({
+      redelivered: 1,
+      delivered: 0,
+      attached: 1,
+    });
+  });
+
+  it('paid work no client received is counted once, however often the closing sweep runs', async () => {
+    const t = await tenant('metrics-undelivered');
+    const j = await liveJob(h, server, t, 'metrics-undelivered', { protocol: 'openai' });
+    completeStubBatch(j.upstream);
+    const done = await untilTerminal(h, t, j.job.id);
+    expect(done.status).toBe('completed');
+    const series = 'polyrouter_bridge_undelivered_total{provider="openrouter-metrics-undelivered"}';
+    const before = valueOf(await scrape(), series);
+    // Never collected: its claim closes at terminal_at + BRIDGE_CLAIM_TTL_MS.
+    await h.pool.query(
+      `UPDATE batch_job SET terminal_at = terminal_at - interval '26 hours' WHERE id = $1`,
+      [j.job.id],
+    );
+    const first = await h.sweeps!.closeExpiredClaims();
+    expect(first.find((c) => c.id === j.job.id)?.undeliveredSuccess).toBe(true);
+    expect(valueOf(await scrape(), series)).toBe(before + 1);
+    // A second sweep over the same closed claim raises it no further.
+    expect((await h.sweeps!.closeExpiredClaims()).map((c) => c.id)).not.toContain(j.job.id);
+    expect(valueOf(await scrape(), series)).toBe(before + 1);
+  });
+
+  it('counts one open /v1/batches job and two open bridged jobs apart', async () => {
+    const t = await tenant('metrics-open');
+    // What the poller's own reads see now (a shared database may hold rows this suite did not make).
+    const nonTerminal = await h.maintenance.batchJobs.listNonTerminal(1_000);
+    const baseApi = nonTerminal.filter((r) => r.origin !== 'bridge').length;
+    const baseBridge = (await h.maintenance.batchJobs.bridgeLaneRows(1_000)).length;
+
+    const created = await request(server)
+      .post('/v1/batches')
+      .set('Authorization', `Bearer ${t.key}`)
+      .set('content-type', 'application/json')
+      .send(doc('gpt-4o', [item('open-1')]));
+    expect(created.status).toBe(202);
+    await liveJob(h, server, t, 'metrics-open-a', { protocol: 'openai' });
+    await liveJob(h, server, t, 'metrics-open-b', { protocol: 'openai' });
+
+    await sweepAll(h);
+    const text = await scrape();
+    expect(valueOf(text, 'polyrouter_batch_active')).toBe(baseApi + 1);
+    expect(valueOf(text, 'polyrouter_bridge_open_jobs')).toBe(baseBridge + 2);
+  });
+
+  it('a buffered attempt whose claim is released counts `pending` once, and no further entry event', async () => {
+    const t = await tenant('metrics-released-buffered');
+    const j = await liveJob(h, server, t, 'metrics-released-buffered', { protocol: 'openai' });
+    const before = await scrape();
+    const attempt = call(t, j.body, { 'x-polyrouter-bridge-hold': '20' });
+    await eventually(() => h.waiters!.held > 0, 'the attempt to hold');
+    await h.pool.query('UPDATE batch_job SET bridge_closed_at = now() WHERE id = $1', [j.job.id]);
+    h.app.get<BridgeWakeBus>(BRIDGE_WAKE_BUS).publish({ jobId: j.job.id, kind: 'finished' });
+    expect((await attempt.done).status).toBe(429);
+    // Its entry (`attached`) and its one exit (`pending`); never a second claim or attach.
+    expect(deltas(before, await scrape())).toMatchObject({
+      attached: 1,
+      pending: 1,
+      submitted: 0,
+      refused: 0,
+      capacity: 0,
+    });
+  });
+
+  it('a long-held stream whose claim is released after its preamble counts `pending` once, and no further entry event', async () => {
+    const t = await tenant('metrics-released-stream');
+    const j = await liveJob(h, server, t, 'metrics-released-stream', { protocol: 'openai' });
+    proxyRt().streamKeepalive = { heartbeatMs: 100, earlyCommitMs: 300 };
+    const before = await scrape();
+    const stream = call(t, { ...j.body, stream: true }, {});
+    await eventually(() => stream.snapshot().status === 200, 'the preamble');
+    await h.pool.query('UPDATE batch_job SET bridge_closed_at = now() WHERE id = $1', [j.job.id]);
+    h.app.get<BridgeWakeBus>(BRIDGE_WAKE_BUS).publish({ jobId: j.job.id, kind: 'finished' });
+    const res = await stream.done;
+    expect(res.text).toContain('batch_pending');
+    expect(deltas(before, await scrape())).toMatchObject({
+      attached: 1,
+      pending: 1,
+      submitted: 0,
+      refused: 0,
+      capacity: 0,
+    });
+  });
+
+  it('a late loser whose winner was refused counts `pending` once and no entry event; the winner counts `refused`', async () => {
+    const t = await tenant('metrics-late-loser', { amount: 0.0001 });
+    const tier = await addTier(h, t, { tier: 't-late', shape: 'or', model: 'late-loser-model' });
+    const body = wire('openai', tier.tier);
+    const realLookup = h.port.bridge.lookupOpen.bind(h.port.bridge);
+    const initial = gate();
+    const reread = gate();
+    let calls = 0;
+    const lookup = jest
+      .spyOn(h.port.bridge, 'lookupOpen')
+      .mockImplementation(async (...args: Parameters<typeof realLookup>) => {
+        calls += 1;
+        if (calls <= 2) {
+          // The two requests' first lookups both MISS: neither claim exists yet.
+          if (calls === 2) initial.release();
+          await initial.promise;
+        } else {
+          // A re-read after a lost insert: held until the winner's row is discarded.
+          await reread.promise;
+        }
+        return realLookup(...args);
+      });
+    const reservations = holdReservations(h);
+    const before = await scrape();
+    const first = call(t, body, SUBMISSION_HOLD);
+    const second = call(t, body, SUBMISSION_HOLD);
+    await eventually(() => reservations.reached(), 'the winner’s reservation to be held');
+    await eventually(() => lookup.mock.calls.length === 3, 'the loser to re-read');
+    reservations.release();
+    await eventually(async () => (await jobsOf(h, t)).length === 0, 'the row to be discarded');
+    reread.release();
+    const answers = await Promise.all([first.done, second.done]);
+    expect(answers.map((r) => r.status).sort()).toEqual([402, 429]);
+    expect(deltas(before, await scrape())).toMatchObject({
+      refused: 1,
+      pending: 1,
+      attached: 0,
+      submitted: 0,
+      capacity: 0,
+    });
+  });
+
+  it('a client that leaves a hold counts `aborted`', async () => {
+    const t = await tenant('metrics-aborted');
+    const j = await liveJob(h, server, t, 'metrics-aborted', { protocol: 'openai' });
+    const before = await scrape();
+    const attempt = call(t, j.body, { 'x-polyrouter-bridge-hold': '20' });
+    await eventually(() => h.waiters!.hasLiveWaiter(j.job.id), 'the attempt to hold');
+    attempt.abort();
+    await eventually(
+      async () => bridgeCount(await scrape(), 'aborted') === bridgeCount(before, 'aborted') + 1,
+      'the abort to count',
+    );
+    expect(deltas(before, await scrape())).toMatchObject({ attached: 1, aborted: 1, pending: 0 });
   });
 });

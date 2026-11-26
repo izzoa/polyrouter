@@ -1,7 +1,7 @@
 import { Body, Controller, Get, NotFoundException, Param, Post, Query } from '@nestjs/common';
 import { IsBooleanString, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 import { Transform } from 'class-transformer';
-import { isBatchJobTerminal, type BatchJobStatus } from '@polyrouter/shared';
+import { isBatchJobTerminal, type BatchJobOrigin, type BatchJobStatus } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   type BatchJobRow,
@@ -42,7 +42,19 @@ export class BatchesQueryDto {
  */
 export interface SafeBatchJob {
   id: string;
+  /** NULL while a bridged job's match-adopted id has not verified its `custom_id` echo, and
+   * permanently once the echo failed: the id may name another tenant's or another client's batch
+   * on a shared upstream key (add-batch-bridge, design D10). `upstreamIdWithheld` says why. */
   upstreamBatchId: string | null;
+  /** Where the job came from: `api` for a `/v1/batches` job, `bridge` for one the batch bridge
+   * created on behalf of an interactive request. */
+  origin: BatchJobOrigin;
+  /** True while `upstreamBatchId` is withheld (see above); false on every other view. */
+  upstreamIdWithheld: boolean;
+  /** Whether the agent's retries still reach this job: true while a bridged job's claim is open,
+   * false once it closed and on EVERY `/v1/batches` job. Derived from the row at read time and
+   * the ONLY claim state a view carries: never the digest, the slot or a claim timestamp. */
+  claimOpen: boolean;
   status: string;
   terminal: boolean;
   endpoint: string;
@@ -138,7 +150,10 @@ export class BatchAdminController {
       const terminal = isBatchJobTerminal(r.status as BatchJobStatus);
       return {
         id: r.id,
-        upstreamBatchId: r.upstreamBatchId,
+        upstreamBatchId: r.bridgeEchoUnverified ? null : r.upstreamBatchId,
+        origin: r.origin as BatchJobOrigin,
+        upstreamIdWithheld: r.bridgeEchoUnverified,
+        claimOpen: r.origin === 'bridge' && r.bridgeClosedAt === null,
         status: r.status,
         terminal,
         endpoint: r.endpoint,

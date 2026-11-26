@@ -10,6 +10,7 @@
  * its tallest detail).
  */
 import { expect, test, type Page } from '@playwright/test';
+import { BRIDGE_CONFIRM, BRIDGE_QUERY, openBridgeConfirm } from './overlays';
 
 const SHORT = [
   { width: 1280, height: 720 },
@@ -113,6 +114,72 @@ for (const vp of SHORT) {
       await storeCall(page, 'openModal', 'newProvider');
       await page.waitForSelector('.modal-card');
       await expectReachable(page, 'Add provider');
+    });
+  });
+}
+
+/** The bridge terms dialog (add-batch-bridge task 14.6) is the longest confirmation in the app:
+ * eight terms, the rate statuses of every reserved entry, and a long unbroken model id. It has to
+ * fit the window and scroll inside itself, so its commit stays reachable on the shortest screens.
+ * Desktop is the card the `.confirm-card--long` rule holds 24px from the top and scrolls; below
+ * `narrow` it is the sheet, which the narrow layer caps and scrolls. */
+const BRIDGE_WINDOWS = [
+  ...SHORT,
+  { width: 390, height: 844 },
+  { width: 320, height: 568 },
+] as const;
+
+for (const vp of BRIDGE_WINDOWS) {
+  test.describe(`the bridge terms dialog fits ${String(vp.width)}x${String(vp.height)}`, () => {
+    test.use({ viewport: vp });
+
+    test('stays inside the window, scrolls when it overflows, and reaches Cancel and its commit', async ({
+      page,
+    }) => {
+      await page.goto(`/browser-harness.html${BRIDGE_QUERY}#/routing`);
+      await page.waitForSelector('html[data-harness-ready="true"]');
+      await openBridgeConfirm(page);
+      await page.waitForTimeout(250);
+      const r = await page.evaluate((sel) => {
+        const c = document.querySelector<HTMLElement>(sel)!;
+        const box = c.getBoundingClientRect();
+        const style = getComputedStyle(c);
+        c.scrollTop = c.scrollHeight;
+        return {
+          top: box.top,
+          bottom: box.bottom,
+          left: box.left,
+          right: box.right,
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          overflowY: style.overflowY,
+          overflows: c.scrollHeight > c.clientHeight + 1,
+          // Nothing inside is wider than the card: a long id wraps, it does not push sideways.
+          sideways: c.scrollWidth > c.clientWidth + 1,
+        };
+      }, BRIDGE_CONFIRM);
+      expect(r.top, 'the card’s top is on screen').toBeGreaterThanOrEqual(0);
+      expect(r.bottom, 'the card’s bottom is on screen').toBeLessThanOrEqual(r.vh + 0.5);
+      expect(r.left).toBeGreaterThanOrEqual(0);
+      expect(r.right).toBeLessThanOrEqual(r.vw + 0.5);
+      expect(r.sideways, 'content wider than the card').toBe(false);
+      if (r.overflows) expect(r.overflowY, 'the overflow scrolls').toBe('auto');
+
+      // Both actions can be scrolled to and are inside the window afterwards.
+      for (const name of ['Cancel', 'Turn on bridge']) {
+        const button = page.locator(BRIDGE_CONFIRM).getByRole('button', { name, exact: true });
+        await button.scrollIntoViewIfNeeded();
+        await expect(button, `${name} is reachable`).toBeInViewport();
+      }
+      // The commit is the last row of the card, so scrolling to the end leaves it inside.
+      const lastInside = await page.evaluate((sel) => {
+        const c = document.querySelector<HTMLElement>(sel)!;
+        c.scrollTop = c.scrollHeight;
+        const card = c.getBoundingClientRect();
+        const row = c.lastElementChild!.getBoundingClientRect();
+        return row.bottom <= card.bottom + 1 && row.top >= card.top - 1;
+      }, BRIDGE_CONFIRM);
+      expect(lastInside, 'the last row is reachable').toBe(true);
     });
   });
 }

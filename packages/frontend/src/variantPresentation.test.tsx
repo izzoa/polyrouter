@@ -43,6 +43,8 @@ const TWIN = mkModel({
   batchCapable: true,
   batchEffectivePrice: null,
   effectivePrice: {
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
     inputPricePer1m: 5,
     outputPricePer1m: 25,
     isFree: false,
@@ -54,6 +56,8 @@ const BASE = mkModel({
   id: 'm-base',
   externalModelId: 'openai/gpt-6-astra',
   effectivePrice: {
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
     inputPricePer1m: 10,
     outputPricePer1m: 50,
     isFree: false,
@@ -169,6 +173,8 @@ describe('Providers page — a batch twin is a price, not a model', () => {
 
 describe('Providers page — a free price names itself in words (adopt-figure-states 5.1)', () => {
   const freePrice = (estimated: boolean): ModelDto['effectivePrice'] => ({
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
     inputPricePer1m: 0,
     outputPricePer1m: 0,
     isFree: true,
@@ -273,6 +279,8 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
       output: number,
       estimated: boolean,
     ): ModelDto['effectivePrice'] => ({
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
       inputPricePer1m: input,
       outputPricePer1m: output,
       isFree: false,

@@ -1,4 +1,4 @@
-import { For, Show, onMount, type JSX } from 'solid-js';
+import { For, Show, createSignal, onMount, type JSX } from 'solid-js';
 import { BASE_URL } from '../data/catalog';
 import { createFigureLoad } from '../data/figureLoad';
 import { microsOfUsd, money } from '../data/figures';
@@ -11,6 +11,8 @@ import { pageTitle } from '../components/Topbar';
 import { createBusyMap } from '../components/busy';
 import { FigureSkeleton } from '../components/FigureSkeleton';
 import { Notice } from '../components/Notice';
+import { BridgeRecipes } from '../components/BridgeRecipes';
+import { Toggle } from '../components/Toggle';
 
 /** One column definition, consumed by the head and by each stacked record's field
  * labels — the two used to be independent literals with nothing keeping them aligned. */
@@ -27,9 +29,18 @@ const COLUMNS = [
   'Actions',
 ] as const;
 
+/** The one description every bridge-ready switch points at (`aria-describedby`): what turning
+ * it on attests, what an agent left off gets, and that turning it off never withholds a job. */
+const BRIDGE_HELP_ID = 'agents-bridge-help';
+const BRIDGE_HELP =
+  'Turn on bridge-ready to say this agent’s client is set up to wait minutes to hours for a batch answer, as the client recipes describe. An agent left off is refused at once when it starts a bridged request. Turning it off never withholds a job the agent already started.';
+
 export function Agents() {
   const app = useApp();
   const { state } = app;
+  /** The agent whose client recipes are open in place, if any. One at a time: the panel is
+   * long, and a second would push the first's row off the screen. */
+  const [recipesFor, setRecipesFor] = createSignal<string | null>(null);
   // Rotate key starts a request and stays on screen while it runs (D14), per agent.
   const rotating = createBusyMap();
 
@@ -138,72 +149,116 @@ export function Agents() {
         >
           <For each={state.agents}>
             {(a) => (
-              <div
-                class="row-hover rs-agent-row"
-                style={{
-                  font: "400 0.75rem/1rem 'Geist',sans-serif",
-                  color: 'var(--text2)',
-                  'align-items': 'center',
-                }}
-              >
-                <div style="font-weight:500;color:var(--text);min-width:0">
-                  <span class="rs-cell-label">Agent</span>
-                  {/* An identifier: cut with an end ellipsis, full text kept (task 9.2). */}
-                  <span class="cell-id" title={a.name}>
-                    {a.name}
-                  </span>
+              <div class="row-hover rs-agent-group">
+                <div
+                  class="rs-agent-row"
+                  style={{
+                    font: "400 0.75rem/1rem 'Geist',sans-serif",
+                    color: 'var(--text2)',
+                    'align-items': 'center',
+                  }}
+                >
+                  <div style="font-weight:500;color:var(--text);min-width:0">
+                    <span class="rs-cell-label">Agent</span>
+                    {/* An identifier: cut with an end ellipsis, full text kept (task 9.2). */}
+                    <span class="cell-id" title={a.name}>
+                      {a.name}
+                    </span>
+                  </div>
+                  <div>
+                    <span class="rs-cell-label">Harness</span>
+                    <span class="chip">{a.harness}</span>
+                  </div>
+                  <div class="mono" style="font-size:0.6875rem;color:var(--text3);min-width:0">
+                    <span class="rs-cell-label">Key</span>
+                    <span class="cell-id" title={`${a.prefix}…`}>
+                      {a.prefix}…
+                    </span>
+                  </div>
+                  <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
+                    <span class="rs-cell-label">Requests · 24h</span>
+                    {figure('requests', () => String(state.agentStats[a.id]?.requests ?? 0))}
+                  </div>
+                  <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
+                    <span class="rs-cell-label">Spend · 24h</span>
+                    {figure('spend', () =>
+                      money(microsOfUsd(state.agentStats[a.id]?.spend ?? 0), 'cents'),
+                    )}
+                  </div>
+                  <div style="font-size:0.6875rem;color:var(--text3)">
+                    <span class="rs-cell-label">Last used</span>
+                    {fmtWhen(a.lastUsedAt)}
+                  </div>
+                  <div class="rs-agent-actions">
+                    <span class="rs-cell-label">Actions</span>
+                    <button
+                      type="button"
+                      class="btn-ghost"
+                      disabled={rotating.busy(a.id)}
+                      aria-busy={rotating.busy(a.id) ? true : undefined}
+                      onClick={() => void rotating.run(a.id, () => app.rotateKey(a))}
+                    >
+                      <StackedLabel
+                        alt={rotating.busy(a.id)}
+                        rest="Rotate key"
+                        altLabel="Rotating…"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-ghost btn-ghost--destructive"
+                      onClick={() => remove(a)}
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <span class="rs-cell-label">Harness</span>
-                  <span class="chip">{a.harness}</span>
-                </div>
-                <div class="mono" style="font-size:0.6875rem;color:var(--text3);min-width:0">
-                  <span class="rs-cell-label">Key</span>
-                  <span class="cell-id" title={`${a.prefix}…`}>
-                    {a.prefix}…
-                  </span>
-                </div>
-                <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
-                  <span class="rs-cell-label">Requests · 24h</span>
-                  {figure('requests', () => String(state.agentStats[a.id]?.requests ?? 0))}
-                </div>
-                <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
-                  <span class="rs-cell-label">Spend · 24h</span>
-                  {figure('spend', () =>
-                    money(microsOfUsd(state.agentStats[a.id]?.spend ?? 0), 'cents'),
-                  )}
-                </div>
-                <div style="font-size:0.6875rem;color:var(--text3)">
-                  <span class="rs-cell-label">Last used</span>
-                  {fmtWhen(a.lastUsedAt)}
-                </div>
-                <div class="rs-agent-actions">
-                  <span class="rs-cell-label">Actions</span>
-                  <button
-                    type="button"
-                    class="btn-ghost"
-                    disabled={rotating.busy(a.id)}
-                    aria-busy={rotating.busy(a.id) ? true : undefined}
-                    onClick={() => void rotating.run(a.id, () => app.rotateKey(a))}
-                  >
-                    <StackedLabel
-                      alt={rotating.busy(a.id)}
-                      rest="Rotate key"
-                      altLabel="Rotating…"
+                {/* The bridge line sits UNDER the row, not in it: the seven columns are a measured
+                  grid (`table-fit-agents`), and an eighth cell would move that threshold. */}
+                <div class="rs-agent-bridge">
+                  <span class="rs-agent-bridge-field">
+                    <Toggle
+                      on={a.bridgeReady}
+                      locked={state.agentBridgeSaving[a.id] ?? false}
+                      label={`Bridge-ready for ${a.name}`}
+                      describedBy={BRIDGE_HELP_ID}
+                      onToggle={() => void app.setAgentBridgeReady(a, !a.bridgeReady)}
                     />
-                  </button>
+                    <span class="t-label" style="color:var(--text2)" aria-hidden="true">
+                      Bridge-ready
+                    </span>
+                  </span>
+                  <Show when={state.agentBridgeFailed[a.id]}>
+                    <span role="alert" class="t-caption" style="color:var(--red-text)">
+                      Change not saved. Bridge-ready is still {a.bridgeReady ? 'on' : 'off'}. Try
+                      again.
+                    </span>
+                  </Show>
                   <button
                     type="button"
-                    class="btn-ghost btn-ghost--destructive"
-                    onClick={() => remove(a)}
+                    class="btn-ghost rs-agent-bridge-action"
+                    aria-expanded={recipesFor() === a.id}
+                    aria-controls={`bridge-recipes-${a.id}`}
+                    aria-label={`Client recipes for ${a.name}`}
+                    onClick={() => setRecipesFor(recipesFor() === a.id ? null : a.id)}
                   >
-                    Delete
+                    Client recipes
                   </button>
                 </div>
+                <Show when={recipesFor() === a.id}>
+                  <BridgeRecipes
+                    id={`bridge-recipes-${a.id}`}
+                    agentName={a.name}
+                    harness={a.harness}
+                  />
+                </Show>
               </div>
             )}
           </For>
         </Show>
+      </div>
+      <div id={BRIDGE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
+        {BRIDGE_HELP}
       </div>
       <div class="t-caption" style="color:var(--text3);padding:0 4px">
         Per-agent request and spend figures cover the last 24 hours.

@@ -1753,6 +1753,19 @@ button:disabled[aria-busy='true'] {
   max-width: 440px;
 }
 
+/* The bridge confirm dialog (add-batch-bridge): eight terms, taller than a short window. It takes
+   the top of the window and scrolls inside itself, as `.modal-card` does. These are two-class
+   rules declared BEFORE the narrow layer, which restates `top`, `max-width` and `max-height` for
+   it at the same two classes: at equal specificity source order decides, so the restatement has
+   to come later in the file. `modalReach.spec.ts` measures it. */
+.confirm-card.confirm-card--long {
+  top: 24px;
+  max-width: 520px;
+  max-height: calc(var(--vv-height, 100dvh) - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 /* The card is held to the visible height less a 24px margin top and bottom, and scrolls inside
    itself past that. Without it a form taller than the window — Edit provider on a subscription
    plan: connection summary, timeouts, two switches — ran off the bottom of the fixed, centred
@@ -3046,7 +3059,8 @@ button:disabled[aria-busy='true'] {
   /* The usage graphs' model-limit disclosure (add-subscription-usage-history): the comfort
      target by on-scale padding and a floor, never the centring flex above, so the summary keeps
      its native marker. */
-  .pu-graph-buckets > summary {
+  .pu-graph-buckets > summary,
+  .br-section > summary {
     padding: 12px 0;
     min-height: 44px;
   }
@@ -3264,6 +3278,14 @@ button:disabled[aria-busy='true'] {
     padding: 20px 16px calc(20px + var(--safe-area-bottom));
   }
 
+  /* The long confirmation (the bridge terms) is the same sheet: its desktop rule sits at two
+     classes, so it is restated here. */
+  .confirm-card.confirm-card--long {
+    top: auto;
+    max-width: none;
+    max-height: calc(var(--vv-height, 100dvh) - var(--sheet-strip));
+  }
+
   /* The subscription picker is the same sheet: full width, with no outer padding — its bands
      pad themselves, and its footer carries the safe-area inset for its last row. Two classes,
      as on its desktop rule, which would otherwise keep it 800px / 92vw wide. */
@@ -3453,7 +3475,8 @@ button:disabled[aria-busy='true'] {
   .select {
     min-height: 44px;
   }
-  .pu-graph-buckets > summary {
+  .pu-graph-buckets > summary,
+  .br-section > summary {
     padding: 12px 0;
     min-height: 44px;
   }
@@ -3600,8 +3623,175 @@ button:disabled[aria-busy='true'] {
   min-height: 32px;
   gap: 0 16px;
   padding: 12px 16px;
+}
+/* An agent is its row plus the bridge line (and, opened, the recipes panel) under it, so the
+   hairline between agents belongs to the group: on the row it would cut the bridge line off
+   from the agent it describes. The row itself stays the seven-column grid measured for
+   `table-fit-agents`. */
+.rs-agent-group {
   border-bottom: 1px solid var(--border2);
 }
+/* The batch-bridge readiness switch and the recipes action (add-batch-bridge), one wrapping
+   line under the row's cells. Declared here, not inline, so the stacked layout below can
+   reach it. `margin-left: auto` keeps the action at the end of the line while it fits and
+   lets it drop to its own line, still inside the row, when it does not. */
+.rs-agent-bridge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 0 16px 12px;
+  min-width: 0;
+}
+.rs-agent-bridge-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rs-agent-bridge-action {
+  margin-left: auto;
+}
+/* The recipes panel, opened in place under the agent it describes: a nested block (outer
+   10px panel, 6px here, no second shadow), one disclosure per client. */
+.br-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 16px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-width: 0;
+}
+.br-section {
+  border-bottom: 1px solid var(--border2);
+  min-width: 0;
+}
+/* 16px line + 4px each side: the 24px target floor without a class-wide min-height. */
+.br-section > summary {
+  padding: 4px 0;
+  min-height: 24px;
+  cursor: pointer;
+  color: var(--text);
+}
+.br-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 12px;
+  min-width: 0;
+}
+.br-lead,
+.br-note,
+.br-list {
+  margin: 0;
+  color: var(--text2);
+}
+.br-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.br-group-title {
+  color: var(--text);
+}
+.br-settings,
+.br-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.br-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.br-settings > li {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.br-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* A setting is a string a person types or pastes: it wraps rather than overflowing. */
+.br-code {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.br-note {
+  color: var(--text3);
+}
+.br-codex {
+  margin: 4px 0 0;
+  color: var(--text3);
+}
+/* The batch-bridge control in a tier card's header and the notes under it (add-batch-bridge).
+   The control is the locked switch with its visible word, on the header's own baseline line, and
+   wraps with the name and the chip below `narrow` rather than forcing the header wider. */
+.chain-bridge {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  align-self: center;
+}
+/* The bridge notes region: a live region on every tier card, EMPTY on most, so it follows the
+   caution region's rule (`.chain-caution`): no padding, margin, border or min-height of its own,
+   and never `display: none`, so an empty region is a 0px box and a line added to it is announced.
+   Spacing belongs to the lines. */
+.chain-bridge-notes {
+  font:
+    400 0.6875rem/1rem 'Geist',
+    sans-serif;
+  color: var(--text3);
+}
+.chain-bridge-line {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border2);
+  /* A tier key or model id in a note is a long unbroken token: it wraps rather than overflowing. */
+  overflow-wrap: anywhere;
+}
+.chain-bridge-line--failure {
+  color: var(--red-text);
+}
+
+.confirm-card--long .section-title {
+  overflow-wrap: anywhere;
+}
+.bridge-terms {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+/* The lead is the dialog's one primary line (Ink 1); the terms under it are Ink 2. */
+.bridge-terms > p {
+  margin: 0;
+  color: var(--text);
+}
+.bridge-terms-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bridge-terms-list > li {
+  overflow-wrap: anywhere;
+}
+.bridge-terms-rates {
+  margin-top: 4px;
+  padding-left: 12px;
+  gap: 4px;
+}
+
 /* The Actions cell's alignment lives here for the same reason — inline it would defeat
    the stacked card's label/value row. */
 .rs-agent-actions {

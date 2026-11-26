@@ -11,9 +11,10 @@ import {
 } from '@polyrouter/shared/server';
 import { loadPriceContext, toEffectiveCapabilities, toEffectivePrice } from './model-price-context';
 
-// A pass-through spy on the shared resolver: `toEffectivePrice` returns display fields
-// only (no cache rates), so the only way to see which listed cache rates it hands the
-// resolver is to record its arguments. The real resolver still runs.
+// A pass-through spy on the shared resolver: it records which listed cache rates
+// `toEffectivePrice` hands the resolver, so the "never the model's own" and "never
+// borrowed" cases can be asserted on the INPUT as well as on the returned rates. The
+// real resolver still runs.
 const mockResolverCalls: Parameters<
   typeof import('@polyrouter/shared/server').resolveModelPrice
 >[] = [];
@@ -274,6 +275,138 @@ describe('toEffectivePrice — listed cache rates reach the resolver (add-batch-
     expect(mockResolverCalls[0]![3]).toMatchObject({
       listedBatchCacheReadPricePer1m: null,
       listedBatchCacheWritePricePer1m: null,
+    });
+  });
+});
+
+describe("toEffectivePrice — each price carries its own mode's cache rates (add-batch-bridge)", () => {
+  const model = (over: Partial<ModelRow> = {}): ModelRow =>
+    ({
+      id: 'm1',
+      providerId: 'pr1',
+      externalModelId: 'claude-sonnet-4-5',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+      ...over,
+    }) as unknown as ModelRow;
+
+  // A catalog row with a synchronous cache pair and a batch pair that states a batch
+  // cache-READ rate but no batch cache-WRITE rate: the shape that makes "the batch price
+  // never borrows the synchronous write rate" observable.
+  const catalog = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    ({
+      id: 'p1',
+      modelKey: 'anthropic:claude-sonnet-4-5',
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: null,
+      isFree: false,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+      batchCacheReadPricePer1m: 0.15,
+      batchCacheWritePricePer1m: null,
+      batchCacheWrite1hPricePer1m: null,
+      source: 'bundled',
+      validFrom: new Date(0),
+      ...over,
+    }) as unknown as ModelPriceRow;
+
+  it('gives the synchronous price the synchronous cache rates and the batch price the batch ones, with no write rate borrowed', () => {
+    const sync = toEffectivePrice(model(), 'api_key', catalog());
+    expect(sync).toMatchObject({
+      inputPricePer1m: 3,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+    });
+    const batch = toEffectivePrice(model(), 'api_key', catalog(), null, { twin: null });
+    expect(batch).toMatchObject({
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 7.5,
+      cacheReadPricePer1m: 0.15,
+      // The batch pair states no write rate: null, NOT the synchronous 3.75 and not 0.
+      cacheWritePricePer1m: null,
+      source: 'bundled',
+      estimated: false,
+    });
+  });
+
+  it('reports null — never 0 and never the synchronous rate — for a batch price with no batch cache rates', () => {
+    const batch = toEffectivePrice(
+      model(),
+      'api_key',
+      catalog({ batchCacheReadPricePer1m: null, batchCacheWritePricePer1m: null }),
+      null,
+      { twin: null },
+    );
+    expect(batch?.cacheReadPricePer1m).toBeNull();
+    expect(batch?.cacheWritePricePer1m).toBeNull();
+    // …while the synchronous price on the same row still carries its own rates.
+    expect(toEffectivePrice(model(), 'api_key', catalog())?.cacheReadPricePer1m).toBe(0.3);
+  });
+
+  it('keeps a model with no batch price at null, so the read still reports batchEffectivePrice: null', () => {
+    const noBatch = catalog({ batchInputPricePer1m: null, batchOutputPricePer1m: null });
+    expect(toEffectivePrice(model(), 'api_key', noBatch, null, { twin: null })).toBeNull();
+    // The synchronous price is unaffected.
+    expect(toEffectivePrice(model(), 'api_key', noBatch)).toMatchObject({
+      cacheReadPricePer1m: 0.3,
+    });
+  });
+
+  it('takes the captured listed cache rates for a listed estimate, in each mode', () => {
+    const listed = model({
+      listedInputPricePer1m: 4,
+      listedOutputPricePer1m: 16,
+      listedCacheReadPricePer1m: 0.4,
+      listedCacheWritePricePer1m: 5,
+    });
+    expect(toEffectivePrice(listed, 'api_key', null)).toMatchObject({
+      source: 'listed',
+      estimated: true,
+      cacheReadPricePer1m: 0.4,
+      cacheWritePricePer1m: 5,
+    });
+    const twin = model({
+      externalModelId: 'claude-sonnet-4-5:batch',
+      listedInputPricePer1m: 2,
+      listedOutputPricePer1m: 8,
+      listedCacheReadPricePer1m: 0.2,
+      listedCacheWritePricePer1m: null,
+    });
+    // The batch estimate carries the TWIN's rates (0.2 / none), not the model's own.
+    expect(toEffectivePrice(listed, 'api_key', null, null, { twin })).toMatchObject({
+      source: 'listed',
+      estimated: true,
+      inputPricePer1m: 2,
+      cacheReadPricePer1m: 0.2,
+      cacheWritePricePer1m: null,
+    });
+  });
+
+  it("carries the native-family row's cache rates, marked estimated", () => {
+    const native = catalog({ id: 'p2', modelKey: 'anthropic:claude-sonnet-4-5' });
+    expect(toEffectivePrice(model(), 'api_key', null, native)).toMatchObject({
+      source: 'native_family',
+      estimated: true,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+    });
+  });
+
+  it('reports a local price with no cache rates (the resolver states none), not a made-up zero', () => {
+    expect(toEffectivePrice(model(), 'local', null)).toMatchObject({
+      source: 'local',
+      isFree: true,
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
     });
   });
 });

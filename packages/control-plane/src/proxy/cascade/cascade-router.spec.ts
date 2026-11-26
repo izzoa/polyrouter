@@ -42,8 +42,8 @@ function rule(id: string, matchType: string, target: string): RouteRule {
 function snapshot(rules: RouteRule[]): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-prem', key: 'premium' },
-      { id: 't-cheap', key: 'cheap' },
+      { id: 't-prem', key: 'premium', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
     ],
     entriesByTierId: new Map([
       ['t-prem', [{ modelId: 'm-prem', position: 0, mode: 'any' as const }]],
@@ -143,9 +143,9 @@ describe('CascadeRouter.plan — class scope + per-leg provenance (add-workload-
       ...base,
       tiers: [
         ...base.tiers,
-        { id: 't-cc', key: 'cheap-code' },
-        { id: 't-sc', key: 'strong-code' },
-        { id: 't-empty', key: 'empty' },
+        { id: 't-cc', key: 'cheap-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't-sc', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
       ],
       entriesByTierId: new Map([
         ...base.entriesByTierId,

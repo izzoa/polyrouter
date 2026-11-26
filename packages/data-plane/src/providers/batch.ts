@@ -87,12 +87,21 @@ export type BatchItemOutcome =
     };
 
 /** One upstream job as its listing reports it — enough for `submission_unknown`
- * reconciliation to find a job by the id polyrouter attached at create time. */
+ * reconciliation to find a job by the id polyrouter attached at create time, or, where the
+ * upstream echoes none, to find a one-item job by when it was created and how many items it
+ * holds (add-batch-bridge D10). */
 export interface BatchListEntry {
   readonly upstreamId: string;
   /** polyrouter's job id if the upstream echoes it (idempotency key / metadata), else null. */
   readonly jobId: string | null;
   readonly status: BatchUpstreamStatus | null;
+  /** The upstream's own creation instant for the job. NULL when the listing omits or malforms
+   * it — never a guessed, defaulted or locally-clocked value, because a match decides on it. */
+  readonly createdAt: Date | null;
+  /** The number of items the job holds, as the listing reports it (for Anthropic the sum of
+   * its processing, succeeded, errored, canceled and expired counts). NULL when the listing
+   * omits or malforms it — never zero. */
+  readonly total: number | null;
 }
 
 /** The upstream no longer knows the job (retention ended, or it was never
@@ -121,6 +130,12 @@ export interface BatchLimits {
    * REQUIRED, so every batch factory states it at compile time and a new adapter
    * cannot omit it. A caller decides a violation with `violatesBatchLimits`. */
   readonly textOnly: boolean;
+  /** True when the upstream's listing echoes polyrouter's job id back (OpenAI's `metadata`),
+   * so a `submission_unknown` job can be found by identity and an orphan it finds is safe to
+   * cancel (add-batch-bridge D10). False where the listing echoes nothing (Anthropic,
+   * OpenRouter): a job there can only be reconciled by a match, which is not proof of
+   * identity. REQUIRED, like `textOnly`, so a new adapter states it at compile time. */
+  readonly echoesJobId: boolean;
 }
 
 /** Whether `request` breaks what the batch upstream documents it accepts, decided

@@ -277,6 +277,282 @@ export const routeError = (err: RouteError): ProxyError => {
 };
 export const providerErrorToProxy = (err: ProviderError): ProxyError => of(PROVIDER_MAP[err.kind]);
 
+// ---------------------------------------------------------------------------------------------
+// The batch bridge's kinds (add-batch-bridge, design D16)
+// ---------------------------------------------------------------------------------------------
+
+/** The fixed message `/v1/batches` gives `batch_unbounded`, declared HERE because the bridge
+ * reuses it byte for byte and `batch-errors.ts` (which imports this module) reads it back, so
+ * the two surfaces cannot drift and there is no import cycle. */
+export const BATCH_UNBOUNDED_MESSAGE =
+  'the batch cost cannot be bounded under a block budget: set max_tokens on every item or use a model with a known batch rate and output cap';
+
+/**
+ * Every kind a batch-bridged `/v1/chat/completions` or `/v1/messages` request can fail with that
+ * is not already a resolver, provider or budget kind. Five are the bridge's own; the rest are
+ * the bridge's wording of kinds the `/v1/batches` taxonomy already has, where one kind carries
+ * two messages (`batch_not_supported`, `batch_item_invalid`) so each gets its own key. The
+ * `code` an OpenAI client sees is the entry's `code`, which for a reused kind is the batch
+ * kind's name.
+ *
+ * Listed here, not derived from {@link BRIDGE_MAP}, so the map is compiler-total over the list:
+ * a kind added without a client-facing entry is a build failure, never a runtime default.
+ */
+export const BRIDGE_ERROR_KINDS = [
+  'batch_pending',
+  'bridge_capacity',
+  'batch_failed',
+  'batch_expired',
+  'bridge_client_unconfigured',
+  'batch_not_supported_disabled',
+  'batch_not_supported_no_seam',
+  'batch_item_invalid_text_only',
+  'batch_item_invalid_max_tokens',
+  'batch_unbounded',
+  'batch_results_expired',
+] as const;
+export type BridgeErrorKind = (typeof BRIDGE_ERROR_KINDS)[number];
+
+/** A bridge entry: like {@link Mapped} but its `code` is always present, plus the headers
+ * that do NOT depend on a runtime value (the reused kinds are never retryable). */
+interface BridgeMapped {
+  readonly status: number;
+  readonly message: string;
+  readonly type: string;
+  readonly code: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/** The static header set of a kind a retry cannot change. */
+const NOT_RETRYABLE: Readonly<Record<string, string>> = Object.freeze({
+  'x-should-retry': 'false',
+});
+
+/**
+ * Total over {@link BridgeErrorKind}. Each kind must be distinguishable in BOTH envelopes by
+ * status and fixed message, because the Anthropic envelope renders no `code`: no (status,
+ * message) pair repeats across the resolver, provider and bridge kinds (the taxonomy spec
+ * enforces it). Every message is a constant that names no tier key, model id, digest,
+ * `custom_id`, spend figure or upstream text, so it can reach any client verbatim.
+ *
+ * Headers: the four kinds that carry a runtime `Retry-After` are built by their own
+ * constructors below and carry none here; `x-polyrouter-batch-id` is never set by any
+ * constructor, because the waiter's binding decides whether the answer is given while bound to
+ * a committed job row (design D3, D13, U6 Q3).
+ */
+export const BRIDGE_MAP: Readonly<Record<BridgeErrorKind, BridgeMapped>> = {
+  batch_pending: {
+    status: 429,
+    message: 'the batch job serving this request has not finished; retry after the indicated delay',
+    type: 'rate_limit_error',
+    code: 'batch_pending',
+  },
+  bridge_capacity: {
+    status: 429,
+    message:
+      'too many batch-bridged requests are open or were recently retried for this agent; retry after the indicated delay',
+    type: 'rate_limit_error',
+    code: 'bridge_capacity',
+  },
+  batch_failed: {
+    status: 502,
+    message: 'the batch job serving this request failed',
+    type: 'api_error',
+    code: 'batch_failed',
+  },
+  batch_expired: {
+    status: 504,
+    message: 'the batch job serving this request expired before it completed',
+    type: 'api_error',
+    code: 'batch_expired',
+  },
+  // Raised before any job row, reservation or upstream call, so no header is needed: the
+  // owner fixes the client (and ticks the agent) rather than retrying.
+  bridge_client_unconfigured: {
+    status: 400,
+    message:
+      'this agent is not marked bridge-ready; configure its client for long waits (see the batch bridge recipe) and mark it ready in the dashboard',
+    type: 'invalid_request_error',
+    code: 'bridge_client_unconfigured',
+  },
+  // The reused `/v1/batches` kinds, in the bridge's words. None names the derived item id (a
+  // bridged client never sees it), and none is retryable: a retry cannot change the cause.
+  batch_not_supported_disabled: {
+    status: 400,
+    message: 'batches are disabled on this instance',
+    type: 'invalid_request_error',
+    code: 'batch_not_supported',
+    headers: NOT_RETRYABLE,
+  },
+  batch_not_supported_no_seam: {
+    status: 400,
+    message: 'the batch-reserved model this tier would use has no batch API',
+    type: 'invalid_request_error',
+    code: 'batch_not_supported',
+    headers: NOT_RETRYABLE,
+  },
+  batch_item_invalid_text_only: {
+    status: 400,
+    message: "this request cannot be served by a batch: the tier's batch model accepts text only",
+    type: 'invalid_request_error',
+    code: 'batch_item_invalid',
+    headers: NOT_RETRYABLE,
+  },
+  batch_item_invalid_max_tokens: {
+    status: 400,
+    message:
+      "this request cannot be served by a batch: the requested max tokens exceed the batch model's output limit",
+    type: 'invalid_request_error',
+    code: 'batch_item_invalid',
+    headers: NOT_RETRYABLE,
+  },
+  batch_unbounded: {
+    status: 400,
+    message: BATCH_UNBOUNDED_MESSAGE,
+    type: 'invalid_request_error',
+    code: 'batch_unbounded',
+    headers: NOT_RETRYABLE,
+  },
+  // Not retryable: a retry would be NEW paid work, which the agent must choose to start.
+  batch_results_expired: {
+    status: 410,
+    message: 'the batch job serving this request finished, but its results are no longer available',
+    type: 'invalid_request_error',
+    code: 'batch_results_expired',
+    headers: NOT_RETRYABLE,
+  },
+};
+
+/** The bridge kinds whose headers are fixed (no runtime `Retry-After`): built by
+ * {@link bridgeError}. The other four have their own constructors. */
+export type BridgeFixedKind = Exclude<
+  BridgeErrorKind,
+  'batch_pending' | 'bridge_capacity' | 'batch_failed' | 'batch_expired'
+>;
+
+/** The longest `Retry-After` any bridge answer carries. 60 s is the largest delay the common
+ * clients honour (openai-node ignores `Retry-After` above it; Claude Code gives up at once). */
+const BRIDGE_RETRY_AFTER_MAX_S = 60;
+
+/** A whole-second `Retry-After` value, clamped to 1..60 so the cap holds whatever a caller
+ * computed: 0 would invite an immediate retry into the same wait, and more than 60 is a delay
+ * the common clients ignore. Server-derived only, never a provider's own value. */
+const retryAfterValue = (seconds: number): string =>
+  String(
+    Number.isFinite(seconds)
+      ? Math.min(BRIDGE_RETRY_AFTER_MAX_S, Math.max(1, Math.ceil(seconds)))
+      : BRIDGE_RETRY_AFTER_MAX_S,
+  );
+
+const bridgeOf = (
+  kind: BridgeErrorKind,
+  headers?: Readonly<Record<string, string>>,
+): ProxyError => {
+  const m = BRIDGE_MAP[kind];
+  return new ProxyError(m.status, m.message, m.type, m.code, headers ?? m.headers);
+};
+
+/** A bridged request's hold ended before its job finished: retry after the delay. */
+export const bridgePending = (retryAfterS: number): ProxyError =>
+  bridgeOf('batch_pending', {
+    'retry-after': retryAfterValue(retryAfterS),
+    'x-should-retry': 'true',
+  });
+
+/** New bridged work was refused by a cap (per agent, per fingerprint, slots or held). */
+export const bridgeCapacity = (retryAfterS: number): ProxyError =>
+  bridgeOf('bridge_capacity', {
+    'retry-after': retryAfterValue(retryAfterS),
+    'x-should-retry': 'true',
+  });
+
+/** The job ended with nothing to deliver. Retryable (with a delay) unless its owner cancelled
+ * it, which is a decision a retry must not undo: no `Retry-After` then. */
+export const batchFailed = (
+  opts: { readonly retry: true; readonly retryAfterS: number } | { readonly retry: false },
+): ProxyError =>
+  bridgeOf(
+    'batch_failed',
+    opts.retry
+      ? { 'retry-after': retryAfterValue(opts.retryAfterS), 'x-should-retry': 'true' }
+      : { 'x-should-retry': 'false' },
+  );
+
+/** The job expired before it completed: retryable (it is new work), after a delay. */
+export const batchExpired = (retryAfterS: number): ProxyError =>
+  bridgeOf('batch_expired', {
+    'retry-after': retryAfterValue(retryAfterS),
+    'x-should-retry': 'true',
+  });
+
+/** The agent is not marked bridge-ready. No header: the owner fixes the client. */
+export const bridgeClientUnconfigured = (): ProxyError => bridgeOf('bridge_client_unconfigured');
+
+/** The bridge wording of a reused `/v1/batches` kind, carrying `x-should-retry: false`. */
+export const bridgeError = (kind: BridgeFixedKind): ProxyError => bridgeOf(kind);
+
+/** The provider kinds a retry cannot change: the request itself is wrong, refused for its
+ * content, denied, or names a model the upstream does not have. Every other kind (a rate
+ * limit, an outage, an unusable credential, an unclassified refusal) may clear on its own.
+ * The ONE list the bridge's claim-close rule (D6), its error headers (D13) and this mapping
+ * all read (U5 A1, U6 Q5). */
+export const DETERMINISTIC_ITEM_KINDS = [
+  'bad_request',
+  'content_policy',
+  'policy_block',
+  'permission',
+  'unknown_model',
+] as const satisfies readonly ProviderErrorKind[];
+
+const DETERMINISTIC_ITEM_KIND_SET: ReadonlySet<ProviderErrorKind> = new Set(
+  DETERMINISTIC_ITEM_KINDS,
+);
+
+/**
+ * A bridged job's failed item, or a create the upstream rejected, rendered as the client's own
+ * error: the provider mapping's status, type and message (what `/v1/batches` renders for the
+ * same kind), plus `x-should-retry` by kind (`false` for a deterministic kind, `true` for every
+ * other, U5 A4). `Retry-After` is added ONLY when the caller passes `retryAfterS` and the kind
+ * is not deterministic: only the create path passes it (U6 Q6), so a failed item carries
+ * `x-should-retry` alone whatever its kind (U6 Q9). The provider's own `Retry-After` is never
+ * read, because a bridged answer carries only fixed or server-derived headers.
+ *
+ * Takes the kind, not the error, so a failed item (which has a kind and no error object) and a
+ * rejected create (a `ProviderError`) share one constructor.
+ */
+export const bridgedItemError = (
+  providerError: { readonly kind: ProviderErrorKind },
+  opts: { readonly retryAfterS?: number } = {},
+): ProxyError => {
+  const kind = providerError.kind;
+  const m = PROVIDER_MAP[kind];
+  const deterministic = DETERMINISTIC_ITEM_KIND_SET.has(kind);
+  const headers: Record<string, string> = { 'x-should-retry': deterministic ? 'false' : 'true' };
+  if (!deterministic && opts.retryAfterS !== undefined) {
+    headers['retry-after'] = retryAfterValue(opts.retryAfterS);
+  }
+  return new ProxyError(m.status, m.message, m.type, m.code, headers);
+};
+
+/**
+ * The typed hand-off from the proxy to the batch bridge. It IS a `ProxyError` carrying
+ * `batch_reserved_tier`'s mapping, so if anything ever lets it reach the `/v1` filter uncaught
+ * the client sees exactly today's refusal (design D3: the bridge degrades to the refusal it
+ * replaces, never to a stall or a 500). The payload (an attach or a claim request) is typed by
+ * the bridge, which owns its shape; this module only fixes the error contract.
+ */
+export class BridgeRequired<P = unknown> extends ProxyError {
+  constructor(readonly payload: P) {
+    super(
+      ROUTE_MAP.batch_reserved_tier.status,
+      ROUTE_MAP.batch_reserved_tier.message,
+      ROUTE_MAP.batch_reserved_tier.type,
+      ROUTE_MAP.batch_reserved_tier.code,
+    );
+    this.name = 'BridgeRequired';
+  }
+}
+
 export const badRequest = (message: string): ProxyError =>
   new ProxyError(400, message, 'invalid_request_error', 'bad_request');
 export const unauthorized = (): ProxyError =>

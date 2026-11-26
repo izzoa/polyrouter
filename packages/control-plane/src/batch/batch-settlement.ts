@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { computeCost, type BatchItemOutcome, type ResolvedUsage } from '@polyrouter/data-plane';
+import {
+  computeCost,
+  type BatchItemOutcome,
+  type ProviderErrorKind,
+  type ResolvedUsage,
+} from '@polyrouter/data-plane';
 import {
   PERSISTENCE_PORT,
   userPrincipal,
@@ -12,6 +17,7 @@ import {
 } from '@polyrouter/shared/server';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { cacheWrite1hOf } from '../recording/cache-write-1h';
+import { bridgedCustomId } from './bridged-outcome';
 
 /** Rows per confirmed insert. Small enough that a crash loses little work,
  * large enough that a 100k-item batch is a few hundred round trips. */
@@ -53,8 +59,17 @@ export interface SettlementOutcome {
   readonly failed: number;
   /** Sum of every item's immutable cost in micro-USD: `settled_cost_micros`. */
   readonly settledCostMicros: number;
+  /** The provider-error kind of the first item that settled as failed, `null` when none did. A
+   * bridged job holds one item, so this is THE item's kind: the poller reads it to decide
+   * whether the job's claim closes at once or keeps answering (add-batch-bridge, design D6). */
+  readonly failedItemKind: ProviderErrorKind | null;
   /** Rows this run actually inserted (a replay reports zero). */
   readonly inserted: number;
+  /** True ONLY for a bridged job whose results carried an item that is not the job's derived
+   * `custom_id` (add-batch-bridge, design D10): the upstream batch is not this job's, so NOTHING
+   * from it was settled, recorded or kept (everything read was discarded in memory) and the
+   * caller must fail the row `submit_unresolved`. */
+  readonly echoMismatch: boolean;
 }
 
 /**
@@ -95,11 +110,20 @@ export class BatchSettlement {
       job.itemCount > 0 ? Math.ceil(job.estimatedInputTokens / job.itemCount) : 0;
     const durationMs = Math.max(0, settledAt.getTime() - job.submittedAt.getTime());
 
+    // A bridged job's one item carries the derived token, and the upstream must echo exactly it
+    // (design D10): the proof that this batch is the job's own, whatever way its id was adopted.
+    const bridged = job.origin === 'bridge';
+    const expectedCustomId = bridged ? bridgedCustomId(job.id) : null;
+    // A bridged job holds ONE item, so its rows are inserted once, at the end of the stream,
+    // after the echo is verified: nothing of an unverified batch is ever written.
+    const chunkSize = bridged ? Number.POSITIVE_INFINITY : CHUNK_SIZE;
+
     const seen = new Set<string>();
     let completed = 0;
     let failed = 0;
     let costMicros = 0;
     let inserted = 0;
+    let failedItemKind: ProviderErrorKind | null = null;
     let pending: RequestLogInsertInput[] = [];
 
     const flush = async (): Promise<void> => {
@@ -118,6 +142,21 @@ export class BatchSettlement {
     };
 
     for await (const outcome of results) {
+      if (expectedCustomId !== null && outcome.customId !== expectedCustomId) {
+        // Not this job's item: the batch is a stranger's (or the upstream's echo is broken).
+        // Discard everything read so far, in memory, and settle nothing.
+        pending = [];
+        this.logger.warn(`batch ${job.id}: custom_id echo mismatch; nothing settled from it`);
+        return {
+          seen: 0,
+          completed: 0,
+          failed: 0,
+          settledCostMicros: 0,
+          failedItemKind: null,
+          inserted: 0,
+          echoMismatch: true,
+        };
+      }
       // An upstream that yields a `custom_id` twice must neither double-count nor
       // trip `completed + failed <= item_count` and strand the job in `finalizing`.
       if (seen.has(outcome.customId)) continue;
@@ -138,7 +177,10 @@ export class BatchSettlement {
       // prices under the protocol the items were sent in, whatever the provider says later.
       const cost = notBilled ? 0 : computeCost(usage, snapshot, job.protocol);
       if (outcome.ok) completed += 1;
-      else failed += 1;
+      else {
+        failed += 1;
+        failedItemKind ??= outcome.kind;
+      }
       if (cost !== null) costMicros += Math.round(cost * 1_000_000);
       pending.push({
         id: itemRowId(job.id, outcome.customId),
@@ -178,20 +220,35 @@ export class BatchSettlement {
         ...(outcome.ok ? {} : { errorKind: outcome.kind, errorStatus: outcome.statusCode ?? null }),
         escalated: false,
       });
-      if (pending.length >= CHUNK_SIZE) await flush();
+      if (pending.length >= chunkSize) await flush();
     }
     await flush();
+    // The echo verified (a bridged job saw its own item): the match adoption's mark is cleared
+    // and the job reads and settles as any job (design D10).
+    if (bridged && seen.size > 0 && job.bridgeEchoUnverified) {
+      await this.db.batchJobs.update(principal, job.id, { bridgeEchoUnverified: false });
+    }
     if (inserted > 0) {
       this.logger.log(`batch ${job.id}: settled ${String(inserted)} new item row(s)`);
     }
-    return { seen: seen.size, completed, failed, settledCostMicros: costMicros, inserted };
+    return {
+      seen: seen.size,
+      completed,
+      failed,
+      settledCostMicros: costMicros,
+      failedItemKind,
+      inserted,
+      echoMismatch: false,
+    };
   }
 }
 
-/** The recorded decision, with the fixed ` batch` fragment appended. */
-function reasonFor(job: BatchJobRow): string {
+/** The recorded decision, with the fixed ` batch` fragment appended; a bridged job's carries the
+ * fixed ` batch bridge` fragment (add-batch-bridge D15). Shared with the outcome writer so a
+ * bridged job's one row reads the same whichever path writes it. */
+export function reasonFor(job: BatchJobRow): string {
   const base = job.tierAssigned === null ? 'explicit model' : `explicit tier ${job.tierAssigned}`;
-  return `${base} batch`;
+  return job.origin === 'bridge' ? `${base} batch bridge` : `${base} batch`;
 }
 
 /** A successful item's usage, with the job's aggregate estimate standing in when

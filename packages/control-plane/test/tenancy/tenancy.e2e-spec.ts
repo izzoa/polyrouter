@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { randomBytes } from 'node:crypto';
 import {
   Injectable,
   UnauthorizedException,
@@ -19,6 +20,7 @@ import type { PlanCooldownStore } from '@polyrouter/data-plane';
 import type {
   AgentInsertInput,
   BatchJobInsertInput,
+  BridgeClaimInput,
   PersistenceMaintenance,
   PersistencePort,
   Principal,
@@ -594,6 +596,175 @@ describe('batch jobs are owner-scoped on every surface (add-batch-inference, tas
 /** add-subscription-usage-history (task 1.2): the plan-usage history's port methods against the
  * real database. Samples are owned THROUGH their provider: the sampler's writes are system writes
  * on the maintenance surface, and the history read is owner-scoped. */
+describe("the batch bridge's accessors are owner-scoped (add-batch-bridge, task 4.4)", () => {
+  const bridgeInput = (agentId: string, tierKey: string, bridgeKey: string): BridgeClaimInput => ({
+    job: { ...batchJobValues(), agentId, tierAssigned: tierKey, itemCount: 1 },
+    bridgeKey,
+    bridgeSlot: 0,
+    requestedMaxTokens: 1_024,
+    limits: {
+      maxOpenPerAgent: 16,
+      maxResubmits: 3,
+      resubmitWindowMs: 3_600_000,
+      identicalSlots: 4,
+      retryAfterS: 10,
+      drainHorizonMs: 49 * 3_600_000,
+    },
+  });
+  const hintOf = async (owner: TestPrincipal, key: string): Promise<Date | null> =>
+    (
+      await harness.pool.query<{ h: Date | null }>(
+        `SELECT bridge_drain_until AS h FROM tier WHERE owner_user_id = $1 AND key = $2`,
+        [owner.userId, key],
+      )
+    ).rows[0]?.h ?? null;
+
+  it("another tenant's claim is a missing claim for every owner-scoped bridge accessor", async () => {
+    const bridge = harness.port.bridge;
+    const tierKey = `ten-${Math.random().toString(36).slice(2, 8)}`;
+    const agentId = `agent-${Math.random().toString(36).slice(2, 8)}`;
+    const bridgeKey = randomBytes(32).toString('hex');
+    await harness.port.tiers.insert(bob.principal, { key: tierKey });
+    await harness.port.tiers.insert(alice.principal, { key: tierKey });
+    const claimed = await bridge.claim(
+      bob.principal,
+      bridgeInput(agentId, tierKey, bridgeKey),
+      () => undefined,
+    );
+    if (!('row' in claimed)) throw new Error('bob’s claim was not admitted');
+    const mine = claimed.row;
+    const bobsHint = await hintOf(bob, tierKey);
+    expect(bobsHint).not.toBeNull();
+
+    // Alice asks for the same agent id, key, job id and tier key: she gets nothing, writes nothing.
+    expect(await bridge.lookupOpen(alice.principal, agentId, [bridgeKey], 10)).toEqual([]);
+    expect(await bridge.stampDelivered(alice.principal, mine.id)).toBe(false);
+    expect(await bridge.closeClaim(alice.principal, mine.id)).toBe(false);
+    expect(await bridge.openCountForTier(alice.principal, tierKey)).toBe(0);
+    await bridge.raiseDrainHint(alice.principal, tierKey, new Date(Date.now() + 1_000 * 3_600_000));
+    expect(await hintOf(bob, tierKey)).toEqual(bobsHint); // her raise moved HER tier only
+    expect(
+      await bridge.raiseDrainHint(
+        alice.principal,
+        `no-such-${tierKey}`,
+        new Date(Date.now() + 1_000),
+      ),
+    ).toBeUndefined();
+    const untouched = await harness.port.batchJobs.findById(bob.principal, mine.id);
+    expect(untouched?.bridgeDeliveredAt).toBeNull();
+    expect(untouched?.bridgeClosedAt).toBeNull();
+
+    // Bob's own paths see and move his row.
+    expect(
+      (await bridge.lookupOpen(bob.principal, agentId, [bridgeKey], 10)).map((r) => r.id),
+    ).toEqual([mine.id]);
+    expect(await bridge.openCountForTier(bob.principal, tierKey)).toBe(1);
+    expect(await bridge.stampDelivered(bob.principal, mine.id)).toBe(true);
+    expect(await bridge.closeClaim(bob.principal, mine.id)).toBe(true);
+  });
+
+  it('a claim of the same agent and key under two owners is two claims that never meet', async () => {
+    const tierKey = `ten-${Math.random().toString(36).slice(2, 8)}`;
+    const agentId = `agent-${Math.random().toString(36).slice(2, 8)}`;
+    const bridgeKey = randomBytes(32).toString('hex');
+    await harness.port.tiers.insert(alice.principal, { key: tierKey });
+    await harness.port.tiers.insert(bob.principal, { key: tierKey });
+    const [a, b] = await Promise.all([
+      harness.port.bridge.claim(
+        alice.principal,
+        bridgeInput(agentId, tierKey, bridgeKey),
+        () => undefined,
+      ),
+      harness.port.bridge.claim(
+        bob.principal,
+        bridgeInput(agentId, tierKey, bridgeKey),
+        () => undefined,
+      ),
+    ]);
+    if (!('row' in a) || !('row' in b)) throw new Error('both claims should be admitted');
+    expect(a.row.id).not.toBe(b.row.id);
+    expect(
+      (await harness.port.bridge.lookupOpen(alice.principal, agentId, [bridgeKey], 10)).map(
+        (r) => r.id,
+      ),
+    ).toEqual([a.row.id]);
+    expect(
+      (await harness.port.bridge.lookupOpen(bob.principal, agentId, [bridgeKey], 10)).map(
+        (r) => r.id,
+      ),
+    ).toEqual([b.row.id]);
+  });
+
+  it('the lane lists every tenant’s live bridged rows, each carrying its own owner, and no terminal or /v1/batches row', async () => {
+    const tierKey = `ten-${Math.random().toString(36).slice(2, 8)}`;
+    await harness.port.tiers.insert(alice.principal, { key: tierKey });
+    await harness.port.tiers.insert(bob.principal, { key: tierKey });
+    const claimFor = async (owner: TestPrincipal): Promise<string> => {
+      const r = await harness.port.bridge.claim(
+        owner.principal,
+        bridgeInput(
+          `agent-${Math.random().toString(36).slice(2, 8)}`,
+          tierKey,
+          randomBytes(32).toString('hex'),
+        ),
+        () => undefined,
+      );
+      if (!('row' in r)) throw new Error('claim not admitted');
+      return r.row.id;
+    };
+    const a = await claimFor(alice);
+    const b = await claimFor(bob);
+    const finished = await claimFor(alice);
+    await harness.pool.query(
+      `UPDATE batch_job SET status = 'failed', terminal_at = now(), settled_cost_micros = 0 WHERE id = $1`,
+      [finished],
+    );
+    const api = await harness.port.batchJobs.insert(alice.principal, batchJobValues());
+
+    const lane = await harness.maintenance.batchJobs.bridgeLaneRows(10_000);
+    const byId = new Map(lane.map((r) => [r.id, r]));
+    expect(byId.get(a)?.ownerUserId).toBe(alice.userId);
+    expect(byId.get(b)?.ownerUserId).toBe(bob.userId);
+    expect(byId.has(finished)).toBe(false);
+    expect(byId.has(api.id)).toBe(false);
+    // Like the poller's sweep, the lane hands out rows: there is no by-id read on it.
+    expect(
+      (harness.maintenance.batchJobs as unknown as Record<string, unknown>)['findById'],
+    ).toBeUndefined();
+  });
+
+  it('the already-held read exposes no row, id or owner: its answer is a boolean', async () => {
+    const tierKey = `ten-${Math.random().toString(36).slice(2, 8)}`;
+    await harness.port.tiers.insert(bob.principal, { key: tierKey });
+    const r = await harness.port.bridge.claim(
+      bob.principal,
+      bridgeInput('agent-held', tierKey, randomBytes(32).toString('hex')),
+      () => undefined,
+    );
+    if (!('row' in r)) throw new Error('claim not admitted');
+    const upstream = `up-${Math.random().toString(36).slice(2, 14)}`;
+    await harness.pool.query(
+      `UPDATE batch_job SET status = 'in_progress', upstream_batch_id = $2 WHERE id = $1`,
+      [r.row.id, upstream],
+    );
+
+    const held = await harness.maintenance.batchJobs.upstreamIdHeld(upstream);
+    const unheld = await harness.maintenance.batchJobs.upstreamIdHeld(`${upstream}-other`);
+    expect(held).toBe(true);
+    expect(unheld).toBe(false);
+    for (const answer of [held, unheld]) {
+      expect(typeof answer).toBe('boolean');
+      const printed = JSON.stringify(answer);
+      expect(printed).not.toContain(r.row.id);
+      expect(printed).not.toContain(bob.userId);
+      expect(printed).not.toContain(upstream);
+    }
+    // Its declared answer is a bare boolean, never a row type.
+    const answerType: boolean = held;
+    expect(answerType).toBe(true);
+  });
+});
+
 describe('plan-usage samples (add-subscription-usage-history, task 1.2)', () => {
   const T = (iso: string): Date => new Date(iso);
   const subscriptionRow = (over: Partial<ProviderInsertInput> = {}): ProviderInsertInput => ({
@@ -823,6 +994,15 @@ describe('the maintenance token is a real module boundary (add-batch-inference, 
       const m = app.get<PersistenceMaintenance>('SCHEDULER');
       expect(typeof m.models.classifyVariants).toBe('function');
       expect(typeof m.batchJobs.listNonTerminal).toBe('function');
+      for (const name of [
+        'bridgeLaneRows',
+        'bridgeCloseExpiredClaims',
+        'bridgeReleaseUnadopted',
+        'bridgeEraseDigests',
+        'upstreamIdHeld',
+      ] as const) {
+        expect(typeof m.batchJobs[name]).toBe('function');
+      }
       expect(typeof m.reservations.pendingMicrosFor).toBe('function');
       expect(typeof m.providers.listOauthConnected).toBe('function');
       expect(typeof m.providers.listCatalogRefreshable).toBe('function');

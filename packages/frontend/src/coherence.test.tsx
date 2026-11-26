@@ -38,6 +38,7 @@ const BUDGET: BudgetDto = {
 };
 
 const AGENT: AgentDto = {
+  bridgeReady: false,
   id: 'a1',
   name: 'openclaw',
   harness: 'other',

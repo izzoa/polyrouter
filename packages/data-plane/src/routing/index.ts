@@ -4,6 +4,7 @@
  */
 export {
   resolveRoute,
+  explicitTierOf,
   isRouteError,
   resolveTarget,
   ruleOrder,
@@ -15,6 +16,7 @@ export {
 } from './resolve';
 export * from './structural';
 export type {
+  ExplicitSelection,
   RoutingSnapshot,
   ParsedRoute,
   RouteTier,

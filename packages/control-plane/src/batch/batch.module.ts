@@ -9,6 +9,7 @@ import { StreamDrainModule } from '../proxy/stream-drain.module';
 import { BatchAdminController } from './batch-admin.controller';
 import { BatchController } from './batch.controller';
 import { BatchService } from './batch.service';
+import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from './bridge-wake.bus';
 import {
   BATCH_ADAPTER_FACTORY,
   BATCH_CONFIG,
@@ -42,12 +43,17 @@ import {
     { provide: BATCH_CONFIG, useFactory: resolveBatchConfig },
     { provide: BATCH_RUNTIME, useFactory: loadBatchRuntime },
     { provide: BATCH_ADAPTER_FACTORY, useValue: createProviderAdapter },
+    // The in-process wake the poller (which imports this module) publishes on and the batch
+    // bridge's waiters subscribe to (add-batch-bridge D12). It is PROVIDED here and exported,
+    // never in the bridge's module, so the graph keeps its one direction: the poller and this
+    // module never import the bridge.
+    { provide: BRIDGE_WAKE_BUS, useClass: InProcessBridgeWakeBus },
   ],
   // `BATCH_CONFIG` is exported, not just provided: `BatchPollerModule` imports this
   // module and injects the config into `BatchPoller`. Providing without exporting kept it
   // private to this module, so the poller resolved it in the e2e harness — which declares
   // its own copy of all three tokens — and nowhere else. The production graph could not
   // boot at all, which is what `prod-topology.e2e-spec.ts` caught.
-  exports: [BatchService, BATCH_CONFIG],
+  exports: [BatchService, BATCH_CONFIG, BRIDGE_WAKE_BUS],
 })
 export class BatchModule {}

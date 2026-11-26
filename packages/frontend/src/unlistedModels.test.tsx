@@ -62,6 +62,7 @@ const PROVIDER: ProviderDto = {
 };
 
 const TIER: TierDto = {
+  interactiveMode: 'refuse',
   id: 't1',
   key: 'default',
   displayName: null,

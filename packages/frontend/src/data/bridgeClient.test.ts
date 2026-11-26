@@ -1,0 +1,66 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { realClient } from './api';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+/** Stubs `fetch` with one JSON answer and returns the spy, so a test can read back what the
+ * client actually sent: the method, the encoded path and the body. */
+function stubFetch(answer: unknown, status = 200) {
+  const fetcher = vi
+    .fn()
+    .mockImplementation(() => Promise.resolve(new Response(JSON.stringify(answer), { status })));
+  vi.stubGlobal('fetch', fetcher);
+  return fetcher;
+}
+
+const sent = (fetcher: ReturnType<typeof stubFetch>) => {
+  const [url, init] = fetcher.mock.calls[0] as [string, RequestInit];
+  return { url: String(url), method: init.method, body: init.body };
+};
+
+describe('the batch-bridge client calls (add-batch-bridge)', () => {
+  it('PATCHes an agent with exactly the readiness flag, to an encoded path', async () => {
+    const fetcher = stubFetch({ id: 'a/1', name: 'n', bridgeReady: true });
+    const out = await realClient.patchAgent('a/1', { bridgeReady: true });
+    expect(sent(fetcher)).toMatchObject({
+      url: '/api/agents/a%2F1',
+      method: 'PATCH',
+      body: JSON.stringify({ bridgeReady: true }),
+    });
+    expect(out.bridgeReady).toBe(true);
+  });
+
+  it('sends a tier its interactive mode and reads the open bridged-job count back', async () => {
+    const fetcher = stubFetch({
+      id: 't1',
+      key: 'k',
+      interactiveMode: 'refuse',
+      openBridgedJobs: 3,
+    });
+    const out = await realClient.updateTier('t1', { interactiveMode: 'refuse' });
+    expect(sent(fetcher)).toMatchObject({
+      url: '/api/routing/tiers/t1',
+      method: 'PATCH',
+      body: JSON.stringify({ interactiveMode: 'refuse' }),
+    });
+    expect(out.interactiveMode).toBe('refuse');
+    expect(out.openBridgedJobs).toBe(3);
+  });
+
+  it('reads the open bridged-job count off a tier delete', async () => {
+    const fetcher = stubFetch({ deleted: true, openBridgedJobs: 2 });
+    const out = await realClient.deleteTier('t1');
+    expect(sent(fetcher)).toMatchObject({ url: '/api/routing/tiers/t1', method: 'DELETE' });
+    expect(out).toEqual({ deleted: true, openBridgedJobs: 2 });
+  });
+
+  it('rejects a refused agent write instead of answering as if it had been saved', async () => {
+    stubFetch({ message: 'nope' }, 500);
+    await expect(realClient.patchAgent('a1', { bridgeReady: true })).rejects.toMatchObject({
+      status: 500,
+    });
+  });
+});

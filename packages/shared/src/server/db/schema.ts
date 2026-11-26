@@ -9,6 +9,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -18,9 +19,12 @@ import type { RouteLeg } from '../../route-legs';
 import {
   BATCH_ENDPOINTS,
   BATCH_JOB_ERROR_KINDS,
+  BATCH_JOB_NON_TERMINAL_STATUSES,
+  BATCH_JOB_ORIGINS,
   BATCH_JOB_STATUSES,
   BATCH_JOB_TERMINAL_STATUSES,
 } from '../../batch-jobs';
+import { DEFAULT_TIER_KEY, TIER_INTERACTIVE_MODES } from '../../routing-constants';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -209,6 +213,10 @@ export const agents = pgTable(
     calibratedAnchorHigh: doublePrecision('calibrated_anchor_high'),
     calibratedAnchorLow: doublePrecision('calibrated_anchor_low'),
     calibrationEpoch: integer('calibration_epoch').default(0).notNull(),
+    /** The owner's own statement that this agent's client is configured for the long waits a
+     * batch-bridged request needs (add-batch-bridge). Default false: an agent that predates the
+     * column, or was never marked, is refused a bridged request until the owner ticks it. */
+    bridgeReady: boolean('bridge_ready').default(false).notNull(),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },
@@ -471,11 +479,31 @@ export const tiers = pgTable(
     key: text('key').notNull(),
     displayName: text('display_name'),
     description: text('description'),
+    // How an interactive request that would use this tier's batch-reserved entry is answered
+    // (add-batch-bridge): `refuse` (today's refusal, and what every row predating the column
+    // is) or `bridge` (serve it through the batch API). NOT NULL with a default so the
+    // migration needs no backfill and no row can present a third state to the resolver.
+    interactiveMode: text('interactive_mode').default('refuse').notNull(),
+    // A hint, never an authority: the latest instant an open bridged claim on this tier could
+    // still answer a lookup. It lets a tier switched back to `refuse` keep re-attaching to
+    // work already bought until then (D7), and is only ever raised by the bridge.
+    bridgeDrainUntil: timestamp('bridge_drain_until', { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
     uniqueIndex('tier_owner_key_unique').on(t.ownerUserId, t.key),
     index('tier_owner_idx').on(t.ownerUserId),
+    // The taxonomy is closed at the database, so widening it is a deliberate migration.
+    check(
+      'tier_interactive_mode_valid',
+      sql`${t.interactiveMode} IN (${sql.raw(TIER_INTERACTIVE_MODES.map((m) => `'${m}'`).join(', '))})`,
+    ),
+    // The seeded default tier is the catch-all every other path degrades to (invariant 1):
+    // it can never be the one tier whose requests wait hours on a batch.
+    check(
+      'tier_default_never_bridged',
+      sql`${t.key} <> ${sql.raw(`'${DEFAULT_TIER_KEY}'`)} OR ${t.interactiveMode} = 'refuse'`,
+    ),
   ],
 );
 
@@ -1416,6 +1444,26 @@ export const batchJobs = pgTable(
     // (the UI says "retention unknown" rather than inventing a date, D23).
     resultsExpireAt: timestamp('results_expire_at', { withTimezone: true }),
     errorKind: text('error_kind'),
+    // The batch bridge (add-batch-bridge). `api` = a `/v1/batches` job; `bridge` = the one-item
+    // job submitted for an interactive request. Every row predating the column is `api`.
+    origin: text('origin').default('api').notNull(),
+    // The keyed HMAC-SHA256 digest of the bridged request's wire body (D4): the ONE
+    // prompt-derived value polyrouter stores (amends invariant 8). A fixed-length lowercase hex
+    // string, validated by its inserter rather than a CHECK, because a CHECK violation prints
+    // the failing row, digest included, to the database's server log (D5). Erased (NULL) one
+    // resubmission window after its claim closes; the row and every other column stay.
+    bridgeKey: text('bridge_key'),
+    // 0..BRIDGE_IDENTICAL_SLOTS-1: lets a deliberately distinct concurrent call be a second
+    // job under the same digest (D6). Range validated by the inserter, not a CHECK.
+    bridgeSlot: smallint('bridge_slot'),
+    // The client's requested output budget, a number never text, kept for the re-delivery
+    // length check (the fingerprint ignores max_tokens, D4).
+    requestedMaxTokens: integer('requested_max_tokens'),
+    bridgeDeliveredAt: timestamp('bridge_delivered_at', { withTimezone: true }),
+    // The instant the claim stopped answering lookups (D6).
+    bridgeClosedAt: timestamp('bridge_closed_at', { withTimezone: true }),
+    // Set on a match adoption (D10) until the `custom_id` echo verifies.
+    bridgeEchoUnverified: boolean('bridge_echo_unverified').default(false).notNull(),
   },
   (t) => [
     index('batch_job_owner_idx').on(t.ownerUserId),
@@ -1480,6 +1528,52 @@ export const batchJobs = pgTable(
       'batch_job_terminal_at_pair',
       sql`(${t.terminalAt} IS NULL) = (${t.status} NOT IN (${sql.raw(BATCH_JOB_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))}))`,
     ),
+    check(
+      'batch_job_origin_valid',
+      sql`${t.origin} IN (${sql.raw(BATCH_JOB_ORIGINS.map((o) => `'${o}'`).join(', '))})`,
+    ),
+    // A `/v1/batches` job never carries claim state: no digest, slot, requested max tokens,
+    // delivery stamp or close, and never the unverified-echo flag.
+    check(
+      'batch_job_api_has_no_bridge_state',
+      sql`${t.origin} <> 'api' OR (${t.bridgeKey} IS NULL AND ${t.bridgeSlot} IS NULL AND ${t.requestedMaxTokens} IS NULL AND ${t.bridgeDeliveredAt} IS NULL AND ${t.bridgeClosedAt} IS NULL AND ${t.bridgeEchoUnverified} = false)`,
+    ),
+    // One OPEN claim per (owner, agent, digest, slot) while the job is live. A concurrent
+    // second claim is an `ON CONFLICT DO NOTHING` no-op (so Postgres writes no `Key (…)=(…)`
+    // DETAIL line carrying the digest, D5). The status list is the non-terminal set derived
+    // from `BATCH_JOB_TERMINAL_STATUSES`, never a second hand-typed list.
+    uniqueIndex('batch_job_bridge_claim_unique')
+      .on(t.ownerUserId, t.agentId, t.bridgeKey, t.bridgeSlot)
+      .where(
+        sql`${t.bridgeKey} IS NOT NULL AND ${t.bridgeClosedAt} IS NULL AND ${t.status} IN (${sql.raw(BATCH_JOB_NON_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))})`,
+      ),
+    // The lookup: an agent's rows for a digest, newest first. `DESC NULLS FIRST` is what a bare
+    // `ORDER BY submitted_at DESC` means, so the planner can serve that ordering from the index
+    // (drizzle's bare `.desc()` would emit `NULLS LAST`, an ordering no plain `DESC` query uses).
+    index('batch_job_bridge_lookup_idx')
+      .on(t.ownerUserId, t.agentId, t.bridgeKey, t.submittedAt.desc().nullsFirst())
+      .where(sql`${t.bridgeKey} IS NOT NULL`),
+    // The per-agent open-job cap counts live bridged rows.
+    index('batch_job_bridge_open_idx')
+      .on(t.ownerUserId, t.agentId)
+      .where(
+        sql`${t.origin} = 'bridge' AND ${t.status} NOT IN (${sql.raw(BATCH_JOB_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))})`,
+      ),
+    // The bridged lane polls the longest-unpolled live bridged row first; never-polled first.
+    index('batch_job_bridge_lane_idx')
+      .on(t.lastPolledAt.asc().nullsFirst())
+      .where(
+        sql`${t.origin} = 'bridge' AND ${t.status} NOT IN (${sql.raw(BATCH_JOB_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))})`,
+      ),
+    // The erasure sweep finds terminal rows still holding a digest.
+    index('batch_job_bridge_erasure_idx')
+      .on(t.terminalAt)
+      .where(sql`${t.bridgeKey} IS NOT NULL`),
+    // The already-held test (D10): is this upstream batch id on ANY row of the instance?
+    // Spans every owner, provider row and origin by design.
+    index('batch_job_upstream_batch_idx')
+      .on(t.upstreamBatchId)
+      .where(sql`${t.upstreamBatchId} IS NOT NULL`),
   ],
 );
 

@@ -1,13 +1,19 @@
 // add-batch-inference Phase B §4: the poller and the durable settlement against
 // real Postgres + Redis and the stub upstream — resumability (4.1), breaker
 // neutrality (4.2), exactly-once settlement (4.3), cancel completion (4.6),
-// metrics (4.7), the `batch.updated` nudge (4.8) and `batch_stalled` (4.10).
+// metrics (4.7), the `batch.updated` nudge (4.8) and `batch_stalled` (4.10); and, last, the
+// bridged poll lane (add-batch-bridge task 8.2).
 import type { BatchJobRow } from '@polyrouter/shared/server';
 import type { BatchAdapter, BatchListEntry } from '@polyrouter/data-plane';
+import { Queue } from 'bullmq';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { BatchPoller } from '../../src/batch/batch.poller';
+import { BRIDGE_QUEUE_NAME, BRIDGE_SCHEDULER_ID, BatchPoller } from '../../src/batch/batch.poller';
+import { BATCH_CONFIG, type BatchConfig } from '../../src/batch/batch.config';
+import { BRIDGE_WAKE_BUS } from '../../src/batch/bridge-wake.bus';
+import { BRIDGE_RUNTIME } from '../../src/bridge/bridge.config';
 import { BatchService } from '../../src/batch/batch.service';
+import { BatchSettlement } from '../../src/batch/batch-settlement';
 import { itemRowId } from '../../src/batch/batch-settlement';
 import { BudgetService } from '../../src/budgets/budget-service';
 import { periodInfo } from '../../src/budgets/period';
@@ -16,6 +22,21 @@ import type { DashboardEvent } from '../../src/events/dashboard-events';
 import { completeStubBatch, type StubBatch, type StubBatchResult } from '../proxy/stub-upstream';
 import { createBatchHarness, doc, item, type BatchHarness, type Tenant } from './harness';
 import { seedTenant } from './harness';
+import {
+  SUBMISSION_HOLD,
+  addTier,
+  backdate,
+  bridgeTenant,
+  eventually,
+  gate,
+  jobOf as bridgeJobOf,
+  jobsOf as bridgeJobsOf,
+  post as bridgePost,
+  rawCall,
+  runtime as bridgeDefaults,
+  stubOf,
+  wire,
+} from '../bridge/support';
 
 describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () => {
   let h: BatchHarness;
@@ -74,6 +95,8 @@ describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () =
       h.app.get(NotificationProducers),
       h.metrics,
       h.events,
+      h.app.get(BRIDGE_RUNTIME),
+      h.app.get(BRIDGE_WAKE_BUS),
     );
 
   beforeAll(async () => {
@@ -735,6 +758,8 @@ describe('cached and failed batch items — add-batch-cache-pricing', () => {
       h.app.get(NotificationProducers),
       h.metrics,
       h.events,
+      h.app.get(BRIDGE_RUNTIME),
+      h.app.get(BRIDGE_WAKE_BUS),
     );
   const antMessage = (id: string, usage: Record<string, unknown>): StubBatchResult['response'] => ({
     status_code: 200,
@@ -1108,4 +1133,308 @@ describe('cached and failed batch items — add-batch-cache-pricing', () => {
     expect((await jobOf(t, id)).settledCostMicros).toBe(micros(r.cost));
     expect((await jobOf(t, id)).settledCostMicros).toBeGreaterThan(0);
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-bridge task 8.2: the bridged poll lane (design D12). Its own queue, worker and
+// scheduler on `BATCH_BRIDGE_POLL_INTERVAL_MS`, a per-job Redis lease before any advance, and the
+// main sweep's backstop for a bridged row its lane has not polled for three of its intervals.
+// The harness keeps the lane's scheduler running here (at 1 s) for the first case, and the cases
+// that drive the lane by hand remove it first through a handle of their own.
+// ---------------------------------------------------------------------------------------------
+describe('the bridged poll lane — add-batch-bridge task 8.2', () => {
+  let h: BatchHarness;
+  let server: App;
+  let poller: BatchPoller;
+  let laneQueue: Queue;
+  let laneConnection: ReturnType<BatchHarness['redis']['duplicate']>;
+  const userIds: string[] = [];
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withPoller: true, withBridge: true, bridgePollMs: 1_000 });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    poller = h.poller!;
+    // A handle on the lane's queue, to remove its scheduler. BullMQ closes neither a connection
+    // it was handed nor a queue it did not create, so both are closed in `afterAll`.
+    laneConnection = h.redis.duplicate({ maxRetriesPerRequest: null });
+    laneConnection.on('error', () => {});
+    laneQueue = new Queue(BRIDGE_QUEUE_NAME, { connection: laneConnection });
+  }, 90_000);
+
+  afterAll(async () => {
+    await laneQueue.close();
+    laneConnection.disconnect();
+    await h.close(userIds);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const tenant = (label: string, budget: { amount: number } | null = null): Promise<Tenant> =>
+    bridgeTenant(h, userIds, label, { budget });
+
+  /** The lane's scheduler is gone: nothing runs the bridged lane unless a test drives it. */
+  const stopLane = async (): Promise<void> => {
+    await laneQueue.removeJobScheduler(BRIDGE_SCHEDULER_ID);
+    // An occurrence already running is allowed to finish.
+    await eventually(async () => {
+      const c = await laneQueue.getJobCounts('active', 'waiting', 'delayed');
+      return (c['active'] ?? 0) + (c['waiting'] ?? 0) + (c['delayed'] ?? 0) === 0;
+    }, 'the lane to go idle');
+  };
+
+  /** A bridged request on the OpenRouter-shaped stub, whose job exists upstream. */
+  async function bridgedJob(t: Tenant, label: string, shape: 'or' | 'oai' | 'ant' = 'or') {
+    const tier = await addTier(h, t, { tier: `t-${label}`, shape, model: `${label}-model` });
+    const body = wire('openai', tier.tier, { messages: [{ role: 'user', content: label }] });
+    // The job THIS request made (the claim commits detached from the answer).
+    const known = new Set((await bridgeJobsOf(h, t)).map((j) => j.id));
+    await bridgePost(server, t, 'openai', body, SUBMISSION_HOLD);
+    const job = await eventually(async () => {
+      const made = (await bridgeJobsOf(h, t)).find((j) => !known.has(j.id));
+      return made !== undefined && made.upstreamBatchId !== null ? made : null;
+    }, 'the create to land');
+    return { tier, body, job, upstream: await stubOf(h, t, job.id) };
+  }
+
+  const isTerminal = async (t: Tenant, id: string): Promise<BatchJobRow | null> => {
+    const row = await bridgeJobOf(h, t, id);
+    return ['completed', 'failed', 'expired', 'cancelled'].includes(row.status) ? row : null;
+  };
+
+  /** A poller with no in-memory state, sharing the app's singletons: another instance. */
+  const anotherInstance = (): BatchPoller =>
+    new BatchPoller(
+      h.redis,
+      h.port,
+      h.maintenance,
+      h.app.get<BatchConfig>(BATCH_CONFIG),
+      h.app.get(BatchService),
+      h.app.get(BatchSettlement),
+      h.app.get(BudgetService),
+      h.app.get(NotificationProducers),
+      h.metrics,
+      h.events,
+      h.app.get(BRIDGE_RUNTIME),
+      h.app.get(BRIDGE_WAKE_BUS),
+    );
+
+  it('a bridged job settles on its own lane while a long /v1/batches settlement holds the main sweep, and its waiter is woken', async () => {
+    const t = await tenant('lane-own');
+    // A `/v1/batches` job whose settlement the test holds open: the main sweep is busy with it.
+    const apiSubmit = await request(server)
+      .post('/v1/batches')
+      .set('Authorization', `Bearer ${t.key}`)
+      .set('Content-Type', 'application/json')
+      .send(doc('gpt-4o', [item('long')]));
+    expect(apiSubmit.status).toBe(202);
+    const apiId = apiSubmit.body.id as string;
+    completeStubBatch(
+      h.stub.batches.get((await h.port.batchJobs.findById(t.principal, apiId))!.upstreamBatchId!)!,
+    );
+    const held = gate();
+    let held_calls = 0;
+    const real = h.settlement!.settle.bind(h.settlement!);
+    jest.spyOn(h.settlement!, 'settle').mockImplementation(async (job, ...rest) => {
+      if (job.origin !== 'bridge') {
+        held_calls += 1;
+        await held.promise;
+      }
+      return real(job, ...rest);
+    });
+    const mainSweep = poller.sweep();
+    await eventually(() => held_calls > 0, 'the main sweep to be inside the long settlement');
+
+    // A bridged job, and a request held on it, while the main sweep is still occupied.
+    const { body, job, upstream } = await bridgedJob(t, 'lane-own');
+    const call = rawCall(server, t, 'openai', body, { 'x-polyrouter-bridge-hold': '30' });
+    try {
+      await eventually(() => h.waiters!.hasLiveWaiter(job.id), 'the request to be waiting');
+      completeStubBatch(upstream);
+      // The lane (1 s) settles it, with the long settlement STILL held open.
+      const done = await eventually(
+        () => isTerminal(t, job.id),
+        'the lane to settle the job',
+        90_000,
+      );
+      expect(done).toMatchObject({ status: 'completed', completedCount: 1, origin: 'bridge' });
+      expect(held_calls).toBeGreaterThan(0);
+      // Its waiter was woken: the held request ended without waiting out its 30 s hold.
+      const res = await call.done;
+      expect([200, 429]).toContain(res.status);
+      expect(Date.now() - done.terminalAt!.getTime()).toBeLessThan(25_000);
+      // The api job is still unsettled: the main sweep never moved.
+      expect((await h.port.batchJobs.findById(t.principal, apiId))!.status).not.toBe('completed');
+    } finally {
+      call.abort();
+      held.release();
+      await mainSweep;
+    }
+    // ... and settles once the main sweep is free.
+    expect((await h.port.batchJobs.findById(t.principal, apiId))!.status).toBe('completed');
+  }, 180_000);
+
+  it('two pollers on one Redis advance a job once: the holder of its lease advances, the other skips', async () => {
+    await stopLane();
+    const t = await tenant('lane-lease');
+    const { job } = await bridgedJob(t, 'lane-lease');
+    const first = anotherInstance();
+    const second = anotherInstance();
+    try {
+      // The first advance reaches the upstream and waits there, holding the lease.
+      let statusCalls = 0;
+      const upstreamGate = gate();
+      const svc = h.app.get(BatchService);
+      const realFor = svc.batchFor.bind(svc);
+      jest.spyOn(svc, 'batchFor').mockImplementation(async (principal, provider) => {
+        const inner = await realFor(principal, provider);
+        return {
+          ...inner,
+          status: async (id, ctx) => {
+            statusCalls += 1;
+            await upstreamGate.promise;
+            return inner.status(id, ctx);
+          },
+        };
+      });
+      const a = first.sweepBridged();
+      await eventually(() => statusCalls === 1, 'the first advance to reach the upstream');
+      // The second instance's occurrence meets the held lease and skips the job. (Bounded: with
+      // no lease it would queue behind the same gate and never return.)
+      const b = second.sweepBridged();
+      await Promise.race([b, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      expect(statusCalls).toBe(1);
+      upstreamGate.release();
+      await Promise.all([a, b]);
+      // One advance, one status call; the job moved once.
+      expect(statusCalls).toBe(1);
+      expect((await bridgeJobOf(h, t, job.id)).lastPolledAt).not.toBeNull();
+    } finally {
+      await first.onApplicationShutdown();
+      await second.onApplicationShutdown();
+    }
+  }, 120_000);
+
+  it('the main sweep leaves a recently polled bridged row to its lane, and advances, settles and releases a stale one when the lane has stopped', async () => {
+    await stopLane();
+    const t = await tenant('lane-backstop', { amount: 100 });
+    const { job, upstream } = await bridgedJob(t, 'lane-backstop');
+    const spendKey = h.counter.key(
+      t.userId,
+      'global',
+      'global',
+      'month',
+      periodInfo('month', new Date()).periodId,
+      'notional',
+    );
+    const pending = async (): Promise<number> =>
+      (await h.counter.readWithPending([spendKey]))[0]!.pending;
+    expect(await pending()).toBe(job.reservedCeilingMicros);
+    expect(job.reservedCeilingMicros).toBeGreaterThan(0);
+
+    completeStubBatch(upstream);
+    // Polled just now: the lane owns it, so the main sweep leaves it alone.
+    await h.pool.query(`UPDATE batch_job SET last_polled_at = now() WHERE id = $1`, [job.id]);
+    await poller.sweep();
+    expect((await bridgeJobOf(h, t, job.id)).status).not.toBe('completed');
+    expect(await pending()).toBe(job.reservedCeilingMicros);
+
+    // The lane has not polled it for more than three of its intervals: the main sweep takes it,
+    // settles it and releases its reservation.
+    await h.pool.query(
+      `UPDATE batch_job SET last_polled_at = now() - interval '10 seconds' WHERE id = $1`,
+      [job.id],
+    );
+    await poller.sweep();
+    const done = await bridgeJobOf(h, t, job.id);
+    expect(done).toMatchObject({ status: 'completed', completedCount: 1 });
+    expect(await pending()).toBe(0);
+  }, 120_000);
+
+  it('a never-polled bridged row is the main sweep’s only once it is older than three lane intervals', async () => {
+    await stopLane();
+    const t = await tenant('lane-never-polled');
+    const { job, upstream } = await bridgedJob(t, 'lane-never-polled');
+    completeStubBatch(upstream);
+    await h.pool.query(`UPDATE batch_job SET last_polled_at = NULL WHERE id = $1`, [job.id]);
+    // Submitted a moment ago and never polled: still the lane's.
+    await poller.sweep();
+    expect((await bridgeJobOf(h, t, job.id)).status).not.toBe('completed');
+    // Submitted long ago and never polled: a lane that never started still gets it done.
+    await backdate(h, job.id, 60_000);
+    await poller.sweep();
+    expect((await bridgeJobOf(h, t, job.id)).status).toBe('completed');
+  }, 120_000);
+
+  it('with BATCH_ENABLED off the lane still settles a bridged job', async () => {
+    await stopLane();
+    const t = await tenant('lane-disabled');
+    const { job, upstream } = await bridgedJob(t, 'lane-disabled');
+    completeStubBatch(upstream);
+    const cfg = h.app.get<BatchConfig>(BATCH_CONFIG) as {
+      -readonly [K in keyof BatchConfig]: BatchConfig[K];
+    };
+    const was = cfg.enabled;
+    cfg.enabled = false;
+    try {
+      await poller.sweepBridged();
+    } finally {
+      cfg.enabled = was;
+    }
+    expect(await bridgeJobOf(h, t, job.id)).toMatchObject({
+      status: 'completed',
+      completedCount: 1,
+    });
+  }, 120_000);
+
+  it('each lane occurrence runs the claim maintenance: it releases an ambiguous create, closes an expired claim and erases an old digest', async () => {
+    await stopLane();
+    const t = await tenant('lane-maintenance');
+
+    // (1) An ambiguous OpenAI create never found, past the release window: the claim is released.
+    const lost = await addTier(h, t, {
+      tier: 't-lane-lost',
+      shape: 'oai',
+      model: 'lane-maintenance-createlost',
+    });
+    await bridgePost(server, t, 'openai', wire('openai', lost.tier), SUBMISSION_HOLD);
+    const unadopted = await eventually(
+      async () => (await bridgeJobsOf(h, t))[0] ?? null,
+      'the claim to commit',
+    );
+    expect(unadopted.upstreamBatchId).toBeNull();
+    await backdate(h, unadopted.id, bridgeDefaults.submissionUnknownMs + 60_000);
+
+    // (2) A completed result delivered longer ago than the grace: the claim is closed.
+    const ok = await bridgedJob(t, 'lane-maintenance-ok');
+    completeStubBatch(ok.upstream);
+    await poller.sweepBridged();
+    expect((await bridgeJobOf(h, t, ok.job.id)).status).toBe('completed');
+    expect(await h.port.bridge.stampDelivered(t.principal, ok.job.id)).toBe(true);
+    await h.pool.query(
+      `UPDATE batch_job SET bridge_delivered_at = now() - ($2::double precision * interval '1 millisecond') WHERE id = $1`,
+      [ok.job.id, bridgeDefaults.redeliveryGraceMs + 60_000],
+    );
+
+    // (3) A claim closed longer ago than the resubmission window: its digest is erased.
+    const old = await bridgedJob(t, 'lane-maintenance-old');
+    completeStubBatch(old.upstream);
+    await poller.sweepBridged();
+    await h.pool.query(
+      `UPDATE batch_job SET bridge_closed_at = now() - ($2::double precision * interval '1 millisecond') WHERE id = $1`,
+      [old.job.id, bridgeDefaults.resubmitWindowMs + 60_000],
+    );
+
+    // One occurrence of the lane does all three.
+    await poller.sweepBridged();
+    expect((await bridgeJobOf(h, t, unadopted.id)).bridgeClosedAt).not.toBeNull();
+    expect((await bridgeJobOf(h, t, ok.job.id)).bridgeClosedAt).not.toBeNull();
+    const digest = await h.pool.query<{ held: boolean }>(
+      `SELECT bridge_key IS NOT NULL AS held FROM batch_job WHERE id = $1`,
+      [old.job.id],
+    );
+    expect(digest.rows[0]!.held).toBe(false);
+  }, 120_000);
 });

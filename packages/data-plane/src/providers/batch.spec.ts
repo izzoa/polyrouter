@@ -16,6 +16,7 @@ const limits = (textOnly: boolean): BatchLimits => ({
   customIdPattern: null,
   completionWindowMs: 86_400_000,
   textOnly,
+  echoesJobId: false,
 });
 
 const TEXT_ONLY = limits(true);

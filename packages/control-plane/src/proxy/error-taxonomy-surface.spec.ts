@@ -19,9 +19,20 @@ import {
 } from '../batch/batch-errors';
 import type { BudgetHit } from '../budgets/budget-service';
 import {
+  BRIDGE_ERROR_KINDS,
+  BRIDGE_MAP,
+  BridgeRequired,
+  DETERMINISTIC_ITEM_KINDS,
   ProxyError,
   asProxyError,
   badRequest,
+  batchExpired,
+  batchFailed,
+  bridgeCapacity,
+  bridgeClientUnconfigured,
+  bridgeError,
+  bridgePending,
+  bridgedItemError,
   budgetBlocked,
   budgetEnforcementUnavailable,
   internalError,
@@ -33,6 +44,8 @@ import {
   serviceUnavailable,
   toProxyError,
   unauthorized,
+  type BridgeErrorKind,
+  type BridgeFixedKind,
   type ClientProtocol,
 } from './proxy-errors';
 
@@ -484,4 +497,404 @@ describe('a ProxyError may carry response headers', () => {
       expect(Object.isFrozen(err.headers)).toBe(true);
     },
   );
+});
+
+// add-batch-bridge (inference-proxy › "Every bridge kind is distinguishable in both envelopes",
+// "A pending bridged request is told to retry, in either envelope", "A bridged job's failure
+// reaches the caller with an honest retry signal"; design D16). The mapping half: each kind's
+// status, type, fixed message and headers, in both envelopes. The HTTP proof of each kind
+// through the filter and the stream is task 12.1.
+describe('the batch bridge kinds (add-batch-bridge)', () => {
+  const PROTOCOLS: readonly ClientProtocol[] = ['openai', 'anthropic'];
+  const RETRY = { 'retry-after': '10', 'x-should-retry': 'true' } as const;
+  const NO_RETRY = { 'x-should-retry': 'false' } as const;
+
+  /** [kind, status, type, OpenAI code, fixed message, headers, constructor]. */
+  type Row = readonly [
+    kind: BridgeErrorKind,
+    status: number,
+    type: string,
+    code: string,
+    message: string,
+    headers: Record<string, string>,
+    make: () => ProxyError,
+  ];
+  const ROWS: readonly Row[] = [
+    [
+      'batch_pending',
+      429,
+      'rate_limit_error',
+      'batch_pending',
+      'the batch job serving this request has not finished; retry after the indicated delay',
+      RETRY,
+      () => bridgePending(10),
+    ],
+    [
+      'bridge_capacity',
+      429,
+      'rate_limit_error',
+      'bridge_capacity',
+      'too many batch-bridged requests are open or were recently retried for this agent; retry after the indicated delay',
+      RETRY,
+      () => bridgeCapacity(10),
+    ],
+    [
+      'batch_failed',
+      502,
+      'api_error',
+      'batch_failed',
+      'the batch job serving this request failed',
+      RETRY,
+      () => batchFailed({ retry: true, retryAfterS: 10 }),
+    ],
+    [
+      'batch_expired',
+      504,
+      'api_error',
+      'batch_expired',
+      'the batch job serving this request expired before it completed',
+      RETRY,
+      () => batchExpired(10),
+    ],
+    [
+      'bridge_client_unconfigured',
+      400,
+      'invalid_request_error',
+      'bridge_client_unconfigured',
+      'this agent is not marked bridge-ready; configure its client for long waits (see the batch bridge recipe) and mark it ready in the dashboard',
+      {},
+      () => bridgeClientUnconfigured(),
+    ],
+    [
+      'batch_not_supported_disabled',
+      400,
+      'invalid_request_error',
+      'batch_not_supported',
+      'batches are disabled on this instance',
+      NO_RETRY,
+      () => bridgeError('batch_not_supported_disabled'),
+    ],
+    [
+      'batch_not_supported_no_seam',
+      400,
+      'invalid_request_error',
+      'batch_not_supported',
+      'the batch-reserved model this tier would use has no batch API',
+      NO_RETRY,
+      () => bridgeError('batch_not_supported_no_seam'),
+    ],
+    [
+      'batch_item_invalid_text_only',
+      400,
+      'invalid_request_error',
+      'batch_item_invalid',
+      "this request cannot be served by a batch: the tier's batch model accepts text only",
+      NO_RETRY,
+      () => bridgeError('batch_item_invalid_text_only'),
+    ],
+    [
+      'batch_item_invalid_max_tokens',
+      400,
+      'invalid_request_error',
+      'batch_item_invalid',
+      "this request cannot be served by a batch: the requested max tokens exceed the batch model's output limit",
+      NO_RETRY,
+      () => bridgeError('batch_item_invalid_max_tokens'),
+    ],
+    [
+      'batch_unbounded',
+      400,
+      'invalid_request_error',
+      'batch_unbounded',
+      BATCH_ERROR_MAP.batch_unbounded.message,
+      NO_RETRY,
+      () => bridgeError('batch_unbounded'),
+    ],
+    [
+      'batch_results_expired',
+      410,
+      'invalid_request_error',
+      'batch_results_expired',
+      'the batch job serving this request finished, but its results are no longer available',
+      NO_RETRY,
+      () => bridgeError('batch_results_expired'),
+    ],
+  ];
+  const ERRORS = ROWS.map(([kind, , , , , , make]) => [kind, make()] as const);
+
+  it('the table covers every bridge kind, and the map is total over the same list', () => {
+    expect(ROWS.map((r) => r[0]).sort()).toEqual([...BRIDGE_ERROR_KINDS].sort());
+    expect(Object.keys(BRIDGE_MAP).sort()).toEqual([...BRIDGE_ERROR_KINDS].sort());
+  });
+
+  it.each(ROWS.map((r) => [r[0], r] as const))(
+    '%s carries its stated status, type, code, fixed message and headers',
+    (_kind, [, status, type, code, message, headers, make]) => {
+      const err = make();
+      expect([err.status, err.errorType, err.code, err.publicMessage]).toEqual([
+        status,
+        type,
+        code,
+        message,
+      ]);
+      expect(err.headers).toEqual(headers);
+      expect(Object.isFrozen(err.headers)).toBe(true);
+    },
+  );
+
+  it.each(ROWS.map((r) => [r[0], r] as const))(
+    '%s renders both envelopes: the OpenAI one with its code, the Anthropic one with none',
+    (_kind, [, status, type, code, message, , make]) => {
+      const openai = renderProxyError(make(), 'openai');
+      expect(openai.status).toBe(status);
+      expect(openai.body).toEqual({ error: { message, type, code } });
+      const anthropic = renderProxyError(make(), 'anthropic');
+      expect(anthropic.status).toBe(status);
+      expect(anthropic.body).toEqual({ type: 'error', error: { type, message } });
+      expect(JSON.stringify(anthropic.body)).not.toContain('code');
+    },
+  );
+
+  it('no (status, message) pair repeats across the resolver, provider and bridge kinds, in the Anthropic shape', () => {
+    const pair = (proxied: ProxyError): string => {
+      const r = renderProxyError(proxied, 'anthropic');
+      return `${String(r.status)}|${(r.body as { error: { message: string } }).error.message}`;
+    };
+    const seen = [
+      ...ROUTE_ERROR_KINDS.map((kind) => pair(routeError({ error: kind, detail: 'x' }))),
+      ...PROVIDER_ERROR_KINDS.map((kind) =>
+        pair(providerErrorToProxy(new ProviderError(kind, 'x'))),
+      ),
+      ...ERRORS.map(([, err]) => pair(err)),
+    ];
+    expect(new Set(seen).size).toBe(
+      ROUTE_ERROR_KINDS.length + PROVIDER_ERROR_KINDS.length + BRIDGE_ERROR_KINDS.length,
+    );
+  });
+
+  it('batch_pending is distinct from every other 429 by its message alone', () => {
+    const message = (e: ProxyError): string => e.publicMessage;
+    const pending = message(bridgePending(10));
+    for (const kind of PROVIDER_ERROR_KINDS) {
+      const other = providerErrorToProxy(new ProviderError(kind, 'x'));
+      if (other.status === 429) expect(message(other)).not.toBe(pending);
+    }
+    expect(message(bridgeCapacity(10))).not.toBe(pending);
+  });
+
+  it('every message is a constant: it names no tier key, model id, digest, custom_id, spend figure or upstream text', () => {
+    // The constructors take no value that could reach a message, so a constant is the whole
+    // guarantee; the checks below pin that none of the wording drifts toward one. The reused
+    // `batch_unbounded` is the existing `/v1/batches` message, which names the cost it could
+    // not bound (in words, no figure) and is exempt from the spend-wording check.
+    for (const [kind, err] of ERRORS) {
+      expect(err.publicMessage).not.toMatch(/custom_id|digest|sha|hmac|bridge_key/i);
+      expect(err.publicMessage).not.toMatch(/\d/); // no figure, key or id
+      expect(err.publicMessage).not.toContain('$');
+      if (kind !== 'batch_unbounded') {
+        expect(err.publicMessage).not.toMatch(/spend|budget|cost|credit|price/i);
+      }
+    }
+    // The pending/failed/expired/capacity kinds also carry no tier or model wording of any kind.
+    for (const err of [
+      bridgePending(10),
+      bridgeCapacity(10),
+      batchFailed({ retry: false }),
+      batchExpired(10),
+    ]) {
+      expect(err.publicMessage).not.toMatch(/tier|model|limit/i);
+    }
+    expect(BRIDGE_MAP.batch_unbounded.message).toBe(BATCH_ERROR_MAP.batch_unbounded.message);
+    expect(BRIDGE_MAP.batch_unbounded.status).toBe(BATCH_ERROR_MAP.batch_unbounded.status);
+  });
+
+  it('no bridge answer carries an anthropic-ratelimit-* header or uses status 529', () => {
+    for (const [, err] of ERRORS) {
+      expect(err.status).not.toBe(529);
+      for (const name of Object.keys(err.headers)) {
+        expect(name.toLowerCase()).not.toMatch(/^anthropic-ratelimit-/);
+      }
+    }
+  });
+
+  it('no constructor sets x-polyrouter-batch-id: the waiter binding decides which answers carry it', () => {
+    const everything: ProxyError[] = [
+      ...ERRORS.map(([, e]) => e),
+      batchFailed({ retry: false }),
+      ...PROVIDER_ERROR_KINDS.flatMap((kind) => [
+        bridgedItemError({ kind }),
+        bridgedItemError({ kind }, { retryAfterS: 10 }),
+      ]),
+    ];
+    for (const err of everything) {
+      expect(Object.keys(err.headers).map((h) => h.toLowerCase())).not.toContain(
+        'x-polyrouter-batch-id',
+      );
+    }
+  });
+
+  it.each(PROTOCOLS)(
+    'proxyErrorFrame is byte-identical with and without headers for every bridge kind (%s)',
+    (protocol) => {
+      for (const [, err] of ERRORS) {
+        const bare = new ProxyError(err.status, err.publicMessage, err.errorType, err.code);
+        const frame = proxyErrorFrame(protocol, err);
+        expect(frame).toBe(proxyErrorFrame(protocol, bare));
+        expect(frame).not.toContain('retry-after');
+        expect(frame).not.toContain('x-should-retry');
+      }
+    },
+  );
+
+  describe('Retry-After', () => {
+    it('is whole seconds, never above 60 and never below 1, whatever the caller computed', () => {
+      const retryAfter = (e: ProxyError): string | undefined => e.headers['retry-after'];
+      expect(retryAfter(bridgePending(10))).toBe('10');
+      expect(retryAfter(bridgePending(60))).toBe('60');
+      expect(retryAfter(bridgePending(61))).toBe('60');
+      expect(retryAfter(bridgePending(100_000))).toBe('60');
+      expect(retryAfter(bridgePending(0))).toBe('1');
+      expect(retryAfter(bridgePending(-5))).toBe('1');
+      expect(retryAfter(bridgeCapacity(4.2))).toBe('5'); // rounded UP, so the retry never lands early
+      expect(retryAfter(batchExpired(Number.NaN))).toBe('60');
+      expect(retryAfter(batchFailed({ retry: true, retryAfterS: 900 }))).toBe('60');
+      expect(retryAfter(bridgedItemError({ kind: 'rate_limit' }, { retryAfterS: 900 }))).toBe('60');
+    });
+
+    it('batch_failed carries none for an owner cancel, and x-should-retry: false', () => {
+      expect(batchFailed({ retry: false }).headers).toEqual({ 'x-should-retry': 'false' });
+      expect(batchFailed({ retry: true, retryAfterS: 7 }).headers).toEqual({
+        'retry-after': '7',
+        'x-should-retry': 'true',
+      });
+    });
+  });
+
+  describe('bridgedItemError (a failed item, or a create the upstream rejected)', () => {
+    const DETERMINISTIC: readonly string[] = DETERMINISTIC_ITEM_KINDS;
+
+    it('names exactly the five deterministic kinds', () => {
+      expect([...DETERMINISTIC_ITEM_KINDS].sort()).toEqual([
+        'bad_request',
+        'content_policy',
+        'permission',
+        'policy_block',
+        'unknown_model',
+      ]);
+      // each is a real provider kind
+      for (const kind of DETERMINISTIC_ITEM_KINDS) {
+        expect(PROVIDER_ERROR_KINDS).toContain(kind);
+      }
+    });
+
+    it.each([...PROVIDER_ERROR_KINDS])(
+      '%s keeps the provider mapping and carries x-should-retry by kind, with no Retry-After for a failed item',
+      (kind) => {
+        const mapped = providerErrorToProxy(new ProviderError(kind, 'x'));
+        const item = bridgedItemError({ kind });
+        expect([item.status, item.errorType, item.code, item.publicMessage]).toEqual([
+          mapped.status,
+          mapped.errorType,
+          mapped.code,
+          mapped.publicMessage,
+        ]);
+        // exactly the deterministic kinds are not retryable; every other kind is, including
+        // `insufficient_funds`, `upstream_rejected` and the plan kinds (U5 A1)
+        expect(item.headers).toEqual({
+          'x-should-retry': DETERMINISTIC.includes(kind) ? 'false' : 'true',
+        });
+        expect('retry-after' in item.headers).toBe(false);
+      },
+    );
+
+    it.each([...PROVIDER_ERROR_KINDS])(
+      '%s as a rejected create adds Retry-After only when it is retryable',
+      (kind) => {
+        const create = bridgedItemError({ kind }, { retryAfterS: 10 });
+        if (DETERMINISTIC.includes(kind)) {
+          expect(create.headers).toEqual({ 'x-should-retry': 'false' });
+        } else {
+          expect(create.headers).toEqual({ 'x-should-retry': 'true', 'retry-after': '10' });
+        }
+      },
+    );
+
+    it('names the transient create rejections the spec lists', () => {
+      for (const kind of [
+        'rate_limit',
+        'unavailable',
+        'insufficient_funds',
+        'upstream_rejected',
+        'plan_inactive',
+        'oversized_response',
+        'auth',
+        'credential',
+      ] as const) {
+        expect(bridgedItemError({ kind }, { retryAfterS: 10 }).headers).toEqual({
+          'x-should-retry': 'true',
+          'retry-after': '10',
+        });
+      }
+      expect(bridgedItemError({ kind: 'bad_request' }, { retryAfterS: 10 }).headers).toEqual({
+        'x-should-retry': 'false',
+      });
+    });
+
+    it('never forwards the provider error’s own Retry-After', () => {
+      // A ProviderError cannot carry the header (its meta has no such field), and a bridged
+      // answer reads only the kind; pin the property from the answer's side.
+      const upstream = new ProviderError('rate_limit', 'x', { status: 429 });
+      Object.assign(upstream, { retryAfter: 3600, headers: { 'retry-after': '3600' } });
+      expect(bridgedItemError(upstream).headers).toEqual({ 'x-should-retry': 'true' });
+      expect(bridgedItemError(upstream, { retryAfterS: 12 }).headers).toEqual({
+        'x-should-retry': 'true',
+        'retry-after': '12',
+      });
+    });
+
+    it('accepts a ProviderError as well as a bare kind', () => {
+      const asError = bridgedItemError(new ProviderError('content_policy', 'x'));
+      const asKind = bridgedItemError({ kind: 'content_policy' });
+      expect([asError.status, asError.publicMessage, asError.headers]).toEqual([
+        asKind.status,
+        asKind.publicMessage,
+        asKind.headers,
+      ]);
+    });
+  });
+
+  describe('BridgeRequired', () => {
+    it.each(PROTOCOLS)(
+      'an uncaught hand-off renders batch_reserved_tier today (%s)',
+      (protocol) => {
+        const handoff = new BridgeRequired({ kind: 'claim' });
+        const today = routeError({ error: 'batch_reserved_tier', detail: 'any-tier' });
+        expect(handoff).toBeInstanceOf(ProxyError);
+        expect(renderProxyError(handoff, protocol)).toEqual(renderProxyError(today, protocol));
+        expect(handoff.headers).toEqual({});
+      },
+    );
+
+    it('is carried through asProxyError and toProxyError unchanged, with its payload', () => {
+      const payload = { kind: 'attach', job: 'j1' } as const;
+      const handoff = new BridgeRequired(payload);
+      expect(asProxyError(handoff)).toBe(handoff);
+      expect(toProxyError(handoff)).toBe(handoff);
+      expect(handoff.payload).toBe(payload);
+      expect(handoff.name).toBe('BridgeRequired');
+    });
+  });
+
+  it('bridgeError accepts exactly the kinds whose headers are fixed', () => {
+    const fixed: readonly BridgeFixedKind[] = [
+      'bridge_client_unconfigured',
+      'batch_not_supported_disabled',
+      'batch_not_supported_no_seam',
+      'batch_item_invalid_text_only',
+      'batch_item_invalid_max_tokens',
+      'batch_unbounded',
+      'batch_results_expired',
+    ];
+    for (const kind of fixed) expect(bridgeError(kind).code).toBe(BRIDGE_MAP[kind].code);
+  });
 });

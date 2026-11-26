@@ -1,5 +1,6 @@
 // Routing-config e2e (real Postgres). Stub principal guard (no better-auth);
 // each tenant's default tier + provider/models are seeded through the port.
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   Injectable,
   UnauthorizedException,
@@ -146,6 +147,8 @@ describe('routing-config e2e', () => {
 
   const asA = (m: 'get' | 'post' | 'patch' | 'delete' | 'put', path: string) =>
     request(server)[m](path).set('x-test-user', A.userId);
+  const asB = (m: 'get' | 'post' | 'patch' | 'delete' | 'put', path: string) =>
+    request(server)[m](path).set('x-test-user', B.userId);
 
   // --- tiers ---
 
@@ -737,6 +740,198 @@ describe('routing-config e2e', () => {
     expect(await port.routingEntries.listForTier(A.principal, tier.body.id)).toHaveLength(0);
   });
 
+  // --- the batch bridge's opt-in (add-batch-bridge task 5.2) ---
+
+  /** One open bridged job for `tierKey`, seeded through the real claim accessor. */
+  const seedOpenBridgedJob = async (tenant: Tenant, tierKey: string): Promise<void> => {
+    const agentId = (
+      await pool.query<{ id: string }>(
+        `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+         VALUES (gen_random_uuid(), $1, 'bridge-agent', $2, $3, 'curl') RETURNING id`,
+        [tenant.userId, randomBytes(32).toString('hex'), `poly_${randomUUID().slice(0, 12)}`],
+      )
+    ).rows[0]!.id;
+    const claimed = await port.bridge.claim(
+      tenant.principal,
+      {
+        job: {
+          id: randomUUID(),
+          agentId,
+          providerId: 'prov-1',
+          modelId: 'model-1',
+          tierAssigned: tierKey,
+          endpoint: '/v1/messages',
+          protocol: 'anthropic_compatible',
+          providerKind: 'api_key',
+          itemCount: 1,
+          estimatedInputTokens: 120,
+          priceMode: 'batch',
+          inputPriceSnapshot: 1.5,
+          outputPriceSnapshot: 7.5,
+          cacheReadPriceSnapshot: null,
+          cacheWritePriceSnapshot: null,
+          cacheWrite1hPriceSnapshot: null,
+          priceVersionId: null,
+          priceSource: 'bundled',
+          reservedCeilingMicros: 5_000,
+          completionWindowMs: 86_400_000,
+        },
+        bridgeKey: randomBytes(32).toString('hex'),
+        bridgeSlot: 0,
+        requestedMaxTokens: 4_096,
+        limits: {
+          maxOpenPerAgent: 16,
+          maxResubmits: 3,
+          resubmitWindowMs: 3_600_000,
+          identicalSlots: 4,
+          retryAfterS: 10,
+          drainHorizonMs: 90_000_000,
+        },
+      },
+      () => undefined,
+    );
+    expect('row' in claimed).toBe(true);
+  };
+
+  it('opts a tier into the bridge only when it can be bridged, and states the open work (task 5.2)', async () => {
+    type TierBody = { id: string; key: string; interactiveMode: string; openBridgedJobs?: number };
+    const entriesOf = (tierId: string) => `/api/routing/tiers/${tierId}/entries`;
+
+    // A tier is always created refusing; a create body naming the mode is a 400 that creates
+    // nothing (the whitelist), not a silently ignored field.
+    const created = await asA('post', '/api/routing/tiers').send({ key: 'bridged' });
+    expect(created.status).toBe(201);
+    expect((created.body as TierBody).interactiveMode).toBe('refuse');
+    const id = (created.body as TierBody).id;
+    for (const mode of ['bridge', 'refuse']) {
+      const refused = await asA('post', '/api/routing/tiers').send({
+        key: `named-${mode}`,
+        interactiveMode: mode,
+      });
+      expect(refused.status).toBe(400);
+    }
+    const listed = await asA('get', '/api/routing/tiers');
+    expect(listed.body.some((t: TierBody) => t.key.startsWith('named-'))).toBe(false);
+    expect(listed.body.every((t: TierBody) => typeof t.interactiveMode === 'string')).toBe(true);
+
+    // An empty tier is refused by name, and nothing changes.
+    const empty = await asA('patch', `/api/routing/tiers/${id}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(empty.status).toBe(422);
+    expect(String(empty.body.message)).toMatch(/no entries/);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('refuse');
+
+    // A mixed tier is refused by name.
+    await asA('put', entriesOf(id))
+      .send({ entries: [{ modelId: A.batchModelId, mode: 'batch' }, { modelId: A.modelIds[0] }] })
+      .expect(200);
+    const mixed = await asA('patch', `/api/routing/tiers/${id}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(mixed.status).toBe(422);
+    expect(String(mixed.body.message)).toMatch(/reserved for batch/);
+
+    // A tier whose first reserved entry has no batch seam is refused by name. The PUT would
+    // refuse that reservation, so the chain is stored through the port: the question here is
+    // what the PATCH decides about a STORED chain.
+    await port.routingEntries.replaceForTier(A.principal, id, [
+      { modelId: A.modelIds[0]!, mode: 'batch' },
+    ]);
+    const noSeam = await asA('patch', `/api/routing/tiers/${id}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(noSeam.status).toBe(422);
+    expect(String(noSeam.body.message)).toMatch(/no batch API/);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('refuse');
+
+    // Wholly reserved, led by a seam-bearing entry: accepted, and every later read says so.
+    await asA('put', entriesOf(id))
+      .send({ entries: [{ modelId: A.batchModelId, mode: 'batch' }] })
+      .expect(200);
+    const opted = await asA('patch', `/api/routing/tiers/${id}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(opted.status).toBe(200);
+    expect((opted.body as TierBody).interactiveMode).toBe('bridge');
+    expect((opted.body as TierBody).openBridgedJobs).toBeUndefined();
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('bridge');
+    expect(
+      (await asA('get', '/api/routing/tiers')).body.find((t: TierBody) => t.id === id)
+        .interactiveMode,
+    ).toBe('bridge');
+
+    // A chain edit never fails on the tier's mode, and leaves the bridge stored but inert.
+    await asA('put', entriesOf(id))
+      .send({ entries: [{ modelId: A.batchModelId, mode: 'batch' }, { modelId: A.modelIds[1] }] })
+      .expect(200);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('bridge');
+    await asA('put', entriesOf(id)).send({ modelIds: [] }).expect(200);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('bridge');
+    // ...and an EMPTY stored-bridge tier cannot be opted in afresh, but a wholly reserved
+    // chain still saves without refusal.
+    await asA('put', entriesOf(id))
+      .send({ entries: [{ modelId: A.batchModelId, mode: 'batch' }] })
+      .expect(200);
+
+    // The default tier is never bridged, even wholly reserved; the store says so too.
+    const defaultId = (await asA('get', '/api/routing/tiers')).body.find(
+      (t: TierBody) => t.key === 'default',
+    ).id as string;
+    await asA('put', entriesOf(defaultId))
+      .send({ entries: [{ modelId: A.batchModelId, mode: 'batch' }] })
+      .expect(200);
+    const onDefault = await asA('patch', `/api/routing/tiers/${defaultId}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(onDefault.status).toBe(422);
+    expect((await asA('get', `/api/routing/tiers/${defaultId}`)).body.interactiveMode).toBe(
+      'refuse',
+    );
+    await expect(
+      pool.query(`UPDATE tier SET interactive_mode = 'bridge' WHERE id = $1`, [defaultId]),
+    ).rejects.toThrow(/tier_default_never_bridged/);
+    // Leave the default tier as the other tests expect to find it.
+    await asA('put', entriesOf(defaultId)).send({ modelIds: A.modelIds }).expect(200);
+
+    // Another value, or an explicit null, is a 400.
+    for (const bad of ['maybe', null, 7]) {
+      expect(
+        (await asA('patch', `/api/routing/tiers/${id}`).send({ interactiveMode: bad })).status,
+      ).toBe(400);
+    }
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.interactiveMode).toBe('bridge');
+
+    // Turning it off is always accepted and states the open work, owner-scoped by tier key.
+    await seedOpenBridgedJob(A, 'bridged');
+    await seedOpenBridgedJob(A, 'bridged');
+    await seedOpenBridgedJob(B, 'bridged'); // another tenant's tier of the same key: not counted
+    const off = await asA('patch', `/api/routing/tiers/${id}`).send({ interactiveMode: 'refuse' });
+    expect(off.status).toBe(200);
+    expect((off.body as TierBody).interactiveMode).toBe('refuse');
+    expect((off.body as TierBody).openBridgedJobs).toBe(2);
+    // refuse is accepted on any chain, with nothing open: reports zero.
+    const plain = await asA('post', '/api/routing/tiers').send({ key: 'plain-tier' });
+    const plainOff = await asA('patch', `/api/routing/tiers/${plain.body.id}`).send({
+      interactiveMode: 'refuse',
+    });
+    expect(plainOff.status).toBe(200);
+    expect((plainOff.body as TierBody).openBridgedJobs).toBe(0);
+    await asA('delete', `/api/routing/tiers/${plain.body.id}`).expect(200);
+
+    // A delete succeeds and reports the work it ends; the jobs themselves remain.
+    const del = await asA('delete', `/api/routing/tiers/${id}`);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ deleted: true, openBridgedJobs: 2 });
+    const left = await pool.query<{ n: string }>(
+      `SELECT count(*) AS n FROM batch_job WHERE owner_user_id = $1 AND tier_assigned = 'bridged'`,
+      [A.userId],
+    );
+    expect(Number(left.rows[0]!.n)).toBe(2);
+    // Another tenant cannot read A's tier mode, switch it, or learn its open count.
+    expect((await asB('get', `/api/routing/tiers/${id}`)).status).toBe(404);
+  });
+
   // --- tenant isolation ---
 
   it('never leaks another tenant’s tiers, entries, or rules by id', async () => {
@@ -747,9 +942,6 @@ describe('routing-config e2e', () => {
       headerValue: 'iso',
       target: 'tier:default',
     });
-    const asB = (m: 'get' | 'patch' | 'delete' | 'put', path: string) =>
-      request(server)[m](path).set('x-test-user', B.userId);
-
     expect((await asB('get', `/api/routing/tiers/${aDefault}`)).status).toBe(404);
     expect(
       (await asB('patch', `/api/routing/tiers/${aDefault}`).send({ displayName: 'x' })).status,

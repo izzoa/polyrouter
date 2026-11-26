@@ -646,6 +646,7 @@ describe('a target tier wholly reserved for batch (task 6.3)', () => {
 
   const NOW = '2026-07-15T00:00:00.000Z';
   const tier = (key: string): TierDto => ({
+    interactiveMode: 'refuse',
     id: `t-${key}`,
     key,
     displayName: null,

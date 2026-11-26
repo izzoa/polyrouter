@@ -116,6 +116,9 @@ export interface Agent {
   prefix: string;
   lastUsedAt: string | null;
   createdAt: string;
+  /** The owner's attestation that the agent's client is set up for the batch bridge's long
+   * waits (add-batch-bridge). */
+  bridgeReady: boolean;
 }
 
 /** Dashboard session identity, from `GET /api/me`. */

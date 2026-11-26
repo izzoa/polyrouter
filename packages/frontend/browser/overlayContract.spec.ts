@@ -10,7 +10,17 @@
  * silently dropping focus and re-entering the layer order mid-interaction.
  */
 import { expect, test, type Page } from '@playwright/test';
-import { INSPECTOR_SURFACES, SURFACES, harnessUrl, presentsAt, type Surface } from './overlays';
+import {
+  BRIDGE_CONFIRM,
+  BRIDGE_QUERY,
+  BRIDGE_SWITCH,
+  INSPECTOR_SURFACES,
+  SURFACES,
+  harnessUrl,
+  openBridgeConfirm,
+  presentsAt,
+  type Surface,
+} from './overlays';
 
 /** Opens the harness — on the query a surface needs, when it needs one. */
 async function open(page: Page, surface: Pick<Surface, 'query'> = {}): Promise<void> {
@@ -282,6 +292,71 @@ for (const vp of [
       expect((await layers(page)).map((l) => l.kind)).toEqual(['dialog']);
     });
 
+    test('the bridge terms dialog is a registered consent dialog: described by its terms, focus on its commit, Escape returns focus to the switch', async ({
+      page,
+    }) => {
+      // add-batch-bridge task 14.6: a consent dialog under the overlay contract (the primary
+      // commits it, no destructive treatment), whose terms are its accessible DESCRIPTION so
+      // they are read out before the commit can be accepted. It opens from the tier header's
+      // own switch and sends nothing until the commit.
+      await open(page, { query: BRIDGE_QUERY });
+      await openBridgeConfirm(page);
+      await page.waitForTimeout(200);
+      const dialog = page.locator(BRIDGE_CONFIRM);
+      await expect(dialog).toHaveAccessibleName(
+        'Turn on the bridge for nightly-reprocessing-batch-queue?',
+      );
+      await expect(dialog).toHaveAccessibleDescription(
+        /Bridged requests are never body-captured, whatever the capture mode\./,
+      );
+      await expect(dialog).toHaveAccessibleDescription(/marked bridge-ready/);
+      await expect(dialog.getByRole('button', { name: 'Turn on bridge' })).toBeFocused();
+      await expect(dialog.getByRole('button', { name: 'Turn on bridge' })).toHaveClass(
+        /btn-primary/,
+      );
+      await expect(dialog.locator('.btn-destructive')).toHaveCount(0);
+      expect((await layers(page)).map((l) => l.kind)).toEqual(['dialog']);
+      // Nothing is saved by opening it: the switch still reads off.
+      await expect(page.locator(BRIDGE_SWITCH)).toHaveAttribute('aria-checked', 'false');
+
+      // Tab and Shift+Tab stay inside the dialog, whatever it holds (a link, Cancel, the commit).
+      const inside = (): Promise<boolean> =>
+        page.evaluate(
+          (sel) => document.querySelector(sel)?.contains(document.activeElement) ?? false,
+          BRIDGE_CONFIRM,
+        );
+      for (const key of ['Tab', 'Shift+Tab']) {
+        for (let i = 0; i < 6; i += 1) {
+          await page.keyboard.press(key);
+          expect(await inside(), `${key} #${String(i + 1)} left the dialog`).toBe(true);
+        }
+      }
+
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(200);
+      expect(await page.locator(BRIDGE_CONFIRM).count(), 'Escape did not dismiss').toBe(0);
+      expect(await layers(page)).toEqual([]);
+      expect(
+        await page.evaluate(
+          (sel) => document.activeElement === document.querySelector(sel),
+          BRIDGE_SWITCH,
+        ),
+        'focus was not returned to the bridge switch',
+      ).toBe(true);
+      await expect(page.locator(BRIDGE_SWITCH)).toHaveAttribute('aria-checked', 'false');
+    });
+
+    test('the bridge terms dialog commits through its primary and the switch reads the stored state', async ({
+      page,
+    }) => {
+      await open(page, { query: BRIDGE_QUERY });
+      await openBridgeConfirm(page);
+      await page.locator(BRIDGE_CONFIRM).getByRole('button', { name: 'Turn on bridge' }).click();
+      await page.waitForSelector(BRIDGE_CONFIRM, { state: 'detached' });
+      await expect(page.locator(BRIDGE_SWITCH)).toHaveAttribute('aria-checked', 'true');
+      expect(await layers(page)).toEqual([]);
+    });
+
     test('no surface claims modal semantics without registering', async ({ page }) => {
       // One test opens EVERY surface in turn, so its budget grows with the matrix: the two
       // tuning drawers (split-auto-routing-readout-setup) took it past the 30s default.
@@ -330,6 +405,60 @@ test.describe('layer contract @tablet: the modal inspector drawer (1025x768, add
     page,
   }) => {
     await modalAboveInspector(page, 'drawer');
+  });
+});
+
+test.describe('the bridge terms dialog open across the threshold is the SAME surface', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('identity, layer token and focus survive; it becomes a sheet and keeps its commit reachable', async ({
+    page,
+  }) => {
+    // The desktop rule for this dialog sits at two classes and the narrow layer restates it
+    // (`.confirm-card--long`): crossing the threshold must restyle the SAME node into the sheet.
+    await open(page, { query: BRIDGE_QUERY });
+    await openBridgeConfirm(page);
+    await page.waitForTimeout(300);
+    const before = await page.evaluate((sel) => {
+      const el = document.querySelector(sel) as HTMLElement & { __mark?: number };
+      el.__mark = 515151;
+      const store = (
+        globalThis as unknown as { __harnessStore?: { state: { layers: { token: number }[] } } }
+      ).__harnessStore;
+      return {
+        token: store?.state.layers.at(-1)?.token ?? null,
+        focus: document.activeElement?.textContent ?? null,
+        top: Math.round(el.getBoundingClientRect().top),
+      };
+    }, BRIDGE_CONFIRM);
+    // A desktop card sits 24px from the top of the window and is not a sheet.
+    expect(before.top).toBe(24);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(400);
+    const after = await page.evaluate((sel) => {
+      const el = document.querySelector(sel) as (HTMLElement & { __mark?: number }) | null;
+      const store = (
+        globalThis as unknown as { __harnessStore?: { state: { layers: { token: number }[] } } }
+      ).__harnessStore;
+      const r = el?.getBoundingClientRect();
+      return {
+        mark: el?.__mark ?? null,
+        token: store?.state.layers.at(-1)?.token ?? null,
+        focus: document.activeElement?.textContent ?? null,
+        focusIsInside: el?.contains(document.activeElement) ?? false,
+        bottom: r === undefined ? null : Math.round(r.bottom),
+        left: r === undefined ? null : Math.round(r.left),
+        right: r === undefined ? null : Math.round(r.right),
+      };
+    }, BRIDGE_CONFIRM);
+    expect(after.mark, 'the dialog was REPLACED, not restyled').toBe(515151);
+    expect(after.token, 'the layer re-registered across the crossing').toBe(before.token);
+    expect(after.focus, 'focus moved to a different element').toBe(before.focus);
+    expect(after.focusIsInside).toBe(true);
+    // A bottom sheet: full width, anchored to the bottom of the window.
+    expect(after.bottom, 'the dialog did not become a bottom sheet').toBe(844);
+    expect([after.left, after.right]).toEqual([0, 390]);
   });
 });
 

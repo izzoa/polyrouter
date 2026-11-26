@@ -153,8 +153,8 @@ describe('SemanticRouter.classifyBand — class scope (add-workload-scoped-bands
   const scopedSnapshot = (): RoutingSnapshot =>
     ({
       tiers: [
-        { id: 't-strong', key: 'strong' },
-        { id: 't-code', key: 'strong-code' },
+        { id: 't-strong', key: 'strong', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        { id: 't-code', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
       ],
       entriesByTierId: new Map([
         ['t-strong', [{ modelId: 'm1', position: 0 }]],

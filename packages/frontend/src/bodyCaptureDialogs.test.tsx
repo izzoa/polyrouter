@@ -504,3 +504,48 @@ describe('Purge all bodies and keep-or-purge ask in the shared destructive dialo
     }
   });
 });
+
+describe('the capture card states that bridged requests are never captured (add-batch-bridge 14.5)', () => {
+  const STATEMENT =
+    'Requests served through the batch bridge are never captured, whatever the mode or an agent’s override.';
+  const noteOf = (host: HTMLElement): string =>
+    (captureCard(host).querySelector('[data-testid="capture-bridge-note"]')?.textContent ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  it('says so beside the modes while capture is off', async () => {
+    const h = await openSettings();
+    try {
+      expect(captureCard(h.host).textContent).toContain('Metadata-only');
+      expect(noteOf(h.host)).toBe(STATEMENT);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('says so while capture is on, so an owner who enabled it is not left believing otherwise', async () => {
+    const h = await openSettings({ bodyCaptureStatus: CAPTURING });
+    try {
+      expect(captureCard(h.host).textContent).toContain('Bodies captured');
+      expect(noteOf(h.host)).toBe(STATEMENT);
+      // The statement is on the card the owner reads, not only in a dialog they may not open.
+      expect(captureCard(h.host).querySelector('[role="radiogroup"]')).not.toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('is not claimed where the card says nothing is ever stored', async () => {
+    const h = await openSettings({
+      bodyCaptureStatus: { ...CAPTURING, mode: 'off', available: false, agents: [] },
+    });
+    try {
+      expect(captureCard(h.host).textContent).toContain(
+        'prompt and response bodies are never persisted',
+      );
+      expect(captureCard(h.host).querySelector('[data-testid="capture-bridge-note"]')).toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+});

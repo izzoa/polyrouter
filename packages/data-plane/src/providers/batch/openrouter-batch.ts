@@ -200,6 +200,7 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
       maxBytes: null,
       customIdPattern: null,
       completionWindowMs: COMPLETION_WINDOW_MS,
+      textOnly: true,
     },
 
     async submit(input, ctx) {

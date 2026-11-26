@@ -1,7 +1,7 @@
 import { ArgumentsHost, Catch } from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
 import type { Request, Response } from 'express';
-import { asProxyError, protocolForPath, renderProxyError, stampedProtocol } from './proxy-errors';
+import { asProxyError, protocolForPath, stampedProtocol, writeProxyError } from './proxy-errors';
 import { isV1Path } from '../planes';
 
 /**
@@ -22,15 +22,12 @@ export class ProxyExceptionFilter extends BaseExceptionFilter {
     }
     const res = ctx.getResponse<Response>();
     const proxyErr = asProxyError(exception);
-    if (res.headersSent) {
-      res.end();
-      return;
-    }
     // A route whose path cannot name the protocol stamps it once known — the
     // batch body's `endpoint`, the models surface's `anthropic-version` header.
     // Before that, and for every other /v1 path, the path decides.
     const stamped = stampedProtocol(req);
-    const { status, body } = renderProxyError(proxyErr, stamped ?? protocolForPath(req.path));
-    res.status(status).json(body);
+    // The one HTTP writer: it ends the response if a byte was already sent, and
+    // otherwise sets the error's own headers before the protocol-shaped body.
+    writeProxyError(res, proxyErr, stamped ?? protocolForPath(req.path));
   }
 }

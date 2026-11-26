@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BatchPoller } from '../../src/batch/batch.poller';
+import { StreamDrainRegistry } from '../../src/proxy/stream-drain.registry';
 import { completeStubBatch } from '../proxy/stub-upstream';
 import { createBatchHarness, seedTenant, type BatchHarness, type Tenant } from './harness';
 
@@ -361,5 +362,61 @@ describe('batch results + the broker guarantee — Phase B §4 (add-batch-infere
     );
     expect(rows[0]!.n).toBe('0');
     expect(logLines.join('\n')).not.toContain(CUSTOM_ID_SENTINEL);
+  });
+
+  // --- prepare-bridge-seams (inference-proxy › "A refused request is told when to come back") ---
+  // MUST stay the LAST case: the registry's draining state is terminal, and this file shares one
+  // app across every case. `afterAll`'s `app.close()` then runs the drain a second time, which
+  // finds nothing in flight and returns at once.
+  it('a results read while the server is draining is a 503 with Retry-After and x-should-retry, in the job’s own envelope', async () => {
+    const t = await tenant('res-drain');
+    const submitOpenAi = (key: string, items: unknown[]) =>
+      request(server)
+        .post('/v1/batches')
+        .set('Authorization', `Bearer ${key}`)
+        .set('Content-Type', 'application/json')
+        .send(
+          JSON.stringify({ endpoint: '/v1/chat/completions', model: 'gpt-4o', requests: items }),
+        );
+    const anthropicId = (await submitAnthropic(t.key, 'claude-x', [antItem('d1', 'hello')])).body
+      .id as string;
+    const openaiId = (
+      await submitOpenAi(t.key, [
+        {
+          custom_id: 'd2',
+          body: { messages: [{ role: 'user', content: 'hello' }], max_tokens: 8 },
+        },
+      ])
+    ).body.id as string;
+    completeStubBatch(await upstreamOf(t, anthropicId));
+    completeStubBatch(await upstreamOf(t, openaiId));
+    await poller.sweep();
+    for (const id of [anthropicId, openaiId]) {
+      expect((await h.port.batchJobs.findById(t.principal, id))!.status).toBe('completed');
+    }
+    const read = (id: string) =>
+      request(server).get(`/v1/batches/${id}/results`).set('Authorization', `Bearer ${t.key}`);
+    expect((await read(anthropicId)).status).toBe(200); // served normally before the drain
+
+    // Start the drain WITHOUT awaiting it: nothing is in flight, so it resolves on its own.
+    const drain = h.app.get(StreamDrainRegistry).beforeApplicationShutdown();
+    const anthropic = await read(anthropicId);
+    const openai = await read(openaiId);
+    await drain;
+
+    expect(anthropic.status).toBe(503);
+    expect(anthropic.body).toEqual({
+      type: 'error',
+      error: { type: 'api_error', message: 'server is shutting down' },
+    });
+    expect(openai.status).toBe(503);
+    expect(openai.body).toEqual({
+      error: { message: 'server is shutting down', type: 'api_error', code: 'unavailable' },
+    });
+    for (const res of [anthropic, openai]) {
+      expect(res.headers['retry-after']).toBe('60');
+      expect(res.headers['x-should-retry']).toBe('true');
+      expect(res.headers['content-type']).toMatch(/json/); // refused before any JSONL byte
+    }
   });
 });

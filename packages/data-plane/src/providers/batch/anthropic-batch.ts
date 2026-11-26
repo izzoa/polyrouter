@@ -213,6 +213,7 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
       maxBytes: 256_000_000,
       customIdPattern: ANTHROPIC_CUSTOM_ID,
       completionWindowMs: COMPLETION_WINDOW_MS,
+      textOnly: false,
     },
 
     async submit(input, ctx) {

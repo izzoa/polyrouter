@@ -269,6 +269,7 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       maxBytes: MAX_BYTES,
       customIdPattern: null,
       completionWindowMs: COMPLETION_WINDOW_MS,
+      textOnly: false,
     },
 
     async submit(input, ctx) {

@@ -330,13 +330,16 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
     await expect(b2.status('batch_123')).rejects.toMatchObject({ kind: 'unavailable' });
   });
 
-  it('carries no upstream limits of its own', () => {
+  it('declares a text-only batch API and no other limits', () => {
     const { batch } = build(() => jsonResponse({}));
     expect(batch.limits).toEqual({
       maxItems: null,
       maxBytes: null,
       customIdPattern: null,
       completionWindowMs: 86_400_000,
+      // prepare-bridge-seams: the golden `rejected-text-only.json` is the upstream's
+      // own refusal of an image item. OpenRouter lifting the limit is one boolean here.
+      textOnly: true,
     });
   });
 });

@@ -878,6 +878,35 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
     expect(r).toMatchObject({ modelId: 'm_b' });
   });
 
+  it('orders interleaved reservations by position, however storage returned them', () => {
+    // prepare-bridge-seams: the batch candidate is the first member of the shared
+    // `batchReservedEntries` order. `[any@0, batch@3, any@1, batch@2]` supplied OUT of
+    // position order resolves, in batch mode, to the reserved entry at position 2 —
+    // neither position 0, nor the first reserved entry in array order, nor the last.
+    const orders: RouteEntry[][] = [
+      [entry('m_a', 0), entry('m_d', 3, 'batch'), entry('m_b', 1), entry('m_c', 2, 'batch')],
+      [entry('m_d', 3, 'batch'), entry('m_c', 2, 'batch'), entry('m_b', 1), entry('m_a', 0)],
+      [entry('m_c', 2, 'batch'), entry('m_b', 1), entry('m_d', 3, 'batch'), entry('m_a', 0)],
+    ];
+    const interleaved = (entries: RouteEntry[]) =>
+      snap({
+        entriesByTierId: new Map([['t_default', entries]]),
+        models: [...models, model('m_d', 'p1', 'delta')],
+      });
+    for (const entries of orders) {
+      const s = interleaved(entries);
+      const r = batch(s);
+      // Position 2 is `m_c`; a rule that took the array's first reserved entry, the
+      // last one, or position 0 returns a different model.
+      expect(r).toMatchObject({ modelId: 'm_c' });
+      expect((r as RouteDecision).chain.map((c) => c.modelId)).toEqual(['m_c']);
+      // The synchronous resolution is untouched: it still serves position 0 (the
+      // unreserved primary), with both reservations withheld.
+      expect(sync(s)).toMatchObject({ modelId: 'm_a' });
+      expect((sync(s) as RouteDecision).chain.map((c) => c.modelId)).toEqual(['m_a', 'm_b']);
+    }
+  });
+
   it('leaves an explicitly named model untouched by any reservation', () => {
     // Mode lives on an ENTRY, so an explicit ask has none to consult. Reserving a
     // model in a tier is a routing preference, never an authorization control.

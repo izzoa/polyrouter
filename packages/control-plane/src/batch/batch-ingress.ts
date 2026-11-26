@@ -13,6 +13,7 @@ import {
   SerializationError,
   getAdapter,
   scanTopLevelObject,
+  violatesBatchLimits,
   type NormalizedRequest,
 } from '@polyrouter/data-plane';
 import { BATCH_ENDPOINTS, type BatchEndpoint } from '@polyrouter/shared';
@@ -41,6 +42,31 @@ export interface BatchIngressBounds {
   /** An upstream-declared bound (the adapter's `limits`), when known. */
   readonly maxUpstreamItems?: number | null;
   readonly customIdPattern?: RegExp | null;
+  /** The upstream's batch API accepts text only (the adapter's `limits.textOnly`):
+   * an item that demands vision is refused at ingress with `TEXT_ONLY_RULE`, before
+   * any job row (prepare-bridge-seams). Absent or false = images are accepted. */
+  readonly textOnly?: boolean;
+}
+
+/** The fixed item rule for an image bound for a text-only batch API. It names the
+ * condition and never any request content, so it is safe in the client-facing
+ * `batch_item_invalid` message beside the offending `custom_id`. */
+export const TEXT_ONLY_RULE =
+  "contains image content, which the resolved provider's batch API does not accept (text only)";
+
+/** The fixed item rule for a `custom_id` the upstream's grammar refuses. One string for
+ * the `/v1/batches` ingress and the one-item entry (`BatchService.submitOne`), so the
+ * two refuse the same id the same way. */
+export function customIdRule(pattern: RegExp): string {
+  return `has a custom_id the provider does not accept (must match ${pattern.source})`;
+}
+
+/** An item's own output cap, or null when the request carries none (or an unusable
+ * one) — the ceiling then falls back to the model's catalog cap. Shared by the ingress
+ * and `submitOne` so the two read the cap identically. */
+export function outputCapOf(request: NormalizedRequest): number | null {
+  const cap = request.params.maxOutputTokens;
+  return cap !== undefined && Number.isFinite(cap) && cap > 0 ? cap : null;
 }
 
 /** A single element's wire size is bounded well under the body bound; a
@@ -216,12 +242,7 @@ function parseItem(
   if (seen.has(customId)) fail(batchItemError(customId, 'duplicates an earlier custom_id'));
   const pattern = bounds.customIdPattern ?? null;
   if (pattern !== null && !pattern.test(customId)) {
-    fail(
-      batchItemError(
-        customId,
-        `has a custom_id the provider does not accept (must match ${pattern.source})`,
-      ),
-    );
+    fail(batchItemError(customId, customIdRule(pattern)));
   }
   const body = rec['body'];
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -248,12 +269,17 @@ function parseItem(
     }
     throw err;
   }
+  // The item is translated, so the IR exists and nothing has been written: a text-only
+  // upstream refuses the first image-bearing item here, before any job row, reservation
+  // or create (prepare-bridge-seams). The test is the router's own vision demand.
+  if (violatesBatchLimits({ textOnly: bounds.textOnly === true }, request)) {
+    fail(batchItemError(customId, TEXT_ONLY_RULE));
+  }
   seen.add(customId);
-  const cap = request.params.maxOutputTokens;
   return {
     customId,
     request,
     chars: bytes,
-    maxOutputTokens: cap !== undefined && Number.isFinite(cap) && cap > 0 ? cap : null,
+    maxOutputTokens: outputCapOf(request),
   };
 }

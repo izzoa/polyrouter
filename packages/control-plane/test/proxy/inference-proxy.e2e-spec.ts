@@ -494,6 +494,9 @@ describe('inference proxy e2e', () => {
     const unknown = await chat(A.key, { model: 'no-such-model', messages: [] });
     expect(unknown.status).toBe(404);
     expect(unknown.body.error.code).toBe('model_not_found');
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(unknown.headers['retry-after']).toBeUndefined();
+    expect(unknown.headers['x-should-retry']).toBeUndefined();
   });
 
   it('routes an empty tier to a clear 4xx', async () => {
@@ -645,6 +648,9 @@ describe('inference proxy e2e', () => {
     expect(res.status).toBe(400);
     expect(res.body.error.type).toBe('invalid_request_error'); // OpenAI-shaped
     expect(String(res.body.error.message)).toMatch(/n>1|single choice/);
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(res.headers['x-should-retry']).toBeUndefined();
     expect(stub.requests.length).toBe(before); // rejected before any upstream call
     // n:1 / absent is unaffected.
     expect((await chat(A.key, { model: 'gpt-4o', n: 1, messages: [] })).status).toBe(200);
@@ -896,6 +902,9 @@ describe('inference proxy e2e', () => {
       const second = await chat(A.key, { model: 'drybound', messages: [] });
       expect(second.status).toBeGreaterThanOrEqual(500);
       expect(stub.requests.length).toBe(mid); // zero upstream calls
+      // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+      expect(second.headers['retry-after']).toBeUndefined();
+      expect(second.headers['x-should-retry']).toBeUndefined();
     });
 
     it('a whole-chain 402 exhaustion is a 502, never a bare 400', async () => {
@@ -933,6 +942,9 @@ describe('inference proxy e2e', () => {
     expect(res.status).toBeGreaterThanOrEqual(400);
     expect(res.status).toBeLessThan(500);
     expect(res.body.error).toBeDefined(); // OpenAI-shaped, not Nest's default
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(res.headers['x-should-retry']).toBeUndefined();
   });
 
   // --- cross-protocol ---

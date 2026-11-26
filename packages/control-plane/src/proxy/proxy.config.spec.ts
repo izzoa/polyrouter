@@ -2,6 +2,7 @@
 // bounds derivation — core's first/inter-event bound is always the adapter
 // first-byte bound + a strictly positive margin, so the adapter's typed
 // `unavailable` timeout wins a pre-headers race (E1.3).
+import { ConfigRegistry, ConfigValidationError } from '@polyrouter/shared';
 import {
   proxyConfigSchema,
   resolveProxyBounds,
@@ -16,6 +17,7 @@ const raw = (over: Partial<ProxyRawConfig> = {}): ProxyRawConfig => ({
   PROXY_IDLE_TIMEOUT_MS: 30_000,
   PROXY_STREAM_HEARTBEAT_MS: 15_000,
   PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
+  PROXY_DRAIN_RETRY_AFTER_S: 60,
   ...over,
 });
 
@@ -28,6 +30,7 @@ describe('proxyConfigSchema', () => {
       PROXY_IDLE_TIMEOUT_MS: 30_000,
       PROXY_STREAM_HEARTBEAT_MS: 15_000,
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
+      PROXY_DRAIN_RETRY_AFTER_S: 60,
     });
   });
 
@@ -45,6 +48,7 @@ describe('proxyConfigSchema', () => {
       PROXY_IDLE_TIMEOUT_MS: 90_000,
       PROXY_STREAM_HEARTBEAT_MS: 15_000,
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
+      PROXY_DRAIN_RETRY_AFTER_S: 60,
     });
   });
 
@@ -119,4 +123,47 @@ describe('stream keepalive knobs (add-stream-keepalive)', () => {
       false,
     );
   });
+});
+
+// prepare-bridge-seams (inference-proxy › "The delay is configurable and bounded"): the
+// draining refusal's `Retry-After`, 1-60 whole seconds, default 60 (the largest delay the
+// common clients honour). Boot fails naming the variable and never echoing the value.
+describe('PROXY_DRAIN_RETRY_AFTER_S (prepare-bridge-seams)', () => {
+  it('defaults to 60', () => {
+    expect(proxyConfigSchema.parse({}).PROXY_DRAIN_RETRY_AFTER_S).toBe(60);
+  });
+
+  it.each(['1', '30', '60'])('accepts %s (a whole number of seconds, 1-60)', (value) => {
+    expect(proxyConfigSchema.parse({ PROXY_DRAIN_RETRY_AFTER_S: value })).toMatchObject({
+      PROXY_DRAIN_RETRY_AFTER_S: Number(value),
+    });
+  });
+
+  it.each(['0', '61', '2.5', 'abc'])('rejects %s', (value) => {
+    expect(proxyConfigSchema.safeParse({ PROXY_DRAIN_RETRY_AFTER_S: value }).success).toBe(false);
+    expect(() => proxyConfigSchema.parse({ PROXY_DRAIN_RETRY_AFTER_S: value })).toThrow();
+  });
+
+  const registry = (): ConfigRegistry => {
+    const r = new ConfigRegistry();
+    r.register('proxy', proxyConfigSchema);
+    return r;
+  };
+
+  it.each(['0', '61', '2.5', 'abc', '9e9'])(
+    'boot fails fast on %s, naming the variable and never the value',
+    (value) => {
+      const load = (): unknown => registry().load({ PROXY_DRAIN_RETRY_AFTER_S: value });
+      expect(load).toThrow(ConfigValidationError);
+      let message = '';
+      try {
+        load();
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).toContain('PROXY_DRAIN_RETRY_AFTER_S');
+      // A bound in the message ("... 60") is not the value; the supplied text must not appear.
+      expect(message).not.toContain(value);
+    },
+  );
 });

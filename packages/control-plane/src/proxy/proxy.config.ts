@@ -54,6 +54,12 @@ export const proxyConfigSchema = z.object({
   // nonnegative, not positive. Bounded below the intermediary reap floor at build.
   PROXY_STREAM_HEARTBEAT_MS: z.coerce.number().int().nonnegative().default(15_000),
   PROXY_STREAM_EARLY_COMMIT_MS: z.coerce.number().int().nonnegative().default(20_000),
+  // prepare-bridge-seams: the `Retry-After` (whole seconds) the draining refusal carries, so a
+  // client retries after the restart instead of failing its turn. 60 is the CEILING because it
+  // is the largest delay the common clients honour: openai-node ignores `Retry-After` above
+  // 60 s, and Claude Code gives up at once on a larger value. At least 1, because 0 would
+  // invite an immediate retry into the process that is dying.
+  PROXY_DRAIN_RETRY_AFTER_S: z.coerce.number().int().min(1).max(60).default(60),
 });
 
 registerConfig('proxy', proxyConfigSchema);
@@ -65,6 +71,7 @@ export type ProxyRawConfig = {
   PROXY_IDLE_TIMEOUT_MS: number;
   PROXY_STREAM_HEARTBEAT_MS: number;
   PROXY_STREAM_EARLY_COMMIT_MS: number;
+  PROXY_DRAIN_RETRY_AFTER_S: number;
 };
 
 /** The `/v1` stream keepalive settings (add-stream-keepalive). `0` = disabled. */
@@ -114,6 +121,9 @@ export interface ProxyRuntime {
   readonly maxBodyBytes: number;
   /** Max time to wait for in-flight streams to finish on shutdown. */
   readonly streamDrainDeadlineMs: number;
+  /** Whole seconds the draining refusal's `Retry-After` carries (1-60,
+   * prepare-bridge-seams). */
+  readonly drainRetryAfterS: number;
   /** `/v1` stream keepalive + early response commit (add-stream-keepalive). */
   readonly streamKeepalive: StreamKeepaliveConfig;
 }
@@ -147,6 +157,7 @@ export function loadProxyRuntime(): ProxyRuntime {
     defaultMaxOutputTokens: 4096,
     ...bounds,
     streamDrainDeadlineMs: 15_000,
+    drainRetryAfterS: raw.PROXY_DRAIN_RETRY_AFTER_S,
     streamKeepalive: resolveStreamKeepalive(raw),
   };
 }

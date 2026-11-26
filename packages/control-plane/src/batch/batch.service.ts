@@ -6,12 +6,19 @@ import {
   getAdapter,
   isRouteError,
   resolveRoute,
+  violatesBatchLimits,
   type BatchAdapter,
+  type NormalizedRequest,
   type ProviderAdapter,
   type ProviderConfig,
   type RouteDecision,
 } from '@polyrouter/data-plane';
-import { isBatchJobTerminal, parseModelVariant, type BatchJobStatus } from '@polyrouter/shared';
+import {
+  isBatchJobTerminal,
+  parseModelVariant,
+  type BatchEndpoint,
+  type BatchJobStatus,
+} from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   type BatchJobRow,
@@ -36,9 +43,17 @@ import {
 import { SubscriptionOauthService } from '../subscription-oauth/subscription-oauth.service';
 import { computeCeiling } from './batch-ceiling';
 import { BATCH_KIND_OF } from './batch-error-kind';
-import { batchBudgetBlocked, batchError, protocolForEndpoint } from './batch-errors';
+import {
+  batchBudgetBlocked,
+  batchError,
+  batchItemError,
+  protocolForEndpoint,
+} from './batch-errors';
 import {
   BatchIngressError,
+  TEXT_ONLY_RULE,
+  customIdRule,
+  outputCapOf,
   parseBatchSubmission,
   type ParsedBatchSubmission,
 } from './batch-ingress';
@@ -65,6 +80,21 @@ interface ResolvedTarget {
   readonly models: readonly ModelRow[];
   readonly adapter: ProviderAdapter;
   readonly batch: BatchAdapter;
+}
+
+/** One request already in the `Normalized*` IR, to be submitted as a one-item batch
+ * (`BatchService.submitOne`, prepare-bridge-seams). */
+export interface SubmitOneInput {
+  /** The client protocol's endpoint; it also picks the envelope results render in. */
+  readonly endpoint: BatchEndpoint;
+  /** An explicit model id or tier key, resolved exactly as a batch's `model`. */
+  readonly modelField: string;
+  /** The client's IR. Never modified: the upstream gets a non-streaming copy. */
+  readonly request: NormalizedRequest;
+  /** The wire body's length — the `chars/4` input of the ceiling. */
+  readonly chars: number;
+  /** Derives the item id from the job id: server-side, never client-authored. */
+  readonly customIdFor: (jobId: string) => string;
 }
 
 export interface BatchListPage {
@@ -136,6 +166,7 @@ export class BatchService {
             return {
               maxUpstreamItems: target.batch.limits.maxItems,
               customIdPattern: target.batch.limits.customIdPattern,
+              textOnly: target.batch.limits.textOnly,
             };
           },
         },
@@ -149,6 +180,105 @@ export class BatchService {
     }
     if (target === undefined)
       throw batchError('batch_invalid', 'requests must be a non-empty array');
+    // The id the row, the upstream idempotency key and (for `submitOne`) the derived
+    // item id all agree on: generated here, never inside the shared path.
+    const jobId = randomUUID();
+    return this.submitResolved(principal, agentId, target, jobId, parsed, signal);
+  }
+
+  /**
+   * Submit ONE already-translated request as a one-item batch (prepare-bridge-seams D5):
+   * the same gates, the same resolution (an explicit model or tier, in batch mode), the
+   * same item limits, and then the same price snapshot, ceiling, job row, reservation,
+   * create and id persistence as `POST /v1/batches` — through the one `submitResolved`
+   * path `submit` also ends in. Nothing is re-serialized to a wire body and re-parsed:
+   * the IR a caller holds is the item.
+   *
+   * - The item reaches the adapter as a COPY that is always `stream: false` with no
+   *   `includeUsage` (the adapters also force `stream: false` on the wire; this is the
+   *   same rule one level up, at the IR). The caller's object is untouched.
+   * - The item id is `input.customIdFor(jobId)`: the caller's derivation of the job id,
+   *   checked against the seam's grammar and stored nowhere. The job id is generated
+   *   here, so the row and the item id always agree.
+   * - The create follows ONLY `opts.signal`. With none, nothing tied to a client's
+   *   connection can cut it; it is bounded by the provider's own first-byte timeout.
+   *   A bridge passes none, or a signal it owns, and never a client's.
+   * - There is no caller outside tests until the batch bridge (BR-4) lands.
+   */
+  async submitOne(
+    principal: Principal,
+    agentId: string | null,
+    input: SubmitOneInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<BatchJobRow> {
+    if (!this.cfg.enabled)
+      throw batchError('batch_not_supported', 'batches are disabled on this instance');
+    if (agentId === null)
+      throw batchError('batch_invalid', 'a batch must be submitted with an agent key');
+
+    // The ingress's model-field rules, on the trimmed value it also resolves. `auto` must
+    // be refused HERE: `resolveRoute` reads it as "no explicit selection" and would fall
+    // through to the `default` tier, which a batch never does.
+    const modelField = input.modelField.trim();
+    if (modelField.length === 0) {
+      throw batchError('batch_invalid', 'model must be a non-empty string');
+    }
+    if (modelField.toLowerCase() === 'auto') throw batchError('batch_auto_not_allowed');
+    const target = await this.resolveTarget(principal, modelField);
+
+    const jobId = randomUUID();
+    const customId = input.customIdFor(jobId);
+    const { limits } = target.batch;
+    if (limits.customIdPattern !== null && !limits.customIdPattern.test(customId)) {
+      throw batchItemError(customId, customIdRule(limits.customIdPattern));
+    }
+    if (violatesBatchLimits(limits, input.request)) {
+      throw batchItemError(customId, TEXT_ONLY_RULE);
+    }
+    if (input.chars > this.cfg.maxBodyBytes) {
+      throw batchError('batch_too_large', `body exceeds ${String(this.cfg.maxBodyBytes)} bytes`);
+    }
+
+    // The declared IR-level transform: a copy, never the caller's object.
+    const { includeUsage: _dropped, ...rest } = input.request;
+    const request: NormalizedRequest = { ...rest, stream: false };
+    return this.submitResolved(
+      principal,
+      agentId,
+      target,
+      jobId,
+      {
+        endpoint: input.endpoint,
+        items: [
+          {
+            customId,
+            request,
+            chars: input.chars,
+            maxOutputTokens: outputCapOf(request),
+          },
+        ],
+      },
+      opts?.signal,
+    );
+  }
+
+  /**
+   * The shared submission path (prepare-bridge-seams D5): everything after the route
+   * is resolved and the item(s) are in hand — the batch-mode price snapshot, the
+   * ceiling, the job row, the atomic check-and-reserve, the upstream create and the
+   * persisted id, in that order. `submit` (a `/v1/batches` stream) and `submitOne` (one
+   * translated request) both end here, so the two can never price, bound, reserve or
+   * order differently. The job row stays ONE insert so a later change can add an option
+   * to it without restructuring.
+   */
+  private async submitResolved(
+    principal: Principal,
+    agentId: string,
+    target: ResolvedTarget,
+    jobId: string,
+    job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    signal?: AbortSignal,
+  ): Promise<BatchJobRow> {
     const { decision, provider, model, models, batch } = target;
 
     // The submit-time snapshot, batch mode (D7): exact pair → native-family pair →
@@ -175,7 +305,7 @@ export class BatchService {
         : null,
     );
     const ceiling = computeCeiling(
-      parsed.items.map((i) => ({ chars: i.chars, maxOutputTokens: i.maxOutputTokens })),
+      job.items.map((i) => ({ chars: i.chars, maxOutputTokens: i.maxOutputTokens })),
       snapshot !== null
         ? {
             inputPricePer1m: snapshot.inputPricePer1m,
@@ -187,17 +317,16 @@ export class BatchService {
     );
 
     // (1) The job row — BEFORE the reservation and the create (D6/D8).
-    const jobId = randomUUID();
     const row = await this.db.batchJobs.insert(principal, {
       id: jobId,
       agentId,
       providerId: provider.id,
       modelId: model.id,
       tierAssigned: decision.tierKey,
-      endpoint: parsed.endpoint,
+      endpoint: job.endpoint,
       protocol: provider.protocol,
       providerKind: provider.kind,
-      itemCount: parsed.items.length,
+      itemCount: job.items.length,
       estimatedInputTokens: ceiling.estimatedInputTokens,
       priceMode: 'batch',
       inputPriceSnapshot: snapshot?.inputPricePer1m ?? null,
@@ -250,7 +379,7 @@ export class BatchService {
     try {
       result = await batch.submit(
         {
-          items: parsed.items.map((i) => ({ customId: i.customId, request: i.request })),
+          items: job.items.map((i) => ({ customId: i.customId, request: i.request })),
           model: model.externalModelId,
           jobId,
         },

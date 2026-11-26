@@ -6,9 +6,9 @@ import type { AuthInstance } from './better-auth';
 import { DEFAULT_MAX_BODY_BYTES, PROXY_RUNTIME, type ProxyRuntime } from '../proxy/proxy.config';
 import {
   protocolForPath,
-  renderProxyError,
   requestTooLarge,
   badRequest,
+  writeProxyError,
 } from '../proxy/proxy-errors';
 import { isV1Path } from '../planes';
 
@@ -78,12 +78,7 @@ export function mountBodyParsing(expressApp: express.Express, maxBodyBytes: numb
       next(err);
       return;
     }
-    if (res.headersSent) {
-      res.end();
-      return;
-    }
-    const { status, body } = renderProxyError(proxyErr, protocolForPath(req.path));
-    res.status(status).json(body);
+    writeProxyError(res, proxyErr, protocolForPath(req.path));
   };
   expressApp.use(bodyErrorHandler);
 }

@@ -170,6 +170,7 @@ describe('Anthropic batch adapter — create', () => {
       maxBytes: 256_000_000,
       customIdPattern: ANTHROPIC_CUSTOM_ID,
       completionWindowMs: 86_400_000,
+      textOnly: false,
     });
     expect(ANTHROPIC_CUSTOM_ID.test('req_2')).toBe(true);
     expect(ANTHROPIC_CUSTOM_ID.test('a'.repeat(64))).toBe(true);

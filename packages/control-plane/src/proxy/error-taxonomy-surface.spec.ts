@@ -10,7 +10,31 @@
 import { PROVIDER_ERROR_KINDS, ProviderError, ROUTE_ERROR_KINDS } from '@polyrouter/data-plane';
 
 import { toSafeProviderMessage } from '../providers/providers.service';
-import { providerErrorToProxy, renderProxyError, routeError } from './proxy-errors';
+import {
+  BATCH_ERROR_MAP,
+  batchBudgetBlocked,
+  batchError,
+  batchItemError,
+  type BatchErrorKind,
+} from '../batch/batch-errors';
+import type { BudgetHit } from '../budgets/budget-service';
+import {
+  ProxyError,
+  asProxyError,
+  badRequest,
+  budgetBlocked,
+  budgetEnforcementUnavailable,
+  internalError,
+  providerErrorToProxy,
+  proxyErrorFrame,
+  renderProxyError,
+  requestTooLarge,
+  routeError,
+  serviceUnavailable,
+  toProxyError,
+  unauthorized,
+  type ClientProtocol,
+} from './proxy-errors';
 
 describe('every taxonomy kind has a client-facing mapping', () => {
   it.each([...PROVIDER_ERROR_KINDS])('%s maps to a sane proxy error', (kind) => {
@@ -332,4 +356,132 @@ describe('a client-named model’s 400 renders exactly as before', () => {
     expect(body.error.message).toBe('upstream response exceeded the size limit');
     expect(body.error.message).not.toContain('bytes'); // never the cap or the body
   });
+});
+
+// prepare-bridge-seams (inference-proxy › "A `/v1` error carries only fixed, server-derived
+// response headers"). A ProxyError may carry response headers; every constructor that existed
+// before this change must keep an EMPTY set, so the only response a header can ever reach is
+// one a later raiser asked for. The kinds are enumerated from the canonical arrays, so a kind
+// added later is covered without editing this block.
+describe('a ProxyError may carry response headers', () => {
+  const PROTOCOLS: readonly ClientProtocol[] = ['openai', 'anthropic'];
+  const HEADERS = { 'retry-after': '60', 'x-should-retry': 'true' } as const;
+
+  it('defaults to an empty, frozen header set, and every plain error shares it', () => {
+    const a = new ProxyError(503, 'm', 'api_error', 'unavailable');
+    const b = new ProxyError(400, 'm', 'invalid_request_error', null);
+    expect(a.headers).toEqual({});
+    expect(Object.isFrozen(a.headers)).toBe(true);
+    expect(a.headers).toBe(b.headers); // one frozen constant, nothing allocated per error
+  });
+
+  it('copies and freezes a supplied record, so the caller can neither alter nor be altered by it', () => {
+    const supplied: Record<string, string> = { 'retry-after': '60' };
+    const err = new ProxyError(503, 'm', 'api_error', 'unavailable', supplied);
+    expect(err.headers).toEqual({ 'retry-after': '60' });
+    expect(Object.isFrozen(err.headers)).toBe(true);
+    expect(err.headers).not.toBe(supplied);
+
+    supplied['retry-after'] = '1';
+    supplied['injected'] = 'x';
+    expect(err.headers).toEqual({ 'retry-after': '60' });
+    expect(() => {
+      (err.headers as Record<string, string>)['retry-after'] = '1';
+    }).toThrow(TypeError); // strict mode: a frozen record rejects the write
+  });
+
+  it('leaves status, message, type and code exactly as given', () => {
+    const err = new ProxyError(503, 'm', 'api_error', 'unavailable', HEADERS);
+    expect([err.status, err.publicMessage, err.errorType, err.code]).toEqual([
+      503,
+      'm',
+      'api_error',
+      'unavailable',
+    ]);
+    expect(err.message).toBe('m');
+  });
+
+  it('asProxyError returns an error that carries headers as the SAME instance', () => {
+    const err = new ProxyError(503, 'm', 'api_error', 'unavailable', HEADERS);
+    expect(asProxyError(err)).toBe(err);
+    expect(asProxyError(err).headers).toEqual(HEADERS);
+    expect(toProxyError(err)).toBe(err);
+  });
+
+  it.each(PROTOCOLS)(
+    'proxyErrorFrame is byte-identical with and without headers (%s): a frame never carries them',
+    (protocol) => {
+      const withHeaders = new ProxyError(503, 'm', 'api_error', 'unavailable', HEADERS);
+      const without = new ProxyError(503, 'm', 'api_error', 'unavailable');
+      const frame = proxyErrorFrame(protocol, withHeaders);
+      expect(frame).toBe(proxyErrorFrame(protocol, without));
+      expect(frame).not.toContain('retry-after');
+      expect(frame).not.toContain('x-should-retry');
+    },
+  );
+
+  it.each(PROTOCOLS)(
+    'renderProxyError never reads the headers: the same status and body (%s)',
+    (protocol) => {
+      const withHeaders = new ProxyError(503, 'm', 'api_error', 'unavailable', HEADERS);
+      const without = new ProxyError(503, 'm', 'api_error', 'unavailable');
+      expect(renderProxyError(withHeaders, protocol)).toEqual(renderProxyError(without, protocol));
+    },
+  );
+
+  // Every constructor that existed before this change, each over its whole kind set.
+  const hit = {
+    budget: { name: 'cap' },
+    spentMicros: 0,
+    pendingMicros: 0,
+    periodId: 'p',
+    periodStart: new Date(0),
+    resetAt: new Date(86_400_000),
+  } as unknown as BudgetHit;
+  const BATCH_KINDS = Object.keys(BATCH_ERROR_MAP) as BatchErrorKind[];
+
+  type Case = readonly [name: string, make: () => ProxyError];
+  const named = (name: string, make: () => ProxyError): Case => [name, make];
+
+  const EXISTING: readonly Case[] = [
+    ...ROUTE_ERROR_KINDS.map((kind) =>
+      named(`routeError(${kind})`, () => routeError({ error: kind, detail: 'x' })),
+    ),
+    // the one route kind whose message is completed at render time
+    named('routeError(batch_only_model, with a base id)', () =>
+      routeError({
+        error: 'batch_only_model',
+        detail: 'x',
+        baseModelId: 'base',
+        baseIsRoutable: true,
+      }),
+    ),
+    ...PROVIDER_ERROR_KINDS.map((kind) =>
+      named(`providerErrorToProxy(${kind})`, () =>
+        providerErrorToProxy(new ProviderError(kind, 'x')),
+      ),
+    ),
+    named('serviceUnavailable', () => serviceUnavailable('m')),
+    named('budgetBlocked', () => budgetBlocked(hit)),
+    named('budgetEnforcementUnavailable', () => budgetEnforcementUnavailable()),
+    named('requestTooLarge', () => requestTooLarge()),
+    named('badRequest', () => badRequest('m')),
+    named('unauthorized', () => unauthorized()),
+    named('internalError', () => internalError()),
+    named('toProxyError(unknown value)', () => toProxyError(new Error('x'))),
+    named('asProxyError(unknown value)', () => asProxyError('x')),
+    ...BATCH_KINDS.map((kind) => named(`batchError(${kind})`, () => batchError(kind, 'detail'))),
+    named('batchItemError', () => batchItemError('c1', 'rule')),
+    named('batchBudgetBlocked', () => batchBudgetBlocked(hit, 1_500_000)),
+  ];
+
+  it.each(EXISTING.map(([name, make]) => [name, make] as const))(
+    '%s yields an empty header set',
+    (_name, make) => {
+      const err = make();
+      expect(err).toBeInstanceOf(ProxyError);
+      expect(Object.keys(err.headers)).toEqual([]);
+      expect(Object.isFrozen(err.headers)).toBe(true);
+    },
+  );
 });

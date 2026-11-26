@@ -565,6 +565,9 @@ describe('plan cooldown e2e (classify-plan-quota-errors)', () => {
       message: 'upstream plan usage limit reached',
       code: 'plan_quota_exhausted',
     });
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(openai.headers['retry-after']).toBeUndefined();
+    expect(openai.headers['x-should-retry']).toBeUndefined();
     expect(zaiBuilds()).toBe(0);
     expect(dispatched).toEqual([]);
     const row = await lastLog();
@@ -598,6 +601,9 @@ describe('plan cooldown e2e (classify-plan-quota-errors)', () => {
       type: 'error',
       error: { type: 'rate_limit_error', message: 'upstream plan usage limit reached' },
     });
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(anthropic.headers['retry-after']).toBeUndefined();
+    expect(anthropic.headers['x-should-retry']).toBeUndefined();
   });
 
   it('a cascade whose cheap leg is all paused escalates to the strong leg', async () => {

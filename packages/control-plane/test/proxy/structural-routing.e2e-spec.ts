@@ -597,6 +597,9 @@ describe('structural routing e2e', () => {
         .set('Authorization', `Bearer ${key}`)
         .send(body({ system: 'sysRefuse', userChars: 9_000 }));
       expect(res.status).toBe(503);
+      // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+      expect(res.headers['retry-after']).toBeUndefined();
+      expect(res.headers['x-should-retry']).toBeUndefined();
       expect(spy).toHaveBeenCalledTimes(1);
       await writer.flush();
       expect((await port.requestLogs.list(principal)).length).toBe(before); // no row — nothing fabricated

@@ -35,6 +35,22 @@ export function isWhollyBatchReserved(entries: readonly { readonly mode: string 
   return entries.length > 0 && entries.every((e) => e.mode === 'batch');
 }
 
+/** A tier's batch-reserved entries — the stored `mode: 'batch'` entries in
+ * ascending `position` (prepare-bridge-seams). ONE ordering rule for every reader:
+ * a batch's single candidate is the FIRST member, the Routing page names that same
+ * entry as the one a batch uses, and the batch bridge (BR-4) and its walk (BR-5)
+ * read this same list. Returns a NEW array and never mutates its input, so it is
+ * safe over a frozen or shared chain whatever order storage returned it in.
+ *
+ * Eligibility is NOT this list's length: whether a tier is wholly reserved stays
+ * `isWhollyBatchReserved` (a mixed chain lists its reserved entries yet is not
+ * wholly reserved). An empty result means no entry is reserved. */
+export function batchReservedEntries<
+  E extends { readonly mode: string; readonly position: number },
+>(entries: readonly E[]): E[] {
+  return entries.filter((e) => e.mode === 'batch').sort((a, b) => a.position - b.position);
+}
+
 /** Valid rule match types (spec §5, §7.2). `header`/`default` drive Layer-0
  * resolution; `auto_high`/`auto_low` are Layer-1 structural band targets —
  * consumed only by the structural router (#13) and inert in Layer 0;

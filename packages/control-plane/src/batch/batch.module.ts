@@ -5,7 +5,7 @@ import { BudgetsModule } from '../budgets/budgets.module';
 import { DatabaseModule } from '../database/database.module';
 import { PricingModule } from '../pricing/pricing.module';
 import { SubscriptionOauthModule } from '../subscription-oauth/subscription-oauth.module';
-import { ProxyModule } from '../proxy/proxy.module';
+import { StreamDrainModule } from '../proxy/stream-drain.module';
 import { BatchAdminController } from './batch-admin.controller';
 import { BatchController } from './batch.controller';
 import { BatchService } from './batch.service';
@@ -31,9 +31,10 @@ import {
     BudgetsModule,
     PricingModule,
     SubscriptionOauthModule,
-    // For the shared `StreamDrainRegistry` only — a results stream drains on
-    // shutdown exactly like a proxied SSE stream.
-    ProxyModule,
+    // The shared `StreamDrainRegistry`: a results stream drains on shutdown exactly like a
+    // proxied SSE stream, through the same one deadline. Imported from its own module, never
+    // through `ProxyModule`, so the bridge (BR-4) can sit between the two without a cycle.
+    StreamDrainModule,
   ],
   controllers: [BatchController, BatchAdminController],
   providers: [

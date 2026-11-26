@@ -156,6 +156,7 @@ export type {
 export { parseLiteLlmCatalog } from './pricing/litellm';
 export {
   AUTO_ALIAS,
+  batchReservedEntries,
   DEFAULT_TIER_KEY,
   isWhollyBatchReserved,
   MAX_MODELS_PER_TIER,

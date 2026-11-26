@@ -331,6 +331,55 @@ function postChat(
   });
 }
 
+/** A raw POST on either protocol, streaming or not, returning the status, the RESPONSE HEADERS
+ * and the parsed body. A refusal thrown before any byte is plain JSON even for `stream: true`
+ * (prepare-bridge-seams: the headers ride that HTTP error, never an SSE frame). */
+function postProbe(
+  port: number,
+  key: string,
+  protocol: 'openai' | 'anthropic',
+  model: string,
+  stream: boolean,
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: unknown }> {
+  const agent = new http.Agent({ keepAlive: false });
+  const payload = JSON.stringify({
+    model,
+    ...(stream ? { stream: true } : {}),
+    ...(protocol === 'anthropic' ? { max_tokens: 64 } : {}),
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        agent,
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions',
+        headers: {
+          authorization: `Bearer ${key}`,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c: Buffer) => (data += c.toString()));
+        res.on('end', () => {
+          agent.destroy();
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: data ? (JSON.parse(data) as unknown) : {},
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** Poll `read` until it stops changing across two consecutive samples (the
@@ -530,6 +579,38 @@ describe('stream lifecycle e2e (drain / disconnect / backpressure)', () => {
     expect(refused.status).toBe(503);
     expect(refused.body.error?.message).toContain('shutting down'); // OpenAI error envelope
     expect(typeof refused.body.error?.type).toBe('string');
+
+    // prepare-bridge-seams (inference-proxy › "A refused request is told when to come
+    // back"): all four request shapes get the SAME 503 in their own envelope, before any body
+    // byte (plain JSON, not an event stream), with the retry headers, and none reaches the
+    // upstream. The in-flight stream's own upstream request is already counted in `sent`.
+    const sent = stub.requests.length;
+    const refusals = [
+      await postProbe(a1.port, key, 'openai', 'gpt-4o', false),
+      await postProbe(a1.port, key, 'openai', 'gpt-4o', true),
+      await postProbe(a1.port, key, 'anthropic', 'gpt-4o', false),
+      await postProbe(a1.port, key, 'anthropic', 'gpt-4o', true),
+    ];
+    const openaiBody = {
+      error: { message: 'server is shutting down', type: 'api_error', code: 'unavailable' },
+    };
+    const anthropicBody = {
+      type: 'error',
+      error: { type: 'api_error', message: 'server is shutting down' },
+    };
+    expect(refusals.map((r) => r.status)).toEqual([503, 503, 503, 503]);
+    expect(refusals.map((r) => r.body)).toEqual([
+      openaiBody,
+      openaiBody,
+      anthropicBody,
+      anthropicBody,
+    ]);
+    for (const r of refusals) {
+      expect(r.headers['retry-after']).toBe('60');
+      expect(r.headers['x-should-retry']).toBe('true');
+      expect(String(r.headers['content-type'])).toContain('application/json');
+    }
+    expect(stub.requests.length).toBe(sent);
 
     const body = await withTimeout(client.done, 10_000, 'in-flight stream completion');
     expect(body).toContain(' tail'); // the delayed tail was delivered, not severed

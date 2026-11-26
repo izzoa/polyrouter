@@ -8,6 +8,7 @@ import {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
+  batchReservedEntries,
   isNonRoutableVariant,
   isWhollyBatchReserved,
   parseModelVariant,
@@ -287,7 +288,9 @@ function resolveTier(
     mode === 'batch'
       ? // ONE candidate, never promoted (add-batch-mode-routing D3): the
         // lowest-position RESERVED entry when the chain holds any, else position 0.
-        // "Holds any" is literal — a reservation that turns out to be unserviceable
+        // The order is the ONE shared rule, `batchReservedEntries` (prepare-bridge-
+        // seams): its first member is this candidate, and the Routing page and the
+        // batch bridge read the same list. "Holds any" is literal — a reservation that turns out to be unserviceable
         // does not fall back to unreserved capacity, because a later member can be
         // a different provider at a different price and moving bulk work onto
         // billable capacity the tenant did not name is not the router's call.
@@ -298,7 +301,7 @@ function resolveTier(
         // here would either dispatch the twin's id upstream (a chain can still hold
         // one — classification never rewrites a stored entry) or mislabel a tier
         // that does hold an entry as `empty_tier`.
-        (all.find((e) => e.mode === 'batch') ?? atZero)
+        (batchReservedEntries(all)[0] ?? atZero)
       : atZero === undefined
         ? undefined
         : dropped(atZero)

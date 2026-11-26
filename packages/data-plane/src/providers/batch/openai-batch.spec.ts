@@ -176,6 +176,7 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       maxBytes: 200_000_000,
       customIdPattern: null,
       completionWindowMs: 86_400_000,
+      textOnly: false,
     });
   });
 

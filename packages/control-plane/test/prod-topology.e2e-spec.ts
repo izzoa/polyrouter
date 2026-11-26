@@ -19,6 +19,13 @@ import { join } from 'node:path';
  *  - Every probe carries an abort deadline AND the whole scenario races a
  *    self-imposed deadline shorter than jest's, so a stall fails FAST with the
  *    server's captured stdout/stderr — never a mute 120s jest timeout again.
+ *
+ * prepare-bridge-seams: the same boot is the only test that builds the REAL module graph
+ * (every other e2e harness hand-wires its providers), so it also proves the drain registry
+ * and the proxy runtime resolve for the inference AND the batch controllers (an unauthenticated
+ * request to each is a protocol-shaped 401), and that SIGTERM ends the process through the
+ * drain: `stop()` reports whether it had to fall back to SIGKILL, and the scenarios assert it
+ * did not.
  */
 
 const repoRoot = join(__dirname, '..', '..', '..');
@@ -53,7 +60,9 @@ interface RunningServer {
   child: ChildProcess;
   baseUrl: string;
   output: () => string;
-  stop: () => Promise<void>;
+  /** SIGTERM the process group and wait for it to close. Resolves `true` only when the 8s
+   * SIGKILL fallback FIRED, i.e. the process did not end through its own shutdown. */
+  stop: () => Promise<boolean>;
 }
 
 /** Every child ever spawned — reaped by process group in afterEach so a failed
@@ -94,11 +103,11 @@ async function startProdServer(inheritedNodeEnv: string | undefined): Promise<Ru
 
   // `cross-env NODE_ENV=production node dist/main.js`, spawned directly (no npm
   // or sh wrapper) and as its own process-group leader so we can reap the tree.
-  const child = spawn(
-    crossEnvBin,
-    ['NODE_ENV=production', process.execPath, controlPlaneMain],
-    { cwd: repoRoot, env, detached: true },
-  );
+  const child = spawn(crossEnvBin, ['NODE_ENV=production', process.execPath, controlPlaneMain], {
+    cwd: repoRoot,
+    env,
+    detached: true,
+  });
   spawnedChildren.push(child);
   let output = '';
   child.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString()));
@@ -117,21 +126,27 @@ async function startProdServer(inheritedNodeEnv: string | undefined): Promise<Ru
       // not up yet
     }
     if (Date.now() > deadline) {
-      throw new Error(`server did not become healthy within ${String(BOOT_TIMEOUT_MS)}ms:\n${output}`);
+      throw new Error(
+        `server did not become healthy within ${String(BOOT_TIMEOUT_MS)}ms:\n${output}`,
+      );
     }
     await new Promise((r) => setTimeout(r, 250));
   }
 
-  const stop = (): Promise<void> =>
+  const stop = (): Promise<boolean> =>
     new Promise((resolve) => {
       if (child.exitCode !== null) {
-        resolve();
+        resolve(false);
         return;
       }
-      const killTimer = setTimeout(() => killGroup(child, 'SIGKILL'), 8_000);
+      let forced = false;
+      const killTimer = setTimeout(() => {
+        forced = true;
+        killGroup(child, 'SIGKILL');
+      }, 8_000);
       child.once('close', () => {
         clearTimeout(killTimer);
-        resolve();
+        resolve(forced);
       });
       killGroup(child, 'SIGTERM');
     });
@@ -146,6 +161,17 @@ function probe(url: string, headers?: Record<string, string>): Promise<Response>
     init.headers = headers;
   }
   return fetch(url, init);
+}
+
+/** Deadline-bound POST (prepare-bridge-seams): the unauthenticated `/v1` probes. A tiny JSON
+ * body, so the request is well-formed and only the missing credential can refuse it. */
+function probePost(url: string, body: string): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  });
 }
 
 /** Bound body reads too — fetch resolves on HEADERS, so a body that never
@@ -165,13 +191,14 @@ function bounded<T>(what: string, p: Promise<T>): Promise<T> {
 /** Boot, run the probes under a self-imposed deadline, always stop; on ANY
  * failure (including the deadline) rethrow with the server's captured output —
  * CI failures must fail FAST and carry the server's side of the story, never a
- * mute jest timeout. */
+ * mute jest timeout. Resolves with whether the stop had to SIGKILL the server. */
 async function withProdServer(
   inheritedNodeEnv: string | undefined,
   run: (server: RunningServer) => Promise<void>,
-): Promise<void> {
+): Promise<{ forcedKill: boolean }> {
   const server = await startProdServer(inheritedNodeEnv);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let forcedKill = false;
   try {
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(
@@ -185,8 +212,9 @@ async function withProdServer(
     throw new Error(`${detail}\n--- server output ---\n${server.output()}`);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    await server.stop();
+    forcedKill = await server.stop();
   }
+  return { forcedKill };
 }
 
 describe('production topology via `npm start` (app-bootstrap)', () => {
@@ -210,7 +238,7 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
   });
 
   it('serves SPA + API on one port; the fallback never swallows /api or /v1', async () => {
-    await withProdServer(undefined, async (server) => {
+    const { forcedKill } = await withProdServer(undefined, async (server) => {
       // NODE_ENV unset → npm start must force production
       const shell = await probe(`${server.baseUrl}/`);
       expect(shell.status).toBe(200);
@@ -252,11 +280,63 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
       expect(metrics.status).toBe(200);
       expect(metrics.headers.get('content-type')).toContain('text/plain');
       expect(await bounded('metrics body', metrics.text())).toContain('polyrouter_');
+
+      // prepare-bridge-seams: the REAL graph resolved the drain registry and the proxy runtime
+      // for the inference controllers AND the batch controllers (no hand-wired harness can show
+      // that). An unauthenticated request to each is refused by the agent-key guard in the
+      // protocol's own JSON envelope — never the SPA shell, never a 404 for an unmounted route.
+      const unauthenticated: { name: string; res: Promise<Response>; anthropic: boolean }[] = [
+        {
+          name: 'POST /v1/chat/completions',
+          res: probePost(`${server.baseUrl}/v1/chat/completions`, '{"model":"auto","messages":[]}'),
+          anthropic: false,
+        },
+        {
+          name: 'POST /v1/messages',
+          res: probePost(
+            `${server.baseUrl}/v1/messages`,
+            '{"model":"auto","max_tokens":1,"messages":[]}',
+          ),
+          anthropic: true,
+        },
+        {
+          name: 'POST /v1/batches',
+          res: probePost(`${server.baseUrl}/v1/batches`, '{}'),
+          anthropic: false,
+        },
+        {
+          name: 'GET /v1/batches/x/results',
+          res: probe(`${server.baseUrl}/v1/batches/x/results`),
+          anthropic: false,
+        },
+      ];
+      for (const { name, res, anthropic } of unauthenticated) {
+        const response = await res;
+        expect({ name, status: response.status }).toEqual({ name, status: 401 });
+        const contentType = response.headers.get('content-type') ?? '';
+        expect({ name, json: contentType.includes('application/json') }).toEqual({
+          name,
+          json: true,
+        });
+        expect(contentType).not.toContain('text/html');
+        const body = (await bounded(`${name} body`, response.json())) as {
+          type?: unknown;
+          error?: { type?: unknown };
+        };
+        expect({ name, hasError: typeof body.error === 'object' && body.error !== null }).toEqual({
+          name,
+          hasError: true,
+        });
+        expect(body.error?.type).toBe('authentication_error');
+        if (anthropic) expect(body.type).toBe('error'); // {type:'error', error:{…}}
+      }
     });
+    // SIGTERM ended the process through its own drain and shutdown, not the SIGKILL fallback.
+    expect(forcedKill).toBe(false);
   });
 
   it('forces production mode over an inherited NODE_ENV=development', async () => {
-    await withProdServer('development', async (server) => {
+    const { forcedKill } = await withProdServer('development', async (server) => {
       const shell = await probe(`${server.baseUrl}/`);
       expect(shell.status).toBe(200);
       expect(shell.headers.get('content-type')).toContain('text/html');
@@ -268,5 +348,6 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
       expect(health.status).toBe(200);
       expect(health.headers.get('access-control-allow-origin')).toBeNull();
     });
+    expect(forcedKill).toBe(false);
   });
 });

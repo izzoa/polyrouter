@@ -176,7 +176,7 @@ export {
   parseOpenAiBatch,
 } from './batch/openai-batch';
 export { streamJsonDocument } from './batch/support';
-export { BatchUpstreamNotFoundError, mapUpstreamStatus } from './batch';
+export { BatchUpstreamNotFoundError, mapUpstreamStatus, violatesBatchLimits } from './batch';
 export type {
   BatchAdapter,
   BatchLimits,

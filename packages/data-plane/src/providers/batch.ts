@@ -8,6 +8,7 @@
  * byte cap: no adapter ever buffers a whole result set.
  */
 import type { BatchJobStatus } from '@polyrouter/shared';
+import { capabilityDemandOf } from '../proxy/output-caps';
 import type { NormalizedRequest, NormalizedResponse } from '../proxy/translate';
 import type { CallContext } from './adapter';
 import type { ProviderErrorKind } from './errors';
@@ -114,6 +115,32 @@ export interface BatchLimits {
   /** The upstream's completion window (both shipped APIs: 24h) — declared, so
    * the job row can carry it BEFORE the create (the D6 order). */
   readonly completionWindowMs: number;
+  /** True when the upstream's BATCH API accepts text only (prepare-bridge-seams
+   * D6) — a property of that API, not of the model, which may well take images on
+   * the synchronous path (OpenRouter: text-only batch, vision-capable sync).
+   * REQUIRED, so every batch factory states it at compile time and a new adapter
+   * cannot omit it. A caller decides a violation with `violatesBatchLimits`. */
+  readonly textOnly: boolean;
+}
+
+/** Whether `request` breaks what the batch upstream documents it accepts, decided
+ * BEFORE any job row, reservation, or upstream call exists (prepare-bridge-seams).
+ * Today the one content limit is text-only: a request that DEMANDS VISION — an image
+ * anywhere in its normalized form, including inside a tool result or the system
+ * prompt — violates a text-only seam. The test is `capabilityDemandOf`, the ONE image
+ * walk the router's deliverability already uses (`fallback-routing`); this function
+ * never writes a second one, so two predicates cannot drift on one question. Pure:
+ * it does not modify `request`.
+ *
+ * It reads only the flag, so it takes `Pick<BatchLimits, 'textOnly'>`: a full
+ * `BatchLimits` (an adapter's `limits`) is accepted as is, and the `/v1/batches`
+ * ingress, which carries just the flag in its bounds, calls it without inventing the
+ * limits it never reads. */
+export function violatesBatchLimits(
+  limits: Pick<BatchLimits, 'textOnly'>,
+  request: NormalizedRequest,
+): boolean {
+  return limits.textOnly && capabilityDemandOf(request).includes('vision');
 }
 
 export interface BatchAdapter {

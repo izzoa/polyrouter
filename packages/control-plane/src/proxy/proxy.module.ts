@@ -29,12 +29,7 @@ import { ChatCompletionsController } from './chat-completions.controller';
 import { MessagesController } from './messages.controller';
 import { ModelsController } from './models.controller';
 import { ProxyExceptionFilter } from './proxy-exception.filter';
-import {
-  PROXY_ADAPTER_FACTORY,
-  PROXY_BREAKER,
-  PROXY_RUNTIME,
-  loadProxyRuntime,
-} from './proxy.config';
+import { PROXY_ADAPTER_FACTORY, PROXY_BREAKER } from './proxy.config';
 import { ROUTING_CONFIG, loadRoutingConfig } from './routing.config';
 import {
   CALIBRATION_RAILS,
@@ -45,7 +40,8 @@ import {
 import { ProxyService } from './proxy.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { breakerStoreErrorHandler } from './breaker-observability';
-import { StreamDrainRegistry } from './stream-drain.registry';
+import { ProxyRuntimeModule } from './proxy-runtime.module';
+import { StreamDrainModule } from './stream-drain.module';
 import { StructuralBaselineStore } from './structural/structural-baseline.store';
 import { StructuralRouter } from './structural/structural-router';
 import { WorkloadRouter } from './workload/workload-router';
@@ -101,15 +97,18 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     // Layer 2 (add-semantic-routing): supplies SemanticRouter +
     // SemanticClassifierService to ProxyService.
     SemanticModule,
+    // The ONE `PROXY_RUNTIME` and the ONE drain registry live in their own modules
+    // (prepare-bridge-seams): a results stream and a proxied stream drain through one
+    // deadline, and the batch surface reaches the registry without importing this module.
+    ProxyRuntimeModule,
+    StreamDrainModule,
   ],
   controllers: [ChatCompletionsController, MessagesController, ModelsController],
   providers: [
     ProxyService,
-    StreamDrainRegistry,
     StructuralRouter,
     WorkloadRouter,
     CascadeRouter,
-    { provide: PROXY_RUNTIME, useFactory: loadProxyRuntime },
     { provide: PROXY_ADAPTER_FACTORY, useValue: createProviderAdapter },
     { provide: ROUTING_CONFIG, useFactory: loadRoutingConfig },
     // The hot path re-validates stored calibrated pairs against the ACTIVE
@@ -132,9 +131,5 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     PROXY_BREAKER_PROVIDER,
     { provide: APP_FILTER, useClass: ProxyExceptionFilter },
   ],
-  // The drain registry is shared with the batch surface (add-batch-inference task
-  // 4.5): a results stream is an in-flight stream, and shutdown must drain both
-  // through ONE deadline rather than two independent ones.
-  exports: [StreamDrainRegistry],
 })
 export class ProxyModule {}

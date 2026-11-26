@@ -1,4 +1,9 @@
-import { DEFAULT_TIER_KEY, isWhollyBatchReserved, parseRoutingTarget } from '@polyrouter/shared';
+import {
+  DEFAULT_TIER_KEY,
+  batchReservedEntries,
+  isWhollyBatchReserved,
+  parseRoutingTarget,
+} from '@polyrouter/shared';
 import type { RuleDto, TierDto, TierEntryDto } from './api';
 import { effectiveRuleOrder } from './bandTargets';
 
@@ -107,9 +112,11 @@ export function tierReservation(
   entries: readonly TierEntryDto[],
   rules: readonly RuleDto[],
 ): TierReservation {
-  const reserved = [...entries]
-    .sort((a, b) => a.position - b.position)
-    .filter((e) => e.mode === 'batch');
+  // The reserved entries in position order are ONE shared rule (prepare-bridge-seams):
+  // the resolver's batch candidate is the same list's first member, so the page names
+  // exactly the entry a batch uses. Eligibility (`batchOnly`) stays the predicate, never
+  // this list's length.
+  const reserved = batchReservedEntries(entries);
   const batchOnly = isWhollyBatchReserved(entries);
   return {
     batchOnly,

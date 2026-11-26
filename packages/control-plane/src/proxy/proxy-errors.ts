@@ -4,6 +4,7 @@
  * upstream body, request id, or credential.
  */
 import { HttpException, UnauthorizedException } from '@nestjs/common';
+import type { Response } from 'express';
 import {
   ProviderCircuitOpenError,
   ProviderError,
@@ -34,16 +35,31 @@ export const stampClientProtocol = (req: object, protocol: ClientProtocol): void
 export const stampedProtocol = (req: object): ClientProtocol | undefined =>
   (req as ProtocolStamped).clientProtocol;
 
-/** A mapped, client-safe failure. Carries only fixed, public fields. */
+/** The header set of an error that carries none: one frozen object, so a plain error
+ * allocates nothing and can never share a mutable record (prepare-bridge-seams). */
+const NO_HEADERS: Readonly<Record<string, string>> = Object.freeze({});
+
+/** A mapped, client-safe failure. Carries only fixed, public fields.
+ *
+ * `headers` are response headers written beside the body when the error is rendered over
+ * HTTP (see {@link writeProxyError}), and only while no response byte has been sent; an
+ * in-stream frame never carries them. Every value MUST be fixed or derived by the server
+ * — never request bytes, upstream text or a credential — because it reaches the client
+ * verbatim. A supplied record is copied and frozen, so the caller's object can neither
+ * change what is sent nor be changed by it. */
 export class ProxyError extends Error {
+  readonly headers: Readonly<Record<string, string>>;
+
   constructor(
     readonly status: number,
     readonly publicMessage: string,
     readonly errorType: string,
     readonly code: string | null,
+    headers: Readonly<Record<string, string>> = NO_HEADERS,
   ) {
     super(publicMessage);
     this.name = 'ProxyError';
+    this.headers = headers === NO_HEADERS ? NO_HEADERS : Object.freeze({ ...headers });
   }
 }
 
@@ -265,8 +281,10 @@ export const badRequest = (message: string): ProxyError =>
   new ProxyError(400, message, 'invalid_request_error', 'bad_request');
 export const unauthorized = (): ProxyError =>
   new ProxyError(401, 'invalid API key', 'authentication_error', 'invalid_api_key');
-export const serviceUnavailable = (message: string): ProxyError =>
-  new ProxyError(503, message, 'api_error', 'unavailable');
+export const serviceUnavailable = (
+  message: string,
+  headers?: Readonly<Record<string, string>>,
+): ProxyError => new ProxyError(503, message, 'api_error', 'unavailable', headers);
 /** A `block` budget is at/over threshold — reject the request pre-upstream (#16),
  * naming the budget AND its reset (from the hit) so the caller knows when to retry. */
 export const budgetBlocked = (hit: BudgetHit): ProxyError =>
@@ -317,6 +335,23 @@ export function renderProxyError(
     status: err.status,
     body: { error: { message: err.publicMessage, type: err.errorType, code: err.code } },
   };
+}
+
+/** The ONE place a ProxyError becomes an HTTP response (prepare-bridge-seams): the `/v1`
+ * exception filter and the `/v1` body-parse error handler both call it, so the two can
+ * never drift on whether the error's headers are applied. If a response byte has already
+ * been sent nothing may be set — the response is only ended. Otherwise each header is set
+ * first, then the status and the protocol-shaped body from {@link renderProxyError}.
+ * `renderProxyError` and {@link proxyErrorFrame} never read the headers, so an in-stream
+ * frame stays byte-identical with or without them. */
+export function writeProxyError(res: Response, err: ProxyError, protocol: ClientProtocol): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  for (const [name, value] of Object.entries(err.headers)) res.setHeader(name, value);
+  const { status, body } = renderProxyError(err, protocol);
+  res.status(status).json(body);
 }
 
 /** Map ANY thrown value to the client-safe ProxyError the `/v1` exception filter

@@ -1,7 +1,12 @@
 // add-batch-inference task 3.1: the streaming submission parser — ordering rule,
 // bounds, per-item validation naming the first offending custom_id, translation
 // through the same IR as a synchronous request, and the envelope switch.
-import { BatchIngressError, parseBatchSubmission, type BatchIngressBounds } from './batch-ingress';
+import {
+  BatchIngressError,
+  TEXT_ONLY_RULE,
+  parseBatchSubmission,
+  type BatchIngressBounds,
+} from './batch-ingress';
 
 const enc = new TextEncoder();
 // eslint-disable-next-line @typescript-eslint/require-await -- an async source by contract
@@ -238,5 +243,164 @@ describe('parseBatchSubmission', () => {
       BOUNDS,
     );
     expect(parsed.items).toHaveLength(1);
+  });
+});
+
+// prepare-bridge-seams task 3.2: a text-only batch API (OpenRouter's) refuses an image
+// item at ingress, naming the first offending custom_id, before any job row exists. The
+// test is the router's own vision demand, so an image is found wherever the IR holds one.
+describe('parseBatchSubmission — a text-only batch API', () => {
+  const TEXT_ONLY: BatchIngressBounds = { ...BOUNDS, textOnly: true };
+  const imageUrl = { type: 'image_url', image_url: { url: 'https://example.test/cat.png' } };
+  const imageData = {
+    type: 'image_url',
+    image_url: { url: 'data:image/png;base64,aGVsbG8=' },
+  };
+  const withImage = (id: string, part: Record<string, unknown> = imageUrl) =>
+    item(id, {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, part] }],
+    });
+
+  it('refuses an image in the second item, naming that custom_id, never the first', async () => {
+    const err = await failure(doc({}, item('a'), withImage('img'), item('never-read')), TEXT_ONLY);
+    expect(err.proxyError.status).toBe(400);
+    expect(err.proxyError.code).toBe('batch_item_invalid');
+    expect(err.protocol).toBe('openai');
+    // The first item parsed (else it, not the second, would be named) and the second
+    // is refused whole: the parser keeps nothing it refuses, and reads no further.
+    expect(err.proxyError.publicMessage).toContain('"img"');
+    expect(err.proxyError.publicMessage).not.toContain('"a"');
+    expect(err.proxyError.publicMessage).not.toContain('never-read');
+    expect(err.proxyError.publicMessage).toContain(TEXT_ONLY_RULE);
+    expect(err.proxyError.publicMessage).toContain('text only');
+    // The same first item alone is accepted: the rule is about the image, not the bound.
+    const ok = await parseBatchSubmission(chunks(doc({}, item('a'))), TEXT_ONLY);
+    expect(ok.items.map((i) => i.customId)).toEqual(['a']);
+  });
+
+  it('finds an image URL and an embedded image alike', async () => {
+    for (const part of [imageUrl, imageData]) {
+      const err = await failure(doc({}, withImage('p', part)), TEXT_ONLY);
+      expect(err.proxyError.code).toBe('batch_item_invalid');
+      expect(err.proxyError.publicMessage).toContain(TEXT_ONLY_RULE);
+    }
+  });
+
+  it('parses the same document when the bound is not text-only (false or absent)', async () => {
+    const text = doc({}, item('a'), withImage('img'));
+    for (const bounds of [{ ...BOUNDS, textOnly: false }, BOUNDS]) {
+      const parsed = await parseBatchSubmission(chunks(text), bounds);
+      expect(parsed.items.map((i) => i.customId)).toEqual(['a', 'img']);
+      expect(parsed.items[1]!.request.messages[0]!.content.map((b) => b.type)).toEqual([
+        'text',
+        'image',
+      ]);
+    }
+  });
+
+  it('refuses an image nested in a tool result, on either endpoint', async () => {
+    const toolResult = item('tr', {
+      messages: [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shot', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: [imageUrl] },
+      ],
+    });
+    const openai = await failure(doc({}, toolResult), TEXT_ONLY);
+    expect(openai.proxyError.code).toBe('batch_item_invalid');
+    expect(openai.proxyError.publicMessage).toContain('"tr"');
+    expect(openai.proxyError.publicMessage).toContain(TEXT_ONLY_RULE);
+
+    const anthropic = await failure(
+      JSON.stringify({
+        endpoint: '/v1/messages',
+        model: 'claude-x',
+        requests: [
+          {
+            custom_id: 'at',
+            body: {
+              max_tokens: 5,
+              messages: [
+                { role: 'user', content: 'go' },
+                {
+                  role: 'assistant',
+                  content: [{ type: 'tool_use', id: 'c1', name: 'shot', input: {} }],
+                },
+                {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'tool_result',
+                      tool_use_id: 'c1',
+                      content: [
+                        {
+                          type: 'image',
+                          source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      TEXT_ONLY,
+    );
+    expect(anthropic.protocol).toBe('anthropic');
+    expect(anthropic.proxyError.publicMessage).toContain('"at"');
+    expect(anthropic.proxyError.publicMessage).toContain(TEXT_ONLY_RULE);
+  });
+
+  it('accepts text, tool definitions, tool calls and text tool results', async () => {
+    const plain = item('t', {
+      tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
+      messages: [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'done' },
+      ],
+    });
+    const parsed = await parseBatchSubmission(chunks(doc({}, plain)), TEXT_ONLY);
+    expect(parsed.items).toHaveLength(1);
+  });
+
+  it('TEXT_ONLY_RULE is distinct from every other item rule parseItem can produce', async () => {
+    // Drive every item-level refusal and collect its rule (the message minus the
+    // `invalid batch item: ` taxonomy prefix and the `"<id>" ` / `an item without a
+    // custom_id ` subject). A duplicate would let a client, and the bridge's own
+    // mapping, mistake one cause for another.
+    const rules: string[] = [];
+    const ruleOf = (e: BatchIngressError): string =>
+      e.proxyError.publicMessage
+        .replace(/^invalid batch item: /, '')
+        .replace(/^("[^"]*"|an item without a custom_id) /, '');
+    const cases: Array<[string, BatchIngressBounds]> = [
+      [doc({}, 'not an object'), TEXT_ONLY],
+      [doc({}, { body: {} }), TEXT_ONLY],
+      [doc({}, item('same'), item('same')), TEXT_ONLY],
+      [doc({}, item('has space')), { ...TEXT_ONLY, customIdPattern: /^[a-z]{1,4}$/ }],
+      [doc({}, { custom_id: 'b', body: 'text' }), TEXT_ONLY],
+      [doc({}, item('s', { stream: true })), TEXT_ONLY],
+      [doc({}, item('n', { n: 2 })), TEXT_ONLY],
+      [doc({}, item('m', { model: 'other' })), TEXT_ONLY],
+      [doc({}, { custom_id: 'i', body: { max_tokens: 1 } }), TEXT_ONLY],
+    ];
+    for (const [text, bounds] of cases) rules.push(ruleOf(await failure(text, bounds)));
+    expect(new Set(rules).size).toBe(rules.length);
+    const textOnly = ruleOf(await failure(doc({}, withImage('x')), TEXT_ONLY));
+    expect(textOnly).toBe(TEXT_ONLY_RULE);
+    expect(rules).not.toContain(TEXT_ONLY_RULE);
+    // …and the whole set, rule included, has no duplicate.
+    expect(new Set([...rules, textOnly]).size).toBe(rules.length + 1);
   });
 });

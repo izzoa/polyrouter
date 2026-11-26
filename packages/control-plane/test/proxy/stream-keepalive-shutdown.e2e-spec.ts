@@ -32,6 +32,7 @@ describe('stream keepalive: shutdown with an upstream that ignores abort (e2e)',
   beforeAll(async () => {
     const runtime = {
       streamDrainDeadlineMs: 500,
+      drainRetryAfterS: 60,
       streamKeepalive: { heartbeatMs: 200, earlyCommitMs: 250 },
     } as unknown as ProxyRuntime;
     const moduleRef = await Test.createTestingModule({

@@ -3,11 +3,7 @@ import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
 import { CurrentPrincipal } from '../auth/principal.decorator';
-import {
-  serviceUnavailable,
-  stampClientProtocol,
-  type ClientProtocol,
-} from '../proxy/proxy-errors';
+import { stampClientProtocol, type ClientProtocol } from '../proxy/proxy-errors';
 import { StreamDrainRegistry } from '../proxy/stream-drain.registry';
 import { batchError, protocolForEndpoint } from './batch-errors';
 import { BatchService } from './batch.service';
@@ -114,7 +110,7 @@ export class BatchController {
   ): Promise<void> {
     const found = await this.svc.get(principal, agentOf(req), id);
     if (found !== null) stamp(req, protocolForEndpoint(found.endpoint));
-    if (this.registry.isDraining()) throw serviceUnavailable('server is shutting down');
+    if (this.registry.isDraining()) throw this.registry.drainingRefusal();
     const abort = new AbortController();
     const onClose = (): void => abort.abort();
     res.on('close', onClose);

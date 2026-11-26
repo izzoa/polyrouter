@@ -366,6 +366,9 @@ describe('budget block enforcement — proxy path (#16)', () => {
     });
     expect(res.status).toBe(503);
     expect(res.body.error.code).toBe('budget_enforcement_unavailable');
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(res.headers['x-should-retry']).toBeUndefined();
     expect(stub.requests.length).toBe(before);
   });
 

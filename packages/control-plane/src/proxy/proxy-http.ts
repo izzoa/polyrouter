@@ -2,7 +2,7 @@ import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import type { ClientProtocol } from './proxy-errors';
-import { asProxyError, proxyErrorFrame, serviceUnavailable } from './proxy-errors';
+import { asProxyError, proxyErrorFrame } from './proxy-errors';
 import type { StreamKeepaliveConfig } from './proxy.config';
 import { IdleTimer, isTerminalFrame, keepaliveFrame } from './stream-keepalive';
 import type { ProxyService } from './proxy.service';
@@ -29,7 +29,7 @@ export async function handleInference(
   res: Response,
 ): Promise<void> {
   // Refuse ALL new inference (streaming or not) once shutdown has begun.
-  if (deps.registry.isDraining()) throw serviceUnavailable('server is shutting down');
+  if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
   const agentId = (req as { agentId?: string }).agentId ?? null;
   // add-per-agent-calibration: attached by the agent-key guard from the record
   // it already read. Null for a session-plane caller, which has no agent pair.
@@ -70,7 +70,7 @@ async function pumpSse(
   agentId: string | null,
   agentCalibration: AgentCalibrationAttachment | null,
 ): Promise<void> {
-  if (deps.registry.isDraining()) throw serviceUnavailable('server is shutting down');
+  if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
   const ka = deps.keepalive ?? KEEPALIVE_DISABLED;
 
   const abort = new AbortController();

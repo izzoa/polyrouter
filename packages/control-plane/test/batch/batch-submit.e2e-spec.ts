@@ -442,6 +442,10 @@ describe('batch submission — Phase B §3 (add-batch-inference)', () => {
     });
     expect(big.status).toBe(413);
     expect(big.body.error.code).toBe('request_too_large');
+    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
+    // This harness mounts body parsing, so the 413 is rendered by the `mount.ts` handler.
+    expect(big.headers['retry-after']).toBeUndefined();
+    expect(big.headers['x-should-retry']).toBeUndefined();
   });
 
   it('an over-bound batch body is a protocol-shaped 413 and writes no job', async () => {
@@ -646,6 +650,124 @@ describe('batch submission — Phase B §3 (add-batch-inference)', () => {
       expect(await pendingOf(capped)).toBe(beforePending);
       expect(stub.batches.size).toBe(beforeUpstream);
     })();
+  });
+
+  // --- a text-only batch API refuses an image BEFORE any job row (prepare-bridge-seams 3.3)
+  //
+  // `/or` carries the OpenRouter seam (its batch API takes text only) and `claude-x` the
+  // Anthropic one. The refusal is raised by the ingress, so — like `batch_not_supported`
+  // above — it costs no job row, no reservation and no upstream create. The capped
+  // tenant is used throughout so a withheld reservation would show.
+
+  const IMAGE_URL = 'https://example.test/cat.png';
+  const imageItem = (id: string): Record<string, unknown> =>
+    item(id, {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'what is this?' },
+            { type: 'image_url', image_url: { url: IMAGE_URL } },
+          ],
+        },
+      ],
+    });
+  /** What a refusal must leave untouched: rows, the reservation, and the stub. */
+  const footprint = async (t: Tenant) => ({
+    jobs: (await jobsOf(t)).length,
+    pending: await pendingOf(t),
+    creates: stub.batches.size,
+    requests: stub.requests.length,
+  });
+
+  it('refuses an image item bound for OpenRouter by name, before any row, reservation or create', async () => {
+    const before = await footprint(capped);
+    const res = await submit(capped.key, doc('gpt-4o', [item('ok'), imageItem('img')]));
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: {
+        message: expect.stringContaining('"img"'),
+        type: 'invalid_request_error',
+        code: 'batch_item_invalid',
+      },
+    });
+    expect(res.body.error.message).toContain('text only');
+    expect(res.body.error.message).not.toContain('"ok"');
+    expect(await footprint(capped)).toEqual(before);
+  });
+
+  it('refuses the same image item in an /v1/messages batch in the Anthropic envelope, with no code', async () => {
+    const before = await footprint(capped);
+    const res = await submit(
+      capped.key,
+      JSON.stringify({
+        endpoint: '/v1/messages',
+        model: 'gpt-4o',
+        requests: [
+          {
+            custom_id: 'aimg',
+            body: {
+              max_tokens: 5,
+              messages: [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: 'what is this?' },
+                    { type: 'image', source: { type: 'url', url: IMAGE_URL } },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      type: 'error',
+      error: { type: 'invalid_request_error', message: expect.stringContaining('"aimg"') },
+    });
+    expect(res.body.error).not.toHaveProperty('code');
+    expect(res.body.error.message).toContain('text only');
+    expect(await footprint(capped)).toEqual(before);
+  });
+
+  it('finds an image only inside a tool result’s content', async () => {
+    const before = await footprint(capped);
+    const toolImage = item('tool-img', {
+      messages: [
+        { role: 'user', content: 'take a screenshot' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shot', arguments: '{}' } }],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'c1',
+          content: [{ type: 'image_url', image_url: { url: IMAGE_URL } }],
+        },
+      ],
+    });
+    const res = await submit(capped.key, doc('gpt-4o', [toolImage]));
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('batch_item_invalid');
+    expect(res.body.error.message).toContain('"tool-img"');
+    expect(res.body.error.message).toContain('text only');
+    expect(await footprint(capped)).toEqual(before);
+  });
+
+  it('accepts the same image batch where the batch API takes images (Anthropic seam)', async () => {
+    const res = await submit(free.key, doc('claude-x', [item('ok'), imageItem('img')]));
+    expect(res.status).toBe(202);
+    const row = await port.batchJobs.findById(free.principal, res.body.id as string);
+    expect(row).toMatchObject({ itemCount: 2, status: 'in_progress' });
+    expect(row?.upstreamBatchId).toMatch(/^msgbatch_/);
+  });
+
+  it('still accepts a text-only batch bound for OpenRouter', async () => {
+    const res = await submit(free.key, doc('gpt-4o', [item('t1'), item('t2')]));
+    expect(res.status).toBe(202);
   });
 
   it('routes a tier to its primary and records the tier on the job', async () => {

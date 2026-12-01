@@ -157,10 +157,13 @@ export interface BridgeWalkKnobs {
  *   and no known cap) while an applicable budget is a `block` limit.
  * - `unroutable`: the entry cannot be routed to at all (a batch-priced twin, or a position the
  *   chain no longer holds); `error` is the route's own refusal, as a batch naming the tier gets.
+ * - `unbuildable`: its provider's setup is broken (no base URL, no credential, or a refused
+ *   address), so no adapter can be built; `error` is the `503` a batch naming the tier gets. A
+ *   host that merely does not resolve is not this: pre-flight throws that `503`.
  */
 export type EntryRefusal =
   | { readonly reason: 'no_seam' | 'text_only' | 'max_tokens' | 'cache_layout' | 'unbounded' }
-  | { readonly reason: 'unroutable'; readonly error: ProxyError };
+  | { readonly reason: 'unroutable' | 'unbuildable'; readonly error: ProxyError };
 
 /** What an entry's serviceability is judged against: the request, as it would be submitted. */
 export interface PreflightItem {
@@ -1171,6 +1174,7 @@ export class BatchService {
   ): Promise<ResolvedTarget> {
     const candidate = await this.resolveCandidate(principal, modelField, entryPosition);
     if ('refusal' in candidate) throw candidate.refusal;
+    if ('unbuildable' in candidate) throw serviceUnavailable(candidate.unbuildable.message);
     if (candidate.batch === undefined) throw batchError('batch_not_supported');
     return { ...candidate, batch: candidate.batch };
   }
@@ -1189,6 +1193,12 @@ export class BatchService {
   ): Promise<EntryRefusal | null> {
     const candidate = await this.resolveCandidate(principal, modelField, item.entryPosition);
     if ('refusal' in candidate) return { reason: 'unroutable', error: candidate.refusal };
+    if ('unbuildable' in candidate) {
+      const error = serviceUnavailable(candidate.unbuildable.message);
+      // A host that does not resolve may resolve on the next try: no later entry buys a job.
+      if (candidate.unbuildable.unresolvable) throw error;
+      return { reason: 'unbuildable', error };
+    }
     const { batch } = candidate;
     if (batch === undefined) return { reason: 'no_seam' };
     // The cap and rates the batch ceiling uses: exact catalog row, else the native family's.
@@ -1251,7 +1261,7 @@ export class BatchService {
 
   /** The resolved route, provider, model and adapter; `batch` is undefined when the provider
    * carries no seam (a caller decides whether that is a refusal), and a route that cannot be
-   * resolved answers its refusal as a value. */
+   * resolved, or a provider no adapter can be built for, answers its cause as a value. */
   private async resolveCandidate(
     principal: Principal,
     modelField: string,
@@ -1259,6 +1269,7 @@ export class BatchService {
   ): Promise<
     | (Omit<ResolvedTarget, 'batch'> & { readonly batch: BatchAdapter | undefined })
     | { readonly refusal: ProxyError }
+    | { readonly unbuildable: AdapterBuildError }
   > {
     const { snapshot, models } = await loadRoutingSnapshot(this.db, principal);
     // add-bridge-fallback: a position names an entry of a TIER. A name an owned model has come
@@ -1298,7 +1309,7 @@ export class BatchService {
         },
       });
     } catch (err) {
-      if (err instanceof AdapterBuildError) throw serviceUnavailable(err.message);
+      if (err instanceof AdapterBuildError) return { unbuildable: err };
       throw err;
     }
     const adapter = this.factory(config);

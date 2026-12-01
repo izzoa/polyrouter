@@ -321,13 +321,16 @@ makes one attempt and the agent gets its outcome. `POST /v1/batches` is unchange
 names the tier goes to the first reserved entry only and never falls through.
 
 **Which entries can serve.** An entry is passed over, with no job and no cost, when its provider
-has no batch API; when the request carries an image and the entry's batch API takes text only
+has no batch API; when its provider's setup is broken (no base URL, no credential, or an address
+polyrouter refuses); when the request carries an image and the entry's batch API takes text only
 (OpenRouter's does, and tool calls through it are not verified yet); when the request's
 `max_tokens` exceeds the model's output limit; when the request's cache markers
 [break the provider's rules](#layouts-that-are-refused) and the entry's batch API takes them; or
 when a `block` budget applies and the job's cost
 has no bound (no known batch rate, or no `max_tokens` and no known output limit). If no entry can
-serve, the request is refused at once with the first reserved entry's own refusal.
+serve, the request is refused at once with the first reserved entry's own refusal (for a broken
+setup, a `503`). A base URL whose host does not resolve is not passed over: the request is answered
+`503`, so a momentary DNS failure never buys a job on another model.
 
 ### Which failures fall through
 

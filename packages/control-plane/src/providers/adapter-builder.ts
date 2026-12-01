@@ -20,12 +20,18 @@ export type AdapterBuildFailure = 'no_base_url' | 'address_rejected' | 'no_crede
  * message (never the URL, the credential, or an upstream body); each caller maps
  * it to its own surface — the proxy to a 503, management to a 422. */
 export class AdapterBuildError extends Error {
+  /** The address check failed only because the host did not resolve: possibly momentary, so
+   * the bridge's walk does not pass the entry over for it (skip-unbuildable-bridge-entries). */
+  readonly unresolvable: boolean;
+
   constructor(
     readonly reason: AdapterBuildFailure,
     message: string,
+    detail: { readonly unresolvable?: boolean } = {},
   ) {
     super(message);
     this.name = 'AdapterBuildError';
+    this.unresolvable = detail.unresolvable === true;
   }
 }
 
@@ -112,7 +118,9 @@ export class ProviderAdapterBuilder {
         });
       } catch (err) {
         if (err instanceof SsrfError) {
-          throw new AdapterBuildError('address_rejected', 'provider address rejected');
+          throw new AdapterBuildError('address_rejected', 'provider address rejected', {
+            unresolvable: err.code === 'unresolvable',
+          });
         }
         throw err;
       }

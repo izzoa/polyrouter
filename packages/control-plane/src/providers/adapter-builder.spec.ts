@@ -170,6 +170,28 @@ describe('ProviderAdapterBuilder', () => {
     });
   });
 
+  it('marks only a host that does not resolve as unresolvable', async () => {
+    const failureOf = (r: ProviderRow): Promise<unknown> =>
+      builder()
+        .buildConfig(principal, r, opts)
+        .catch((e: unknown) => e);
+    // `.invalid` never resolves (RFC 2606).
+    expect(await failureOf(row({ baseUrl: 'https://nowhere.invalid/v1' }))).toMatchObject({
+      reason: 'address_rejected',
+      message: 'provider address rejected',
+      unresolvable: true,
+    });
+    for (const broken of [
+      row({ baseUrl: 'http://10.0.0.1/v1' }),
+      row({ baseUrl: null }),
+      row({ encryptedCredentials: null }),
+    ]) {
+      const err = await failureOf(broken);
+      expect(err).toBeInstanceOf(AdapterBuildError);
+      expect((err as AdapterBuildError).unresolvable).toBe(false);
+    }
+  });
+
   it('names a missing base_url or credential with a fixed reason', async () => {
     await expect(
       builder().buildConfig(principal, row({ baseUrl: null }), opts),

@@ -278,6 +278,53 @@ describe('the bridged walk end to end (add-bridge-fallback task 13.1)', () => {
     return { modelId: walk.entries[0]!.modelId, model: walk.entries[0]!.model };
   }
 
+  // skip-unbuildable-bridge-entries: a provider no adapter can be built for never blocks the
+  // entries after it, at the first attempt or at a hop.
+  it('passes over a reserved entry whose provider setup is broken', async () => {
+    const t = await tenant('w-broken');
+    const breakProvider = (providerId: string): Promise<unknown> =>
+      h.pool.query(`UPDATE provider SET base_url = NULL WHERE id = $1`, [providerId]);
+
+    // At a hop: the middle entry is broken before the first one fails.
+    const mid = await addWalkTier(h, t, 'brokenmid', [
+      { shape: 'oai' },
+      { shape: 'ant' },
+      { shape: 'or' },
+    ]);
+    const call = hold(t, mid.tier, 'openai', 'hop past the broken entry');
+    const a = await attemptNo(h, t, 1);
+    await breakProvider(mid.entries[1]!.providerId);
+    await failItem(h, t, a.id, 429);
+    const b = await attemptNo(h, t, 2);
+    expect(b).toMatchObject({ modelId: mid.entries[2]!.modelId, bridgeEntryPosition: 2 });
+    await succeed(h, t, b.id);
+    expect((await call.done).status).toBe(200);
+
+    // At a first attempt: the preferred entry (now broken) leaves no row and the next serves.
+    const first = await addWalkTier(h, t, 'brokenfirst', [{ shape: 'ant' }, { shape: 'oai' }]);
+    const before = (await jobsOf(h, t)).length;
+    const res = await post(
+      server,
+      t,
+      'openai',
+      body(first.tier, 'openai', 'start on the second'),
+      SUBMISSION_HOLD,
+    );
+    expect(res.status).toBe(429);
+    const added = (await jobsOf(h, t)).filter((j) => j.modelId === first.entries[1]!.modelId);
+    expect(added).toHaveLength(1);
+    expect(added[0]!.bridgeEntryPosition).toBe(1);
+    expect(await jobsOf(h, t)).toHaveLength(before + 1);
+
+    // With no entry that can serve: that entry's 503, and nothing is written.
+    const none = await addWalkTier(h, t, 'brokenonly', [{ shape: 'ant' }]);
+    const refused = await post(server, t, 'openai', body(none.tier, 'openai', 'nobody can'));
+    expect(refused.status).toBe(503);
+    expect(JSON.stringify(refused.body)).toContain('provider has no base_url');
+    expect(refused.headers['x-polyrouter-batch-id']).toBeUndefined();
+    expect(await jobsOf(h, t)).toHaveLength(before + 1);
+  }, 120_000);
+
   describe.each(PROTOCOLS)('%s clients', (protocol) => {
     const p = protocol[0]!;
 

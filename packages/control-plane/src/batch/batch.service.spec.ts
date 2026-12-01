@@ -14,6 +14,7 @@ import {
 } from '@polyrouter/data-plane';
 import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
+import { AdapterBuildError, type AdapterBuildFailure } from '../providers/adapter-builder';
 import { ProxyError, bridgeError } from '../proxy/proxy-errors';
 import { TEXT_ONLY_RULE } from './batch-ingress';
 import * as cacheStep from './bridge-cache-step';
@@ -578,6 +579,8 @@ interface ProviderFake {
   readonly levers?: { readonly ttl: boolean; readonly cacheKey: boolean };
   /** The provider row's wire protocol; OpenAI-compatible by default. */
   readonly protocol?: string;
+  /** Why no adapter can be built for this provider. */
+  readonly build?: AdapterBuildFailure | 'unresolvable';
 }
 
 interface WalkRigOptions {
@@ -730,8 +733,16 @@ function walkRig(opts: WalkRigOptions) {
   );
   Object.assign(svc, {
     builder: {
-      buildConfig: (_p: unknown, provider: { id: string }) =>
-        Promise.resolve({ kind: 'local', providerId: provider.id }),
+      buildConfig: (_p: unknown, provider: { id: string }) => {
+        const fault = specOf(provider.id).build;
+        if (fault === undefined) return Promise.resolve({ kind: 'local', providerId: provider.id });
+        const unresolvable = fault === 'unresolvable';
+        return Promise.reject(
+          new AdapterBuildError(unresolvable ? 'address_rejected' : fault, `fixed ${fault}`, {
+            unresolvable,
+          }),
+        );
+      },
     },
   });
   return { svc, log, claims, hops, inserted, submitted };
@@ -952,6 +963,68 @@ describe('an attempt is submitted to the reserved entry asked for (add-bridge-fa
     });
     expect((await refusal(submit(seamless))).code).toBe('batch_not_supported');
     expect(seamless.log).toEqual([]);
+  });
+});
+
+describe('a misconfigured reserved entry (skip-unbuildable-bridge-entries)', () => {
+  const SETUP = ['no_base_url', 'no_credential', 'address_rejected'] as const;
+  const two = (a: ProviderFake, b: ProviderFake = {}): WalkRigOptions => ({
+    providers: { a, b },
+    chain: [
+      ['a', 0],
+      ['b', 1],
+    ],
+  });
+  const walk = (over: Partial<PreflightWalk> = {}): PreflightWalk => ({
+    agentId: AGENT,
+    modelField: 'night',
+    request: ir({ model: 'night' }),
+    chars: 400,
+    positions: [0, 1],
+    firstAttempt: true,
+    ...over,
+  });
+
+  it.each(SETUP)('passes over an entry with %s, at a first attempt and at a hop', async (build) => {
+    for (const firstAttempt of [true, false]) {
+      const r = walkRig(two({ build }));
+      expect(await r.svc.preflightEntries(PRINCIPAL, walk({ firstAttempt }))).toEqual({
+        position: 1,
+      });
+      expect(r.log).toEqual([]);
+    }
+  });
+
+  it("answers the first entry's own 503 when no entry can serve, writing nothing", async () => {
+    const r = walkRig(two({ build: 'no_credential' }, { seam: false }));
+    const out = await r.svc.preflightEntries(PRINCIPAL, walk());
+    const first = 'refusal' in out ? out.refusal : null;
+    expect(first?.reason).toBe('unbuildable');
+    const error = first !== null && 'error' in first ? first.error : undefined;
+    expect(error).toMatchObject({ status: 503, message: 'fixed no_credential' });
+    expect(r.log).toEqual([]);
+  });
+
+  it('never passes over a host that does not resolve', async () => {
+    const r = walkRig(two({ build: 'unresolvable' }));
+    const err = await refusal(r.svc.preflightEntries(PRINCIPAL, walk()));
+    expect(err.status).toBe(503);
+    expect(r.log).toEqual([]);
+  });
+
+  it('still answers 503 to a submission that names the broken entry', async () => {
+    const r = walkRig(two({ build: 'no_credential' }));
+    const err = await refusal(
+      r.svc.submitOne(PRINCIPAL, AGENT, {
+        endpoint: '/v1/chat/completions',
+        modelField: 'night',
+        request: ir({ model: 'night' }),
+        chars: 400,
+        customIdFor: (jobId) => jobId,
+      }),
+    );
+    expect(err).toMatchObject({ status: 503, message: 'fixed no_credential' });
+    expect(r.log).toEqual([]);
   });
 });
 

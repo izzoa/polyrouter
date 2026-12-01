@@ -1278,6 +1278,7 @@ function preflightRefusal(refusal: EntryRefusal | null): ProxyError {
     case 'unbounded':
       return bridgeError('batch_unbounded');
     case 'unroutable':
+    case 'unbuildable':
       return refusal.error;
     default:
       // No reserved entry to try: the chain changed under the hand-off.

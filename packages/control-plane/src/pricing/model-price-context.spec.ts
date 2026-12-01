@@ -4,12 +4,18 @@
 import {
   deriveModelKey,
   deriveNativeFamilyKey,
+  resolveModelPrice,
   type ModelPriceRow,
   type ModelRow,
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
-import { loadPriceContext, toEffectiveCapabilities, toEffectivePrice } from './model-price-context';
+import {
+  loadPriceContext,
+  toEffectiveCapabilities,
+  toEffectivePrice,
+  type EffectivePrice,
+} from './model-price-context';
 
 // A pass-through spy on the shared resolver: it records which listed cache rates
 // `toEffectivePrice` hands the resolver, so the "never the model's own" and "never
@@ -408,5 +414,72 @@ describe("toEffectivePrice — each price carries its own mode's cache rates (ad
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
     });
+  });
+
+  // add-bridge-cache-policy: the 1-hour write rate and its basis, from the same snapshot.
+  const oneHour = (price: EffectivePrice | null) => ({
+    rate: price?.cacheWrite1hPricePer1m,
+    basis: price?.cacheWrite1hBasis,
+  });
+  const pairOneFive = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    catalog({ batchInputPricePer1m: 1, batchOutputPricePer1m: 5, ...over });
+
+  it('reports a computed batch 1-hour write rate with its basis, and the synchronous price none', () => {
+    const batch = toEffectivePrice(model(), 'api_key', pairOneFive(), null, { twin: null });
+    expect(oneHour(batch)).toEqual({ rate: 2, basis: 'documented_rule' });
+    // The synchronous price carries the row's own synchronous figure (here none).
+    expect(oneHour(toEffectivePrice(model(), 'api_key', pairOneFive()))).toEqual({
+      rate: null,
+      basis: null,
+    });
+    expect(
+      oneHour(toEffectivePrice(model(), 'api_key', pairOneFive({ cacheWrite1hPricePer1m: 6 }))),
+    ).toEqual({ rate: 6, basis: null });
+  });
+
+  it('carries no basis for a sourced, native-family or listed batch rate, and no price at all without one', () => {
+    const sourced = pairOneFive({ batchCacheWrite1hPricePer1m: 3 });
+    expect(oneHour(toEffectivePrice(model(), 'api_key', sourced, null, { twin: null }))).toEqual({
+      rate: 3,
+      basis: null,
+    });
+    expect(
+      oneHour(toEffectivePrice(model(), 'api_key', null, pairOneFive(), { twin: null })),
+    ).toEqual({ rate: null, basis: null });
+    const twin = model({
+      externalModelId: 'claude-sonnet-4-5:batch',
+      listedInputPricePer1m: 2,
+      listedOutputPricePer1m: 8,
+    });
+    expect(oneHour(toEffectivePrice(model(), 'api_key', null, null, { twin }))).toEqual({
+      rate: null,
+      basis: null,
+    });
+    expect(toEffectivePrice(model(), 'api_key', null, null, { twin: null })).toBeNull();
+  });
+
+  it('agrees with the resolver the recorded-cost path uses, value and basis', () => {
+    const input = {
+      providerKind: 'api_key',
+      modelInputPricePer1m: null,
+      modelOutputPricePer1m: null,
+      modelIsFree: false,
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+    };
+    for (const row of [
+      pairOneFive(),
+      pairOneFive({ batchCacheWrite1hPricePer1m: 3 }),
+      pairOneFive({ modelKey: 'openai:gpt-6.2-sol' }),
+    ]) {
+      const snapshot = resolveModelPrice(input, row, null, { mode: 'batch' });
+      expect(oneHour(toEffectivePrice(model(), 'api_key', row, null, { twin: null }))).toEqual({
+        rate: snapshot?.cacheWrite1hPricePer1m,
+        basis: snapshot?.cacheWrite1hBasis,
+      });
+    }
   });
 });

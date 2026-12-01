@@ -13,6 +13,15 @@ export const DEFAULT_TIER_KEY = 'default';
 export const TIER_INTERACTIVE_MODES = ['refuse', 'bridge'] as const;
 export type TierInteractiveMode = (typeof TIER_INTERACTIVE_MODES)[number];
 
+/** The prompt-cache lifetime a bridged tier asks for (add-bridge-cache-policy): `keep` (the
+ * default) leaves the client's own lifetimes; `1h` is the opt-in policy that gives the
+ * client's plain cache markers a one-hour lifetime. Stored per tier, never `1h` on the seeded
+ * `default` tier (`tier_default_never_cache_ttl`), and gated in the API on a known batch
+ * 1-hour write rate (`routing-config`). Closed at the database
+ * (`tier_bridge_cache_ttl_valid`). */
+export const TIER_BRIDGE_CACHE_TTLS = ['keep', '1h'] as const;
+export type TierBridgeCacheTtl = (typeof TIER_BRIDGE_CACHE_TTLS)[number];
+
 /** A tier's per-attempt deadline for the bridge walk (add-bridge-fallback, design D13): how long
  * a non-final attempt may run before it is cancelled and the next reserved entry is tried. One
  * source for the database CHECK, the DTO and the dashboard. The floor sits above the usual batch

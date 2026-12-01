@@ -151,7 +151,12 @@ export type { JsonStreamEvent, JsonStreamFailure, JsonStreamOptions } from './ba
 export { createOpenaiProviderAdapter } from './openai-adapter';
 export { createAnthropicProviderAdapter } from './anthropic-adapter';
 export { createResponsesProviderAdapter, guardEventIdle } from './responses-adapter';
-export { createProviderAdapter, batchFactoryFor, servicingBatchFactoryFor } from './factory';
+export {
+  createProviderAdapter,
+  batchCacheLeversFor,
+  batchFactoryFor,
+  servicingBatchFactoryFor,
+} from './factory';
 export type { BatchSeamInput } from './factory';
 export {
   OPENROUTER_BATCH_STATUSES,
@@ -188,6 +193,7 @@ export type {
   BatchSubmitInput,
   BatchSubmitResult,
   BatchUpstreamStatus,
+  CacheLevers,
 } from './batch';
 export {
   CircuitBreaker,

@@ -3,6 +3,8 @@ import { Inject, Injectable, Logger, Optional, UnprocessableEntityException } fr
 import {
   CallCancelledError,
   ProviderError,
+  cacheTtlOf,
+  checkRequestCacheLayout,
   explicitTierOf,
   getAdapter,
   isRouteError,
@@ -11,6 +13,7 @@ import {
   violatesBatchLimits,
   type BatchAdapter,
   type BatchLimits,
+  type CacheLevers,
   type NormalizedRequest,
   type ProviderAdapter,
   type ProviderConfig,
@@ -18,11 +21,13 @@ import {
   type RouteEntry,
 } from '@polyrouter/data-plane';
 import {
+  DOCUMENTED_1H_WRITE_RULE,
   isBatchJobTerminal,
   nextBatchReservedEntry,
-  parseModelVariant,
   type BatchEndpoint,
+  type BatchJobCacheTtl,
   type BatchJobStatus,
+  type TierBridgeCacheTtl,
 } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
@@ -38,14 +43,17 @@ import {
 } from '@polyrouter/shared/server';
 import { decodeBatchJobsCursor } from '../database/batch-jobs.cursor';
 import { BudgetEnforcementUnavailableError, BudgetService } from '../budgets/budget-service';
+import { listedTwinOf } from '../pricing/listed-twin';
 import { PricingService } from '../pricing/pricing.service';
 import { attemptDeadlineAt, turnDeadlineOf } from '../bridge/deadline-rule';
 import { attemptTurnOutcome, concludeTurn, type TurnEndEffects } from '../bridge/turn-end';
 import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-builder';
 import { observeBatch } from '../observability/observe-adapter';
+import type { BridgeCachePolicyOutcome } from '../observability/proxy-metrics';
 import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import {
+  bridgeError,
   bridgedItemError,
   budgetEnforcementUnavailable,
   internalError,
@@ -74,6 +82,7 @@ import {
   type ParsedBatchSubmission,
 } from './batch-ingress';
 import { renderBatchObject, resultLine } from './batch-object';
+import { runCacheStep } from './bridge-cache-step';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from './bridge-wake.bus';
 import { recordBridgedJobOutcome, type BridgedOutcome } from './bridged-outcome';
 import {
@@ -150,7 +159,7 @@ export interface BridgeWalkKnobs {
  *   chain no longer holds); `error` is the route's own refusal, as a batch naming the tier gets.
  */
 export type EntryRefusal =
-  | { readonly reason: 'no_seam' | 'text_only' | 'max_tokens' | 'unbounded' }
+  | { readonly reason: 'no_seam' | 'text_only' | 'max_tokens' | 'cache_layout' | 'unbounded' }
   | { readonly reason: 'unroutable'; readonly error: ProxyError };
 
 /** What an entry's serviceability is judged against: the request, as it would be submitted. */
@@ -180,31 +189,53 @@ export interface PreflightWalk extends PreflightItem {
 export type PreflightWalkResult =
   { readonly position: number } | { readonly refusal: EntryRefusal | null };
 
-/** The refusals a provider's batch seam and the model's catalog cap give by themselves. */
+/** The refusals a provider's batch seam and the model's catalog cap give by themselves, in
+ * this order: no seam, text only, the output cap, then the cache layout. */
 export function entryRefusalOf(facts: {
   /** The seam's limits, or null when the provider carries no seam. */
   readonly limits: BatchLimits | null;
   readonly request: NormalizedRequest;
   /** The catalog's output cap, or null when unknown. */
   readonly maxOutputTokens: number | null;
-}): 'no_seam' | 'text_only' | 'max_tokens' | null {
+}): 'no_seam' | 'text_only' | 'max_tokens' | 'cache_layout' | null {
   if (facts.limits === null) return 'no_seam';
   if (violatesBatchLimits(facts.limits, facts.request)) return 'text_only';
   // The output budget the client asked for, as the translate module read it. An unknown cap or
   // an absent ask never refuses: only a known cap the ask exceeds does.
   const asked = participatingAsk(facts.request.params.maxOutputTokens);
-  return asked !== null && facts.maxOutputTokens !== null && asked > facts.maxOutputTokens
-    ? 'max_tokens'
+  if (asked !== null && facts.maxOutputTokens !== null && asked > facts.maxOutputTokens) {
+    return 'max_tokens';
+  }
+  // A cache layout the provider would reject only once the batch had ended
+  // (add-bridge-cache-policy D3), judged on the client's request as sent and whatever the
+  // tier's cache setting. Only a seam whose item wire carries markers with a lifetime is
+  // checked: the others drop every marker, so nothing of the layout reaches their provider.
+  return facts.limits.cacheLevers.ttl && !checkRequestCacheLayout(facts.request).ok
+    ? 'cache_layout'
     : null;
+}
+
+/** What a bridged attempt's item is shaped with (add-bridge-cache-policy D1, D8, D9). */
+export interface BridgeCacheInputs {
+  /** The tier's `bridge_cache_ttl`, as read for this attempt. */
+  readonly ttl: TierBridgeCacheTtl;
+  /** The owner's pseudonymous `prompt_cache_key`, or null while the knob is off. */
+  readonly cacheKey: string | null;
+  /** The configured `anthropic-beta` values (none by default), for a 1-hour item's create. */
+  readonly betaHeaders: readonly string[];
+  /** Reports what the policy decided. Synchronous and non-throwing. */
+  readonly onOutcome: (outcome: BridgeCachePolicyOutcome) => void;
 }
 
 /**
  * What every bridged attempt's submission carries beyond the item itself, a claim's and a hop's
- * alike (add-batch-bridge design D5, D9; add-bridge-fallback D6): the walk's knobs and the hooks
- * that tell its waiter what became of its row.
+ * alike (add-batch-bridge design D5, D9; add-bridge-fallback D6): the walk's knobs, the cache
+ * policy's inputs, and the hooks that tell its waiter what became of its row.
  */
 export interface BridgeAttemptSubmission {
   readonly walk: BridgeWalkKnobs;
+  /** Required, so no caller can leave the policy's inputs out. */
+  readonly cache: BridgeCacheInputs;
   /** `BRIDGE_CLAIM_TTL_MS + BRIDGE_REDELIVERY_GRACE_MS`: how far the tier's drain hint outlives
    * the job's completion window and margin (design D5 *horizon*). */
   readonly drainHintTailMs: number;
@@ -302,6 +333,22 @@ interface BridgedAttempt {
 /** The values of one job row insert, as the persistence seam takes them. */
 type BatchJobInsert = Parameters<PersistencePort['batchJobs']['insert']>[1];
 
+/** The batch price snapshot and the catalog output cap of one resolved candidate. */
+type BatchPricing = Awaited<ReturnType<PricingService['resolveBatchPricing']>>;
+
+/** What a bridged attempt's cache step settled before the attempt is priced: the snapshot its
+ * item was judged against, and the lifetime that item carries. */
+interface PreparedAttempt {
+  readonly pricing: BatchPricing;
+  readonly cacheTtl: BatchJobCacheTtl | null;
+}
+
+/** Whether an item writes its cache at the 1-hour TTL (add-bridge-cache-policy D6): it carries
+ * a 1-hour marker, and its seam's wire keeps markers. */
+function writesAtOneHour(levers: CacheLevers, request: NormalizedRequest): boolean {
+  return levers.ttl && cacheTtlOf(request) === '1h';
+}
+
 /**
  * When the lane cancels a bridged attempt (add-bridge-fallback D8), computed once at its
  * submission by the pure deadline rule and stored on its row: the tier's per-attempt deadline for
@@ -331,6 +378,7 @@ function batchRateOf(
     readonly inputPricePer1m: number;
     readonly outputPricePer1m: number;
     readonly cacheWritePricePer1m: number | null;
+    readonly cacheWrite1hPricePer1m: number | null;
   } | null,
 ): Parameters<typeof computeCeiling>[1] {
   return snapshot === null
@@ -339,36 +387,8 @@ function batchRateOf(
         inputPricePer1m: snapshot.inputPricePer1m,
         outputPricePer1m: snapshot.outputPricePer1m,
         cacheWritePricePer1m: snapshot.cacheWritePricePer1m,
+        cacheWrite1hPricePer1m: snapshot.cacheWrite1hPricePer1m,
       };
-}
-
-/** The aggregator twin's captured listed rates for a model (add-batch-inference D7): the batch
- * price's last resort when the catalog has none. Null when the model has no `:batch` twin on its
- * provider. Shared by the submit path and the bridge's pre-flight, so the two read one twin. */
-function listedTwinOf(
-  models: readonly ModelRow[],
-  provider: ProviderRow,
-  model: ModelRow,
-): {
-  inputPricePer1m: number | null;
-  outputPricePer1m: number | null;
-  cacheReadPricePer1m: number | null;
-  cacheWritePricePer1m: number | null;
-} | null {
-  const twin = models.find(
-    (m) =>
-      m.providerId === provider.id &&
-      m.variant === 'batch' &&
-      parseModelVariant(m.externalModelId)?.base === model.externalModelId,
-  );
-  return twin !== undefined
-    ? {
-        inputPricePer1m: twin.listedInputPricePer1m,
-        outputPricePer1m: twin.listedOutputPricePer1m,
-        cacheReadPricePer1m: twin.listedCacheReadPricePer1m,
-        cacheWritePricePer1m: twin.listedCacheWritePricePer1m,
-      }
-    : null;
 }
 
 /**
@@ -532,6 +552,11 @@ export class BatchService {
    * **With `opts.hop` (add-bridge-fallback, design D6) it is the turn's NEXT attempt:** the claim
    * moves to the new row in one committed transaction (`BridgeClaimAccessor.hop`, no cap run),
    * and everything after it is the claim's own tail. A lost race or a full slot set is a value.
+   *
+   * **A bridged item, a claim's or a hop's, goes through the cache policy**
+   * (add-bridge-cache-policy; `runCacheStep`) before it is priced: the one declared difference
+   * from the item `/v1/batches` would send. A cache layout the provider would reject is refused
+   * here with the bridge's own kind, with nothing written.
    */
   submitOne(
     principal: Principal,
@@ -588,36 +613,69 @@ export class BatchService {
     // The declared IR-level transform: a copy, never the caller's object.
     const { includeUsage: _dropped, ...rest } = input.request;
     const request: NormalizedRequest = { ...rest, stream: false };
-    const job = {
+    const jobOf = (itemRequest: NormalizedRequest) => ({
       endpoint: input.endpoint,
       items: [
         {
           customId,
-          request,
+          request: itemRequest,
           chars: input.chars,
-          maxOutputTokens: outputCapOf(request),
+          maxOutputTokens: outputCapOf(itemRequest),
         },
       ],
-    };
+    });
     const bridged = opts.claim ?? opts.hop;
-    if (bridged !== undefined) {
-      // The overloads require it of a bridged caller; a missing one is a defect.
-      if (input.entryPosition === undefined) throw internalError();
-      // A bridged create never follows a caller's signal (design D9): a client that gives up
-      // mid-create must not leave the job ambiguous.
-      return opts.claim !== undefined
-        ? this.submitClaimed(
-            principal,
-            agentId,
-            target,
-            jobId,
-            job,
-            input.entryPosition,
-            opts.claim,
-          )
-        : this.submitHopped(principal, agentId, target, jobId, job, input.entryPosition, opts.hop!);
+    if (bridged === undefined) {
+      return this.submitResolved(principal, agentId, target, jobId, jobOf(request), opts.signal);
     }
-    return this.submitResolved(principal, agentId, target, jobId, job, opts.signal);
+    // The overloads require it of a bridged caller; a missing one is a defect.
+    if (input.entryPosition === undefined) throw internalError();
+    // The bridge's cache policy (add-bridge-cache-policy), a claim's and a hop's alike. It runs
+    // before the item is priced, so the ceiling sees the final markers, and before the claim's
+    // locked transaction, so nothing it raises can roll one back. The price is read first: the
+    // policy needs the 1-hour rate the job's snapshot will record.
+    const pricing = await this.resolvePricing(target);
+    const step = runCacheStep({
+      request,
+      levers: target.batch.limits.cacheLevers,
+      tierTtl: bridged.cache.ttl,
+      rate1h: pricing.snapshot?.cacheWrite1hPricePer1m ?? null,
+      promptCacheKey: bridged.cache.cacheKey,
+      chars: input.chars,
+      externalModelId: target.model.externalModelId,
+    });
+    if ('kind' in step) {
+      // Refused before any row, reservation or upstream call. Only a claim's refusal reaches a
+      // client: a hop passes the entry over (the bridge's walk), so nothing is counted for it.
+      opts.claim?.cache.onOutcome('refused_layout');
+      throw bridgeError('batch_item_invalid_cache_control');
+    }
+    if (step.outcome !== null) bridged.cache.onOutcome(step.outcome);
+    const prepared: PreparedAttempt = { pricing, cacheTtl: step.cacheTtl };
+    const job = jobOf(step.request);
+    // A bridged create never follows a caller's signal (design D9): a client that gives up
+    // mid-create must not leave the job ambiguous.
+    return opts.claim !== undefined
+      ? this.submitClaimed(
+          principal,
+          agentId,
+          target,
+          jobId,
+          job,
+          prepared,
+          input.entryPosition,
+          opts.claim,
+        )
+      : this.submitHopped(
+          principal,
+          agentId,
+          target,
+          jobId,
+          job,
+          prepared,
+          input.entryPosition,
+          opts.hop!,
+        );
   }
 
   /**
@@ -655,10 +713,11 @@ export class BatchService {
     target: ResolvedTarget,
     jobId: string,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    prepared: PreparedAttempt,
     entryPosition: number,
     bridge: BridgeSubmission,
   ): Promise<BridgeClaimResult> {
-    const { values, ceiling } = await this.priceJob(agentId, target, jobId, job);
+    const { values, ceiling } = await this.priceJob(agentId, target, jobId, job, prepared);
     // A claim's attempt is its turn's first, so this submission starts the turn.
     const submittedAt = new Date();
     const claimed = await this.db.bridge.claim(
@@ -694,10 +753,11 @@ export class BatchService {
     target: ResolvedTarget,
     jobId: string,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    prepared: PreparedAttempt,
     entryPosition: number,
     hop: BridgeHopSubmission,
   ): Promise<BridgeHopResult> {
-    const { values, ceiling } = await this.priceJob(agentId, target, jobId, job);
+    const { values, ceiling } = await this.priceJob(agentId, target, jobId, job, prepared);
     const moved = await this.db.bridge.hop(
       principal,
       {
@@ -761,26 +821,42 @@ export class BatchService {
     }
   }
 
-  /** The submit-time snapshot (batch mode, D7): exact pair, then native-family pair, then the
-   * aggregator twin's captured listed rate, then unknown, never a sync rate; the honest ceiling
-   * over it; and the job row's insert values. Pure of any write. */
+  /** One candidate's batch-mode price (D7): exact pair, then native-family pair, then the
+   * aggregator twin's captured listed rate, then unknown, never a sync rate; and its catalog
+   * output cap. Pre-flight and every submission read it here. */
+  private resolvePricing(
+    target: Pick<ResolvedTarget, 'provider' | 'model' | 'models'>,
+  ): Promise<BatchPricing> {
+    const { provider, model, models } = target;
+    return this.pricing.resolveBatchPricing(
+      model,
+      provider.baseUrl,
+      provider.kind,
+      new Date(),
+      listedTwinOf(models, provider, model),
+    );
+  }
+
+  /** The submit-time snapshot, the honest ceiling over it, and the job row's insert values.
+   * Pure of any write. A bridged attempt passes the snapshot its cache step already read, with
+   * the lifetime its item carries; `/v1/batches` passes neither and records no lifetime. */
   private async priceJob(
     agentId: string,
     target: ResolvedTarget,
     jobId: string,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    prepared?: PreparedAttempt,
   ): Promise<{ values: BatchJobInsert; ceiling: ReturnType<typeof computeCeiling> }> {
-    const { decision, provider, model, models, batch } = target;
-    const now = new Date();
-    const { snapshot, maxOutputTokens } = await this.pricing.resolveBatchPricing(
-      model,
-      provider.baseUrl,
-      provider.kind,
-      now,
-      listedTwinOf(models, provider, model),
-    );
+    const { decision, provider, model, batch } = target;
+    const { snapshot, maxOutputTokens } = prepared?.pricing ?? (await this.resolvePricing(target));
+    // Judged on each item's final markers, whatever submitted it (add-bridge-cache-policy D6):
+    // a `/v1/batches` item and a bridged one reserve by one rule.
     const ceiling = computeCeiling(
-      job.items.map((i) => ({ chars: i.chars, maxOutputTokens: i.maxOutputTokens })),
+      job.items.map((i) => ({
+        chars: i.chars,
+        maxOutputTokens: i.maxOutputTokens,
+        writesAt1h: writesAtOneHour(batch.limits.cacheLevers, i.request),
+      })),
       batchRateOf(snapshot),
       maxOutputTokens,
     );
@@ -803,10 +879,16 @@ export class BatchService {
         cacheReadPriceSnapshot: snapshot?.cacheReadPricePer1m ?? null,
         cacheWritePriceSnapshot: snapshot?.cacheWritePricePer1m ?? null,
         cacheWrite1hPriceSnapshot: snapshot?.cacheWrite1hPricePer1m ?? null,
+        // The rate's provenance travels with it (add-bridge-cache-policy): a computed
+        // rate keeps its label and the page that documents the rule, fixed here.
+        cacheWrite1hBasis: snapshot?.cacheWrite1hBasis ?? null,
+        cacheWrite1hBasisUrl:
+          snapshot?.cacheWrite1hBasis != null ? DOCUMENTED_1H_WRITE_RULE.url : null,
         priceVersionId: snapshot?.priceVersionId ?? null,
         priceSource: snapshot?.source ?? null,
         reservedCeilingMicros: ceiling.kind === 'bounded' ? ceiling.micros : null,
         completionWindowMs: batch.limits.completionWindowMs,
+        ...(prepared !== undefined ? { cacheTtl: prepared.cacheTtl } : {}),
       },
     };
   }
@@ -886,6 +968,11 @@ export class BatchService {
           items: job.items.map((i) => ({ customId: i.customId, request: i.request })),
           model: model.externalModelId,
           jobId,
+          // Configured `anthropic-beta` values ride a bridged 1-hour item's create and no other
+          // call (add-bridge-cache-policy D8). A client's own header is never read.
+          ...(bridge !== undefined && row.cacheTtl === '1h' && bridge.cache.betaHeaders.length > 0
+            ? { betaHeaders: bridge.cache.betaHeaders }
+            : {}),
         },
         opts.signal !== undefined ? { signal: opts.signal } : undefined,
       );
@@ -1102,22 +1189,22 @@ export class BatchService {
   ): Promise<EntryRefusal | null> {
     const candidate = await this.resolveCandidate(principal, modelField, item.entryPosition);
     if ('refusal' in candidate) return { reason: 'unroutable', error: candidate.refusal };
-    const { provider, model, models, batch } = candidate;
+    const { batch } = candidate;
     if (batch === undefined) return { reason: 'no_seam' };
     // The cap and rates the batch ceiling uses: exact catalog row, else the native family's.
-    const { snapshot, maxOutputTokens } = await this.pricing.resolveBatchPricing(
-      model,
-      provider.baseUrl,
-      provider.kind,
-      new Date(),
-      listedTwinOf(models, provider, model),
-    );
+    const { snapshot, maxOutputTokens } = await this.resolvePricing(candidate);
     const reason = entryRefusalOf({ limits: batch.limits, request: item.request, maxOutputTokens });
     if (reason !== null) return { reason };
     // The submission would refuse an unbounded ceiling under a `block` budget only after its row
     // existed; a walk has to know before, so this entry can be passed over.
     const ceiling = computeCeiling(
-      [{ chars: item.chars, maxOutputTokens: outputCapOf(item.request) }],
+      [
+        {
+          chars: item.chars,
+          maxOutputTokens: outputCapOf(item.request),
+          writesAt1h: writesAtOneHour(batch.limits.cacheLevers, item.request),
+        },
+      ],
       batchRateOf(snapshot),
       maxOutputTokens,
     );

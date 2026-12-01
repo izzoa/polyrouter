@@ -45,6 +45,8 @@ const TWIN = mkModel({
   effectivePrice: {
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     inputPricePer1m: 5,
     outputPricePer1m: 25,
     isFree: false,
@@ -58,6 +60,8 @@ const BASE = mkModel({
   effectivePrice: {
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     inputPricePer1m: 10,
     outputPricePer1m: 50,
     isFree: false,
@@ -175,6 +179,8 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
   const freePrice = (estimated: boolean): ModelDto['effectivePrice'] => ({
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     inputPricePer1m: 0,
     outputPricePer1m: 0,
     isFree: true,
@@ -281,6 +287,8 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
     ): ModelDto['effectivePrice'] => ({
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
       inputPricePer1m: input,
       outputPricePer1m: output,
       isFree: false,

@@ -8,6 +8,7 @@ import {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
+  type TierBridgeCacheTtl,
   type TierInteractiveMode,
   batchReservedEntries,
   isNonRoutableVariant,
@@ -35,6 +36,11 @@ export interface RouteTier {
    * the tier it already holds. REQUIRED, like `interactiveMode`: a snapshot builder or a
    * fixture that omitted it would give an attempt no per-attempt deadline at all. */
   readonly bridgeAttemptDeadlineMs: number;
+  /** The prompt-cache lifetime a bridged item of this tier asks for (add-bridge-cache-policy):
+   * `keep` (the client's own lifetimes) or the opt-in `1h`, read with the tier the request
+   * already holds. REQUIRED, like `interactiveMode`: a snapshot builder or a fixture that
+   * omitted it would silently read as `keep` and quietly switch a tier's policy off. */
+  readonly bridgeCacheTtl: TierBridgeCacheTtl;
 }
 export interface RouteEntry {
   readonly modelId: string;

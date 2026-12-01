@@ -505,6 +505,13 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
     const svc = h.app.get(BatchService);
     const events: string[] = [];
     const key = 'a'.repeat(64);
+    // A tier on the default cache lifetime, with no key and no beta header configured.
+    const cache = {
+      ttl: 'keep' as const,
+      cacheKey: null,
+      betaHeaders: [],
+      onOutcome: () => undefined,
+    };
     // Neither claim ends its turn here.
     const turnEnd = {
       record: () => Promise.resolve(),
@@ -537,6 +544,7 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
             turnTotalMs: runtime.turnTotalMs,
             hopMinRemainingMs: runtime.hopMinRemainingMs,
           },
+          cache,
           limits: {
             maxOpenPerAgent: runtime.maxOpenPerAgent,
             maxResubmits: runtime.maxResubmits,
@@ -589,6 +597,7 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
             turnTotalMs: runtime.turnTotalMs,
             hopMinRemainingMs: runtime.hopMinRemainingMs,
           },
+          cache,
           limits: {
             maxOpenPerAgent: runtime.maxOpenPerAgent,
             maxResubmits: runtime.maxResubmits,

@@ -9,17 +9,26 @@
  * caught it, three minutes into the run. This catches it in milliseconds.
  */
 import 'reflect-metadata';
+import { AppModule } from '../app.module';
+import { AuthModule } from '../auth/auth.module';
+import { BridgeCacheRuntimeModule } from '../bridge/bridge-cache-runtime.module';
+import { BridgeCacheModule } from '../bridge/bridge-cache.module';
+import { BridgeCacheMeter } from '../bridge/bridge-cache.meter';
 import { BRIDGE_RUNTIME } from '../bridge/bridge.config';
 import { BridgeModule } from '../bridge/bridge.module';
 import { BridgeService } from '../bridge/bridge.service';
+import { DatabaseModule } from '../database/database.module';
 import { ObservabilityModule } from '../observability/observability.module';
 import { ProxyMetrics } from '../observability/proxy-metrics';
+import { ProducersModule } from '../producers/producers.module';
+import { RedisModule } from '../redis/redis.module';
 import { BridgeRuntimeModule } from '../bridge/bridge-runtime.module';
 import { ProxyModule } from '../proxy/proxy.module';
 import { BATCH_CONFIG } from './batch.config';
 import { BatchModule } from './batch.module';
 import { BatchPollerModule } from './batch-poller.module';
 import { BatchPoller } from './batch.poller';
+import { BatchSettlement } from './batch-settlement';
 import { BatchService } from './batch.service';
 import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from './bridge-wake.bus';
 
@@ -142,5 +151,32 @@ describe('the servicing seam is selected by purpose (add-batch-mode-routing task
     const types = (Reflect.getMetadata('design:paramtypes', BridgeService) as unknown[]) ?? [];
     expect(types).toContain(ProxyMetrics);
     expect(importsOf(BridgeModule)).toContain(ObservabilityModule);
+  });
+});
+
+describe('the cache meter (add-bridge-cache-policy, design D12)', () => {
+  it('is provided beside settlement, with what it reads, and never through the bridge', () => {
+    // `BridgeCacheMeter` is an OPTIONAL constructor argument of `BatchSettlement`, so a wiring
+    // slip would not fail boot: settlement would silently meter nothing.
+    const types = (Reflect.getMetadata('design:paramtypes', BatchSettlement) as unknown[]) ?? [];
+    expect(types).toContain(BridgeCacheMeter);
+    expect(Reflect.getMetadata('providers', BatchPollerModule)).toContain(BridgeCacheMeter);
+    for (const needed of [BridgeCacheRuntimeModule, RedisModule, DatabaseModule, ProducersModule]) {
+      expect(importsOf(BatchPollerModule)).toContain(needed);
+    }
+    expect(importsOf(BridgeCacheRuntimeModule)).toEqual([]);
+    expect(Reflect.getMetadata('providers', BatchModule)).not.toContain(BridgeCacheMeter);
+    expect(importsOf(BatchModule)).not.toContain(BridgeModule);
+    expect(importsOf(BatchPollerModule)).not.toContain(BridgeModule);
+  });
+});
+
+describe('the cache statistics module (add-bridge-cache-policy, design D14)', () => {
+  it('is imported by the app and by no batch module', () => {
+    expect(importsOf(AppModule)).toContain(BridgeCacheModule);
+    for (const module of [BatchModule, BatchPollerModule, BridgeModule]) {
+      expect(importsOf(module)).not.toContain(BridgeCacheModule);
+    }
+    expect(importsOf(BridgeCacheModule)).toEqual([AuthModule, RedisModule]);
   });
 });

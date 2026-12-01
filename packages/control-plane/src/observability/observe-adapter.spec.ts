@@ -187,6 +187,7 @@ describe('observeAdapter forwards the batch seam (add-batch-inference D4)', () =
         completionWindowMs: 86_400_000,
         textOnly: false,
         echoesJobId: false,
+        cacheLevers: { ttl: false, cacheKey: false },
       },
       submit: jest.fn(() =>
         Promise.resolve({

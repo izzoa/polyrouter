@@ -20,15 +20,21 @@ import {
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
-import { BatchService } from '../batch/batch.service';
+import { BatchService, type BridgeHopSubmission } from '../batch/batch.service';
 import type { BatchRuntime } from '../batch/batch.config';
 import { InProcessBridgeWakeBus, type BridgeWakeEvent } from '../batch/bridge-wake.bus';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { BridgeRequired, ProxyError, renderProxyError } from '../proxy/proxy-errors';
 import type { BridgeAttempt } from './bridge-attempt';
+import {
+  bridgeCacheConfigSchema,
+  resolveBridgeCacheRuntime,
+  type BridgeCacheRuntime,
+} from './bridge-cache.config';
 import { bridgeConfigSchema, resolveBridgeRuntime } from './bridge.config';
 import { BridgeService } from './bridge.service';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
+import { promptCacheKeyFor } from './cache-key';
 import { chooseHold } from './hold-rule';
 import type { BridgeHandoff, BridgeRequestContext, HoldControl } from './bridge.types';
 import { endHopDueTurn, type EndedTurn, type TurnEndEffects } from './turn-end';
@@ -42,6 +48,8 @@ type Chain = Array<{ modelId: string; position: number; mode: 'batch' | 'any' }>
 interface Entry {
   /** False: its provider carries no batch seam. */
   seam?: boolean;
+  /** True: its seam declares the cache TTL lever, so a request's marker layout is checked. */
+  ttlLever?: boolean;
   /** What its create does: succeed, or be rejected with this kind. */
   create?: ProviderErrorKind;
   /** Its create returns only once this settles. */
@@ -65,6 +73,10 @@ interface RigOptions {
   cancelledDuringCreate?: boolean;
   /** What a result read of any attempt answers. */
   results?: BatchItemOutcome[];
+  /** The tier's stored cache lifetime; `keep` by default. */
+  cacheTtl?: 'keep' | '1h';
+  /** The cache policy's knobs; left out, the service's own defaults apply. */
+  cacheRt?: BridgeCacheRuntime;
 }
 
 /** The row a hop leaves from: attempt 1 on position 0, ended and hop-due. */
@@ -163,6 +175,7 @@ function rig(opts: RigOptions = {}) {
                   interactiveMode: opts.tierMode ?? 'bridge',
                   bridgeDrainUntil: null,
                   bridgeAttemptDeadlineMs: 3 * HOUR,
+                  bridgeCacheTtl: opts.cacheTtl ?? 'keep',
                 },
               ],
         );
@@ -325,6 +338,7 @@ function rig(opts: RigOptions = {}) {
           cacheReadPricePer1m: null,
           cacheWritePricePer1m: null,
           cacheWrite1hPricePer1m: null,
+          cacheWrite1hBasis: null,
           isFree: false,
           source: 'catalog',
         },
@@ -344,6 +358,7 @@ function rig(opts: RigOptions = {}) {
                 customIdPattern: null,
                 completionWindowMs: 86_400_000,
                 textOnly: false,
+                cacheLevers: { ttl: entry.ttlLever === true, cacheKey: false },
               },
               results: () =>
                 (async function* () {
@@ -398,7 +413,17 @@ function rig(opts: RigOptions = {}) {
   });
   const rt = { ...resolveBridgeRuntime(bridgeConfigSchema.parse({})), wakePollMs: 5 };
   const registry = new BridgeWaiterRegistry(rt);
-  const svc = new BridgeService(db, rt, batch, registry, bus);
+  const svc = new BridgeService(
+    db,
+    rt,
+    batch,
+    registry,
+    bus,
+    undefined,
+    undefined,
+    undefined,
+    opts.cacheRt,
+  );
   return {
     svc,
     batch,
@@ -725,6 +750,46 @@ describe('a hop that passes its gates (add-bridge-fallback D6)', () => {
     expect(r.rows.get(nextId)).toMatchObject({ upstreamBatchId: 'up-b', status: 'validating' });
   });
 
+  // add-bridge-cache-policy D3: the layout is one more reason an entry cannot serve, at a hop too.
+  it('hops past a later entry whose seam would reject the cache layout, to the next that can serve', async () => {
+    const marked = getAdapter('anthropic').requestIn({
+      model: 'night',
+      max_tokens: 40,
+      messages: [
+        {
+          role: 'user',
+          content: Array.from({ length: 5 }, (_, i) => ({
+            type: 'text',
+            text: `b${i}`,
+            cache_control: { type: 'ephemeral' },
+          })),
+        },
+      ],
+    });
+    const hopWith = async (r: Rig) => {
+      r.rows.set('job-1', head());
+      const w = waiter(r, head());
+      w.attempt.held = { tierKey: 'night', request: marked, chars: 90 };
+      const step = await r.svc['hop'](w.attempt, head(), ctx(), trace());
+      const sub = step.kind === 'wait' ? await settled(w.attempt) : undefined;
+      w.end();
+      return { step, sub };
+    };
+
+    const past = rig({ entries: { a: {}, b: { ttlLever: true }, c: {} } });
+    await expect(hopWith(past)).resolves.toMatchObject({ sub: { kind: 'committed' } });
+    expect(past.submitted.map((s) => s.provider)).toEqual(['c']);
+    expect(past.hops[0]!.entryPosition).toBe(2);
+
+    // With nothing else above, the turn is exhausted: no hop submits that layout.
+    const none = rig({ entries: { a: {}, b: { ttlLever: true } } });
+    await expect(hopWith(none)).resolves.toMatchObject({
+      step: { kind: 'end', reason: 'exhausted' },
+    });
+    expect(none.submitted).toEqual([]);
+    expect(none.log).toEqual([]);
+  });
+
   it('a lost race is a value: the waiter reads the head again and waits on it', async () => {
     const r = rig({ hopAnswer: { lost: true } });
     const w = await hopFrom(r);
@@ -777,6 +842,7 @@ describe('a create the upstream rejected, at any attempt (add-bridge-fallback D3
           interactiveMode: 'bridge',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: 3 * HOUR,
+          bridgeCacheTtl: 'keep',
         },
         entries: r.chain,
         protocol: 'openai',
@@ -1122,6 +1188,7 @@ describe('a failed gate ends the turn once (add-bridge-fallback D4, D5; task 6.3
             interactiveMode: 'refuse',
             bridgeDrainUntil: new Date(Date.now() + HOUR),
             bridgeAttemptDeadlineMs: 3 * HOUR,
+            bridgeCacheTtl: 'keep',
           },
           job: row,
           decision: { action: 'attach', row },
@@ -1175,5 +1242,40 @@ describe('a failed gate ends the turn once (add-bridge-fallback D4, D5; task 6.3
     expect(r.submitted.map((s) => s.provider)).toEqual(['c']);
     expect(w.hold.set).toEqual(['job-1']);
     w.end();
+  });
+});
+
+// add-bridge-cache-policy task 9.3: a hop is a submission too, so it carries the cache inputs,
+// with the tier's setting as stored when the hop is taken.
+describe('a hop carries the cache policy’s inputs (add-bridge-cache-policy D5, D8, D9)', () => {
+  /** The `cache` of the one hop a rig submits. */
+  async function hopCache(opts: RigOptions) {
+    const r = rig(opts);
+    const submit = jest.spyOn(r.batch, 'submitOne');
+    await hopFrom(r);
+    const [call] = submit.mock.calls;
+    return (call![3] as unknown as { hop: BridgeHopSubmission }).hop.cache;
+  }
+
+  it('reads the tier’s setting as stored now, with no key and no beta value by default', async () => {
+    expect(await hopCache({ cacheTtl: '1h' })).toMatchObject({
+      ttl: '1h',
+      cacheKey: null,
+      betaHeaders: [],
+    });
+    expect((await hopCache({})).ttl).toBe('keep');
+  });
+
+  it('derives the owner’s key and passes the configured beta values while the knobs are set', async () => {
+    const cacheRt = resolveBridgeCacheRuntime(
+      bridgeCacheConfigSchema.parse({
+        BRIDGE_OPENAI_CACHE_KEY: 'on',
+        BRIDGE_ANTHROPIC_BETA: 'beta-a',
+      }),
+    );
+    expect(await hopCache({ cacheRt })).toMatchObject({
+      cacheKey: promptCacheKeyFor('d'.repeat(64), 'owner-1'),
+      betaHeaders: ['beta-a'],
+    });
   });
 });

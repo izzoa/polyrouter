@@ -9,6 +9,7 @@ import {
   renderOpenAiList,
   type CatalogModel,
 } from './models-catalog';
+import type { EffectivePrice } from '../pricing/model-price-context';
 
 const model = (over: Partial<CatalogModel> = {}): CatalogModel => ({
   providerId: 'openai',
@@ -278,5 +279,30 @@ describe('catalog envelopes', () => {
       expect(body).not.toHaveProperty('supports_vision');
       expect(body).not.toHaveProperty('supports_reasoning');
     }
+  });
+
+  it('renders the same bytes whatever cache rates the effective price carries', () => {
+    // add-bridge-cache-policy: the 1-hour write rate and its basis are for the dashboard's
+    // model read only, like the other cache rates.
+    const minimal = {
+      inputPricePer1m: 2.5,
+      outputPricePer1m: 10,
+      isFree: false,
+      source: 'bundled' as const,
+      estimated: false,
+    };
+    const full: EffectivePrice = {
+      ...minimal,
+      cacheReadPricePer1m: 1.25,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
+    };
+    const wire = (effectivePrice: CatalogModel['effectivePrice']): string => {
+      const listed = buildCatalog([model({ effectivePrice })], ['default']);
+      return JSON.stringify([renderOpenAiList(listed), renderAnthropicList(listed)]);
+    };
+    expect(wire(full)).toBe(wire(minimal));
+    expect(wire(full)).not.toMatch(/cache|documented/);
   });
 });

@@ -1,5 +1,11 @@
 import { SsrfError } from '@polyrouter/shared/server';
-import { batchFactoryFor, createProviderAdapter, servicingBatchFactoryFor } from './factory';
+import {
+  batchCacheLeversFor,
+  batchFactoryFor,
+  createProviderAdapter,
+  servicingBatchFactoryFor,
+  type BatchSeamInput,
+} from './factory';
 import type { NormalizedRequest } from '../proxy/translate';
 
 const base = {
@@ -232,6 +238,7 @@ describe('batch seam attachment by family (add-batch-inference task 2.10)', () =
         completionWindowMs: 1,
         textOnly: false,
         echoesJobId: false,
+        cacheLevers: { ttl: false, cacheKey: false },
       },
     } as unknown as import('./batch').BatchAdapter;
     const adapter = createProviderAdapter(
@@ -239,5 +246,32 @@ describe('batch seam attachment by family (add-batch-inference task 2.10)', () =
       { batch: () => fake },
     );
     expect(adapter.batch).toBe(fake);
+  });
+});
+
+describe('batchCacheLeversFor: the selector table (add-bridge-cache-policy)', () => {
+  const anthropic = {
+    protocol: 'anthropic_compatible',
+    baseUrl: 'https://api.anthropic.com',
+  } as const;
+  const openai = { protocol: 'openai_compatible', baseUrl: 'https://api.openai.com/v1' } as const;
+  const openrouter = {
+    protocol: 'openai_compatible',
+    baseUrl: 'https://openrouter.ai/api/v1',
+  } as const;
+
+  const table: readonly (readonly [string, BatchSeamInput, object | null])[] = [
+    ['a first-party Anthropic', { kind: 'api_key', ...anthropic }, { ttl: true, cacheKey: false }],
+    ['an OpenAI API-key', { kind: 'api_key', ...openai }, { ttl: false, cacheKey: true }],
+    ['an OpenRouter', { kind: 'api_key', ...openrouter }, { ttl: false, cacheKey: false }],
+    ['a custom', { kind: 'custom', ...anthropic }, null],
+    ['a local', { kind: 'local', ...openai }, null],
+    ['a subscription', { kind: 'subscription', ...anthropic }, null],
+  ];
+
+  it.each(table)('reads %s row as its built seam declares it', (_name, row, levers) => {
+    expect(batchCacheLeversFor(row)).toEqual(levers);
+    const built = createProviderAdapter({ ...row, credential: 'k', mode: 'selfhosted' });
+    expect(built.batch?.limits.cacheLevers ?? null).toEqual(levers);
   });
 });

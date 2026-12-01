@@ -18,6 +18,11 @@ import { RangeSelector } from '../components/RangeSelector';
 import { Segmented } from '../components/Segmented';
 import { Toggle } from '../components/Toggle';
 import { BatchModeHelp } from '../components/BatchModeHelp';
+import {
+  BridgeCacheLifetimeConfirm,
+  BridgeCacheLifetimeField,
+  CACHE_LIFETIME_LABEL,
+} from '../components/BridgeCacheLifetime';
 import { BridgeTermsDialog } from '../components/BridgeTermsDialog';
 import {
   BridgeDeadlineField,
@@ -2955,7 +2960,7 @@ function TierBridgeDeadline(props: {
   };
   const save = (): void => void saveAttemptDeadline();
   return (
-    <div class="chain-bridge-deadline" data-testid="tier-bridge-deadline">
+    <div data-testid="tier-bridge-deadline">
       <BridgeDeadlineField
         id={`bridge-deadline-${props.tier.id}`}
         accessibleName={`${DEADLINE_LABEL}, tier ${props.tier.key}`}
@@ -3041,6 +3046,15 @@ function TierChains() {
   const setDeadlineFailure = (tierId: string, message: string | undefined): void => {
     setDeadlineFailures((prev) => ({ ...prev, [tierId]: message }));
   };
+  // The cache lifetime (add-bridge-cache-policy): which tier's 1-hour confirmation is open, which
+  // tier is saving, and why a tier's last save was refused.
+  const [cacheConfirm, setCacheConfirm] = createSignal<string | null>(null);
+  const savingCache = createBusyMap();
+  const [cacheFailures, setCacheFailures] = createSignal<Record<string, string | undefined>>({});
+  const setCacheFailure = (tierId: string, message: string | undefined): void => {
+    setCacheFailures((prev) => ({ ...prev, [tierId]: message }));
+  };
+  const cacheSelectId = (tierId: string): string => `bridge-cache-${tierId}`;
   const [bridgeNotes, setBridgeNotes] = createSignal<Record<string, TierBridgeNote | undefined>>(
     {},
   );
@@ -3097,6 +3111,21 @@ function TierChains() {
     );
     return saved;
   };
+
+  /** Save the cache lifetime with that one field, sharing the switch's one-write-at-a-time map.
+   * The confirmation closes when its write settles; a refusal is then stated at the select, which
+   * still shows the stored value. */
+  const saveCacheLifetime = (t: TierDto, ttl: TierDto['bridgeCacheTtl']): Promise<void> =>
+    savingCache.run(t.id, () =>
+      bridging.run(t.id, async () => {
+        setCacheFailure(t.id, undefined);
+        const result = await app.setTierBridgeCacheTtl(t, ttl);
+        if (!result.ok && result.message !== '') {
+          setCacheFailure(t.id, `Couldn’t save the cache lifetime. ${result.message}`);
+        }
+        if (cacheConfirm() === t.id) setCacheConfirm(null);
+      }),
+    );
 
   // A drag that never completes (chains torn down mid-drag) must not leave the store
   // holding this tier's reconciliation for the rest of the session. `revert`, not a bare
@@ -3354,15 +3383,44 @@ function TierChains() {
                 reasonId={`bridge-note-${t.id}`}
                 onOpenBatches={() => app.go('batches')}
               />
+              {/* The settings of a stored bridge, active or inactive: the per-attempt deadline
+                  and, beside it, the prompt-cache lifetime. */}
               <Show when={t.interactiveMode === 'bridge'}>
-                <TierBridgeDeadline
-                  tier={t}
-                  entryCount={walkOrder(entries(t.id)).length}
-                  locked={bridging.busy(t.id)}
-                  saving={savingDeadline.busy(t.id)}
-                  refusal={deadlineFailures()[t.id] ?? null}
-                  onEdit={() => setDeadlineFailure(t.id, undefined)}
-                  onSave={(ms) => saveDeadline(t, ms)}
+                <div class="chain-bridge-settings">
+                  <TierBridgeDeadline
+                    tier={t}
+                    entryCount={walkOrder(entries(t.id)).length}
+                    locked={bridging.busy(t.id)}
+                    saving={savingDeadline.busy(t.id)}
+                    refusal={deadlineFailures()[t.id] ?? null}
+                    onEdit={() => setDeadlineFailure(t.id, undefined)}
+                    onSave={(ms) => saveDeadline(t, ms)}
+                  />
+                  <div data-testid="tier-bridge-cache">
+                    <BridgeCacheLifetimeField
+                      id={cacheSelectId(t.id)}
+                      accessibleName={`${CACHE_LIFETIME_LABEL}, tier ${t.key}`}
+                      value={t.bridgeCacheTtl}
+                      locked={bridging.busy(t.id)}
+                      saving={savingCache.busy(t.id)}
+                      refusal={cacheFailures()[t.id] ?? null}
+                      onChoose={(ttl) => {
+                        setCacheFailure(t.id, undefined);
+                        // One hour is stated before it is sent; keeping is sent at once.
+                        if (ttl === '1h') setCacheConfirm(t.id);
+                        else void saveCacheLifetime(t, ttl);
+                      }}
+                    />
+                  </div>
+                </div>
+              </Show>
+              <Show when={cacheConfirm() === t.id && t.interactiveMode === 'bridge'}>
+                <BridgeCacheLifetimeConfirm
+                  tierKey={t.key}
+                  busy={savingCache.busy(t.id)}
+                  restoreTo={() => document.getElementById(cacheSelectId(t.id))}
+                  onCancel={() => setCacheConfirm(null)}
+                  onConfirm={() => void saveCacheLifetime(t, '1h')}
                 />
               </Show>
               {/* The terms the bridge is turned on under. Rendered only while the switch is off

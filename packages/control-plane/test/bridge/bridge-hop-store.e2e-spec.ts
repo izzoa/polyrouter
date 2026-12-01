@@ -91,6 +91,8 @@ const job = (
   cacheReadPriceSnapshot: 0.15,
   cacheWritePriceSnapshot: 1.875,
   cacheWrite1hPriceSnapshot: null,
+  cacheWrite1hBasis: null,
+  cacheWrite1hBasisUrl: null,
   priceVersionId: null,
   priceSource: 'bundled',
   reservedCeilingMicros: 5_000,

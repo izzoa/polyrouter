@@ -28,6 +28,7 @@ import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from '../batch/bridge-wake.bus';
 import { bridgedCustomId } from '../batch/bridged-outcome';
 import {
   BatchService,
+  type BridgeCacheInputs,
   type BridgeHopSubmission,
   type BridgeSubmission,
   type BridgeWalkKnobs,
@@ -44,13 +45,21 @@ import {
   bridgeError,
   bridgePending,
   internalError,
+  isFixedBridgeError,
   routeError,
   type ClientProtocol,
 } from '../proxy/proxy-errors';
 import { StreamDrainRegistry } from '../proxy/stream-drain.registry';
+import {
+  BRIDGE_CACHE_RUNTIME,
+  bridgeCacheConfigSchema,
+  resolveBridgeCacheRuntime,
+  type BridgeCacheRuntime,
+} from './bridge-cache.config';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from './bridge.config';
 import { BridgeAttempt, type HeldRequest, type SubOutcome } from './bridge-attempt';
 import { deliverTerminal, type DeliveryDeps } from './bridge-delivery';
+import { promptCacheKeyFor } from './cache-key';
 import { isDeadlineCut, turnDeadlineOf } from './deadline-rule';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
 import { bridgeKeys, canonicalWireBody } from './fingerprint';
@@ -183,6 +192,13 @@ export class BridgeService implements BeforeApplicationShutdown {
     // `bridge_failed` for a turn a waiter ends (add-bridge-fallback D12). Optional likewise; an
     // emission is fire-and-forget and never reaches a request.
     @Optional() producers?: NotificationProducers,
+    // The cache policy's knobs (add-bridge-cache-policy D16). Optional, and a bridge assembled
+    // without them (a unit rig) runs on the defaults: no beta header and no cache key.
+    @Optional()
+    @Inject(BRIDGE_CACHE_RUNTIME)
+    private readonly cacheRt: BridgeCacheRuntime = resolveBridgeCacheRuntime(
+      bridgeCacheConfigSchema.parse({}),
+    ),
   ) {
     this.turnEnd = turnEndEffects({ db, producers, metrics });
     // The fingerprint's HMAC is keyed from the agent-key secret (design D4), resolved exactly as
@@ -423,9 +439,9 @@ export class BridgeService implements BeforeApplicationShutdown {
    * 4. waiter registration under `BRIDGE_MAX_HELD`: `bridge_capacity`;
    * 5. pre-flight of the tier's reserved entries in position order (add-bridge-fallback D2): no
    *    batch seam, a text-only batch API asked for an image, a `max_tokens` above the model's
-   *    catalog output cap, or an unbounded ceiling under a `block` budget. The attempt starts at
-   *    the first serviceable entry, so a doomed request fails in milliseconds instead of after
-   *    hours.
+   *    catalog output cap, a cache layout the provider would reject (add-bridge-cache-policy
+   *    D3), or an unbounded ceiling under a `block` budget. The attempt starts at the first
+   *    serviceable entry, so a doomed request fails in milliseconds instead of after hours.
    *
    * Then the claim, the reservation and the create (design D5, D9) run DETACHED, on a signal no
    * client can abort, while this attempt waits on them under its hold (design D11): a pending
@@ -978,6 +994,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       turnStart: plan.turnStart,
       identicalSlots: this.rt.identicalSlots,
       walk: this.walkKnobs(plan.tier),
+      cache: this.cacheInputs(plan.tier, ctx.principal),
       drainHintTailMs: this.rt.claimTtlMs + this.rt.redeliveryGraceMs,
       retryAfterS: this.rt.retryAfterS,
       turnEnd: this.turnEnd,
@@ -1108,6 +1125,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       bridgeSlot: slot,
       requestedMaxTokens: canonicalWireBody(handoff.wireBody).requestedMaxTokens,
       walk: this.walkKnobs(handoff.tier),
+      cache: this.cacheInputs(handoff.tier, ctx.principal),
       limits: {
         maxOpenPerAgent: this.rt.maxOpenPerAgent,
         maxResubmits: this.rt.maxResubmits,
@@ -1159,6 +1177,24 @@ export class BridgeService implements BeforeApplicationShutdown {
     }
   }
 
+  /** What one attempt's item is shaped with (add-bridge-cache-policy D5, D8, D9): the tier's
+   * cache setting as read for this attempt, the owner's pseudonymous cache key while the knob is
+   * on, the configured beta values, and the series the policy's decision is counted in. All of
+   * it is read from the tier and from configuration: nothing from the client's headers or body. */
+  private cacheInputs(
+    tier: Pick<RouteTier, 'bridgeCacheTtl'>,
+    principal: Principal,
+  ): BridgeCacheInputs {
+    return {
+      ttl: tier.bridgeCacheTtl,
+      cacheKey: this.cacheRt.openAiCacheKey
+        ? promptCacheKeyFor(this.hmacSecret, ownerOf(principal))
+        : null,
+      betaHeaders: this.cacheRt.anthropicBeta,
+      onOutcome: (outcome) => this.metrics?.recordBridgeCachePolicy(outcome),
+    };
+  }
+
   /** The walk's knobs a bridged attempt is submitted with (add-bridge-fallback D13): the tier's
    * per-attempt deadline, as read with the tier, and the instance's turn bounds. */
   private walkKnobs(tier: Pick<RouteTier, 'bridgeAttemptDeadlineMs'>): BridgeWalkKnobs {
@@ -1172,12 +1208,14 @@ export class BridgeService implements BeforeApplicationShutdown {
   /** A refusal `submitOne` raises after pre-flight (the tier or its provider changed in
    * between) is re-rendered with the bridge's fixed message: BR-3's single-item refusal names the
    * derived item id, which a bridged client must never see (design D16). Anything else passes
-   * through unchanged: the budget refusals, a rejected create, a sanitized persistence error. */
+   * through unchanged: the budget refusals, a rejected create, a sanitized persistence error,
+   * and a refusal already in the bridge's words, such as the cache-layout one, which shares the
+   * `batch_item_invalid` code (add-bridge-cache-policy D3). */
   private rendered(err: unknown): unknown {
     if (!(err instanceof ProxyError)) return err;
     switch (err.code) {
       case 'batch_item_invalid':
-        return bridgeError('batch_item_invalid_text_only');
+        return isFixedBridgeError(err) ? err : bridgeError('batch_item_invalid_text_only');
       case 'batch_not_supported':
         return bridgeError(
           this.batch.enabled ? 'batch_not_supported_no_seam' : 'batch_not_supported_disabled',
@@ -1194,7 +1232,9 @@ export class BridgeService implements BeforeApplicationShutdown {
    * the STORED chain the hand-off carries, each resolved as the submission would. The attempt
    * starts at the first serviceable entry; when none is, the request is refused with the first
    * reserved entry's own refusal, so a one-entry tier behaves as it did without the walk. It
-   * reads, and writes nothing.
+   * reads, and writes nothing. A refusal for the cache layout is also counted in the cache
+   * policy's series, on any tier (add-bridge-cache-policy D15); an entry merely passed over for
+   * it counts nothing, because nothing was refused.
    */
   private async preflight(
     handoff: Extract<BridgeHandoff, { kind: 'claim' }>,
@@ -1209,6 +1249,9 @@ export class BridgeService implements BeforeApplicationShutdown {
       firstAttempt: true,
     });
     if ('position' in walk) return walk.position;
+    if (walk.refusal?.reason === 'cache_layout') {
+      this.metrics?.recordBridgeCachePolicy('refused_layout');
+    }
     throw preflightRefusal(walk.refusal);
   }
 }
@@ -1230,6 +1273,8 @@ function preflightRefusal(refusal: EntryRefusal | null): ProxyError {
       return bridgeError('batch_item_invalid_text_only');
     case 'max_tokens':
       return bridgeError('batch_item_invalid_max_tokens');
+    case 'cache_layout':
+      return bridgeError('batch_item_invalid_cache_control');
     case 'unbounded':
       return bridgeError('batch_unbounded');
     case 'unroutable':

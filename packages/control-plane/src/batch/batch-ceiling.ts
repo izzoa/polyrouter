@@ -14,16 +14,32 @@
  * cold cache bills a written prefix above the batch input rate, so a reservation at
  * the input rate alone could be exceeded by the item's own default-TTL writes. An
  * unknown write rate falls back to the batch input rate and never makes the ceiling
- * unbounded. The 1-hour write rate is deliberately NOT part of it: an item that writes
- * at the 1-hour TTL can exceed its input reservation, a residual the spec names
- * (BR-6 adds the x2 ceiling where its policy injects 1-hour markers).
+ * unbounded.
+ *
+ * An item that writes at the 1-hour TTL (`writesAt1h`, add-bridge-cache-policy D6) is
+ * priced at the largest of that `input_rate` and the snapshot's batch 1-hour write rate,
+ * or, where the snapshot carries none, twice the batch input rate
+ * (`CACHE_1H_CEILING_MULTIPLIER`). The fallback is a reservation bound only: it is stored
+ * on no snapshot, job, row or catalog entry, and it cannot make a ceiling unbounded. The
+ * rule reads the item and never its origin, so a `/v1/batches` item and a bridged item are
+ * priced alike; every other item is priced as before.
  */
+import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
+
+/** Anthropic's documented 1-hour cache-write multiplier
+ * (https://platform.claude.com/docs/en/about-claude/pricing, retrieved 2026-11-26), under
+ * the name the ceiling's fallback uses it by. It IS the shared rule's number, so the bound
+ * here and the price the rule computes cannot disagree. */
+export const CACHE_1H_CEILING_MULTIPLIER = DOCUMENTED_1H_WRITE_RULE.multiplier;
 
 export interface CeilingItem {
   /** The wire body's serialized length — `chars/4` is the estimate. */
   readonly chars: number;
   /** The item's own output cap, when the request carries one. */
   readonly maxOutputTokens: number | null;
+  /** The item carries a 1-hour cache marker that its seam's wire keeps. Required, so a
+   * caller cannot silently reserve below an item's 1-hour write premium. */
+  readonly writesAt1h: boolean;
 }
 
 export interface BatchRate {
@@ -33,6 +49,8 @@ export interface BatchRate {
   /** The snapshot's batch cache-write rate, null when unknown. Required, so a caller
    * cannot silently reserve below an item's cache-write premium. */
   readonly cacheWritePricePer1m: number | null;
+  /** The snapshot's batch 1-hour write rate, null when it carries none. Required likewise. */
+  readonly cacheWrite1hPricePer1m: number | null;
 }
 
 export type Ceiling =
@@ -53,10 +71,14 @@ export function computeCeiling(
   catalogMaxOutputTokens: number | null,
 ): Ceiling {
   let inputTokens = 0;
+  /** The part of `inputTokens` that belongs to items writing at the 1-hour TTL. */
+  let hourTokens = 0;
   let outputTokens = 0;
   let uncapped = false;
   for (const item of items) {
-    inputTokens += estimateInputTokens(item.chars);
+    const estimate = estimateInputTokens(item.chars);
+    inputTokens += estimate;
+    if (item.writesAt1h) hourTokens += estimate;
     const cap = item.maxOutputTokens ?? catalogMaxOutputTokens;
     if (cap === null || !Number.isFinite(cap) || cap <= 0) uncapped = true;
     else outputTokens += cap;
@@ -75,8 +97,19 @@ export function computeCeiling(
     rate.inputPricePer1m,
     write !== null && Number.isFinite(write) ? write : 0,
   );
+  const hour = rate.cacheWrite1hPricePer1m;
+  const hourRate = Math.max(
+    inputRate,
+    hour !== null && Number.isFinite(hour)
+      ? hour
+      : CACHE_1H_CEILING_MULTIPLIER * rate.inputPricePer1m,
+  );
   // USD/1M × tokens = µ$ exactly (the 1e6 factors cancel); round UP so the
   // reservation never understates.
-  const micros = Math.ceil(inputTokens * inputRate + outputTokens * rate.outputPricePer1m);
+  const micros = Math.ceil(
+    (inputTokens - hourTokens) * inputRate +
+      hourTokens * hourRate +
+      outputTokens * rate.outputPricePer1m,
+  );
   return { kind: 'bounded', micros, estimatedInputTokens: inputTokens };
 }

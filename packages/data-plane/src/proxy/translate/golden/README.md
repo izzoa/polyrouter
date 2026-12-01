@@ -73,9 +73,9 @@ a protocol that lacks them** (see `request-fidelity.spec.ts`):
   marker the provider applies to the last cacheable block) — carried
   Anthropic→Anthropic verbatim and opaquely, beside the block-level markers; **dropped**
   crossing to OpenAI and to the Responses protocol. It is never moved onto a
-  block, never validated, and never fabricated for a request that did not carry
-  one. A batch item is serialized by the same `requestOut`, so it carries the
-  marker exactly as a synchronous request does.
+  block, never validated by the translator, and never fabricated for a request that
+  did not carry one. A batch item is serialized by the same `requestOut`, so it carries
+  the marker exactly as a synchronous request does.
 - `response_format` (OpenAI structured output) — carried OpenAI→OpenAI;
   **dropped** crossing to Anthropic.
 - reasoning controls — OpenAI `reasoning_effort` and Anthropic `thinking` are
@@ -164,6 +164,42 @@ chunk), so the serializer emits `usage.input_tokens: 0` on `message_start` as a
 `message_delta` before `message_stop` (E2.1), and cost/recording (#11) always
 read from that terminal usage, never from the `message_start` zero. This is a
 deliberate, documented cross-protocol placeholder, not a real token count.
+
+## Cache-policy fixtures (add-bridge-cache-policy)
+
+The bridge applies one declared transform to a copy of an item's IR
+(`cache-policy.ts`, beside the translator). `requestIn` and `requestOut` are unchanged
+by it and keep copying every marker verbatim. The marker shapes follow the Anthropic
+prompt-caching page
+(https://platform.claude.com/docs/en/build-with-claude/prompt-caching, retrieved
+2026-11-26): `{"type": "ephemeral"}` with an optional `ttl` of `5m` or `1h`.
+
+- `anthropic/cache-policy.json` is a list of cases, each
+  `{ name, tier, request, applied, wire, openai, outcome }`: `request` is the client's
+  wire body, `applied` the IR after the policy, `wire` the Anthropic serialization of
+  `applied`, and `openai` the OpenAI one.
+- `openai/prompt-cache-key.json` holds
+  `{ normalized, openai, anthropic, responses, clientKey }`.
+
+**Each divergence from the synchronous serialization:**
+
+1. On a `1h` tier, when every marker the wire carries is a plain ephemeral marker with
+   no `ttl` or `ttl: "1h"`, each one without a `ttl` gets `ttl: "1h"`. Nothing is
+   added, removed or moved, and nothing else changes. An explicit `5m`, a marker of any
+   other shape, a request with no marker and a `keep` tier serialize exactly as the
+   synchronous path does. Crossing to OpenAI, every marker is dropped as before.
+2. `prompt_cache_key` is emitted on OpenAI Chat Completions only, and only for a key the
+   policy set. It is a documented drop on the Anthropic and Responses wires, and
+   `requestIn` never reads one, so a client's own key stays dropped.
+
+`canon` is deliberately not taught to erase the transform: the suite compares the
+policy's output to the recorded one, and runs the canonical round trip on the client's
+own `request`. The one case marked `flattens` cannot round-trip canonically for a reason
+that predates the policy (a text-only tool result is joined into one string, so a
+marker on a nested block never reaches the wire); the suite asserts its synchronous
+serialization is a fixed point instead. The checks live in `cache-policy-golden.spec.ts`,
+including that the policy's marker walk and an independent reader of the serialized wire
+report the same markers in the same order.
 
 ## Error matrix
 

@@ -19,10 +19,12 @@ import {
   RULE_MATCH_TYPES,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_BRIDGE_CACHE_TTLS,
   TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
   WORKLOAD_CLASSES,
   type RuleMatchType,
+  type TierBridgeCacheTtl,
   type TierInteractiveMode,
   type WorkloadClass,
 } from '@polyrouter/shared/server';
@@ -65,7 +67,8 @@ export class CreateTierDto {
 // DTO above either, on purpose (add-batch-bridge, U5 A8): a tier is always created
 // `refuse`, so a create body that names it is rejected 400 by the global whitelist
 // (`forbidNonWhitelisted`), creating nothing. Opting in needs the tier's chain, which a
-// brand-new tier does not have, so the PATCH below is the only way in.
+// brand-new tier does not have, so the PATCH below is the only way in. `bridgeCacheTtl`
+// (add-bridge-cache-policy) is absent from it for the same reason: a tier is created `keep`.
 export class UpdateTierDto {
   @IsOptional()
   @IsString()
@@ -85,6 +88,14 @@ export class UpdateTierDto {
   @IfDefined()
   @IsIn(TIER_INTERACTIVE_MODES)
   interactiveMode?: TierInteractiveMode;
+
+  /** The prompt-cache lifetime the tier's bridged items ask for (add-bridge-cache-policy):
+   * `keep` leaves the client's own lifetimes, `1h` upgrades the client's plain markers.
+   * `@IfDefined`, so an explicit `null` is a clean 400. Whether `1h` is ALLOWED depends on
+   * the stored chain and on the entries' batch prices, so the service decides that. */
+  @IfDefined()
+  @IsIn(TIER_BRIDGE_CACHE_TTLS)
+  bridgeCacheTtl?: TierBridgeCacheTtl;
 
   /** After how long, in milliseconds, the batch bridge cancels a non-final attempt and tries the
    * next reserved entry (add-bridge-fallback D13). `@IfDefined`, so an explicit `null` is a clean

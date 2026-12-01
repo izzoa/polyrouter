@@ -779,6 +779,8 @@ describe('routing-config e2e', () => {
           cacheReadPriceSnapshot: null,
           cacheWritePriceSnapshot: null,
           cacheWrite1hPriceSnapshot: null,
+          cacheWrite1hBasis: null,
+          cacheWrite1hBasisUrl: null,
           priceVersionId: null,
           priceSource: 'bundled',
           reservedCeilingMicros: 5_000,

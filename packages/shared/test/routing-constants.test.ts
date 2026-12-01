@@ -7,6 +7,7 @@ import {
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_BRIDGE_CACHE_TTLS,
 } from '../src/routing-constants';
 import * as root from '../src';
 import * as server from '../src/server';
@@ -247,5 +248,18 @@ describe('tier bridge attempt deadline constants (add-bridge-fallback)', () => {
         TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
       );
     }
+  });
+});
+
+/** add-bridge-cache-policy task 2.1 — ONE cache-lifetime vocabulary for the database CHECK,
+ * the DTO, the routing snapshot and the dashboard. */
+describe('TIER_BRIDGE_CACHE_TTLS (add-bridge-cache-policy)', () => {
+  it('is exactly keep (the default) and the opt-in one hour', () => {
+    expect([...TIER_BRIDGE_CACHE_TTLS]).toEqual(['keep', '1h']);
+  });
+
+  it('is the one array both entry points export', () => {
+    expect(root.TIER_BRIDGE_CACHE_TTLS).toBe(TIER_BRIDGE_CACHE_TTLS);
+    expect(server.TIER_BRIDGE_CACHE_TTLS).toBe(TIER_BRIDGE_CACHE_TTLS);
   });
 });

@@ -46,6 +46,14 @@ export const BATCH_JOB_NON_TERMINAL_STATUSES = BATCH_JOB_STATUSES.filter(
 export const BATCH_JOB_ORIGINS = ['api', 'bridge'] as const;
 export type BatchJobOrigin = (typeof BATCH_JOB_ORIGINS)[number];
 
+/** The cache lifetime a bridged job's submitted item carried (add-bridge-cache-policy): a fact
+ * about the paid item, set once at the row's insert and never changed. `1h` when any marker is
+ * a one-hour marker, `5m` when it has markers and none is. NULL (outside this list) means the
+ * item carries no marker, or its seam declares no TTL lever. Closed at the database
+ * (`batch_job_cache_ttl_valid`). */
+export const BATCH_JOB_CACHE_TTLS = ['5m', '1h'] as const;
+export type BatchJobCacheTtl = (typeof BATCH_JOB_CACHE_TTLS)[number];
+
 /** The turn a bridged row belongs to (add-bridge-fallback): its first attempt's job id. A row
  * written before the walk (or by an older image) carries no turn id and reads as its own
  * single-attempt turn. */

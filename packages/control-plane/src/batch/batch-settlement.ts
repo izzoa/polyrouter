@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import type { BatchJobCacheTtl } from '@polyrouter/shared';
 import {
   computeCost,
   type BatchItemOutcome,
@@ -11,11 +12,13 @@ import {
   userPrincipal,
   type BatchJobRow,
   type BatchJobTurnRow,
+  type CacheWrite1hBasis,
   type PersistencePort,
   type PriceSnapshot,
   type Principal,
   type RequestLogInsertInput,
 } from '@polyrouter/shared/server';
+import { BridgeCacheMeter } from '../bridge/bridge-cache.meter';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { cacheWrite1hOf } from '../recording/cache-write-1h';
 import { bridgedCustomId } from './bridged-outcome';
@@ -46,6 +49,7 @@ export function snapshotOf(job: BatchJobTurnRow): PriceSnapshot | null {
     cacheReadPricePer1m: job.cacheReadPriceSnapshot,
     cacheWritePricePer1m: job.cacheWritePriceSnapshot,
     cacheWrite1hPricePer1m: job.cacheWrite1hPriceSnapshot,
+    cacheWrite1hBasis: job.cacheWrite1hBasis as CacheWrite1hBasis | null,
     isFree: job.inputPriceSnapshot === 0 && job.outputPriceSnapshot === 0,
     source: (job.priceSource ?? 'bundled') as PriceSnapshot['source'],
     validFrom: null,
@@ -110,6 +114,10 @@ export class BatchSettlement {
   constructor(
     @Inject(PERSISTENCE_PORT) private readonly db: PersistencePort,
     private readonly metrics: ProxyMetrics,
+    // The cache counters of a bridged item (add-bridge-cache-policy D11). Optional, so a
+    // settlement assembled without Redis records exactly as before; the poller's module
+    // provides it.
+    @Optional() private readonly cacheMeter?: BridgeCacheMeter,
   ) {}
 
   /**
@@ -159,7 +167,12 @@ export class BatchSettlement {
       if (pending.length === 0) return;
       const chunk = pending;
       pending = [];
-      inserted += await this.insertItemRows(principal, chunk, providerName);
+      inserted += await this.insertItemRows(
+        principal,
+        chunk,
+        providerName,
+        bridged ? (row) => this.meterBridgedItem(job, row, settledAt) : undefined,
+      );
     };
 
     for await (const outcome of results) {
@@ -224,6 +237,8 @@ export class BatchSettlement {
         cacheReadPriceSnapshot: job.cacheReadPriceSnapshot,
         cacheWritePriceSnapshot: job.cacheWritePriceSnapshot,
         cacheWrite1hPriceSnapshot: job.cacheWrite1hPriceSnapshot,
+        cacheWrite1hBasis: job.cacheWrite1hBasis,
+        cacheWrite1hBasisUrl: job.cacheWrite1hBasisUrl,
         priceVersionId: job.priceVersionId,
         priceSource: job.priceSource,
         priceMode: 'batch',
@@ -284,12 +299,14 @@ export class BatchSettlement {
 
   /**
    * Inserts item rows owner-scoped, insert-once, and counts each row that LANDED in the cost
-   * metrics, so a replay cannot double-count. Resolves how many landed.
+   * metrics, so a replay cannot double-count. `onLanded` is told each of those rows once, on the
+   * same terms. Resolves how many landed.
    */
   async insertItemRows(
     principal: Principal,
     rows: RequestLogInsertInput[],
     providerName: string,
+    onLanded?: (row: RequestLogInsertInput) => void,
   ): Promise<number> {
     const { insertedIds } = await this.db.requestLogs.insertManyReturning(principal, rows);
     const landed = new Set(insertedIds);
@@ -297,8 +314,50 @@ export class BatchSettlement {
       if (!landed.has(row.id)) continue;
       this.metrics.recordBatchItem(providerName, row.status);
       this.metrics.recordCost(providerName, 'batch', row.cost ?? null);
+      onLanded?.(row);
     }
     return insertedIds.length;
+  }
+
+  /**
+   * A landed bridged item's cache usage (add-bridge-cache-policy D11, D15): a success, by the
+   * turn's first attempt or a fallback, whose usage the provider reported. A failed or estimated
+   * item counts nowhere. The token series is raised here, in process, so a Redis fault cannot
+   * lose it; the Redis counters are advisory and never awaited, so nothing about them reaches
+   * settlement.
+   */
+  private meterBridgedItem(job: BatchJobRow, row: RequestLogInsertInput, settledAt: Date): void {
+    if (row.status === 'error' || row.usageEstimated === true) return;
+    const write1h = row.cacheWrite1hTokens ?? 0;
+    // The split `computeCost` makes: the 1-hour part is a subset of the writes.
+    const write5m = Math.max(0, (row.cacheWriteTokens ?? 0) - write1h);
+    const fresh = row.inputTokens;
+    const read = row.cacheReadTokens ?? 0;
+    this.metrics.recordBridgeCacheTokens('fresh', fresh);
+    this.metrics.recordBridgeCacheTokens('read', read);
+    this.metrics.recordBridgeCacheTokens('write_5m', write5m);
+    this.metrics.recordBridgeCacheTokens('write_1h', write1h);
+    this.cacheMeter
+      ?.record({
+        owner: job.ownerUserId,
+        agentId: job.agentId,
+        modelId: job.modelId,
+        ttl: (job.cacheTtl as BatchJobCacheTtl | null) ?? 'none',
+        settledAt,
+        submittedAt: job.submittedAt,
+        fresh,
+        read,
+        write5m,
+        write1h,
+        reported: row.cacheReadTokens !== null && row.cacheReadTokens !== undefined,
+        tierKey: job.tierAssigned,
+        batchInputPricePer1m: job.inputPriceSnapshot,
+        batchCacheReadPricePer1m: job.cacheReadPriceSnapshot,
+      })
+      .catch((err: unknown) => {
+        const name = err instanceof Error ? err.name : 'error';
+        this.logger.warn(`batch ${job.id}: cache meter failed (${name})`);
+      });
   }
 }
 

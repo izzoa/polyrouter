@@ -31,6 +31,10 @@ export interface BatchSubmitInput {
   /** polyrouter's job id: the idempotency key where the upstream honours one, and
    * the metadata echo reconciliation searches for (D6). */
   readonly jobId: string;
+  /** `anthropic-beta` values for this create, from configuration and never from a client
+   * (add-bridge-cache-policy). Read ONLY by the Anthropic seam, which joins them into one
+   * header; every other seam ignores them. */
+  readonly betaHeaders?: readonly string[];
 }
 
 export interface BatchSubmitResult {
@@ -114,6 +118,17 @@ export class BatchUpstreamNotFoundError extends Error {
   }
 }
 
+/** Which prompt-cache levers a seam's ITEM WIRE has (add-bridge-cache-policy). Callers read
+ * this declaration, never a provider's kind, protocol or URL. */
+export interface CacheLevers {
+  /** The item carries `cache_control` markers that have a lifetime. Exactly that fact makes a
+   * marker's TTL a fact about the paid item, so it alone gates the layout check, the rewrite,
+   * the recorded `cache_ttl` and the ceiling's x2. */
+  readonly ttl: boolean;
+  /** The item may carry `prompt_cache_key`. */
+  readonly cacheKey: boolean;
+}
+
 /** What an upstream accepts, so the ingress can refuse BEFORE a job row exists.
  * Null = the upstream documents no bound (polyrouter's own config still applies). */
 export interface BatchLimits {
@@ -136,6 +151,9 @@ export interface BatchLimits {
    * OpenRouter): a job there can only be reconciled by a match, which is not proof of
    * identity. REQUIRED, like `textOnly`, so a new adapter states it at compile time. */
   readonly echoesJobId: boolean;
+  /** The seam's prompt-cache levers. REQUIRED, like `textOnly` and `echoesJobId`, so a new
+   * adapter states them at compile time. */
+  readonly cacheLevers: CacheLevers;
 }
 
 /** Whether `request` breaks what the batch upstream documents it accepts, decided

@@ -288,6 +288,7 @@ describe('what an attached waiter holds (add-bridge-fallback)', () => {
       interactiveMode: 'bridge' as const,
       bridgeDrainUntil: null,
       bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeCacheTtl: 'keep' as const,
     },
     job,
     decision: { action: 'attach' as const, row: job },

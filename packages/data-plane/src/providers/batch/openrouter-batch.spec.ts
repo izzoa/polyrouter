@@ -148,6 +148,19 @@ describe('OpenRouter batch adapter — submit', () => {
   });
 });
 
+describe('OpenRouter batch adapter — beta header values (add-bridge-cache-policy)', () => {
+  it('ignores them: the create is byte for byte what it was', async () => {
+    const input = { items, model: 'openai/gpt-4o', jobId: 'job-1' };
+    const plain = build(() => jsonResponse(submit.response, 202));
+    await plain.batch.submit(input);
+    const withBeta = build(() => jsonResponse(submit.response, 202));
+    await withBeta.batch.submit({ ...input, betaHeaders: ['a', 'b'] });
+
+    expect(withBeta.calls[0]!.init.headers).toEqual(plain.calls[0]!.init.headers);
+    expect(await drain(withBeta.calls[0]!.init.body)).toBe(await drain(plain.calls[0]!.init.body));
+  });
+});
+
 describe('OpenRouter batch adapter — status, results, list, cancel', () => {
   it('maps every documented status; anything else is null (never terminal)', () => {
     for (const s of OPENROUTER_BATCH_STATUSES) expect(OPENROUTER_STATUS_MAP[s]).toBe(s);
@@ -388,6 +401,7 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
       textOnly: true,
       // OpenRouter echoes nothing polyrouter attached.
       echoesJobId: false,
+      cacheLevers: { ttl: false, cacheKey: false },
     });
   });
 });

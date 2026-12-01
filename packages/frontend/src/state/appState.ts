@@ -5,6 +5,7 @@ import {
   WORKLOAD_CLASSES,
   type WorkloadClass,
   isNonRoutableVariant,
+  type TierBridgeCacheTtl,
   type TierInteractiveMode,
 } from '@polyrouter/shared';
 import {
@@ -1540,6 +1541,10 @@ export interface AppStore {
   /** Change a stored bridge's per-attempt deadline without touching its mode: the PATCH carries
    * that one field (add-bridge-fallback). Never throws, like the mode write. */
   setTierBridgeDeadline: (tier: TierDto, attemptDeadlineMs: number) => Promise<TierBridgeResult>;
+  /** Change a tier's bridged prompt-cache lifetime: the PATCH carries that one field, with no
+   * interactive mode and no deadline (add-bridge-cache-policy). Never throws: a refusal answers
+   * with the server's reason, for the control to state in place, and the tier keeps its value. */
+  setTierBridgeCacheTtl: (tier: TierDto, ttl: TierBridgeCacheTtl) => Promise<TierBridgeResult>;
   removeTierModel: (tierId: string, modelId: string) => void;
   setPrimaryTierModel: (tierId: string, modelId: string) => void;
   createTier: () => Promise<void>;
@@ -2237,8 +2242,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     }
   };
 
-  /** The one write behind the bridge switch and its deadline field (add-batch-bridge,
-   * add-bridge-fallback): it never throws, and what the card then shows is what the server
+  /** The one write behind the bridge switch, its deadline field and its cache lifetime
+   * (add-batch-bridge, add-bridge-fallback, add-bridge-cache-policy): it never throws, and what the card then shows is what the server
    * returned, so a refused write leaves the tier as it was. */
   const writeTierBridge = async (
     tierId: string,
@@ -2256,6 +2261,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         interactiveMode: updated.interactiveMode,
         bridgeAttemptDeadlineMs: updated.bridgeAttemptDeadlineMs,
         bridgeTurnTotalMs: updated.bridgeTurnTotalMs,
+        bridgeCacheTtl: updated.bridgeCacheTtl,
       });
       return { ok: true, openBridgedJobs: updated.openBridgedJobs ?? null };
     } catch (e) {
@@ -4853,6 +4859,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       }),
     setTierBridgeDeadline: (tier, attemptDeadlineMs) =>
       writeTierBridge(tier.id, { bridgeAttemptDeadlineMs: attemptDeadlineMs }),
+    setTierBridgeCacheTtl: (tier, ttl) => writeTierBridge(tier.id, { bridgeCacheTtl: ttl }),
     removeTierModel: (tierId, modelId) => {
       applyTierOrder(
         tierId,

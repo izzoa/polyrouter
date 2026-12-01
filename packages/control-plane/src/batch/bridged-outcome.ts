@@ -157,6 +157,8 @@ export async function recordBridgedJobOutcome(
     cacheReadPriceSnapshot: job.cacheReadPriceSnapshot,
     cacheWritePriceSnapshot: job.cacheWritePriceSnapshot,
     cacheWrite1hPriceSnapshot: job.cacheWrite1hPriceSnapshot,
+    cacheWrite1hBasis: job.cacheWrite1hBasis,
+    cacheWrite1hBasisUrl: job.cacheWrite1hBasisUrl,
     priceVersionId: job.priceVersionId,
     priceSource: job.priceSource,
     priceMode: 'batch',

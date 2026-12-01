@@ -1152,7 +1152,10 @@ describe('PricingService — resolveBatchPricing twin cache rates (add-batch-cac
       inputPricePer1m: 1,
       outputPricePer1m: 5,
       cacheWritePricePer1m: 1.25,
-      cacheWrite1hPricePer1m: null,
+      // The exact Anthropic row states no batch 1-hour rate: the documented rule computes it
+      // (add-bridge-cache-policy).
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
     });
     expect(snapshot?.cacheReadPricePer1m).toBeCloseTo(0.05, 12);
   });

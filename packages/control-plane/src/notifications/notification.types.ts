@@ -12,6 +12,7 @@ export type EventType =
   | 'weekly_spend_summary'
   | 'batch_stalled'
   | 'bridge_failed'
+  | 'bridge_cache_below_breakeven'
   | 'test';
 
 export const EVENT_TYPES: readonly EventType[] = [
@@ -22,6 +23,7 @@ export const EVENT_TYPES: readonly EventType[] = [
   'weekly_spend_summary',
   'batch_stalled',
   'bridge_failed',
+  'bridge_cache_below_breakeven',
   'test',
 ];
 
@@ -98,6 +100,9 @@ const WINDOW_MS: Record<EventType, number> = {
   // The `lifecycleId` is the tier's key, beside the owner and the agent: an unattended agent that
   // re-issues a failing request is announced once an hour per tier (add-bridge-fallback D12).
   bridge_failed: 3_600_000,
+  // The lifecycle is one counter bucket's day (`<tierKey>|<entry>|<ttl>|<yyyymmdd>`), so the
+  // window spans it (add-bridge-cache-policy D13).
+  bridge_cache_below_breakeven: 86_400_000,
 };
 export function windowMs(type: EventType): number {
   return WINDOW_MS[type];
@@ -133,6 +138,13 @@ function attemptsNote(attempts: unknown, entries: unknown): string {
     ? `${tried} (reserved entries on the tier: ${String(entries)})`
     : tried;
 }
+
+/** The cache lifetime a bridged item carried, as a reader reads it. */
+const CACHE_LIFETIMES: Readonly<Record<string, string>> = {
+  '5m': '5-minute cache lifetime',
+  '1h': '1-hour cache lifetime',
+  none: 'no cache lifetime sent',
+};
 
 /** Render the human title/body from the structured fields (in the worker). */
 /** Spend-provenance sentence (add-native-price-fallback): 'true' = includes
@@ -199,6 +211,16 @@ export function renderEvent(event: NotificationEvent): { title: string; body: st
         // request, a model, a URL or upstream text.
         title: 'polyrouter — a batch-bridged request failed',
         body: `A batch-bridged request on tier "${String(f['tier'] ?? '')}" ended without a result after ${attemptsNote(f['attempts'], f['entries'])}: ${BRIDGE_FAILED_REASONS[String(f['reason'])] ?? 'it could not be completed'}. No model output was sent.`,
+      };
+    case 'bridge_cache_below_breakeven':
+      return {
+        // Metadata only (invariant 8): the owner's tier key, a model name, counts and shares.
+        title: "polyrouter — batch caching isn't paying off",
+        body: `So far today (UTC), ${f['readPercent'] ?? '?'}% of the input in one agent's batch requests on tier "${String(f['tier'] ?? '')}" came from the prompt cache (${f['model'] ?? 'a model'}, ${CACHE_LIFETIMES[String(f['ttl'])] ?? 'cache lifetime unknown'}, ${f['turns'] ?? '?'} requests). ${
+          f['breakEvenPercent'] === 'never'
+            ? 'On this model a batch cache read costs as much as a live one or more, so no cache share would make batch cheaper than a fully cached live request.'
+            : `Batch only costs less than a fully cached live request from about ${f['breakEvenPercent'] ?? '?'}%.`
+        } Time since the agent's previous request: 5 minutes or less ${f['gapLe5mPercent'] ?? '?'}%, 5 minutes to 1 hour ${f['gapLe1hPercent'] ?? '?'}%, over 1 hour ${f['gapGt1hPercent'] ?? '?'}%. If this keeps up, take a look at the tier's batch settings.`,
       };
     case 'weekly_spend_summary':
       return {

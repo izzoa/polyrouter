@@ -37,6 +37,8 @@ const bridged = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
     cacheWrite1hPriceSnapshot: null,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
     priceVersionId: 'v1',
     priceSource: 'bundled',
     submittedAt: SUBMITTED,
@@ -195,6 +197,25 @@ describe('recordBridgedJobOutcome', () => {
     expect(rows[0]).not.toHaveProperty('attemptFailures');
     expect(rows[0]).not.toHaveProperty('routeLegs');
     expect(rows[0]).not.toHaveProperty('committedMs');
+  });
+
+  it('copies the 1-hour rate, its basis and its URL verbatim from the job (add-bridge-cache-policy)', async () => {
+    const { db, rows } = rig();
+    await recordBridgedJobOutcome(
+      db,
+      bridged({
+        cacheWrite1hPriceSnapshot: 2,
+        cacheWrite1hBasis: 'documented_rule',
+        cacheWrite1hBasisUrl: 'https://example.test/recorded-at-submission',
+      }),
+      { status: 'error', kind: 'expired', billed: false },
+      NOW,
+    );
+    expect(rows[0]).toMatchObject({
+      cacheWrite1hPriceSnapshot: 2,
+      cacheWrite1hBasis: 'documented_rule',
+      cacheWrite1hBasisUrl: 'https://example.test/recorded-at-submission',
+    });
   });
 
   it('is insert-once: a replay or a second caller inserts nothing', async () => {

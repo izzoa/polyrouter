@@ -267,7 +267,9 @@ export function BridgeTermsDialog(props: {
                       : 'the batch cache-write rate, which is above the input rate'}
                     ) plus its max tokens at {fmtUsd(f.outputRate)} per 1M tokens (the batch output
                     rate). Max tokens is the request’s own, or the model’s output cap. A block
-                    budget holds that amount until the job ends.
+                    budget holds that amount until the job ends. A request to an Anthropic entry
+                    with a 1-hour cache marker reserves its input at the 1-hour write rate instead:
+                    twice the batch input rate, unless the model’s price states another figure.
                   </>
                 );
               })()}

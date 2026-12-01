@@ -323,17 +323,17 @@ describe('batch_job (add-batch-inference, task 2.1): metadata only, invariants i
     ).resolves.toBeDefined();
   });
 
+  /** A column name that could hold a body, prose or a client-authored id. */
+  const SUSPICIOUS =
+    /body|prompt|response|content|text|payload|message(?!s?_)|custom_id|input_file|output_file/i;
+
   it('carries no column that could hold a prompt, a response, or a client-authored id', async () => {
     const { rows } = await harness.pool.query<{ table_name: string; column_name: string }>(
       `SELECT table_name, column_name FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name IN ('batch_job', 'request_log')`,
     );
     expect(rows.length).toBeGreaterThan(30);
-    const suspicious = rows.filter((r) =>
-      /body|prompt|response|content|text|payload|message(?!s?_)|custom_id|input_file|output_file/i.test(
-        r.column_name,
-      ),
-    );
+    const suspicious = rows.filter((r) => SUSPICIOUS.test(r.column_name));
     // `request_log.error_message` is the sanitized provider-error text under its own
     // withheld-marker contract (add-request-error-detail) — not a body column.
     expect(suspicious.map((r) => `${r.table_name}.${r.column_name}`)).toEqual([
@@ -341,6 +341,32 @@ describe('batch_job (add-batch-inference, task 2.1): metadata only, invariants i
     ]);
     // Neither table stores a `custom_id` under any name.
     expect(rows.some((r) => /custom/i.test(r.column_name))).toBe(false);
+  });
+
+  it('the cache-policy columns are the only cache keys added, and none trips the row-JSON guard', async () => {
+    const added = [
+      'bridge_cache_ttl',
+      'cache_ttl',
+      'cache_write_1h_basis',
+      'cache_write_1h_basis_url',
+    ];
+    const { rows } = await harness.pool.query<{ table_name: string; column_name: string }>(
+      `SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = ANY($1)
+        ORDER BY table_name, column_name`,
+      [added],
+    );
+    expect(rows.map((r) => `${r.table_name}.${r.column_name}`)).toEqual([
+      'batch_job.cache_ttl',
+      'batch_job.cache_write_1h_basis',
+      'batch_job.cache_write_1h_basis_url',
+      'request_attempt.cache_write_1h_basis',
+      'request_attempt.cache_write_1h_basis_url',
+      'request_log.cache_write_1h_basis',
+      'request_log.cache_write_1h_basis_url',
+      'tier.bridge_cache_ttl',
+    ]);
+    for (const name of added) expect(name).not.toMatch(SUSPICIOUS);
   });
 
   it('request_log.batch_id is nullable, indexed, and has no foreign key; price_mode is sync|batch|null', async () => {
@@ -668,6 +694,183 @@ describe('batch bridge columns (add-batch-bridge, task 2.2): checks and the clai
   });
 });
 
+describe('bridge cache policy columns (add-bridge-cache-policy): checks in the database', () => {
+  /** Raw SQL throughout: the CHECKs are under test, so nothing above the database may
+   * pre-empt them. */
+  const rejects = async (p: Promise<unknown>, constraint: string): Promise<void> => {
+    const err: unknown = await p.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ code: '23514', constraint });
+  };
+  const insert = (table: 'tier' | 'batch_job', row: Record<string, unknown>): Promise<unknown> => {
+    const cols = Object.keys(row);
+    return harness.pool.query(
+      `INSERT INTO ${table} (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols
+        .map((_, i) => `$${String(i + 1)}`)
+        .join(', ')})`,
+      cols.map((c) => row[c]),
+    );
+  };
+  const update = (
+    table: 'tier' | 'batch_job',
+    id: string,
+    over: Record<string, unknown>,
+  ): Promise<unknown> => {
+    const cols = Object.keys(over);
+    return harness.pool.query(
+      `UPDATE ${table} SET ${cols.map((c, i) => `"${c}" = $${String(i + 2)}`).join(', ')}
+       WHERE id = $1`,
+      [id, ...cols.map((c) => over[c])],
+    );
+  };
+  const tierRow = (
+    owner_user_id: string,
+    key: string,
+    over: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({ id: crypto.randomUUID(), owner_user_id, key, ...over });
+  const jobRow = (
+    owner_user_id: string,
+    over: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    id: crypto.randomUUID(),
+    owner_user_id,
+    agent_id: 'agent-1',
+    provider_id: 'prov-1',
+    model_id: 'model-1',
+    endpoint: '/v1/messages',
+    protocol: 'anthropic_compatible',
+    status: 'submitting',
+    item_count: 1,
+    estimated_input_tokens: 100,
+    price_mode: 'batch',
+    completion_window_ms: 86_400_000,
+    origin: 'bridge',
+    ...over,
+  });
+
+  it('a tier holds keep or 1h, never NULL, and the default tier never 1h', async () => {
+    const fresh = await harness.createTestPrincipal('cache-tier-checks');
+    const plain = tierRow(fresh.userId, 'plain');
+    const fallback = tierRow(fresh.userId, 'default');
+    await insert('tier', plain);
+    await insert('tier', fallback);
+    await insert('tier', tierRow(fresh.userId, 'overnight', { bridge_cache_ttl: '1h' }));
+    const stored = await harness.pool.query<{ key: string; bridge_cache_ttl: string }>(
+      `SELECT key, bridge_cache_ttl FROM tier WHERE owner_user_id = $1 ORDER BY key`,
+      [fresh.userId],
+    );
+    expect(Object.fromEntries(stored.rows.map((r) => [r.key, r.bridge_cache_ttl]))).toEqual({
+      default: 'keep',
+      overnight: '1h',
+      plain: 'keep',
+    });
+
+    for (const bad of ['5m', '24h', '']) {
+      await rejects(
+        insert('tier', tierRow(fresh.userId, `bad-${bad}`, { bridge_cache_ttl: bad })),
+        'tier_bridge_cache_ttl_valid',
+      );
+      await rejects(
+        update('tier', plain['id'] as string, { bridge_cache_ttl: bad }),
+        'tier_bridge_cache_ttl_valid',
+      );
+    }
+    // NULL is refused by NOT NULL, not by the CHECK (a CHECK passes NULL).
+    await expect(
+      insert('tier', tierRow(fresh.userId, 'null-ttl', { bridge_cache_ttl: null })),
+    ).rejects.toMatchObject({ code: '23502' });
+    await expect(
+      update('tier', plain['id'] as string, { bridge_cache_ttl: null }),
+    ).rejects.toMatchObject({ code: '23502' });
+
+    // `1h` on the key `default`, by insert and by update.
+    const other = await harness.createTestPrincipal('cache-tier-checks-2');
+    await rejects(
+      insert('tier', tierRow(other.userId, 'default', { bridge_cache_ttl: '1h' })),
+      'tier_default_never_cache_ttl',
+    );
+    await rejects(
+      update('tier', fallback['id'] as string, { bridge_cache_ttl: '1h' }),
+      'tier_default_never_cache_ttl',
+    );
+    // A non-default tier moves both ways.
+    await update('tier', plain['id'] as string, { bridge_cache_ttl: '1h' });
+    await update('tier', plain['id'] as string, { bridge_cache_ttl: 'keep' });
+  });
+
+  it('a job holds 5m, 1h or NULL, and an api job holds NULL only', async () => {
+    const fresh = await harness.createTestPrincipal('cache-job-checks');
+    for (const cache_ttl of ['5m', '1h', null]) {
+      await insert('batch_job', jobRow(fresh.userId, { cache_ttl }));
+    }
+    const api = jobRow(fresh.userId, { origin: 'api' });
+    const bridged = jobRow(fresh.userId);
+    await insert('batch_job', api);
+    await insert('batch_job', bridged);
+
+    for (const bad of ['keep', '24h', '']) {
+      await rejects(
+        insert('batch_job', jobRow(fresh.userId, { cache_ttl: bad })),
+        'batch_job_cache_ttl_valid',
+      );
+      await rejects(
+        update('batch_job', bridged['id'] as string, { cache_ttl: bad }),
+        'batch_job_cache_ttl_valid',
+      );
+    }
+    for (const cache_ttl of ['5m', '1h']) {
+      await rejects(
+        insert('batch_job', jobRow(fresh.userId, { origin: 'api', cache_ttl })),
+        'batch_job_api_has_no_cache_ttl',
+      );
+      await rejects(
+        update('batch_job', api['id'] as string, { cache_ttl }),
+        'batch_job_api_has_no_cache_ttl',
+      );
+    }
+  });
+
+  it('a computed 1-hour rate is stored only with its label, its page and its value', async () => {
+    const fresh = await harness.createTestPrincipal('cache-basis-checks');
+    const URL_ = 'https://platform.claude.com/docs/en/about-claude/pricing';
+    const labelled = {
+      cache_write_1h_price_snapshot: 2,
+      cache_write_1h_basis: 'documented_rule',
+      cache_write_1h_basis_url: URL_,
+    };
+    const invalid: Record<string, unknown>[] = [
+      // A basis outside the vocabulary.
+      { ...labelled, cache_write_1h_basis: 'derived' },
+      // A basis without a URL.
+      { ...labelled, cache_write_1h_basis_url: null },
+      // A URL without a basis, with and without a rate beside it.
+      { ...labelled, cache_write_1h_basis: null },
+      { ...labelled, cache_write_1h_basis: null, cache_write_1h_price_snapshot: null },
+      // A basis with no 1-hour rate.
+      { ...labelled, cache_write_1h_price_snapshot: null },
+    ];
+    for (const origin of ['api', 'bridge']) {
+      // Accepted: labelled, sourced (a rate with no label) and absent.
+      await insert('batch_job', jobRow(fresh.userId, { origin, ...labelled }));
+      await insert('batch_job', jobRow(fresh.userId, { origin, cache_write_1h_price_snapshot: 3 }));
+      const plain = jobRow(fresh.userId, { origin });
+      await insert('batch_job', plain);
+      for (const over of invalid) {
+        await rejects(
+          insert('batch_job', jobRow(fresh.userId, { origin, ...over })),
+          'batch_job_cache_write_1h_basis_valid',
+        );
+        await rejects(
+          update('batch_job', plain['id'] as string, over),
+          'batch_job_cache_write_1h_basis_valid',
+        );
+      }
+    }
+  });
+});
+
 describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
   const values = (over: Partial<BatchJobInsertInput> = {}): BatchJobInsertInput => ({
     id: `job-${crypto.randomUUID()}`,
@@ -686,6 +889,8 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
     cacheWrite1hPriceSnapshot: null,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
     priceVersionId: 'v1',
     priceSource: 'bundled',
     reservedCeilingMicros: 25_000,

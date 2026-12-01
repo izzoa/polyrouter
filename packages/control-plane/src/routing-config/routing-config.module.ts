@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { BridgeRuntimeModule } from '../bridge/bridge-runtime.module';
 import { DatabaseModule } from '../database/database.module';
+import { PricingModule } from '../pricing/pricing.module';
 import { SemanticModule } from '../semantic/semantic.module';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../proxy/routing.config';
 import {
@@ -23,8 +24,9 @@ import { TiersController } from './tiers.controller';
  * supplies the boot capability the preference is masked against. */
 @Module({
   // `BridgeRuntimeModule`: the turn total a tier's per-attempt deadline is read and bounded with
-  // (add-bridge-fallback).
-  imports: [DatabaseModule, SemanticModule, BridgeRuntimeModule],
+  // (add-bridge-fallback). `PricingModule`: the batch price a tier's one-hour cache lifetime is
+  // gated on, resolved as a submission resolves it (add-bridge-cache-policy).
+  imports: [DatabaseModule, SemanticModule, BridgeRuntimeModule, PricingModule],
   controllers: [TiersController, RulesController, AutoLayersController, CalibrationController],
   providers: [
     RoutingConfigService,

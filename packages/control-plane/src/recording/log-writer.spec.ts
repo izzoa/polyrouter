@@ -97,6 +97,7 @@ const snapshot = (over: Partial<PriceSnapshot> = {}): PriceSnapshot => ({
   cacheReadPricePer1m: null,
   cacheWritePricePer1m: null,
   cacheWrite1hPricePer1m: null,
+  cacheWrite1hBasis: null,
   isFree: false,
   source: 'bundled',
   validFrom: new Date('2026-07-15T00:00:00Z'),
@@ -1058,6 +1059,8 @@ describe('LogWriter cache-write columns (add-batch-cache-pricing)', () => {
     cacheWrite1hTokens: number | null;
     cacheWritePriceSnapshot: number | null;
     cacheWrite1hPriceSnapshot: number | null;
+    cacheWrite1hBasis?: string | null;
+    cacheWrite1hBasisUrl?: string | null;
   };
 
   it('writes the 1-hour tokens and the 1-hour price snapshot on BOTH ledgers, and prices the split', async () => {
@@ -1078,6 +1081,10 @@ describe('LogWriter cache-write columns (add-batch-cache-pricing)', () => {
         cacheWritePriceSnapshot: 2.5,
         cacheWrite1hPriceSnapshot: 4,
       });
+      // A synchronous snapshot never carries a computed rate, so the synchronous writer
+      // states no provenance: both columns stay NULL (add-bridge-cache-policy).
+      expect(row.cacheWrite1hBasis ?? null).toBeNull();
+      expect(row.cacheWrite1hBasisUrl ?? null).toBeNull();
       expect(row.cost).toBeCloseTo(0.010076, 9);
     }
   });

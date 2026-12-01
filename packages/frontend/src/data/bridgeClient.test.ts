@@ -57,6 +57,7 @@ describe('the batch-bridge client calls (add-batch-bridge)', () => {
       interactiveMode: 'bridge',
       bridgeAttemptDeadlineMs: 7_200_000,
       bridgeTurnTotalMs: 86_400_000,
+      bridgeCacheTtl: 'keep',
     });
     const out = await realClient.updateTier('t1', { bridgeAttemptDeadlineMs: 7_200_000 });
     expect(sent(fetcher)).toMatchObject({
@@ -77,6 +78,14 @@ describe('the batch-bridge client calls (add-batch-bridge)', () => {
     expect(sent(fetcher).body).toBe(
       JSON.stringify({ interactiveMode: 'bridge', bridgeAttemptDeadlineMs: 7_200_000 }),
     );
+  });
+
+  it('PATCHes the cache lifetime alone, naming no interactive mode and no deadline', async () => {
+    const fetcher = stubFetch({ id: 't1', key: 'k', bridgeCacheTtl: '1h' });
+    const out = await realClient.updateTier('t1', { bridgeCacheTtl: '1h' });
+    expect(sent(fetcher)).toMatchObject({ url: '/api/routing/tiers/t1', method: 'PATCH' });
+    expect(sent(fetcher).body).toBe(JSON.stringify({ bridgeCacheTtl: '1h' }));
+    expect(out.bridgeCacheTtl).toBe('1h');
   });
 
   it('carries the server’s reason for a refused deadline', async () => {

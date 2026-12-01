@@ -476,6 +476,8 @@ const CHAIN_PRICES = [
     outputPricePer1m: 15,
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     isFree: false,
     source: 'bundled',
     estimated: false,
@@ -485,6 +487,8 @@ const CHAIN_PRICES = [
     outputPricePer1m: 0,
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     isFree: true,
     source: 'local',
     estimated: false,
@@ -494,6 +498,8 @@ const CHAIN_PRICES = [
     outputPricePer1m: 1.1,
     cacheReadPricePer1m: null,
     cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     isFree: false,
     source: 'listed',
     estimated: true,
@@ -622,6 +628,7 @@ const client = new FakeApiClient({
             interactiveMode: 'refuse' as const,
             bridgeAttemptDeadlineMs: 10_800_000,
             bridgeTurnTotalMs: 86_400_000,
+            bridgeCacheTtl: 'keep' as const,
           },
         ],
       }
@@ -1238,6 +1245,7 @@ if (params.get('targets') === '1' || params.get('targets') === 'batch') {
     interactiveMode: 'refuse' as const,
     bridgeAttemptDeadlineMs: 10_800_000,
     bridgeTurnTotalMs: 86_400_000,
+    bridgeCacheTtl: 'keep' as const,
   });
   client.tiers = [
     tier('tier-default', 'default'),
@@ -1357,6 +1365,8 @@ if (params.get('bridge') === '1') {
     outputPricePer1m: 15,
     cacheReadPricePer1m: 0.3,
     cacheWritePricePer1m: 3.75,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
     isFree: false,
     source: 'bundled' as const,
     estimated: false,
@@ -1416,6 +1426,7 @@ if (params.get('bridge') === '1') {
     interactiveMode,
     bridgeAttemptDeadlineMs: 10_800_000,
     bridgeTurnTotalMs: 86_400_000,
+    bridgeCacheTtl: 'keep' as const,
   });
   client.tiers = [
     tier('tier-default', 'default'),

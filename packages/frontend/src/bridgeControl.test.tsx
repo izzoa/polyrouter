@@ -35,6 +35,8 @@ const price = (over: Partial<EffectivePrice> = {}): EffectivePrice => ({
   outputPricePer1m: 15,
   cacheReadPricePer1m: null,
   cacheWritePricePer1m: null,
+  cacheWrite1hPricePer1m: null,
+  cacheWrite1hBasis: null,
   isFree: false,
   source: 'bundled',
   estimated: false,
@@ -88,6 +90,7 @@ const tierRow = (key: string, interactiveMode: TierDto['interactiveMode'] = 'ref
   interactiveMode,
   bridgeAttemptDeadlineMs: 10_800_000,
   bridgeTurnTotalMs: 86_400_000,
+  bridgeCacheTtl: 'keep',
 });
 
 /** A chain from `[modelId, mode]` pairs, in position order. */
@@ -323,7 +326,7 @@ describe('turning the bridge on discloses its terms before anything is saved', (
     expect(term(h.host, 'break-even')).toContain('Break-even cache-read share: 89%.');
     expect(term(h.host, 'break-even')).toContain('wholly from cache on a live call');
     expect(term(h.host, 'reservation')).toBe(
-      'Each turn reserves its characters ÷ 4 at $1.5 per 1M tokens (the batch input rate) plus its max tokens at $7.5 per 1M tokens (the batch output rate). Max tokens is the request’s own, or the model’s output cap. A block budget holds that amount until the job ends.',
+      'Each turn reserves its characters ÷ 4 at $1.5 per 1M tokens (the batch input rate) plus its max tokens at $7.5 per 1M tokens (the batch output rate). Max tokens is the request’s own, or the model’s output cap. A block budget holds that amount until the job ends. A request to an Anthropic entry with a 1-hour cache marker reserves its input at the 1-hour write rate instead: twice the batch input rate, unless the model’s price states another figure.',
     );
     expect(term(h.host, 'capture')).toBe(
       'Bridged requests are never body-captured, whatever the capture mode.',
@@ -1204,5 +1207,233 @@ describe('a stored bridge shows the deadline and edits it in place', () => {
     bridgeSwitch(h.host, 'nightly').click();
     await flush();
     expect(section(h.host, 'nightly')).toBeNull();
+  });
+});
+
+/* ── The cache lifetime on the card of a bridged tier (add-bridge-cache-policy task 11.3) ── */
+
+const lifetime = (host: HTMLElement, key: string): HTMLElement | null =>
+  card(host, key).querySelector<HTMLElement>('[data-testid="tier-bridge-cache"]');
+const lifetimeSelect = (host: HTMLElement, key: string): HTMLSelectElement => {
+  const el = lifetime(host, key)?.querySelector('select');
+  if (!el) throw new Error(`no cache lifetime on ${key}`);
+  return el;
+};
+const choose = async (select: HTMLSelectElement, value: 'keep' | '1h'): Promise<void> => {
+  select.focus();
+  select.value = value;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await flush();
+};
+
+describe('a stored bridge shows the cache lifetime and edits only that field', () => {
+  /** A tier stored as `bridge` over two reserved entries of an Anthropic provider, which is the
+   * one batch API that takes a cache lifetime. */
+  const cacheFake = (
+    ttl: TierDto['bridgeCacheTtl'] = 'keep',
+    over: {
+      models?: ModelDto[];
+      spec?: readonly (readonly [string, 'any' | 'batch'])[];
+    } = {},
+  ): FakeApiClient => {
+    const fake = makeFake({
+      tiers: [
+        tierRow('default'),
+        { ...tierRow('nightly', 'bridge'), bridgeCacheTtl: ttl },
+        tierRow('other'),
+      ],
+      chains: {
+        default: chain('default', [['a1', 'any']]),
+        nightly: chain(
+          'nightly',
+          over.spec ?? [
+            ['b1', 'batch'],
+            ['b2', 'batch'],
+          ],
+        ),
+        other: chain('other', [['b1', 'batch']]),
+      },
+      models: over.models ?? [priced('b1'), priced('b2'), priced('a1')],
+    });
+    fake.providers = [
+      {
+        id: 'p1',
+        name: 'Provider',
+        baseUrl: ANTHROPIC,
+        kind: 'api_key',
+        protocol: 'anthropic_compatible',
+      } as never,
+    ];
+    return fake;
+  };
+  const stored = (h: Harness): TierDto | undefined =>
+    h.store.state.routingTiers.find((t) => t.key === 'nightly');
+
+  it('shows the stored value beside the deadline, labelled and named for its tier', async () => {
+    const h = await mount(cacheFake());
+    const select = lifetimeSelect(h.host, 'nightly');
+    expect(select.value).toBe('keep');
+    expect([...select.options].map((o) => squash(o.textContent))).toEqual([
+      'Keep the agent’s own',
+      '1 hour',
+    ]);
+    expect(squash(lifetime(h.host, 'nightly')!.querySelector('label')?.textContent)).toBe(
+      'Cache lifetime',
+    );
+    expect(select.getAttribute('aria-label')).toBe('Cache lifetime, tier nightly');
+    expect(fieldNote(select)).toBe(
+      'How long cached prompts last on bridged requests. Applies to Anthropic entries.',
+    );
+    // One bridge section holds both settings, and neither adds a Primary to the page.
+    const settings = section(h.host, 'nightly')!.parentElement!;
+    expect(settings.classList.contains('chain-bridge-settings')).toBe(true);
+    expect(lifetime(h.host, 'nightly')!.parentElement).toBe(settings);
+    expect(settings.querySelector('.btn-primary')).toBeNull();
+    expect(lifetime(h.host, 'other')).toBeNull();
+    expect(lifetime(h.host, 'default')).toBeNull();
+  });
+
+  it('states what one hour means before anything is sent, and cancelling sends nothing', async () => {
+    const fake = cacheFake();
+    const h = await mount(fake);
+    await choose(lifetimeSelect(h.host, 'nightly'), '1h');
+    expect(dialogOf(h.host)).not.toBeNull();
+    expect(dialogText(h.host)).toContain('Use a 1-hour cache for nightly?');
+    expect(term(h.host, 'retention')).toBe(
+      'The provider keeps cached prompt state for an hour instead of five minutes.',
+    );
+    expect(term(h.host, 'write')).toBe(
+      'A 1-hour cache write costs more than a 5-minute one: twice the batch input rate, from ' +
+        'Anthropic’s documented rule, unless the model’s price entry states another figure.',
+    );
+    expect(term(h.host, 'reservation')).toContain(
+      'A request carrying a 1-hour marker reserves its input at up to twice the batch input rate.',
+    );
+    expect(term(h.host, 'markers')).toContain(
+      'polyrouter changes only markers the agent already sent, and never adds one.',
+    );
+    // Nothing is sent yet, and the select still shows what is stored.
+    expect(updates(fake)).toEqual([]);
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('keep');
+
+    cancel(h.host).click();
+    await flush();
+    expect(dialogOf(h.host)).toBeNull();
+    expect(updates(fake)).toEqual([]);
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('keep');
+    expect(document.activeElement).toBe(lifetimeSelect(h.host, 'nightly'));
+  });
+
+  it('commits only the lifetime and shows the stored value', async () => {
+    const fake = cacheFake();
+    const h = await mount(fake);
+    await choose(lifetimeSelect(h.host, 'nightly'), '1h');
+    expect(commit(h.host).textContent).toContain('Use 1 hour');
+    commit(h.host).click();
+    await flush();
+    expect(updates(fake)).toEqual([{ id: 't-nightly', patch: { bridgeCacheTtl: '1h' } }]);
+    expect(dialogOf(h.host)).toBeNull();
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('1h');
+    expect(stored(h)).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeCacheTtl: '1h',
+    });
+  });
+
+  it('sends one PATCH for a double activation, reading Saving… and taking no other choice', async () => {
+    const fake = cacheFake();
+    const real = fake.updateTier.bind(fake);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    let sent = 0;
+    fake.updateTier = (id, patch) => {
+      sent += 1;
+      return held.then(() => real(id, patch));
+    };
+    const h = await mount(fake);
+    await choose(lifetimeSelect(h.host, 'nightly'), '1h');
+    const button = commit(h.host);
+    button.click();
+    button.click();
+    await flush();
+    expect(sent).toBe(1);
+    expect(button.disabled).toBe(true);
+    expect(cancel(h.host).disabled).toBe(true);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(button.querySelector('[data-shown="true"]')?.textContent).toBe('Saving…');
+    // The card is locked meanwhile; the select is not natively disabled, so focus can stay on it.
+    const select = lifetimeSelect(h.host, 'nightly');
+    expect(select.getAttribute('aria-disabled')).toBe('true');
+    expect(select.disabled).toBe(false);
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-disabled')).toBe('true');
+    await choose(select, '1h');
+    expect(sent).toBe(1);
+    expect(select.value).toBe('keep');
+    release();
+    await flush();
+    await flush();
+    expect(dialogOf(h.host)).toBeNull();
+    expect(select.value).toBe('1h');
+    expect(select.getAttribute('aria-disabled')).toBeNull();
+  });
+
+  it('sends “Keep the agent’s own” at once, with no confirmation', async () => {
+    const fake = cacheFake('1h');
+    const h = await mount(fake);
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('1h');
+    await choose(lifetimeSelect(h.host, 'nightly'), 'keep');
+    expect(dialogOf(h.host)).toBeNull();
+    expect(updates(fake)).toEqual([{ id: 't-nightly', patch: { bridgeCacheTtl: 'keep' } }]);
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('keep');
+    expect(stored(h)?.bridgeCacheTtl).toBe('keep');
+  });
+
+  it('states a refusal in place with the entry named, and keeps the stored value', async () => {
+    const fake = cacheFake('keep', {
+      models: [priced('b1'), priced('b2', { batchEffectivePrice: null }), priced('a1')],
+    });
+    const h = await mount(fake);
+    await choose(lifetimeSelect(h.host, 'nightly'), '1h');
+    commit(h.host).click();
+    await flush();
+    const select = lifetimeSelect(h.host, 'nightly');
+    expect(dialogOf(h.host)).toBeNull();
+    expect(fieldNote(select)).toBe(
+      'Couldn’t save the cache lifetime. the batch price of "b2" is unknown, so its one-hour ' +
+        'cache write cannot be priced: supply it as described in docs/batch-bridge.md under ' +
+        '"Cache lifetime"',
+    );
+    expect(select.getAttribute('aria-invalid')).toBe('true');
+    expect(select.getAttribute('aria-describedby')).toBe('bridge-cache-t-nightly-error');
+    expect(lifetime(h.host, 'nightly')!.querySelector('[role="alert"]')).not.toBeNull();
+    expect(select.value).toBe('keep');
+    expect(stored(h)?.bridgeCacheTtl).toBe('keep');
+    expect(updates(fake)).toHaveLength(1);
+    expect(document.activeElement).toBe(select);
+    // The next choice clears the old refusal.
+    await choose(select, '1h');
+    expect(select.getAttribute('aria-invalid')).toBeNull();
+    expect(lifetime(h.host, 'nightly')!.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('is still shown and editable on an inactive stored bridge, beside “inactive”', async () => {
+    const fake = cacheFake('1h', {
+      spec: [
+        ['b1', 'batch'],
+        ['b2', 'any'],
+      ],
+    });
+    const h = await mount(fake);
+    expect(
+      squash(
+        control(h.host, 'nightly')!.querySelector('[data-testid="tier-bridge-state"]')!.textContent,
+      ),
+    ).toBe('inactive');
+    expect(lifetimeSelect(h.host, 'nightly').value).toBe('1h');
+    await choose(lifetimeSelect(h.host, 'nightly'), 'keep');
+    expect(updates(fake)).toEqual([{ id: 't-nightly', patch: { bridgeCacheTtl: 'keep' } }]);
   });
 });

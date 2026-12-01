@@ -18,7 +18,9 @@ import {
   type EntryRefusal,
   type PreflightItem,
 } from '../batch/batch.service';
+import { batchItemError } from '../batch/batch-errors';
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
+import { ProxyMetrics } from '../observability/proxy-metrics';
 import {
   BridgeRequired,
   ProxyError,
@@ -27,10 +29,16 @@ import {
   type BridgeFixedKind,
   type ClientProtocol,
 } from '../proxy/proxy-errors';
+import {
+  bridgeCacheConfigSchema,
+  resolveBridgeCacheRuntime,
+  type BridgeCacheRuntime,
+} from './bridge-cache.config';
 import { BridgePersistenceError } from './bridge-persistence-error';
 import { bridgeConfigSchema, resolveBridgeRuntime, type BridgeRuntime } from './bridge.config';
 import { BridgeService, isBridgeActive } from './bridge.service';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
+import { promptCacheKeyFor } from './cache-key';
 import type { BridgeHandoff, BridgeRequestContext, HoldControl } from './bridge.types';
 
 const P: Principal = userPrincipal('owner-1');
@@ -42,6 +50,7 @@ const TIER: RouteTier = {
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
   bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  bridgeCacheTtl: 'keep',
 };
 
 const TEXT_ONLY: BatchLimits = {
@@ -49,6 +58,7 @@ const TEXT_ONLY: BatchLimits = {
   customIdPattern: null,
   completionWindowMs: 86_400_000,
   textOnly: true,
+  cacheLevers: { ttl: false, cacheKey: false },
 } as unknown as BatchLimits;
 const MULTIMODAL: BatchLimits = { ...TEXT_ONLY, textOnly: false } as unknown as BatchLimits;
 
@@ -107,6 +117,7 @@ interface Rig {
   /** Every method the fake port exposes was spied: none may run on a refusal. */
   readonly portCalls: string[];
   readonly batch: { enabled: boolean };
+  readonly metrics: ProxyMetrics;
 }
 
 /** What one reserved entry offers: its batch limits (null: no seam), its catalog cap, and whether
@@ -122,6 +133,8 @@ function rig(
     maxHeld?: number;
     /** Per entry position; a position not listed uses the rig's own facts. */
     entries?: Record<number, EntrySpec>;
+    /** The cache policy's knobs; left out, the service's own defaults apply. */
+    cacheRt?: BridgeCacheRuntime;
   } = {},
 ): Rig {
   // A short hold and poll, so a waiter whose job never finishes ends in tens of milliseconds
@@ -193,14 +206,30 @@ function rig(
       BatchService.prototype.preflightEntries.apply(batch as unknown as BatchService, args),
     submitOne,
   };
+  const metrics = new ProxyMetrics();
   const svc = new BridgeService(
     db,
     rt,
     batch as unknown as BatchService,
     registry,
     new InProcessBridgeWakeBus(),
+    undefined,
+    metrics,
+    undefined,
+    opts.cacheRt,
   );
-  return { svc, registry, rt, preflight, submitOne, lookupOpen, turnHead, portCalls, batch };
+  return {
+    svc,
+    registry,
+    rt,
+    preflight,
+    submitOne,
+    lookupOpen,
+    turnHead,
+    portCalls,
+    batch,
+    metrics,
+  };
 }
 
 function ctx(over: Partial<BridgeRequestContext> = {}): BridgeRequestContext {
@@ -622,6 +651,23 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
       },
     );
 
+    // add-bridge-cache-policy D3: two kinds share the `batch_item_invalid` code.
+    it("re-renders the single-item refusal as text-only, and leaves a refusal in the bridge's words alone", async () => {
+      const r = rig();
+      r.submitOne.mockRejectedValueOnce(batchItemError('pr-job-9', 'sets stream: true'));
+      const rerendered = (await rejection(newWork(r).run())) as ProxyError;
+      expect(renderProxyError(rerendered, 'openai')).toEqual(
+        renderProxyError(bridgeError('batch_item_invalid_text_only'), 'openai'),
+      );
+
+      const layout = bridgeError('batch_item_invalid_cache_control');
+      r.submitOne.mockRejectedValueOnce(layout);
+      const passed = (await rejection(newWork(r).run())) as ProxyError;
+      expect(passed).toBe(layout);
+      expect(passed.publicMessage).toMatch(/cache_control markers break the provider's rules/);
+      expect(passed.publicMessage).not.toMatch(/pr-|custom_id|job-/);
+    });
+
     it('a rejected create or a budget refusal passes through exactly as the submission raised it', async () => {
       const r = rig();
       const rejected = new ProxyError(
@@ -636,6 +682,14 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
       );
       r.submitOne.mockRejectedValueOnce(rejected);
       expect(await rejection(newWork(r).run())).toBe(rejected);
+      const budget = new ProxyError(
+        402,
+        'budget exceeded',
+        'invalid_request_error',
+        'budget_exceeded',
+      );
+      r.submitOne.mockRejectedValueOnce(budget);
+      expect(await rejection(newWork(r).run())).toBe(budget);
     });
 
     it('a refused cap answers bridge_capacity with the store’s Retry-After', async () => {
@@ -767,6 +821,290 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
       expect(codeOf(err)).toBe('batch_pending');
       expect(h.set).toEqual(['job-1']);
     });
+  });
+});
+
+// add-bridge-cache-policy D3: a layout the provider would reject only once the batch had ended is
+// refused at pre-flight, after the content refusals and before any claim, and only on a seam that
+// declares the TTL lever. The judgment is the service's own (`entryRefusalOf`) over real IR.
+describe('the cache-layout refusal at pre-flight (add-bridge-cache-policy D3)', () => {
+  const saved = { secret: process.env['API_KEY_HMAC_SECRET'], mode: process.env['MODE'] };
+  beforeAll(() => {
+    process.env['API_KEY_HMAC_SECRET'] = SECRET;
+    process.env['MODE'] = 'selfhosted';
+  });
+  afterAll(() => {
+    if (saved.secret === undefined) delete process.env['API_KEY_HMAC_SECRET'];
+    else process.env['API_KEY_HMAC_SECRET'] = saved.secret;
+    if (saved.mode === undefined) delete process.env['MODE'];
+    else process.env['MODE'] = saved.mode;
+  });
+
+  const lever = (limits: BatchLimits, ttl: boolean, cacheKey = false): BatchLimits => ({
+    ...limits,
+    cacheLevers: { ttl, cacheKey },
+  });
+  const ANTHROPIC = lever(MULTIMODAL, true);
+  const OPENAI = lever(MULTIMODAL, false, true);
+  const OPENROUTER = lever(TEXT_ONLY, false);
+
+  const MARK = { type: 'ephemeral' } as const;
+  const HOUR_MARK = { type: 'ephemeral', ttl: '1h' } as const;
+  const block = (text: string, cache_control?: object) => ({
+    type: 'text',
+    text,
+    ...(cache_control !== undefined ? { cache_control } : {}),
+  });
+  const messages = (content: unknown, over: Record<string, unknown> = {}): NormalizedRequest =>
+    getAdapter('anthropic').requestIn({
+      model: 'night',
+      max_tokens: 16,
+      messages: [{ role: 'user', content }],
+      ...over,
+    });
+  const marked = (n: number) => Array.from({ length: n }, (_, i) => block(`b${i}`, MARK));
+  const FIVE = messages(marked(5));
+  const FIVE_ASKING_TOO_MUCH = messages(marked(5), { max_tokens: 8_192 });
+  const FIVE_WITH_IMAGE = messages([
+    { type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } },
+    ...marked(5),
+  ]);
+  /** A marker with no `ttl` before a one-hour one: valid only after the 1-hour rewrite. */
+  const SHORT_BEFORE_LONG = messages([block('a', MARK), block('b', HOUR_MARK)]);
+  const FOUR_PLUS_REQUEST_LEVEL = messages(marked(4), { cache_control: MARK });
+
+  const run = (
+    r: Rig,
+    request: NormalizedRequest,
+    over: Partial<BridgeHandoff & { kind: 'claim' }> = {},
+  ) => {
+    const h = holdControl();
+    const err = new BridgeRequired<BridgeHandoff>({ ...claim(request), ...over });
+    return { h, done: rejection(r.svc.serve(err, ctx(), h.control)) };
+  };
+  const refusalOf = async (r: Rig, request: NormalizedRequest, tier: RouteTier = TIER) =>
+    (await run(r, request, { tier }).done) as ProxyError;
+  const expectKind = (err: ProxyError, kind: BridgeFixedKind): void => {
+    for (const protocol of ['openai', 'anthropic'] as ClientProtocol[]) {
+      expect(renderProxyError(err, protocol)).toEqual(
+        renderProxyError(bridgeError(kind), protocol),
+      );
+    }
+    expect(err.headers).toEqual(bridgeError(kind).headers);
+  };
+  const seriesOf = async (r: Rig, name: string): Promise<string[]> =>
+    (await r.metrics.metricsText()).split('\n').filter((l) => l.startsWith(`${name}{`));
+
+  it.each<[string, NormalizedRequest]>([
+    ['five block markers', FIVE],
+    ['four block markers and a request-level one', FOUR_PLUS_REQUEST_LEVEL],
+    ['a five-minute marker before a one-hour one', SHORT_BEFORE_LONG],
+  ])('refuses %s with the layout kind, before any claim, row or call', async (_label, request) => {
+    const r = rig({ limits: ANTHROPIC });
+    const { h, done } = run(r, request);
+    expectKind((await done) as ProxyError, 'batch_item_invalid_cache_control');
+    expect(r.submitOne).not.toHaveBeenCalled();
+    expect(r.portCalls).toEqual([]);
+    expect(h.set).toEqual([]);
+    expect(r.registry.held).toBe(0);
+  });
+
+  it('counts the refusal once in each series', async () => {
+    const r = rig({ limits: ANTHROPIC });
+    await refusalOf(r, FIVE);
+    expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([
+      'polyrouter_bridge_cache_policy_total{outcome="refused_layout"} 1',
+    ]);
+    expect(await seriesOf(r, 'polyrouter_bridge_requests_total')).toEqual([
+      'polyrouter_bridge_requests_total{outcome="refused"} 1',
+    ]);
+  });
+
+  it('gives an earlier refusal to a request that also breaks it: text only, then the output cap', async () => {
+    const textOnly = rig({ limits: lever(TEXT_ONLY, true) });
+    expectKind(await refusalOf(textOnly, FIVE_WITH_IMAGE), 'batch_item_invalid_text_only');
+    const capped = rig({ limits: ANTHROPIC, cap: 4_096 });
+    expectKind(await refusalOf(capped, FIVE_ASKING_TOO_MUCH), 'batch_item_invalid_max_tokens');
+    const seam = rig({ limits: null });
+    expectKind(await refusalOf(seam, FIVE), 'batch_not_supported_no_seam');
+    for (const r of [textOnly, capped, seam]) {
+      expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([]);
+    }
+    // The layout alone, and an unbounded ceiling beside it: the layout is judged first.
+    const unbounded = rig({ limits: ANTHROPIC, unbounded: true });
+    expectKind(await refusalOf(unbounded, FIVE), 'batch_item_invalid_cache_control');
+  });
+
+  it('runs whatever the tier asks, and judges the request as the client sent it', async () => {
+    for (const bridgeCacheTtl of ['keep', '1h'] as const) {
+      const tier: RouteTier = { ...TIER, bridgeCacheTtl };
+      for (const request of [FIVE, SHORT_BEFORE_LONG]) {
+        const r = rig({ limits: ANTHROPIC });
+        expectKind(await refusalOf(r, request, tier), 'batch_item_invalid_cache_control');
+      }
+    }
+  });
+
+  it.each<[string, BatchLimits]>([
+    ['an OpenAI seam', OPENAI],
+    ['an OpenRouter seam', OPENROUTER],
+  ])('never runs for %s, whose wire drops every marker', async (_label, limits) => {
+    for (const request of [FIVE, SHORT_BEFORE_LONG, FOUR_PLUS_REQUEST_LEVEL]) {
+      const r = rig({ limits });
+      expect(codeOf(await run(r, request).done)).toBe('batch_pending');
+      expect(r.submitOne).toHaveBeenCalledTimes(1);
+      expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([]);
+    }
+  });
+
+  it('accepts exactly four breakpoints, and does not count a marker the serializer flattens away', async () => {
+    const exact = rig({ limits: ANTHROPIC });
+    expect(codeOf(await run(exact, messages(marked(4))).done)).toBe('batch_pending');
+    const three = rig({ limits: ANTHROPIC });
+    expect(codeOf(await run(three, messages(marked(3), { cache_control: MARK })).done)).toBe(
+      'batch_pending',
+    );
+    // Four markers, and a fifth on a block nested in an all-text tool result.
+    const flattened = getAdapter('anthropic').requestIn({
+      model: 'night',
+      max_tokens: 16,
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'f', input: {} }] },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't1', content: [block('out', MARK)] },
+            ...marked(4),
+          ],
+        },
+      ],
+    });
+    const r = rig({ limits: ANTHROPIC });
+    expect(codeOf(await run(r, flattened).done)).toBe('batch_pending');
+    expect(r.submitOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not run again for a retry that matches an open claim', async () => {
+    const r = rig({ limits: ANTHROPIC });
+    const h = holdControl();
+    const attach = new BridgeRequired<BridgeHandoff>({
+      ...(attachHandoff() as Extract<BridgeHandoff, { kind: 'attach' }>),
+      request: FIVE,
+      chars: 20,
+    });
+    expect(codeOf(await rejection(r.svc.serve(attach, ctx(), h.control)))).toBe('batch_pending');
+    expect(r.preflight).not.toHaveBeenCalled();
+  });
+
+  // Under the walk (add-bridge-fallback D2) it is one more reason an entry cannot serve.
+  const chain: RouteEntry[] = [
+    { modelId: 'm1', position: 0, mode: 'batch' },
+    { modelId: 'm2', position: 1, mode: 'batch' },
+  ];
+
+  it('passes over an entry whose layout the provider would reject, and refuses nothing', async () => {
+    const r = rig({ entries: { 0: { limits: ANTHROPIC }, 1: { limits: OPENAI } } });
+    expect(codeOf(await run(r, FIVE, { entries: chain }).done)).toBe('batch_pending');
+    expect(r.submitOne).toHaveBeenCalledTimes(1);
+    expect(r.submitOne.mock.calls[0]![2]).toMatchObject({ entryPosition: 1 });
+    expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([]);
+    expect(await seriesOf(r, 'polyrouter_bridge_requests_total')).not.toContain(
+      'polyrouter_bridge_requests_total{outcome="refused"} 1',
+    );
+  });
+
+  it.each<[string, Record<number, EntrySpec>, RouteEntry[]]>([
+    ['one reserved Anthropic entry', { 0: { limits: ANTHROPIC } }, chain.slice(0, 1)],
+    [
+      'two reserved Anthropic entries',
+      { 0: { limits: ANTHROPIC }, 1: { limits: ANTHROPIC } },
+      chain,
+    ],
+  ])('refuses when no entry can serve: %s', async (_label, entries, over) => {
+    const r = rig({ entries });
+    expectKind(
+      (await run(r, FIVE, { entries: over }).done) as ProxyError,
+      'batch_item_invalid_cache_control',
+    );
+    expect(r.preflight).toHaveBeenCalledTimes(over.length);
+    expect(r.submitOne).not.toHaveBeenCalled();
+    expect(r.portCalls).toEqual([]);
+    expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([
+      'polyrouter_bridge_cache_policy_total{outcome="refused_layout"} 1',
+    ]);
+  });
+
+  it("keeps the first entry's own refusal when the layout is only a later one's", async () => {
+    const r = rig({ entries: { 0: { limits: null }, 1: { limits: ANTHROPIC } } });
+    expectKind(
+      (await run(r, FIVE, { entries: chain }).done) as ProxyError,
+      'batch_not_supported_no_seam',
+    );
+    expect(await seriesOf(r, 'polyrouter_bridge_cache_policy_total')).toEqual([]);
+  });
+});
+
+// add-bridge-cache-policy task 9.3: the claim carries the tier's cache setting, the owner's
+// pseudonymous key only while the knob is on, the configured beta values, and the series the
+// policy's decision is counted in.
+describe('the claim carries the cache policy’s inputs (add-bridge-cache-policy D5, D8, D9)', () => {
+  const saved = { secret: process.env['API_KEY_HMAC_SECRET'], mode: process.env['MODE'] };
+  beforeAll(() => {
+    process.env['API_KEY_HMAC_SECRET'] = SECRET;
+    process.env['MODE'] = 'selfhosted';
+  });
+  afterAll(() => {
+    if (saved.secret === undefined) delete process.env['API_KEY_HMAC_SECRET'];
+    else process.env['API_KEY_HMAC_SECRET'] = saved.secret;
+    if (saved.mode === undefined) delete process.env['MODE'];
+    else process.env['MODE'] = saved.mode;
+  });
+
+  const knobs = (env: Record<string, string>): BridgeCacheRuntime =>
+    resolveBridgeCacheRuntime(bridgeCacheConfigSchema.parse(env));
+
+  /** One new bridged request on a tier with this setting; the rig and its claim. */
+  async function claimed(bridgeCacheTtl: 'keep' | '1h', cacheRt?: BridgeCacheRuntime) {
+    const r = rig(cacheRt === undefined ? {} : { cacheRt });
+    const handoff = { ...claim(), tier: { ...TIER, bridgeCacheTtl } };
+    await rejection(
+      r.svc.serve(new BridgeRequired<BridgeHandoff>(handoff), ctx(), holdControl().control),
+    );
+    return { r, cache: r.submitOne.mock.calls[0]![3].claim.cache };
+  }
+
+  it.each(['keep', '1h'] as const)(
+    'carries the tier’s %s setting, and by default no key and no beta value',
+    async (ttl) => {
+      const { cache } = await claimed(ttl);
+      expect(cache).toMatchObject({ ttl, cacheKey: null, betaHeaders: [] });
+    },
+  );
+
+  it('carries the derived key only while the knob is on, and the configured beta values in order', async () => {
+    const off = await claimed('1h', knobs({ BRIDGE_OPENAI_CACHE_KEY: 'off' }));
+    expect(off.cache.cacheKey).toBeNull();
+    const on = await claimed(
+      '1h',
+      knobs({ BRIDGE_OPENAI_CACHE_KEY: 'on', BRIDGE_ANTHROPIC_BETA: 'beta-a,beta-b' }),
+    );
+    expect(on.cache.cacheKey).toBe(promptCacheKeyFor(SECRET, 'owner-1'));
+    expect(on.cache.betaHeaders).toEqual(['beta-a', 'beta-b']);
+    // A keep tier carries the key too: it says nothing about lifetimes.
+    const kept = await claimed('keep', knobs({ BRIDGE_OPENAI_CACHE_KEY: 'on' }));
+    expect(kept.cache.cacheKey).toBe(on.cache.cacheKey);
+  });
+
+  it('counts what the policy reports in the cache-policy series', async () => {
+    const { r, cache } = await claimed('1h');
+    const read = async () =>
+      (await r.metrics.metricsText())
+        .split('\n')
+        .filter((line) => line.startsWith('polyrouter_bridge_cache_policy_total{'));
+    expect(await read()).toEqual([]);
+    cache.onOutcome('applied');
+    expect(await read()).toEqual(['polyrouter_bridge_cache_policy_total{outcome="applied"} 1']);
   });
 });
 

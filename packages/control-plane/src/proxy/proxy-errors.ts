@@ -308,6 +308,7 @@ export const BRIDGE_ERROR_KINDS = [
   'batch_not_supported_no_seam',
   'batch_item_invalid_text_only',
   'batch_item_invalid_max_tokens',
+  'batch_item_invalid_cache_control',
   'batch_unbounded',
   'batch_results_expired',
 ] as const;
@@ -406,6 +407,16 @@ export const BRIDGE_MAP: Readonly<Record<BridgeErrorKind, BridgeMapped>> = {
     code: 'batch_item_invalid',
     headers: NOT_RETRYABLE,
   },
+  // add-bridge-cache-policy D3: a layout the provider rejects only when the batch has ended.
+  // The one message states the rules and nothing about the request: no count, no marker.
+  batch_item_invalid_cache_control: {
+    status: 400,
+    message:
+      "this request cannot be served by a batch: its cache_control markers break the provider's rules (at most 4 breakpoints, the request-level one included; a longer lifetime before a shorter one, and the request-level marker's lifetime equal to the last block's)",
+    type: 'invalid_request_error',
+    code: 'batch_item_invalid',
+    headers: NOT_RETRYABLE,
+  },
   batch_unbounded: {
     status: 400,
     message: BATCH_UNBOUNDED_MESSAGE,
@@ -429,6 +440,16 @@ export type BridgeFixedKind = Exclude<
   BridgeErrorKind,
   'batch_pending' | 'bridge_capacity' | 'batch_failed' | 'batch_expired'
 >;
+
+const BRIDGE_MESSAGES: ReadonlySet<string> = new Set(
+  Object.values(BRIDGE_MAP).map((m) => m.message),
+);
+
+/** Whether `err` already carries a bridge kind's fixed message (they are unique), so it names
+ * nothing a bridged client must not see and needs no re-rendering. A kind that shares its
+ * `code` with another can only be told apart this way (add-bridge-cache-policy D3). */
+export const isFixedBridgeError = (err: ProxyError): boolean =>
+  BRIDGE_MESSAGES.has(err.publicMessage);
 
 /** The longest `Retry-After` any bridge answer carries. 60 s is the largest delay the common
  * clients honour (openai-node ignores `Retry-After` above it; Claude Code gives up at once). */

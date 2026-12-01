@@ -1,0 +1,1356 @@
+[
+  {
+    "name": "plain-markers-upgraded",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "cacheControl": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      },
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256,
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "cache_control": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      }
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
+  },
+  {
+    "name": "default-and-one-hour-mix-upgraded",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open the file."
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": "export {}",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the file."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              },
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "type": "tool_result",
+              "toolUseId": "toolu_1",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "export {}"
+                }
+              ],
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the file."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              },
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": "export {}",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Open the file."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "toolu_1",
+              "type": "function",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.ts\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "toolu_1",
+          "content": "export {}"
+        },
+        {
+          "role": "user",
+          "content": "Continue."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
+  },
+  {
+    "name": "explicit-five-minutes-left-whole",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "5m"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "5m"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "5m"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "unchanged"
+  },
+  {
+    "name": "unreadable-markers-left-whole",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "scope": "global"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "30m"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Be brief.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "scope": "global"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "30m"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Be brief.",
+              "cacheControl": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "scope": "global"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "30m"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Be brief.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            },
+            {
+              "type": "text",
+              "text": "Be brief."
+            }
+          ]
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "unchanged"
+  },
+  {
+    "name": "no-markers-left-bare",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": "You are a code reviewer.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer."
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": "You are a code reviewer.",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "no_markers"
+  },
+  {
+    "name": "request-level-upgraded-beside-block-markers",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "cache_control": {
+        "type": "ephemeral"
+      },
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        }
+      ],
+      "cacheControl": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      },
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256,
+      "cache_control": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      }
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
+  },
+  {
+    "name": "tool-result-content-markers-carried",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open the screenshot."
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": [
+                {
+                  "type": "image",
+                  "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgo="
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": "The login page.",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ],
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the screenshot."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "type": "tool_result",
+              "toolUseId": "toolu_1",
+              "content": [
+                {
+                  "type": "image",
+                  "data": "iVBORw0KGgo=",
+                  "mediaType": "image/png"
+                },
+                {
+                  "type": "text",
+                  "text": "The login page.",
+                  "cacheControl": {
+                    "type": "ephemeral",
+                    "ttl": "1h"
+                  }
+                }
+              ],
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the screenshot."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": [
+                {
+                  "type": "image",
+                  "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgo="
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": "The login page.",
+                  "cache_control": {
+                    "type": "ephemeral",
+                    "ttl": "1h"
+                  }
+                }
+              ],
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open the screenshot."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "toolu_1",
+              "type": "function",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.ts\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "toolu_1",
+          "content": "The login page."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
+  },
+  {
+    "name": "flattened-tool-result-markers-never-read",
+    "tier": "1h",
+    "flattens": true,
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open the file."
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "export ",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": "{}",
+                  "cache_control": {
+                    "type": "ephemeral",
+                    "ttl": "5m"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the file."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "type": "tool_result",
+              "toolUseId": "toolu_1",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "export ",
+                  "cacheControl": {
+                    "type": "ephemeral"
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": "{}",
+                  "cacheControl": {
+                    "type": "ephemeral",
+                    "ttl": "5m"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Open the file."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "read_file",
+              "input": {
+                "path": "a.ts"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_1",
+              "content": "export {}"
+            },
+            {
+              "type": "text",
+              "text": "Continue.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open the file."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "toolu_1",
+              "type": "function",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.ts\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "toolu_1",
+          "content": "export {}"
+        },
+        {
+          "role": "user",
+          "content": "Continue."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
+  },
+  {
+    "name": "keep-tier-leaves-lifetimes",
+    "tier": "keep",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cacheControl": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a code reviewer."
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "unchanged"
+  }
+]

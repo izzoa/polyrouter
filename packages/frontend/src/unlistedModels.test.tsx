@@ -65,6 +65,7 @@ const TIER: TierDto = {
   interactiveMode: 'refuse',
   bridgeAttemptDeadlineMs: 10_800_000,
   bridgeTurnTotalMs: 86_400_000,
+  bridgeCacheTtl: 'keep',
   id: 't1',
   key: 'default',
   displayName: null,

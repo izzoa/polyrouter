@@ -404,3 +404,30 @@ describe('parseBatchSubmission — a text-only batch API', () => {
     expect(new Set([...rules, textOnly]).size).toBe(rules.length + 1);
   });
 });
+
+// add-bridge-cache-policy D3: the cache-layout check belongs to the bridge's pre-flight alone. A
+// `/v1/batches` item with a layout the provider would reject parses as it did before.
+describe('parseBatchSubmission — cache markers are not judged', () => {
+  it('parses an item with five breakpoints and a short lifetime before a long one', async () => {
+    const block = (text: string, ttl?: string) => ({
+      type: 'text',
+      text,
+      cache_control: { type: 'ephemeral', ...(ttl !== undefined ? { ttl } : {}) },
+    });
+    const content = [block('a'), block('b', '1h'), block('c'), block('d'), block('e')];
+    const text = JSON.stringify({
+      endpoint: '/v1/messages',
+      model: 'claude-x',
+      requests: [
+        { custom_id: 'm1', body: { max_tokens: 5, messages: [{ role: 'user', content }] } },
+      ],
+    });
+    const parsed = await parseBatchSubmission(chunks(text), BOUNDS);
+    expect(parsed.items).toHaveLength(1);
+    expect(
+      parsed.items[0]!.request.messages[0]!.content.map((b) =>
+        'cacheControl' in b ? b.cacheControl : undefined,
+      ),
+    ).toEqual(content.map((b) => b.cache_control));
+  });
+});

@@ -56,6 +56,9 @@ export interface OaiRequest {
   n?: number;
   response_format?: unknown;
   reasoning_effort?: unknown;
+  /** Emitted by `requestOut` alone, for the bridge's cache policy; `requestIn` never
+   * reads it (add-bridge-cache-policy). */
+  prompt_cache_key?: string;
 }
 
 export interface OaiUsage {

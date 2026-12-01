@@ -1,9 +1,11 @@
 import type {
   AttemptFailureEntry,
   BatchJobOrigin,
+  CacheWrite1hBasis,
   HarnessType,
   RouteLeg,
   RuleMatchType,
+  TierBridgeCacheTtl,
   TierInteractiveMode,
 } from '@polyrouter/shared';
 import { API_BASE, PROXY_BASE } from './catalog';
@@ -370,6 +372,12 @@ export interface EffectivePrice {
    * mode's rate standing in for it. The batch-bridge confirm dialog reads them. */
   cacheReadPricePer1m: number | null;
   cacheWritePricePer1m: number | null;
+  /** The 1-hour cache-write rate of that same source (add-bridge-cache-policy), null where none
+   * states or computes one. */
+  cacheWrite1hPricePer1m: number | null;
+  /** `documented_rule` when the 1-hour rate above is computed from Anthropic's documented rule
+   * rather than published by a source; null otherwise. */
+  cacheWrite1hBasis: CacheWrite1hBasis | null;
   isFree: boolean;
   source: EffectivePriceSource;
   estimated: boolean;
@@ -459,6 +467,10 @@ export interface TierDto {
   /** The instance's `BRIDGE_TURN_TOTAL_MS`, the bound on a whole bridged turn. Read-only: it is
    * configuration, never a tier column, so a PATCH that names it is refused. */
   bridgeTurnTotalMs: number;
+  /** The prompt-cache lifetime the tier's bridged items ask for (add-bridge-cache-policy): `keep`
+   * leaves the agent's own markers as they are, `1h` asks for one hour on the plain ones. Every
+   * tier read carries it, and it stays stored while the tier is not bridged. */
+  bridgeCacheTtl: TierBridgeCacheTtl;
 }
 
 export interface TierEntryModel {
@@ -506,6 +518,10 @@ export interface UpdateTierInput {
   /** The per-attempt deadline in milliseconds. The server refuses a value outside its bounds, or
    * above the instance's turn total, with a 4xx that names the field. */
   bridgeAttemptDeadlineMs?: number;
+  /** `1h` is refused with a 422 that names the unmet condition: the `default` tier, no batch
+   * entry on a provider whose batch API takes a cache lifetime, or such an entry whose batch
+   * price is unknown. `keep` is always accepted (add-bridge-cache-policy). */
+  bridgeCacheTtl?: TierBridgeCacheTtl;
 }
 
 /** The tier PATCH answer. A PATCH to `refuse` also says how many of the tier's bridged jobs are
@@ -599,6 +615,7 @@ export const EVENT_TYPES = [
   'weekly_spend_summary',
   'batch_stalled',
   'bridge_failed',
+  'bridge_cache_below_breakeven',
   'test',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];

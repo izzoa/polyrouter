@@ -125,8 +125,8 @@ export interface NormalizedRequest {
   /** Anthropic automatic caching: ONE top-level `cache_control` that the provider
    * applies to the last cacheable block (add-batch-cache-pricing). Carried opaquely
    * like the block-level marker: re-emitted only back to Anthropic, a documented
-   * drop crossing to OpenAI/Responses, never moved onto a block, never validated
-   * here (breakpoint validation is BR-6's). */
+   * drop crossing to OpenAI/Responses, never moved onto a block, and never validated
+   * by the translator (the layout check is `cache-layout.ts`, beside it). */
   readonly cacheControl?: CacheControl;
   readonly toolChoice?: NormalizedToolChoice;
   /** Default true; maps to Anthropic `disable_parallel_tool_use = !this`. */
@@ -140,6 +140,11 @@ export interface NormalizedRequest {
   /** Anthropic `output_config` (effort / format), source-tagged opaque passthrough —
    * emitted only back to Anthropic; a documented drop crossing to OpenAI. */
   readonly outputConfig?: { readonly protocol: 'anthropic'; readonly value: unknown };
+  /** OpenAI's `prompt_cache_key`, EMIT-ONLY (add-bridge-cache-policy): serialized by the
+   * OpenAI Chat Completions `requestOut` alone, a documented drop crossing to Anthropic and
+   * Responses, and never read by any `requestIn`, so a client's own key stays dropped. Only
+   * `applyCachePolicy` sets it, from an already-derived pseudonym. */
+  readonly promptCacheKey?: string;
   /** Whether the client asked for a streamed response. */
   readonly stream?: boolean;
   /** Whether the client opted into a terminal usage chunk (OpenAI

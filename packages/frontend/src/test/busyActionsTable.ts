@@ -429,6 +429,16 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'a bridged tier card’s deadline Save (add-bridge-fallback); Enter in its field starts the same write',
   },
   {
+    key: 'pages/Routing.tsx saveCacheLifetime#1',
+    cls: 'not-a-button',
+    why: 'a select change: a bridged tier card’s cache lifetime set back to the agent’s own (add-bridge-cache-policy). The select is aria-disabled while its PATCH runs and takes no further choice',
+  },
+  {
+    key: 'pages/Routing.tsx saveCacheLifetime#2',
+    cls: 'dialog',
+    why: 'the 1-hour cache confirmation’s commit (add-bridge-cache-policy): the dialog carries the wait, reading Saving… with both of its buttons disabled until the PATCH settles; bridgeControl.test.tsx walks it',
+  },
+  {
     key: 'pages/Routing.tsx app.deleteTier',
     cls: 'busy',
     busyLabel: 'Deleting…',

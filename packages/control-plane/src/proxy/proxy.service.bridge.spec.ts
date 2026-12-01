@@ -85,6 +85,7 @@ function makePort(opts: { rules?: unknown[]; tiers?: readonly TierSeed[] } = {})
             interactiveMode: t.mode,
             bridgeDrainUntil: t.hint ?? null,
             bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+            bridgeCacheTtl: 'keep',
           })),
         );
       },

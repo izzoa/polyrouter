@@ -357,6 +357,62 @@ test.describe('the reservation help escapes its tier card (add-batch-mode-help t
     expect(await page.locator('.chain-help-shown').count()).toBe(0);
   });
 
+  // add-bridge-cache-policy: a computed 1-hour write rate adds a fourth line, which makes the
+  // card taller than any fixed guess at its height. Both placements are checked: below the
+  // anchor with a little less room than the card needs, and flipped above it.
+  for (const room of [20, 165]) {
+    test(`places the card with the computed-rate line by its real height, ${String(room)}px from the bottom edge`, async ({
+      page,
+    }) => {
+      await open(page);
+      await page.evaluate(() => {
+        const { setState } = (
+          globalThis as unknown as { __harnessStore: { setState: (...path: unknown[]) => void } }
+        ).__harnessStore;
+        setState('allModels', () => true, 'batchEffectivePrice', {
+          inputPricePer1m: 1.5,
+          outputPricePer1m: 7.5,
+          cacheReadPricePer1m: null,
+          cacheWritePricePer1m: null,
+          cacheWrite1hPricePer1m: 3,
+          cacheWrite1hBasis: 'documented_rule',
+          isFree: false,
+          source: 'bundled',
+          estimated: false,
+        });
+      });
+      const trigger = page.locator('.chain-help-trigger').first();
+      const bottom = await trigger.evaluate(
+        (t) => t.closest('.chain-help')!.getBoundingClientRect().bottom,
+      );
+      await page.setViewportSize({ width: 1440, height: Math.round(bottom) + room });
+      await page.waitForTimeout(150);
+      // Focus and measure inside ONE evaluation, so nothing the test does comes between them. Two
+      // frames pass first: the reduced-motion guard gives every property a 0.01ms transition, so a
+      // reading in the same task still shows where the card was first put.
+      const out = await trigger.evaluate(async (t) => {
+        (t as HTMLElement).focus();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const card = document.querySelector('.chain-help-shown')!;
+        const a = t.closest('.chain-help')!.getBoundingClientRect();
+        const c = card.getBoundingClientRect();
+        return {
+          text: card.textContent ?? '',
+          top: c.top,
+          bottom: c.bottom,
+          vh: window.innerHeight,
+          coversAnchor: c.top < a.bottom - 0.5 && c.bottom > a.top + 0.5,
+        };
+      });
+      expect(out.text).toContain('from Anthropic’s documented rule.');
+      expect(out.top).toBeGreaterThanOrEqual(0);
+      expect(out.bottom, 'the card runs off the bottom of the window').toBeLessThanOrEqual(
+        out.vh + 0.5,
+      );
+      expect(out.coversAnchor, 'the card covers its own trigger').toBe(false);
+    });
+  }
+
   test('the switch keeps its own tap, and the help is not bound to it', async ({ page }) => {
     // A tap on a `role="switch"` belongs to that switch. Clicking it must toggle and
     // must NOT raise the help — otherwise every state change spawns a card.

@@ -26,6 +26,7 @@ import {
   type BatchListEntry,
   type BatchStatusView,
   type BatchUpstreamStatus,
+  type CacheLevers,
 } from '../batch';
 import { joinUrl } from '../http';
 import { bytesOf, readJsonLines } from './json-stream';
@@ -69,6 +70,9 @@ export const OPENAI_STATUS_MAP: Readonly<Record<OpenAiBatchStatus, BatchUpstream
 
 /** The metadata key carrying polyrouter's job id (≤64 chars, per `Metadata`). */
 export const OPENAI_JOB_ID_KEY = 'polyrouter_job_id';
+
+/** A Chat Completions item has no marker lifetime; it may carry `prompt_cache_key`. */
+export const OPENAI_CACHE_LEVERS: CacheLevers = { ttl: false, cacheKey: true };
 
 /** "Currently only `24h` is supported." */
 /** The shared window (add-batch-mode-help): one declaration the dashboard reads too,
@@ -283,6 +287,7 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       textOnly: false,
       // The create carries `metadata.polyrouter_job_id`, and the listing echoes it back.
       echoesJobId: true,
+      cacheLevers: OPENAI_CACHE_LEVERS,
     },
 
     async submit(input, ctx) {

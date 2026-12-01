@@ -27,6 +27,8 @@ const flush = async (): Promise<void> => {
 const price = (i: number, o: number, over: Partial<EffectivePrice> = {}): EffectivePrice => ({
   cacheReadPricePer1m: null,
   cacheWritePricePer1m: null,
+  cacheWrite1hPricePer1m: null,
+  cacheWrite1hBasis: null,
   inputPricePer1m: i,
   outputPricePer1m: o,
   isFree: false,
@@ -97,6 +99,38 @@ describe('the figures are sourced, never invented', () => {
     expect(text).toContain('estimate');
   });
 
+  it('says a computed 1-hour write rate comes from the documented rule, in one added line', () => {
+    const lines = (batch: EffectivePrice): string[] =>
+      batchHelpLines(model({ batchEffectivePrice: batch }));
+    const without = lines(price(1, 5));
+    const got = lines(
+      price(1, 5, { cacheWrite1hPricePer1m: 2, cacheWrite1hBasis: 'documented_rule' }),
+    );
+    expect(got).toEqual([
+      ...without,
+      '1-hour cache write: $2.00 per 1M, from Anthropic’s documented rule.',
+    ]);
+  });
+
+  it('adds no line for a sourced 1-hour rate, no rate or no batch price', () => {
+    const lines = (batch: EffectivePrice | null, sync: EffectivePrice = price(10, 30)): string[] =>
+      batchHelpLines(model({ batchEffectivePrice: batch, effectivePrice: sync }));
+    const today = lines(price(1, 5));
+    expect(today).toHaveLength(3);
+    // A source's own figure carries no basis.
+    expect(lines(price(1, 5, { cacheWrite1hPricePer1m: 2 }))).toEqual(today);
+    expect(lines(price(1, 5, { cacheWrite1hBasis: 'documented_rule' }))).toEqual(today);
+    // No batch price: the synchronous price's 1-hour rate never stands in.
+    const unknown = lines(null);
+    expect(unknown).toHaveLength(3);
+    expect(
+      lines(
+        null,
+        price(10, 30, { cacheWrite1hPricePer1m: 20, cacheWrite1hBasis: 'documented_rule' }),
+      ),
+    ).toEqual(unknown);
+  });
+
   it('leads with what the control does, so a reader who stops early still learns it', () => {
     expect(batchHelpLines(model())[0]).toMatch(/held for batch work/i);
     // And never implies the two things the routing rules explicitly do NOT do.
@@ -110,6 +144,7 @@ const TIER: TierDto = {
   interactiveMode: 'refuse',
   bridgeAttemptDeadlineMs: 10_800_000,
   bridgeTurnTotalMs: 86_400_000,
+  bridgeCacheTtl: 'keep',
   id: 't1',
   key: 'default',
   displayName: null,

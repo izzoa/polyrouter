@@ -19,6 +19,10 @@ import {
 } from '@polyrouter/shared';
 import type { ModelDto, TierDto, TierEntryDto } from './api';
 
+// The break-even share lives in shared (add-bridge-cache-policy): the server's alert computes it
+// with the same function. `BridgeRates` below carries its three inputs.
+export { breakEvenShare, type BreakEven } from '@polyrouter/shared';
+
 /** What the tier card shows for the bridge control.
  * - `hidden`: nothing to offer (the `default` tier, which can never be bridged; or a tier that
  *   is neither wholly reserved nor stored as `bridge`).
@@ -156,27 +160,6 @@ export type RateStatus = 'complete' | 'no_cache_read' | 'unknown';
 export function rateStatus(rates: BridgeRates): RateStatus {
   if (rates.batchInput === null || rates.batchOutput === null) return 'unknown';
   return rates.batchCacheRead === null ? 'no_cache_read' : 'complete';
-}
-
-/** The break-even cache-read share. The share h of a turn's input read from cache at which
- * h × batch cache-read + (1 − h) × batch input equals the synchronous cache-read rate, i.e.
- * against the same input read wholly from cache on a live call. Cache writes, priced above
- * the input rate, raise it; this does not model them.
- * - `unknown`: any of the three rates is unresolved.
- * - `share` of 0: the batch input rate is already at or below the synchronous cache-read rate.
- * - `never`: the batch cache-read rate is not below the synchronous one, so no share gets there.
- * The 0% test comes before `never`: a batch input rate at or under the live cache-read rate
- * is cheaper with no cache at all, whatever the batch cache-read rate is. */
-export type BreakEven =
-  { kind: 'share'; percent: number } | { kind: 'never' } | { kind: 'unknown' };
-
-export function breakEvenShare(rates: BridgeRates): BreakEven {
-  const { syncCacheRead: sync, batchInput: input, batchCacheRead: read } = rates;
-  if (sync === null || input === null || read === null) return { kind: 'unknown' };
-  if (input <= sync) return { kind: 'share', percent: 0 };
-  if (read >= sync) return { kind: 'never' };
-  const h = (input - sync) / (input - read);
-  return { kind: 'share', percent: Math.min(100, Math.max(0, Math.round(h * 100))) };
 }
 
 /** The per-turn reservation a `block` budget holds until the job ends (`batch-inference`):

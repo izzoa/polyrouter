@@ -227,7 +227,11 @@ const BASELINE: Record<string, [number, number, number, number]> = {
   'modal:newLimit': [480, 170, 480, 561],
   // RE-PINNED 2026-09-18 (was [480, 166, 480, 568]), same cause and same evidence as above.
   // RE-PINNED 2026-11-02 (was [480, 153, 480, 595]): 20px taller.
-  'modal:channel': [480, 143, 480, 615],
+  // RE-PINNED 2026-12-01 by add-bridge-cache-policy (was [480, 143, 480, 615]), a RECORDED desktop
+  // change: the new event subscription ("Batch caching not paying off") starts a fourth line of
+  // checkboxes, so the card is 27px taller and still centred; x and the width did not move. macOS
+  // value on this change's tree; the runner's capture is pending (it needs a push).
+  'modal:channel': [480, 129, 480, 642],
   // RE-PINNED 2026-11-02 (was [480, 341, 480, 219]).
   'modal:keyReveal': [480, 336, 480, 228],
   // RE-PINNED 2026-11-02 (was [500, 270, 440, 160] and [500, 270, 440, 141]): x, y and the

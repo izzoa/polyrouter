@@ -65,10 +65,27 @@ const BRIDGE_FALLBACK_COLUMNS: Readonly<Record<'batch_job' | 'tier', readonly st
   tier: ['bridge_attempt_deadline_ms'],
 };
 
-/** A row without the columns `CACHE_1H_COLUMNS` names, for "this migration touched no
+/** The columns add-bridge-cache-policy adds, per table. Set aside the same way by every
+ * describe that migrates the whole folder and pins an earlier migration's column set or rows;
+ * that migration's own describe pins them. */
+const CACHE_POLICY_COLUMNS: Readonly<
+  Record<'tier' | 'batch_job' | 'request_log' | 'request_attempt', readonly string[]>
+> = {
+  tier: ['bridge_cache_ttl'],
+  batch_job: ['cache_ttl', 'cache_write_1h_basis', 'cache_write_1h_basis_url'],
+  request_log: ['cache_write_1h_basis', 'cache_write_1h_basis_url'],
+  request_attempt: ['cache_write_1h_basis', 'cache_write_1h_basis_url'],
+};
+
+/** Everything `request_log` and `request_attempt` gained from add-batch-cache-pricing on. */
+const LATER_LEDGER_COLUMNS = [...CACHE_1H_COLUMNS, ...CACHE_POLICY_COLUMNS.request_log];
+
+/** A row without the columns `LATER_LEDGER_COLUMNS` names, for "this migration touched no
  * other value" comparisons against a snapshot taken before they existed. */
-const withoutCache1h = (row: Record<string, unknown>): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(row).filter(([column]) => !CACHE_1H_COLUMNS.includes(column)));
+const withoutLaterLedger = (row: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(row).filter(([column]) => !LATER_LEDGER_COLUMNS.includes(column)),
+  );
 
 describe('migrations on boot (database-schema)', () => {
   const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
@@ -345,7 +362,7 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
     );
     expect(col.rows).toEqual([{ data_type: 'boolean', is_nullable: 'YES', column_default: null }]);
     // Columns a LATER migration adds to request_log (the folder is migrated in full).
-    const LATER = ['route_legs', 'committed_ms', ...CACHE_1H_COLUMNS];
+    const LATER = ['route_legs', 'committed_ms', ...LATER_LEDGER_COLUMNS];
     expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
       [...logColsBefore, 'billed'].sort(),
     );
@@ -357,7 +374,7 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
     for (const r of logAfter) expect(r['billed']).toBeNull();
     expect(
       logAfter.map(({ billed: _billed, route_legs: _legs, committed_ms: _committed, ...rest }) =>
-        withoutCache1h(rest),
+        withoutLaterLedger(rest),
       ),
     ).toEqual(logBefore);
     const phantom = logAfter.find((r) => r['id'] === 'L-err-est')!;
@@ -371,10 +388,10 @@ describe('request_log.billed migration (database-schema, zero-cost-unbilled-erro
     // request_attempt is unchanged: same columns, same row — it holds only calls
     // that ran, which are always billed, so it never carries the marker.
     expect(
-      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+      (await columnsOf('request_attempt')).filter((c) => !LATER_LEDGER_COLUMNS.includes(c)),
     ).toEqual(attemptColsBefore);
     expect(attemptColsBefore).not.toContain('billed');
-    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
+    expect((await rowsOf('request_attempt')).map(withoutLaterLedger)).toEqual(attemptBefore);
   }, 120_000);
 
   it('the database rejects an inconsistent not-billed row and accepts every consistent one', async () => {
@@ -1128,7 +1145,7 @@ describe('request_log.route_legs migration (database-schema, record-route-legs)'
     );
     expect(col.rows).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
     // Columns a LATER migration adds to request_log (the folder is migrated in full).
-    const LATER = ['committed_ms', ...CACHE_1H_COLUMNS];
+    const LATER = ['committed_ms', ...LATER_LEDGER_COLUMNS];
     expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
       [...logColsBefore, COLUMN].sort(),
     );
@@ -1151,15 +1168,15 @@ describe('request_log.route_legs migration (database-schema, record-route-legs)'
     for (const r of logAfter) expect(r[COLUMN]).toBeNull();
     expect(
       logAfter.map(({ [COLUMN]: _legs, committed_ms: _committed, ...rest }) =>
-        withoutCache1h(rest),
+        withoutLaterLedger(rest),
       ),
     ).toEqual(logBefore);
 
     // request_attempt, the spend ledger, is unchanged: same columns, same row.
     expect(
-      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+      (await columnsOf('request_attempt')).filter((c) => !LATER_LEDGER_COLUMNS.includes(c)),
     ).toEqual(attemptColsBefore);
-    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
+    expect((await rowsOf('request_attempt')).map(withoutLaterLedger)).toEqual(attemptBefore);
 
     // A row written by this version stores a route record verbatim.
     const legs = [{ leg: 'primary', end: 'served', endedMs: 12, servedIndex: 0 }];
@@ -1319,7 +1336,7 @@ describe('request_log.committed_ms migration (database-schema, record-commit-tim
     );
     expect(col.rows).toEqual([{ data_type: 'integer', is_nullable: 'YES', column_default: null }]);
     // Columns a LATER migration adds to request_log (the folder is migrated in full).
-    const LATER = CACHE_1H_COLUMNS;
+    const LATER = LATER_LEDGER_COLUMNS;
     expect((await columnsOf('request_log')).filter((c) => !LATER.includes(c))).toEqual(
       [...logColsBefore, COLUMN].sort(),
     );
@@ -1340,15 +1357,15 @@ describe('request_log.committed_ms migration (database-schema, record-commit-tim
     // every other value is untouched.
     const logAfter = await rowsOf('request_log');
     for (const r of logAfter) expect(r[COLUMN]).toBeNull();
-    expect(logAfter.map(({ [COLUMN]: _committed, ...rest }) => withoutCache1h(rest))).toEqual(
+    expect(logAfter.map(({ [COLUMN]: _committed, ...rest }) => withoutLaterLedger(rest))).toEqual(
       logBefore,
     );
 
     // request_attempt, the spend ledger, is unchanged: same columns, same row.
     expect(
-      (await columnsOf('request_attempt')).filter((c) => !CACHE_1H_COLUMNS.includes(c)),
+      (await columnsOf('request_attempt')).filter((c) => !LATER_LEDGER_COLUMNS.includes(c)),
     ).toEqual(attemptColsBefore);
-    expect((await rowsOf('request_attempt')).map(withoutCache1h)).toEqual(attemptBefore);
+    expect((await rowsOf('request_attempt')).map(withoutLaterLedger)).toEqual(attemptBefore);
 
     // A row written by this version stores its commit time verbatim.
     await pool.query(
@@ -1407,7 +1424,8 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
   /** Columns a LATER migration adds to these tables (the folder is migrated in full).
    * A change that adds a `request_log`/`request_attempt`/`batch_job` column after this one
    * lists it here, so this describe keeps judging only its own migration. Today: the batch
-   * bridge's `batch_job` columns (add-batch-bridge) and its walk's (add-bridge-fallback). */
+   * bridge's `batch_job` columns (add-batch-bridge), its walk's (add-bridge-fallback) and the
+   * cache policy's (add-bridge-cache-policy), whose basis pair the ledger tables carry too. */
   const LATER: string[] = [
     'origin',
     'bridge_key',
@@ -1417,7 +1435,11 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
     'bridge_closed_at',
     'bridge_echo_unverified',
     ...BRIDGE_FALLBACK_COLUMNS.batch_job,
+    ...CACHE_POLICY_COLUMNS.batch_job,
   ];
+  /** CHECKs a LATER migration adds that also read one of this migration's columns:
+   * add-bridge-cache-policy requires the 1-hour rate beside a recorded basis. */
+  const LATER_CHECKS: readonly string[] = ['batch_job_cache_write_1h_basis_valid'];
 
   /** The migrations folder truncated just before this change's migration (journal + SQL
    * files only — the migrator reads nothing else). */
@@ -1793,7 +1815,11 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
         [table, ADDED[table]],
       );
       expect(defaults.rows).toEqual([]);
-      expect((await constraintDefs(table)).filter((c) => mentions(c.def, table))).toEqual([]);
+      expect(
+        (await constraintDefs(table)).filter(
+          (c) => mentions(c.def, table) && !LATER_CHECKS.includes(c.name),
+        ),
+      ).toEqual([]);
       expect((await indexDefs(table)).filter((d) => mentions(d, table))).toEqual([]);
     }
 
@@ -1866,11 +1892,18 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
   const TABLES = Object.keys(ADDED);
   /** Tables the migration must leave exactly as they were. */
   const UNTOUCHED = ['request_log', 'request_attempt'];
-  const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+  const addedColumns = (table: string): string[] => Object.keys(ADDED[table] ?? {});
   /** Columns a LATER migration adds to these tables (the folder is migrated in full), so this
-   * describe keeps judging only its own migration. Today: the walk's (add-bridge-fallback). */
-  const laterColumns = (table: string): readonly string[] =>
-    table === 'batch_job' || table === 'tier' ? BRIDGE_FALLBACK_COLUMNS[table] : [];
+   * describe keeps judging only its own migration. Today: the walk's (add-bridge-fallback)
+   * and the cache policy's (add-bridge-cache-policy). */
+  const laterColumns = (table: string): readonly string[] => {
+    if (table === 'batch_job' || table === 'tier') {
+      return [...BRIDGE_FALLBACK_COLUMNS[table], ...CACHE_POLICY_COLUMNS[table]];
+    }
+    return table === 'request_log' || table === 'request_attempt'
+      ? CACHE_POLICY_COLUMNS[table]
+      : [];
+  };
 
   /** The migrations folder truncated just before this change's migration. */
   function partialFolder(): string {
@@ -2069,10 +2102,12 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
         bridge_echo_unverified: false,
       });
     }
-    // The ledger tables gain no column at all.
+    // The ledger tables gain no column at all (from this migration).
     for (const table of UNTOUCHED) {
-      expect(await columnsOf(table)).toEqual(colsBefore[table]);
-      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
+        colsBefore[table],
+      );
+      expect((await rowsOf(table)).map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
     }
   }, 120_000);
 
@@ -2236,7 +2271,15 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
   const TABLES = Object.keys(ADDED);
   /** Tables the migration must leave exactly as they were. */
   const UNTOUCHED = ['agent', 'request_log', 'request_attempt'];
-  const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+  const addedColumns = (table: string): string[] => Object.keys(ADDED[table] ?? {});
+  /** Columns a LATER migration adds to these tables (add-bridge-cache-policy). */
+  const laterColumns = (table: string): readonly string[] =>
+    table === 'tier' ||
+    table === 'batch_job' ||
+    table === 'request_log' ||
+    table === 'request_attempt'
+      ? CACHE_POLICY_COLUMNS[table]
+      : [];
   const digest = (seed: string): string => seed.padEnd(64, '0').slice(0, 64);
 
   /** The migrations folder truncated just before this change's migration. */
@@ -2295,7 +2338,10 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
       .rows[0]!.n;
   const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
     Object.fromEntries(
-      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+      Object.entries(row).filter(
+        ([column]) =>
+          !addedColumns(table).includes(column) && !laterColumns(table).includes(column),
+      ),
     );
   const indexesOf = async (): Promise<Map<string, string>> =>
     new Map(
@@ -2458,15 +2504,17 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
             column_default: ADDED[table]![column_name]!.dflt,
           })),
       );
-      expect(await columnsOf(table)).toEqual(
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
         [...colsBefore[table]!, ...addedColumns(table)].sort(),
       );
       const after = await rowsOf(table);
       expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
     }
     for (const table of UNTOUCHED) {
-      expect(await columnsOf(table)).toEqual(colsBefore[table]);
-      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
+        colsBefore[table],
+      );
+      expect((await rowsOf(table)).map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
     }
 
     // The backfill: a bridged row is its own first attempt; an api row carries nothing.
@@ -2657,5 +2705,350 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
     expect(
       (await pool.query(`SELECT bridge_attempt_deadline_ms FROM tier WHERE id = 'T-old'`)).rows,
     ).toEqual([{ bridge_attempt_deadline_ms: 10_800_000 }]);
+  }, 60_000);
+});
+
+describe('bridge cache policy columns migration (database-schema, add-bridge-cache-policy)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_cachepol_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  const OWNER = 'u-mig-cachepol';
+  const MARKER = 'ADD COLUMN "bridge_cache_ttl"';
+
+  /** Exactly the columns this migration adds, with the type, nullability and default each
+   * must carry. */
+  const text = { type: 'text', nullable: true, dflt: null } as const;
+  const basisPair = { cache_write_1h_basis: text, cache_write_1h_basis_url: text };
+  const ADDED: Record<
+    string,
+    Record<string, { type: string; nullable: boolean; dflt: string | null }>
+  > = {
+    tier: { bridge_cache_ttl: { type: 'text', nullable: false, dflt: "'keep'::text" } },
+    batch_job: { cache_ttl: text, ...basisPair },
+    request_log: basisPair,
+    request_attempt: basisPair,
+  };
+  const TABLES = Object.keys(ADDED);
+  /** Tables the migration must leave exactly as they were. */
+  const UNTOUCHED = ['agent', 'model_price'];
+  const NEW_COLUMNS = [...new Set(TABLES.flatMap((table) => Object.keys(ADDED[table]!)))];
+  const CHECKS = [
+    'batch_job_api_has_no_cache_ttl',
+    'batch_job_cache_ttl_valid',
+    'batch_job_cache_write_1h_basis_valid',
+    'tier_bridge_cache_ttl_valid',
+    'tier_default_never_cache_ttl',
+  ];
+  const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+  const digest = (seed: string): string => seed.padEnd(64, '0').slice(0, 64);
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('bridge cache policy migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-cachepol-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const columnsOf = async (table: string): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 ORDER BY column_name`,
+        [table],
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+  const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+    );
+  /** Every new column of every row of every table, as "every other new column NULL". */
+  const expectDefaults = async (): Promise<void> => {
+    for (const table of TABLES) {
+      for (const row of await rowsOf(table)) {
+        for (const column of addedColumns(table)) {
+          expect(row[column]).toBe(column === 'bridge_cache_ttl' ? 'keep' : null);
+        }
+      }
+    }
+  };
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    // `DROP DATABASE … WITH (FORCE)` in afterAll terminates any connection still closing; the
+    // resulting `57P01` on an idle client must not surface as an uncaught exception.
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('adds defaulted and nullable columns without touching a single pre-existing row or column', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    for (const table of TABLES) {
+      for (const column of addedColumns(table)) {
+        expect(await columnsOf(table)).not.toContain(column); // the "before" world
+      }
+    }
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-cachepol@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key, interactive_mode, bridge_drain_until)
+       VALUES ('T-default', $1, 'default', 'refuse', NULL),
+              ('T-fast', $1, 'fast', 'refuse', NULL),
+              ('T-night', $1, 'overnight', 'bridge', now())`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-1', $1, 'one', 'h1', 'poly_aaaa1111', 'claude_code')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-api', $1, 'P-api', 'api_key', 'anthropic_compatible')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO model_price (id, model_key, input_price_per_1m, output_price_per_1m, source,
+                                valid_from, batch_input_price_per_1m, batch_output_price_per_1m)
+       VALUES ('MP-1', 'anthropic:m', 2, 10, 'bundled', now(), 1, 5)`,
+    );
+    // A recorded synchronous row and a recorded batch item, each with its cost and snapshots.
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          cache_write_tokens, cache_write_1h_tokens, input_price_snapshot, output_price_snapshot,
+          cache_write_1h_price_snapshot, price_version_id, price_source, usage_estimated, cost,
+          billed, duration_ms, status, price_mode, batch_id)
+       VALUES ('L-1', $1, 'default', 'default tier', 100, 4, 50, 10, 2, 10, 4, 'MP-1', 'bundled',
+               false, 0.001, true, 5, 'success', 'sync', NULL),
+              ('L-2', $1, 'explicit', 'explicit tier overnight batch', 100, 4, 50, 50, 1, 5, 2,
+               'MP-1', 'bundled', false, 0.0002, true, 5, 'success', 'batch', 'J-api-completed')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          cache_write_1h_price_snapshot, price_source, cost, status, usage_estimated)
+       VALUES ('RA-1', 'L-1', $1, 0, 100, 4, 4, 'bundled', 0.001, 'fallback', false)`,
+      [OWNER],
+    );
+    // Jobs of every status and origin, priced (with a 1-hour rate) and unpriced.
+    for (const status of BATCH_JOB_STATUSES) {
+      const terminalAt = isBatchJobTerminal(status) ? new Date() : null;
+      for (const origin of ['api', 'bridge'] as const) {
+        for (const priced of [true, false]) {
+          const id = `J-${origin}-${status}${priced ? '' : '-unpriced'}`;
+          const bridged = origin === 'bridge';
+          await pool.query(
+            `INSERT INTO batch_job
+               (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+                item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+                output_price_snapshot, cache_write_1h_price_snapshot, price_version_id,
+                price_source, completion_window_ms, terminal_at, origin, bridge_key,
+                bridge_slot, bridge_closed_at, bridge_turn_id, bridge_attempt)
+             VALUES ($1, $2, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible', $3,
+                     1, 400, 'batch', $4, $5, $6, $7, $8, 86400000, $9, $10, $11, $12, $13,
+                     $14, $15)`,
+            [
+              id,
+              OWNER,
+              status,
+              priced ? 1 : null,
+              priced ? 5 : null,
+              priced ? 2 : null,
+              priced ? 'MP-1' : null,
+              priced ? 'bundled' : null,
+              terminalAt,
+              origin,
+              bridged ? digest(id) : null,
+              bridged ? 0 : null,
+              bridged ? terminalAt : null,
+              bridged ? id : null,
+              bridged ? 1 : null,
+            ],
+          );
+        }
+      }
+    }
+
+    const colsBefore: Record<string, string[]> = {};
+    const rowsBefore: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      colsBefore[table] = await columnsOf(table);
+      rowsBefore[table] = await rowsOf(table);
+    }
+    expect(rowsBefore['tier']).toHaveLength(3);
+    expect(rowsBefore['batch_job']).toHaveLength(4 * BATCH_JOB_STATUSES.length);
+    expect(rowsBefore['request_log']).toHaveLength(2);
+    expect(rowsBefore['request_attempt']).toHaveLength(1);
+
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+
+    for (const table of TABLES) {
+      const cols = await pool.query<{
+        column_name: string;
+        data_type: string;
+        is_nullable: string;
+        column_default: string | null;
+      }>(
+        `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)
+         ORDER BY column_name`,
+        [table, addedColumns(table)],
+      );
+      expect(cols.rows).toEqual(
+        addedColumns(table)
+          .sort()
+          .map((column_name) => ({
+            column_name,
+            data_type: ADDED[table]![column_name]!.type,
+            is_nullable: ADDED[table]![column_name]!.nullable ? 'YES' : 'NO',
+            column_default: ADDED[table]![column_name]!.dflt,
+          })),
+      );
+      // Exactly the old columns plus these.
+      expect(await columnsOf(table)).toEqual(
+        [...colsBefore[table]!, ...addedColumns(table)].sort(),
+      );
+      // No other value on any row changed: no cost, snapshot, `billed`, `price_source`,
+      // `interactive_mode` or bridge column.
+      const after = await rowsOf(table);
+      expect(after).toHaveLength(rowsBefore[table]!.length);
+      expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
+    }
+    for (const table of UNTOUCHED) {
+      expect(await columnsOf(table)).toEqual(colsBefore[table]);
+      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+    }
+    // Every tier reads `keep`; no backfill reconstructs a lifetime or a basis for an old row.
+    await expectDefaults();
+  }, 120_000);
+
+  it('carries the five CHECKs, none on the ledger tables, and no index on a new column', async () => {
+    const checks = (
+      await pool.query<{ table_name: string; name: string; def: string }>(
+        `SELECT t.relname AS table_name, c.conname AS name, pg_get_constraintdef(c.oid) AS def
+         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+         WHERE t.relname = ANY($1) AND c.contype = 'c' ORDER BY c.conname`,
+        [TABLES],
+      )
+    ).rows;
+    // The CHECKs that read a new column are exactly the five, none of them on a ledger table.
+    const reading = checks.filter((c) => NEW_COLUMNS.some((column) => c.def.includes(column)));
+    expect(reading.map((c) => c.name)).toEqual(CHECKS);
+    expect(reading.filter((c) => c.table_name.startsWith('request_'))).toEqual([]);
+
+    const def = (name: string): string => checks.find((c) => c.name === name)?.def ?? '';
+    expect(def('tier_bridge_cache_ttl_valid')).toContain("'keep'");
+    expect(def('tier_bridge_cache_ttl_valid')).toContain("'1h'");
+    expect(def('tier_default_never_cache_ttl')).toMatch(/key.*<>.*'default'/);
+    expect(def('tier_default_never_cache_ttl')).toMatch(/bridge_cache_ttl = 'keep'/);
+    expect(def('batch_job_cache_ttl_valid')).toContain('cache_ttl IS NULL');
+    expect(def('batch_job_cache_ttl_valid')).toContain("'5m'");
+    expect(def('batch_job_cache_ttl_valid')).toContain("'1h'");
+    expect(def('batch_job_api_has_no_cache_ttl')).toMatch(/origin <> 'api'/);
+    expect(def('batch_job_api_has_no_cache_ttl')).toContain('cache_ttl IS NULL');
+    const basis = def('batch_job_cache_write_1h_basis_valid');
+    expect(basis).toContain("'documented_rule'");
+    expect(basis).toContain('cache_write_1h_basis_url IS NOT NULL');
+    expect(basis).toContain('cache_write_1h_price_snapshot IS NOT NULL');
+    // The bridge's own constraint is not rewritten.
+    expect(def('batch_job_api_has_no_bridge_state')).not.toContain('cache_ttl');
+
+    const indexes = (
+      await pool.query<{ indexdef: string }>(
+        `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = ANY($1)`,
+        [TABLES],
+      )
+    ).rows.map((r) => r.indexdef);
+    expect(indexes.length).toBeGreaterThan(0);
+    expect(indexes.filter((d) => NEW_COLUMNS.some((column) => d.includes(column)))).toEqual([]);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols: Record<string, string[]> = {};
+    const rows: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      cols[table] = await columnsOf(table);
+      rows[table] = await rowsOf(table);
+    }
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      expect(await columnsOf(table)).toEqual(cols[table]);
+      expect(await rowsOf(table)).toEqual(rows[table]);
+    }
+  }, 60_000);
+
+  it('an older image that never names the new columns writes rows that read keep and NULL', async () => {
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key) VALUES ('T-old', $1, 'legacy-written')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO batch_job
+         (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+          item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+          output_price_snapshot, cache_write_1h_price_snapshot, price_source,
+          completion_window_ms, origin)
+       VALUES ('J-old', $1, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible',
+               'submitting', 1, 10, 'batch', 1, 5, 2, 'bundled', 86400000, 'bridge')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          cache_write_1h_price_snapshot, usage_estimated, cost, billed, duration_ms, status)
+       VALUES ('L-old', $1, 'default', 'default tier', 1, 1, 4, false, 0.001, true, 5,
+               'success')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          cache_write_1h_price_snapshot, cost, status, usage_estimated)
+       VALUES ('RA-old', 'L-old', $1, 0, 1, 1, 4, 0.001, 'fallback', false)`,
+      [OWNER],
+    );
+    await expectDefaults();
   }, 60_000);
 });

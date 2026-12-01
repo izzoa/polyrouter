@@ -178,6 +178,7 @@ export {
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_BRIDGE_CACHE_TTLS,
   TIER_HEADER_NAME,
   TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
@@ -190,6 +191,7 @@ export type {
   RuleMatchType,
   SemanticWorkloadClass,
   StructuralWorkloadClass,
+  TierBridgeCacheTtl,
   TierInteractiveMode,
   WorkloadClass,
   WorkloadSource,
@@ -203,6 +205,14 @@ export type { RoutingTarget } from '../routing-target';
 // The bridge walk's turn rule (add-bridge-fallback), re-exported verbatim from the shared
 // root like the routing helpers above.
 export { turnOf } from '../batch-jobs';
+// The bridge cache policy's vocabulary and the one documented price rule
+// (add-bridge-cache-policy), re-exported verbatim from the shared root.
+export { BATCH_JOB_CACHE_TTLS } from '../batch-jobs';
+export type { BatchJobCacheTtl } from '../batch-jobs';
+export { CACHE_WRITE_1H_BASES, DOCUMENTED_1H_WRITE_RULE } from '../pricing-rules';
+export type { CacheWrite1hBasis } from '../pricing-rules';
+export { breakEvenShare } from '../bridge-economics';
+export type { BreakEven, BreakEvenRates } from '../bridge-economics';
 export { decryptSecret, encryptSecret } from './security/encryption';
 export {
   POLYCRED_MARKER,

@@ -21,8 +21,9 @@ import { StackedLabel } from './StackedLabel';
 import { FLAT_PLAN_TOS, SubscriptionPicker } from './SubscriptionPicker';
 import { createBusyMap } from './busy';
 
-/** Friendly labels for the event-subscription checkboxes (#20 channel modal). */
-const EVENT_LABELS: Record<EventType, string> = {
+/** Friendly labels for the event-subscription checkboxes (#20 channel modal). Exported for
+ * the test that mirrors the server's event list. */
+export const EVENT_LABELS: Record<EventType, string> = {
   budget_alert: 'Budget alert',
   budget_block: 'Budget block',
   provider_down: 'Provider down',
@@ -30,6 +31,7 @@ const EVENT_LABELS: Record<EventType, string> = {
   weekly_spend_summary: 'Weekly spend summary',
   batch_stalled: 'Batch job stalled',
   bridge_failed: 'Batch-bridged request failed',
+  bridge_cache_below_breakeven: 'Batch caching not paying off',
   test: 'Test',
 };
 

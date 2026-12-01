@@ -140,6 +140,8 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
     cacheWrite1hPriceSnapshot: null,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
     priceVersionId: 'v',
     priceSource: 'bundled',
     reservedCeilingMicros: ceiling,

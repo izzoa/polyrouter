@@ -385,6 +385,7 @@ describe('the inspector draws the recorded route as a trace (task 4.1)', () => {
       interactiveMode: 'refuse',
       bridgeAttemptDeadlineMs: 10_800_000,
       bridgeTurnTotalMs: 86_400_000,
+      bridgeCacheTtl: 'keep',
       id: 'tier-heavy',
       key: 'heavy',
       displayName: 'Heavy',

@@ -7,9 +7,10 @@ import { createOpenaiProviderAdapter } from './openai-adapter';
 import { createAnthropicProviderAdapter } from './anthropic-adapter';
 import { createResponsesProviderAdapter } from './responses-adapter';
 import type { AdapterDeps } from './http-adapter';
-import { createAnthropicBatchAdapter } from './batch/anthropic-batch';
-import { createOpenAiBatchAdapter } from './batch/openai-batch';
-import { createOpenRouterBatchAdapter } from './batch/openrouter-batch';
+import { ANTHROPIC_CACHE_LEVERS, createAnthropicBatchAdapter } from './batch/anthropic-batch';
+import { OPENAI_CACHE_LEVERS, createOpenAiBatchAdapter } from './batch/openai-batch';
+import { OPENROUTER_CACHE_LEVERS, createOpenRouterBatchAdapter } from './batch/openrouter-batch';
+import type { CacheLevers } from './batch';
 import type { BatchFactory } from './batch/transport';
 
 /**
@@ -65,6 +66,21 @@ export function servicingBatchFactoryFor(config: BatchSeamInput): BatchFactory |
 export function batchFactoryFor(config: BatchSeamInput): BatchFactory | undefined {
   if (config.kind === 'subscription') return undefined;
   return servicingBatchFactoryFor(config);
+}
+
+/** Each seam's cache levers, by the factory that builds it: the very constant its
+ * `limits.cacheLevers` uses, so a seam declares them in one place. */
+const CACHE_LEVERS: ReadonlyMap<BatchFactory, CacheLevers> = new Map([
+  [createAnthropicBatchAdapter, ANTHROPIC_CACHE_LEVERS],
+  [createOpenAiBatchAdapter, OPENAI_CACHE_LEVERS],
+  [createOpenRouterBatchAdapter, OPENROUTER_CACHE_LEVERS],
+]);
+
+/** The levers of the seam a NEW submission on this provider would use, or null when it has
+ * none (add-bridge-cache-policy): read from a provider ROW, without building an adapter. */
+export function batchCacheLeversFor(config: BatchSeamInput): CacheLevers | null {
+  const factory = batchFactoryFor(config);
+  return factory === undefined ? null : (CACHE_LEVERS.get(factory) ?? null);
 }
 
 export function createProviderAdapter(

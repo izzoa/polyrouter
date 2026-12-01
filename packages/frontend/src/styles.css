@@ -3779,11 +3779,31 @@ button:disabled[aria-busy='true'] {
   flex: 0 1 8rem;
   min-width: 0;
 }
-/* The field on the card of a tier stored as `bridge`: the card's notes' inset and rule. */
-.chain-bridge-deadline {
+/* The settings on the card of a tier stored as `bridge`, in the card's notes' inset and rule: the
+   deadline field and the cache lifetime (add-bridge-cache-policy) side by side, one under the
+   other where the card cannot hold both. The select is held to its column's reading width. */
+.chain-bridge-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px 32px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--border2);
   overflow-wrap: anywhere;
+}
+.chain-bridge-settings > * {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.bridge-cache-select {
+  max-width: 16rem;
+}
+/* Below `narrow` a field's text is 16px, and on a 320px card the column is a few px short of the
+   longer choice: this select gives it the room from its own padding. */
+@media (max-width: 768px) {
+  .bridge-cache-select {
+    padding-inline: 8px 0;
+  }
 }
 .confirm-card--long .section-title {
   overflow-wrap: anywhere;

@@ -17,6 +17,7 @@ import {
   deriveModelKey,
   deriveNativeFamilyKey,
   resolveModelPrice,
+  type CacheWrite1hBasis,
   type ModelPriceRow,
   type ModelRow,
   type PersistencePort,
@@ -47,6 +48,12 @@ export interface EffectivePrice {
    * (`models-catalog.ts` renders a fixed field set). */
   cacheReadPricePer1m: number | null;
   cacheWritePricePer1m: number | null;
+  /** The 1-hour cache-write rate of the same snapshot, and its provenance
+   * (add-bridge-cache-policy): `documented_rule` when a batch rate was computed by Anthropic's
+   * documented rule, null when the rate is sourced or absent. Display only and off the
+   * `/v1/models` wire, like the rates above. */
+  cacheWrite1hPricePer1m: number | null;
+  cacheWrite1hBasis: CacheWrite1hBasis | null;
   isFree: boolean;
   source: EffectivePriceSource;
   estimated: boolean;
@@ -102,6 +109,8 @@ export function toEffectivePrice(
     // one source that supplied the pair, so a rate it leaves null stays null here.
     cacheReadPricePer1m: snap.cacheReadPricePer1m,
     cacheWritePricePer1m: snap.cacheWritePricePer1m,
+    cacheWrite1hPricePer1m: snap.cacheWrite1hPricePer1m,
+    cacheWrite1hBasis: snap.cacheWrite1hBasis,
     isFree: snap.isFree,
     source: snap.source,
     // Both the native-family (adjacent channel) and listed (provider's own

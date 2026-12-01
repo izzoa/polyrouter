@@ -10,6 +10,7 @@ import { ProviderError } from '@polyrouter/data-plane';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BATCH_CONFIG, type BatchConfig } from '../../src/batch/batch.config';
+import { BatchService } from '../../src/batch/batch.service';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from '../../src/batch/bridge-wake.bus';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../../src/bridge/bridge.config';
 import { BRIDGE_MAP, bridgedItemError, providerErrorToProxy } from '../../src/proxy/proxy-errors';
@@ -455,6 +456,41 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
       },
     },
     {
+      name: 'batch_item_invalid: a cache layout the provider would reject',
+      expected: {
+        ...bridge('batch_item_invalid_cache_control'),
+        shouldRetry: 'false',
+        retryAfterS: undefined,
+        id: false,
+      },
+      async raise(ctx) {
+        const tier = await addTier(h, ctx.t, {
+          tier: `t-${ctx.label}`,
+          shape: 'ant',
+          model: `${ctx.label}-model`,
+        });
+        if (ctx.protocol === 'openai') {
+          // Only the Anthropic intake carries cache markers into the IR, so a chat-completions
+          // request cannot break the rules itself: the entry's judgment is given for it, and
+          // the refusal is raised and rendered by the real admission.
+          jest
+            .spyOn(h.app.get(BatchService), 'preflight')
+            .mockResolvedValue({ reason: 'cache_layout' });
+          return {
+            res: await ask(ctx, fresh(ctx.protocol, tier.tier), REFUSAL_HOLD).done,
+            jobId: undefined,
+          };
+        }
+        const content = Array.from({ length: 5 }, (_, i) => ({
+          type: 'text',
+          text: `block ${String(i)}`,
+          cache_control: { type: 'ephemeral' },
+        }));
+        const body = wire(ctx.protocol, tier.tier, { messages: [{ role: 'user', content }] });
+        return { res: await ask(ctx, body, REFUSAL_HOLD).done, jobId: undefined };
+      },
+    },
+    {
       name: 'batch_unbounded: a block budget and a model with no batch rate',
       expected: {
         ...bridge('batch_unbounded'),
@@ -676,6 +712,11 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
         }
       },
     );
+  });
+
+  it("gives every bridge kind's message to one kind only", () => {
+    const messages = Object.values(BRIDGE_MAP).map((m) => m.message);
+    expect(new Set(messages).size).toBe(messages.length);
   });
 
   it('is identical in both envelopes: the same headers, the same status, a message that tells the kinds apart', () => {

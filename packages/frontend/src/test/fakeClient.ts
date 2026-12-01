@@ -1,5 +1,7 @@
 import { ApiError } from '../data/api';
 import {
+  batchReservedEntries,
+  DEFAULT_TIER_KEY,
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
@@ -886,6 +888,7 @@ export class FakeApiClient implements ApiClient {
         interactiveMode: 'refuse',
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
         bridgeTurnTotalMs: BRIDGE_TURN_TOTAL_MS,
+        bridgeCacheTtl: 'keep',
       },
     ];
     this.tierEntries = opts.tierEntries ?? {};
@@ -1566,6 +1569,8 @@ export class FakeApiClient implements ApiClient {
                   outputPricePer1m: 0,
                   cacheReadPricePer1m: null,
                   cacheWritePricePer1m: null,
+                  cacheWrite1hPricePer1m: null,
+                  cacheWrite1hBasis: null,
                   isFree: true,
                   source: 'model',
                   estimated: false,
@@ -1581,6 +1586,8 @@ export class FakeApiClient implements ApiClient {
                   outputPricePer1m: body.outputPricePer1m,
                   cacheReadPricePer1m: null,
                   cacheWritePricePer1m: null,
+                  cacheWrite1hPricePer1m: null,
+                  cacheWrite1hBasis: null,
                   isFree: false,
                   source: 'model',
                   estimated: false,
@@ -1612,6 +1619,7 @@ export class FakeApiClient implements ApiClient {
       interactiveMode: 'refuse',
       bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
       bridgeTurnTotalMs: BRIDGE_TURN_TOTAL_MS,
+      bridgeCacheTtl: 'keep',
     };
     this.tiers = [...this.tiers, tier];
     this.tierEntries[tier.id] = [];
@@ -1624,6 +1632,39 @@ export class FakeApiClient implements ApiClient {
   /** The open bridged jobs a PATCH to `refuse` reports, as the server states them. */
   openBridgedJobs = 0;
 
+  /** The server's 422 for `1h` (add-bridge-cache-policy), in its words, judged over this fake's
+   * own chain: the `default` tier, no batch entry on a provider whose batch API takes a cache
+   * lifetime, or such an entry whose batch price is unknown. The server reads the lever from the
+   * provider's billing family; here an `anthropic_compatible` provider stands for it. */
+  private cacheTtlRefusal(tier: TierDto): ApiError | null {
+    const refuse = (message: string): ApiError =>
+      new ApiError(422, 'Unprocessable Entity', message);
+    if (tier.key === DEFAULT_TIER_KEY) {
+      return refuse('the default tier cannot use the one-hour cache lifetime');
+    }
+    const models = Object.values(this.models).flat();
+    const levered = batchReservedEntries(this.tierEntries[tier.id] ?? []).flatMap((entry) => {
+      const model = models.find((m) => m.id === entry.modelId);
+      const provider = this.providers.find((p) => p.id === model?.providerId);
+      return model !== undefined &&
+        provider?.protocol === 'anthropic_compatible' &&
+        provider.kind !== 'subscription'
+        ? [model]
+        : [];
+    });
+    if (levered.length === 0) {
+      return refuse(
+        'the one-hour cache lifetime needs a batch entry on a provider whose batch API takes a cache lifetime (Anthropic): reserve such a model for batch first',
+      );
+    }
+    const unpriced = levered.find((m) => m.batchEffectivePrice === null);
+    return unpriced === undefined
+      ? null
+      : refuse(
+          `the batch price of "${unpriced.displayName ?? unpriced.externalModelId}" is unknown, so its one-hour cache write cannot be priced: supply it as described in docs/batch-bridge.md under "Cache lifetime"`,
+        );
+  }
+
   updateTier(id: string, patch: UpdateTierInput): Promise<TierUpdateDto> {
     this.record('updateTier', id, patch);
     if (this.updateTierFailure) return Promise.reject(this.updateTierFailure);
@@ -1631,6 +1672,8 @@ export class FakeApiClient implements ApiClient {
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'tier not found'));
     const refusal = deadlineRefusal(patch.bridgeAttemptDeadlineMs, existing.bridgeTurnTotalMs);
     if (refusal !== null) return Promise.reject(refusal);
+    const ttlRefusal = patch.bridgeCacheTtl === '1h' ? this.cacheTtlRefusal(existing) : null;
+    if (ttlRefusal !== null) return Promise.reject(ttlRefusal);
     const updated: TierDto = {
       ...existing,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
@@ -1639,6 +1682,7 @@ export class FakeApiClient implements ApiClient {
       ...(patch.bridgeAttemptDeadlineMs !== undefined
         ? { bridgeAttemptDeadlineMs: patch.bridgeAttemptDeadlineMs }
         : {}),
+      ...(patch.bridgeCacheTtl !== undefined ? { bridgeCacheTtl: patch.bridgeCacheTtl } : {}),
     };
     this.tiers = this.tiers.map((t) => (t.id === id ? updated : t));
     return Promise.resolve(

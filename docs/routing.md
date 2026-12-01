@@ -40,7 +40,9 @@ through to the next when one fails or runs past its deadline. Nothing else reach
 and the `default` tier are still refused or skipped as above, a tier left at its default still
 answers `400 batch_reserved_tier`, and the `default` tier can never be bridged. Only agents you
 mark bridge-ready on the Agents page can start a bridged request. See
-[Batch bridge](./batch-bridge.md) for the terms, the client settings and the errors.
+[Batch bridge](./batch-bridge.md) for the terms, the client settings and the errors, and its
+[Cache lifetime](./batch-bridge.md#cache-lifetime) section for keeping a bridged tier's Anthropic
+prompt cache for an hour.
 
 ## Workload routing
 

@@ -1,4 +1,10 @@
-import { renderEvent, type EventType, type NotificationEvent } from './notification.types';
+import {
+  EVENT_TYPES,
+  renderEvent,
+  windowMs,
+  type EventType,
+  type NotificationEvent,
+} from './notification.types';
 import {
   defaultRenderContext,
   deepLink,
@@ -24,6 +30,7 @@ const EVENTS: EventType[] = [
   'budget_block',
   'weekly_spend_summary',
   'bridge_failed',
+  'bridge_cache_below_breakeven',
 ];
 
 const ev = (
@@ -57,6 +64,17 @@ const richFields: Partial<Record<EventType, Record<string, string | number | boo
     reason: 'exhausted',
     lastKind: 'rate_limit',
     turnId: 'job-1',
+  },
+  bridge_cache_below_breakeven: {
+    tier: 'night',
+    model: 'claude-sonnet-5-5',
+    ttl: '1h',
+    readPercent: 60,
+    breakEvenPercent: 95,
+    turns: 20,
+    gapLe5mPercent: 40,
+    gapLe1hPercent: 35,
+    gapGt1hPercent: 25,
   },
 };
 
@@ -158,6 +176,46 @@ describe('bridge_failed (add-bridge-fallback D12)', () => {
     expect(deepLink('bridge_failed', ORIGIN)).toBe(`${ORIGIN}/#/requests`);
     const { title, body } = renderEvent(failed);
     expect(`${title} ${body}`).not.toMatch(/https?:|token|job-1|rate_limit/i);
+  });
+});
+
+describe('bridge_cache_below_breakeven (add-bridge-cache-policy D13)', () => {
+  const below = ev('bridge_cache_below_breakeven', richFields.bridge_cache_below_breakeven);
+
+  it('is part of the closed vocabulary, deduped for a day, a warning that links Batches', () => {
+    expect(EVENT_TYPES).toContain('bridge_cache_below_breakeven');
+    expect(windowMs('bridge_cache_below_breakeven')).toBe(86_400_000);
+    expect(severityFor('bridge_cache_below_breakeven')).toBe('warning');
+    expect(deepLink('bridge_cache_below_breakeven', ORIGIN)).toBe(`${ORIGIN}/#/batches`);
+  });
+
+  it('says the tier, the model, the lifetime, both shares, the count and the idle gaps', () => {
+    expect(renderEvent(below)).toEqual({
+      title: "polyrouter — batch caching isn't paying off",
+      body: "So far today (UTC), 60% of the input in one agent's batch requests on tier \"night\" came from the prompt cache (claude-sonnet-5-5, 1-hour cache lifetime, 20 requests). Batch only costs less than a fully cached live request from about 95%. Time since the agent's previous request: 5 minutes or less 40%, 5 minutes to 1 hour 35%, over 1 hour 25%. If this keeps up, take a look at the tier's batch settings.",
+    });
+  });
+
+  it.each<[string, string]>([
+    ['5m', '5-minute cache lifetime'],
+    ['1h', '1-hour cache lifetime'],
+    ['none', 'no cache lifetime sent'],
+  ])('words the lifetime %s', (ttl, words) => {
+    const { body } = renderEvent(ev('bridge_cache_below_breakeven', { ...below.fields, ttl }));
+    expect(body).toContain(words);
+  });
+
+  it('says so when no cache share could reach break-even', () => {
+    const { body } = renderEvent(
+      ev('bridge_cache_below_breakeven', { ...below.fields, breakEvenPercent: 'never' }),
+    );
+    expect(body).toContain('no cache share would make batch cheaper');
+    expect(body).not.toMatch(/never%|from about/);
+  });
+
+  it('names no prompt, body, digest, header, request or job, and no internal jargon', () => {
+    const { title, body } = renderEvent(below);
+    expect(`${title} ${body}`).not.toMatch(/https?:|digest|header|claim|job|bucket|turn/i);
   });
 });
 

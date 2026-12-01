@@ -4,6 +4,7 @@
  * can be bridged", "Incomplete batch rates are named before opt-in", "The break-even share is
  * computed from the entry's own rates").
  */
+import { breakEvenShare as sharedBreakEvenShare } from '@polyrouter/shared';
 import { describe, expect, it } from 'vitest';
 import type { EffectivePrice, ModelDto, TierDto, TierEntryDto } from './api';
 import {
@@ -28,6 +29,8 @@ const price = (over: Partial<EffectivePrice> = {}): EffectivePrice => ({
   outputPricePer1m: 15,
   cacheReadPricePer1m: null,
   cacheWritePricePer1m: null,
+  cacheWrite1hPricePer1m: null,
+  cacheWrite1hBasis: null,
   isFree: false,
   source: 'bundled',
   estimated: false,
@@ -62,6 +65,7 @@ const tier = (key: string, interactiveMode: TierDto['interactiveMode'] = 'refuse
   interactiveMode,
   bridgeAttemptDeadlineMs: 10_800_000,
   bridgeTurnTotalMs: 86_400_000,
+  bridgeCacheTtl: 'keep',
 });
 
 const entry = (modelId: string, position: number, mode: 'any' | 'batch'): TierEntryDto => ({
@@ -164,6 +168,10 @@ describe('breakEvenShare', () => {
       kind: 'share',
       percent: 89,
     });
+  });
+
+  it('is the shared function the server computes its alert with (add-bridge-cache-policy)', () => {
+    expect(breakEvenShare).toBe(sharedBreakEvenShare);
   });
 });
 

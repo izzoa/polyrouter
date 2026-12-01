@@ -3,8 +3,14 @@
  * control-plane management view and #11's data-plane cost path resolve
  * identically. Cost is NOT computed here; this returns unit prices + provenance
  * for #11 to snapshot (invariant 4).
+ *
+ * Every rate is read from its source, with one labelled exception computed here and
+ * nowhere else: the batch 1-hour cache-write rate of an `anthropic:` catalog row that
+ * states none (add-bridge-cache-policy, `documented-rule`).
  */
+import { DOCUMENTED_1H_WRITE_RULE, type CacheWrite1hBasis } from '../../pricing-rules';
 import type { ModelPriceRow } from '../db/schema';
+import { documentedBatch1hWrite } from './documented-rule';
 
 export type PriceSource =
   'model' | 'local' | 'bundled' | 'refresh' | 'manual' | 'native_family' | 'listed';
@@ -22,8 +28,15 @@ export interface PriceSnapshot {
    * beside `cacheWritePricePer1m`, which stays the provider's default-TTL write
    * rate. A catalog or native-family snapshot copies its row's value; a model-own,
    * local or listed snapshot carries null (no source states a 1-hour rate for
-   * them). Null = unknown, never "free". */
+   * them). A batch snapshot built from an exact `anthropic:` row that states none
+   * carries the documented rule's value (`cacheWrite1hBasis`). Null = unknown,
+   * never "free". */
   readonly cacheWrite1hPricePer1m: number | null;
+  /** The provenance of `cacheWrite1hPricePer1m` (add-bridge-cache-policy):
+   * `documented_rule` when it was computed by a provider's documented rule, null
+   * when it is sourced or absent. REQUIRED, never optional, so a site that copies
+   * snapshot fields one by one cannot silently drop the label. */
+  readonly cacheWrite1hBasis: CacheWrite1hBasis | null;
   readonly isFree: boolean;
   readonly source: PriceSource;
   readonly validFrom: Date | null;
@@ -241,6 +254,7 @@ export function resolveModelPrice(
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
       cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
       isFree: input.modelIsFree,
       source: 'model',
       validFrom: null,
@@ -256,6 +270,7 @@ export function resolveModelPrice(
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
       cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
       isFree: true,
       source: 'local',
       validFrom: null,
@@ -271,6 +286,7 @@ export function resolveModelPrice(
       cacheReadPricePer1m: catalogRow.cacheReadPricePer1m,
       cacheWritePricePer1m: catalogRow.cacheWritePricePer1m,
       cacheWrite1hPricePer1m: catalogRow.cacheWrite1hPricePer1m,
+      cacheWrite1hBasis: null,
       isFree: catalogRow.isFree,
       source: catalogRow.source as PriceSource,
       validFrom: catalogRow.validFrom,
@@ -289,6 +305,7 @@ export function resolveModelPrice(
       cacheReadPricePer1m: nativeCatalogRow.cacheReadPricePer1m,
       cacheWritePricePer1m: nativeCatalogRow.cacheWritePricePer1m,
       cacheWrite1hPricePer1m: nativeCatalogRow.cacheWrite1hPricePer1m,
+      cacheWrite1hBasis: null,
       isFree: nativeCatalogRow.isFree,
       source: 'native_family',
       validFrom: nativeCatalogRow.validFrom,
@@ -317,6 +334,7 @@ export function resolveModelPrice(
         cacheReadPricePer1m: input.listedCacheReadPricePer1m,
         cacheWritePricePer1m: input.listedCacheWritePricePer1m,
         cacheWrite1hPricePer1m: null,
+        cacheWrite1hBasis: null,
         isFree: input.listedIsFree,
         source: 'listed',
         validFrom: null,
@@ -331,38 +349,48 @@ export function resolveModelPrice(
  * the native-family row's batch pair (`native_family`) → the twin's captured
  * listed batch rate (`listed`, no version id) → null. A model-own or local
  * price is never used (those kinds have no batch API), and a synchronous rate
- * NEVER stands in for a missing batch rate — unknown rather than wrong. */
+ * NEVER stands in for a missing batch rate — unknown rather than wrong. The one
+ * computed figure, the documented rule's 1-hour write rate, applies to the exact
+ * row only (add-bridge-cache-policy). */
 function resolveBatchPrice(
   catalogRow: ModelPriceRow | null,
   nativeCatalogRow: ModelPriceRow | null,
   opts: PriceResolutionOptions,
 ): PriceSnapshot | null {
-  const fromRow = (row: ModelPriceRow, source: PriceSource): PriceSnapshot | null =>
-    row.batchInputPricePer1m !== null && row.batchOutputPricePer1m !== null
-      ? {
-          priceVersionId: row.id,
-          modelKey: row.modelKey,
-          inputPricePer1m: row.batchInputPricePer1m,
-          outputPricePer1m: row.batchOutputPricePer1m,
-          // The batch cache rates come from THIS row with THIS row's pair
-          // (add-batch-cache-pricing): one source per snapshot. A rate the row lacks
-          // stays null — never borrowed from the next source, and never from the
-          // row's synchronous cache rates.
-          cacheReadPricePer1m: row.batchCacheReadPricePer1m,
-          cacheWritePricePer1m: row.batchCacheWritePricePer1m,
-          cacheWrite1hPricePer1m: row.batchCacheWrite1hPricePer1m,
-          isFree: row.batchInputPricePer1m === 0 && row.batchOutputPricePer1m === 0,
-          source,
-          validFrom: row.validFrom,
-          mode: 'batch',
-        }
-      : null;
+  // `exact` is the row at the model's own channel key: the only row the documented rule
+  // reads. A native-family row's figure is its own or nothing.
+  const fromRow = (row: ModelPriceRow, source: PriceSource, exact: boolean) => {
+    if (row.batchInputPricePer1m === null || row.batchOutputPricePer1m === null) return null;
+    // Non-null only when the row states no 1-hour figure of its own, so a sourced value
+    // (a refresh, the bundle or an override) always wins.
+    const computed = exact ? documentedBatch1hWrite(row) : null;
+    const snapshot: PriceSnapshot = {
+      priceVersionId: row.id,
+      modelKey: row.modelKey,
+      inputPricePer1m: row.batchInputPricePer1m,
+      outputPricePer1m: row.batchOutputPricePer1m,
+      // The batch cache rates come from THIS row with THIS row's pair
+      // (add-batch-cache-pricing): one source per snapshot. A rate the row lacks
+      // stays null — never borrowed from the next source, and never from the
+      // row's synchronous cache rates. Only the 1-hour write may be computed, from
+      // this same row's batch input rate.
+      cacheReadPricePer1m: row.batchCacheReadPricePer1m,
+      cacheWritePricePer1m: row.batchCacheWritePricePer1m,
+      cacheWrite1hPricePer1m: row.batchCacheWrite1hPricePer1m ?? computed,
+      cacheWrite1hBasis: computed === null ? null : DOCUMENTED_1H_WRITE_RULE.basis,
+      isFree: row.batchInputPricePer1m === 0 && row.batchOutputPricePer1m === 0,
+      source,
+      validFrom: row.validFrom,
+      mode: 'batch',
+    };
+    return snapshot;
+  };
   if (catalogRow !== null) {
-    const exact = fromRow(catalogRow, catalogRow.source as PriceSource);
+    const exact = fromRow(catalogRow, catalogRow.source as PriceSource, true);
     if (exact !== null) return exact;
   }
   if (nativeCatalogRow !== null) {
-    const native = fromRow(nativeCatalogRow, 'native_family');
+    const native = fromRow(nativeCatalogRow, 'native_family', false);
     if (native !== null) return native;
   }
   const li = opts.listedBatchInputPricePer1m ?? null;
@@ -378,6 +406,7 @@ function resolveBatchPrice(
       cacheReadPricePer1m: opts.listedBatchCacheReadPricePer1m ?? null,
       cacheWritePricePer1m: opts.listedBatchCacheWritePricePer1m ?? null,
       cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
       isFree: li === 0 && lo === 0,
       source: 'listed',
       validFrom: null,

@@ -57,6 +57,8 @@ const attempt = (n: number, over: Partial<BatchJobRow> = {}): BatchJobRow =>
     cacheReadPriceSnapshot: null,
     cacheWritePriceSnapshot: null,
     cacheWrite1hPriceSnapshot: null,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
     priceVersionId: `v${String(n)}`,
     priceSource: 'bundled',
     submittedAt: at((n - 1) * 60),
@@ -151,6 +153,7 @@ const settlementOver = (db: PersistencePort): BatchSettlement =>
   new BatchSettlement(db, {
     recordBatchItem: () => undefined,
     recordCost: () => undefined,
+    recordBridgeCacheTokens: () => undefined,
   } as unknown as ProxyMetrics);
 
 describe("a turn's trail, reason and wall time (add-bridge-fallback D10)", () => {
@@ -276,6 +279,8 @@ describe("a turn's ledger rows (add-bridge-fallback D10)", () => {
         cacheReadPriceSnapshot: null,
         cacheWritePriceSnapshot: null,
         cacheWrite1hPriceSnapshot: null,
+        cacheWrite1hBasis: null,
+        cacheWrite1hBasisUrl: null,
         priceVersionId: 'v1',
         priceSource: 'bundled',
         providerKind: 'api_key',
@@ -295,6 +300,31 @@ describe("a turn's ledger rows (add-bridge-fallback D10)", () => {
     );
     // No price source can reach a recorded cost: the builder takes the rows and nothing else.
     expect(ledgerRowsOf).toHaveLength(1);
+  });
+
+  it("copies each earlier attempt's own 1-hour rate, basis and URL (add-bridge-cache-policy)", () => {
+    // Both earlier attempts are billed (a recorded cost), so both get a ledger row.
+    const attempts = [
+      attempt(1, {
+        status: 'expired',
+        settledCostMicros: 1,
+        cacheWrite1hPriceSnapshot: 2,
+        cacheWrite1hBasis: 'documented_rule',
+        cacheWrite1hBasisUrl: 'https://example.test/rule',
+      }),
+      attempt(2, { status: 'expired', settledCostMicros: 1, cacheWrite1hPriceSnapshot: 3 }),
+      attempt(3),
+    ];
+    expect(
+      ledgerRowsOf(attempts).map((row) => [
+        row.cacheWrite1hPriceSnapshot,
+        row.cacheWrite1hBasis,
+        row.cacheWrite1hBasisUrl,
+      ]),
+    ).toEqual([
+      [2, 'documented_rule', 'https://example.test/rule'],
+      [3, null, null],
+    ]);
   });
 
   it('leaves an unbilled attempt as its trail entry alone', () => {

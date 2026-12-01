@@ -61,6 +61,7 @@ function snapshot(rules: RouteRule[]): RoutingSnapshot {
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
       {
         id: 't-cheap',
@@ -68,6 +69,7 @@ function snapshot(rules: RouteRule[]): RoutingSnapshot {
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
     ],
     entriesByTierId: new Map([
@@ -582,6 +584,7 @@ describe('StructuralRouter — class-scoped band resolution (add-workload-scoped
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
         {
           id: 't-empty',
@@ -589,6 +592,7 @@ describe('StructuralRouter — class-scoped band resolution (add-workload-scoped
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
       ],
       entriesByTierId: new Map([

@@ -1413,6 +1413,8 @@ describe('batchEffectivePrice on the model read (add-batch-mode-help tasks 1.1/1
   };
   const catalogRow = (over: Record<string, unknown> = {}) =>
     ({
+      // A NOT NULL column: batch resolution reads its family (add-bridge-cache-policy).
+      modelKey: 'openai:gpt-4o',
       inputPricePer1m: 10,
       outputPricePer1m: 30,
       batchInputPricePer1m: null,

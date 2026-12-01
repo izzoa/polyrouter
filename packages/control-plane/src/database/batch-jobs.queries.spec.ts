@@ -3,6 +3,7 @@
 // failing row, digest included, to the database's server log (design D5). Nothing here touches
 // a database: a handle that throws on any use proves no statement was issued.
 import { PgDialect, getTableConfig } from 'drizzle-orm/pg-core';
+import { BATCH_JOB_CACHE_TTLS, CACHE_WRITE_1H_BASES } from '@polyrouter/shared';
 import {
   userPrincipal,
   batchJobs,
@@ -62,6 +63,8 @@ const valid = (): BridgeClaimInput => ({
     cacheReadPriceSnapshot: 0.15,
     cacheWritePriceSnapshot: 1.875,
     cacheWrite1hPriceSnapshot: null,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
     priceVersionId: null,
     priceSource: 'bundled',
     reservedCeilingMicros: 5_000,
@@ -161,6 +164,50 @@ describe('bridge.claim input validation (before any statement)', () => {
     ['a negative ceiling', { reservedCeilingMicros: -1 }, 'job.reservedCeilingMicros'],
     ['a fractional ceiling', { reservedCeilingMicros: 1.5 }, 'job.reservedCeilingMicros'],
     ['a zero completion window', { completionWindowMs: 0 }, 'job.completionWindowMs'],
+    // `batch_job_cache_ttl_valid` (add-bridge-cache-policy).
+    ['a cache TTL outside the vocabulary', { cacheTtl: '2h' as never }, 'job.cacheTtl'],
+    // `batch_job_cache_write_1h_basis_valid` (add-bridge-cache-policy).
+    [
+      'a 1-hour basis without a URL',
+      { cacheWrite1hPriceSnapshot: 2, cacheWrite1hBasis: 'documented_rule' },
+      'job.priceSnapshot',
+    ],
+    [
+      'a 1-hour basis with an empty URL',
+      {
+        cacheWrite1hPriceSnapshot: 2,
+        cacheWrite1hBasis: 'documented_rule',
+        cacheWrite1hBasisUrl: '',
+      },
+      'job.priceSnapshot',
+    ],
+    [
+      'a 1-hour basis URL without a basis',
+      { cacheWrite1hPriceSnapshot: 2, cacheWrite1hBasisUrl: 'https://example.test/rule' },
+      'job.priceSnapshot',
+    ],
+    [
+      'a 1-hour basis URL with neither a basis nor a rate',
+      { cacheWrite1hBasisUrl: 'https://example.test/rule' },
+      'job.priceSnapshot',
+    ],
+    [
+      'a 1-hour basis outside the vocabulary',
+      {
+        cacheWrite1hPriceSnapshot: 2,
+        cacheWrite1hBasis: 'derived' as never,
+        cacheWrite1hBasisUrl: 'https://example.test/rule',
+      },
+      'job.priceSnapshot',
+    ],
+    [
+      'a 1-hour basis with no 1-hour rate',
+      {
+        cacheWrite1hBasis: 'documented_rule',
+        cacheWrite1hBasisUrl: 'https://example.test/rule',
+      },
+      'job.priceSnapshot',
+    ],
   ] as Array<[string, Partial<BridgeClaimInput['job']>, string]>)(
     '%s is a defect naming %s',
     async (_label, over, field) => {
@@ -205,6 +252,19 @@ describe('bridge.claim input validation (before any statement)', () => {
     await expect(accessor.claim(principal, nullBudget, () => undefined)).rejects.toBeInstanceOf(
       BridgePersistenceError,
     );
+  });
+
+  it('accepts a labelled 1-hour rate and a sourced one with no label (add-bridge-cache-policy)', async () => {
+    const labelled = withJob({
+      cacheWrite1hPriceSnapshot: 2,
+      cacheWrite1hBasis: 'documented_rule',
+      cacheWrite1hBasisUrl: 'https://example.test/rule',
+    });
+    for (const input of [labelled, withJob({ cacheWrite1hPriceSnapshot: 3 })]) {
+      await expect(accessor.claim(principal, input, () => undefined)).rejects.toBeInstanceOf(
+        BridgePersistenceError,
+      );
+    }
   });
 
   it('the first slot and the last smallint slot are valid values', async () => {
@@ -291,6 +351,8 @@ describe("the validator's vocabularies match batch_job's CHECK constraints", () 
     ['batch_job_provider_kind_known', CLAIM_PROVIDER_KINDS],
     ['batch_job_price_mode_valid', CLAIM_PRICE_MODES],
     ['batch_job_price_source_valid', CLAIM_PRICE_SOURCES],
+    ['batch_job_cache_write_1h_basis_valid', [...CACHE_WRITE_1H_BASES]],
+    ['batch_job_cache_ttl_valid', [...BATCH_JOB_CACHE_TTLS]],
   ] as Array<[string, string[]]>)('%s', (name, mine) => {
     expect([...mine].sort()).toEqual(valuesOf(name));
   });

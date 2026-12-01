@@ -14,6 +14,7 @@ const price = (over: Partial<PriceSnapshot> = {}): PriceSnapshot => ({
   cacheReadPricePer1m: 1.25,
   cacheWritePricePer1m: 3.75,
   cacheWrite1hPricePer1m: null,
+  cacheWrite1hBasis: null,
   isFree: false,
   source: 'bundled',
   mode: 'sync',

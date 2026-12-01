@@ -2,6 +2,7 @@ import { ConflictException, NotFoundException, UnprocessableEntityException } fr
 import type {
   ModelRow,
   PersistencePort,
+  PriceSnapshot,
   Principal,
   ReplaceEntriesResult,
   RoutingEntryRow,
@@ -16,6 +17,7 @@ import {
 } from '@polyrouter/shared/server';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
+import type { PricingService } from '../pricing/pricing.service';
 import { CreateTierDto, UpdateTierDto } from './routing-config.dto';
 import { RoutingConfigService } from './routing-config.service';
 
@@ -34,6 +36,7 @@ function tier(key: string, over: Partial<TierRow> = {}): TierRow {
     interactiveMode: 'refuse',
     bridgeDrainUntil: null,
     bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+    bridgeCacheTtl: 'keep',
     createdAt: over.createdAt ?? new Date('2026-01-01T00:00:00Z'),
     ...over,
   };
@@ -108,11 +111,14 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
     return id !== null && (lockGone.has(id) || !models.some((m) => m.id === id));
   };
   let seq = 0;
+  // The tier accessors are owner-scoped, as the real ones are: another principal sees nothing.
+  const owned = (p: Principal, t: TierRow): boolean =>
+    p.kind === 'user' && t.ownerUserId === p.userId;
   const port = {
     tiers: {
       list: () => Promise.resolve([...tiers]),
-      findById: (_p: Principal, id: string) =>
-        Promise.resolve(tiers.find((t) => t.id === id) ?? null),
+      findById: (p: Principal, id: string) =>
+        Promise.resolve(tiers.find((t) => t.id === id && owned(p, t)) ?? null),
       insert: (_p: Principal, values: { key: string; displayName?: string }) => {
         if (tiers.some((t) => t.key === values.key)) {
           return Promise.reject(Object.assign(new Error('dup'), { code: '23505' }));
@@ -124,8 +130,8 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
         tiers.push(row);
         return Promise.resolve(row);
       },
-      update: (_p: Principal, id: string, patch: Partial<TierRow>) => {
-        const t = tiers.find((x) => x.id === id);
+      update: (p: Principal, id: string, patch: Partial<TierRow>) => {
+        const t = tiers.find((x) => x.id === id && owned(p, x));
         if (!t) return Promise.resolve(null);
         Object.assign(t, patch);
         return Promise.resolve(t);
@@ -243,9 +249,31 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
   };
 }
 
+/** The one pricing call the service makes (the tier's one-hour gate): what each model's batch
+ * snapshot carries, by external model id, and every argument it was asked with. A model with no
+ * entry has no batch price at all. */
+function makePricing() {
+  const snapshots = new Map<string, PriceSnapshot>();
+  const calls: Parameters<PricingService['resolveBatchPricing']>[] = [];
+  const pricing: Pick<PricingService, 'resolveBatchPricing'> = {
+    resolveBatchPricing: (...args) => {
+      calls.push(args);
+      const snapshot = snapshots.get(args[0].externalModelId) ?? null;
+      return Promise.resolve({ snapshot, maxOutputTokens: null });
+    },
+  };
+  return { pricing: pricing as PricingService, snapshots, calls };
+}
+
 function svcWith(seed: Parameters<typeof makePort>[0]) {
   const built = makePort(seed);
-  return { svc: new RoutingConfigService(built.port, { turnTotalMs: TURN_TOTAL_MS }), ...built };
+  const priced = makePricing();
+  return {
+    svc: new RoutingConfigService(built.port, { turnTotalMs: TURN_TOTAL_MS }, priced.pricing),
+    rates: priced.snapshots,
+    pricingCalls: priced.calls,
+    ...built,
+  };
 }
 
 describe('RoutingConfigService — tiers', () => {
@@ -860,5 +888,311 @@ describe('tier interactive mode (add-batch-bridge task 5.2)', () => {
     await expect(built.svc.deleteTier(P, 't_default')).rejects.toBeInstanceOf(
       UnprocessableEntityException,
     );
+  });
+});
+
+describe("a tier's cache lifetime (add-bridge-cache-policy D5, D7)", () => {
+  const ANT = 'p_ant';
+  const OAI = 'p_oai';
+  const SUB = 'p_sub';
+  const providersOf = [
+    {
+      id: ANT,
+      kind: 'api_key',
+      protocol: 'anthropic_compatible',
+      baseUrl: 'https://api.anthropic.com',
+    },
+    {
+      id: OAI,
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+    },
+    {
+      id: SUB,
+      kind: 'subscription',
+      protocol: 'anthropic_compatible',
+      baseUrl: 'https://api.anthropic.com',
+    },
+  ];
+  const on = (providerId: string, id: string, displayName: string | null = null): ModelRow => ({
+    ...model(id),
+    providerId,
+    displayName,
+  });
+  /** A batch snapshot that carries a 1-hour write rate (sourced unless a basis is given), or
+   * none at all (`null`). Only the two fields the gate and these cases read matter. */
+  const snapshot = (
+    rate: number | null,
+    basis: PriceSnapshot['cacheWrite1hBasis'] = null,
+  ): PriceSnapshot =>
+    ({
+      cacheWrite1hPricePer1m: rate,
+      cacheWrite1hBasis: basis,
+    }) as PriceSnapshot;
+
+  function setup() {
+    const built = svcWith({
+      tiers: [tier('default'), tier('nightly')],
+      models: [
+        on(ANT, 'claude-a', 'Claude A'),
+        on(ANT, 'claude-b'),
+        on(OAI, 'gpt-x'),
+        on(SUB, 'claude-sub'),
+        model('or-model'),
+        model('or-model_twin', 'batch', 'or-model:batch'),
+      ],
+    });
+    built.providerRows.push(...providersOf);
+    /** Store a chain directly: the point is what the PATCH decides about it. */
+    const chain = (tierId: string, ids: readonly string[], mode: 'any' | 'batch' = 'batch') => {
+      built.entriesByTier.set(
+        tierId,
+        ids.map((modelId, position) => ({
+          id: `${tierId}_${String(position)}`,
+          tierId,
+          modelId,
+          position,
+          mode,
+        })),
+      );
+    };
+    const ttlOf = async (id = 't_nightly'): Promise<string> =>
+      (await built.svc.getTier(P, id)).bridgeCacheTtl;
+    const oneHour = (id = 't_nightly') => built.svc.updateTier(P, id, { bridgeCacheTtl: '1h' });
+    return { ...built, chain, ttlOf, oneHour };
+  }
+
+  const bodyErrors = async (cls: new () => object, body: object): Promise<string[]> =>
+    (
+      await validate(plainToInstance(cls, body) as object, {
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      })
+    ).map((e) => e.property);
+
+  it('every tier read carries keep until it is set, a new tier included', async () => {
+    const s = setup();
+    const created = await s.svc.createTier(P, { key: 'fresh' });
+    expect(created.bridgeCacheTtl).toBe('keep');
+    expect((await s.svc.listTiers(P)).map((t) => t.bridgeCacheTtl)).toEqual([
+      'keep',
+      'keep',
+      'keep',
+    ]);
+    expect(await s.ttlOf()).toBe('keep');
+  });
+
+  it('an unknown stored value reads as keep, never as 1h', async () => {
+    const s = svcWith({ tiers: [tier('odd', { bridgeCacheTtl: '2h' })], models: [] });
+    expect((await s.svc.getTier(P, 't_odd')).bridgeCacheTtl).toBe('keep');
+  });
+
+  it('is a PATCH field only: the create body and every other value are refused by the DTO', async () => {
+    for (const value of ['keep', '1h']) {
+      await expect(bodyErrors(UpdateTierDto, { bridgeCacheTtl: value })).resolves.toEqual([]);
+      await expect(bodyErrors(CreateTierDto, { key: 'x', bridgeCacheTtl: value })).resolves.toEqual(
+        ['bridgeCacheTtl'],
+      );
+    }
+    for (const value of ['5m', '2h', '', null, 1]) {
+      await expect(bodyErrors(UpdateTierDto, { bridgeCacheTtl: value })).resolves.toEqual([
+        'bridgeCacheTtl',
+      ]);
+    }
+  });
+
+  it('accepts 1h when every reserved lever entry resolves a rate, and asks as a submission does', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a', 'claude-b']);
+    s.rates.set('claude-a', snapshot(6));
+    s.rates.set('claude-b', snapshot(2));
+    await expect(s.oneHour()).resolves.toMatchObject({ bridgeCacheTtl: '1h' });
+    expect(await s.ttlOf()).toBe('1h');
+    expect((await s.svc.listTiers(P)).find((t) => t.key === 'nightly')?.bridgeCacheTtl).toBe('1h');
+    expect(s.pricingCalls.map((c) => [c[0].externalModelId, c[1], c[2], c[4]])).toEqual([
+      ['claude-a', 'https://api.anthropic.com', 'api_key', null],
+      ['claude-b', 'https://api.anthropic.com', 'api_key', null],
+    ]);
+    for (const call of s.pricingCalls) expect(call[3]).toBeInstanceOf(Date);
+  });
+
+  it("passes the model's listed batch twin, as the submission snapshot does", async () => {
+    const twin: ModelRow = {
+      ...on(ANT, 'claude-a_twin'),
+      externalModelId: 'claude-a:batch',
+      variant: 'batch',
+      listedInputPricePer1m: 1,
+      listedOutputPricePer1m: 5,
+    };
+    const s = svcWith({ tiers: [tier('nightly')], models: [on(ANT, 'claude-a'), twin] });
+    s.providerRows.push(...providersOf);
+    s.entriesByTier.set('t_nightly', [
+      { id: 'e1', tierId: 't_nightly', modelId: 'claude-a', position: 0, mode: 'batch' },
+    ]);
+    s.rates.set('claude-a', snapshot(6));
+    await s.svc.updateTier(P, 't_nightly', { bridgeCacheTtl: '1h' });
+    expect(s.pricingCalls.map((c) => c[4])).toEqual([
+      {
+        inputPricePer1m: 1,
+        outputPricePer1m: 5,
+        cacheReadPricePer1m: null,
+        cacheWritePricePer1m: null,
+      },
+    ]);
+  });
+
+  it('accepts a rate computed by the documented rule, with no override anywhere', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a']);
+    s.rates.set('claude-a', snapshot(2, 'documented_rule'));
+    await expect(s.oneHour()).resolves.toMatchObject({ bridgeCacheTtl: '1h' });
+  });
+
+  it('refuses the default tier, whatever its chain and prices, naming it', async () => {
+    const s = setup();
+    s.chain('t_default', ['claude-a']);
+    s.rates.set('claude-a', snapshot(6));
+    const refused = s.oneHour('t_default');
+    await expect(refused).rejects.toBeInstanceOf(UnprocessableEntityException);
+    await expect(refused).rejects.toThrow(/default tier/);
+    expect(await s.ttlOf('t_default')).toBe('keep');
+  });
+
+  it.each<[string, readonly string[]]>([
+    ['an OpenAI-shaped provider', ['gpt-x']],
+    ['an OpenRouter-shaped provider', ['or-model']],
+    ['a subscription provider, which has no batch seam', ['claude-sub']],
+    ['no entry at all', []],
+  ])('refuses a tier whose reserved entries sit on %s, naming the lever', async (_label, ids) => {
+    const s = setup();
+    s.chain('t_nightly', ids);
+    for (const id of ids) s.rates.set(id, snapshot(6));
+    const refused = s.oneHour();
+    await expect(refused).rejects.toBeInstanceOf(UnprocessableEntityException);
+    await expect(refused).rejects.toThrow(/cache lifetime.*reserve such a model for batch/);
+    expect(await s.ttlOf()).toBe('keep');
+  });
+
+  it('does not count an unreserved lever entry as one the bridge could serve from', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a'], 'any');
+    s.rates.set('claude-a', snapshot(6));
+    await expect(s.oneHour()).rejects.toThrow(/reserve such a model for batch/);
+  });
+
+  it.each<[string, PriceSnapshot | null]>([
+    ['no batch price at all', null],
+    ['a batch price with no 1-hour write rate', snapshot(null)],
+  ])(
+    'refuses a reserved Anthropic entry with %s, naming it and the docs, and writes nothing',
+    async (_label, found) => {
+      const s = setup();
+      s.chain('t_nightly', ['claude-a']);
+      if (found !== null) s.rates.set('claude-a', found);
+      const refused = s.svc.updateTier(P, 't_nightly', {
+        bridgeCacheTtl: '1h',
+        displayName: 'Changed',
+      });
+      await expect(refused).rejects.toBeInstanceOf(UnprocessableEntityException);
+      // The display label, the unknown price, and where to supply one.
+      await expect(refused).rejects.toThrow(/batch price of "Claude A" is unknown/);
+      await expect(refused).rejects.toThrow(/docs\/batch-bridge\.md.*"Cache lifetime"/);
+      const after = await s.svc.getTier(P, 't_nightly');
+      expect(after.bridgeCacheTtl).toBe('keep');
+      expect(after.displayName).toBeNull();
+    },
+  );
+
+  it('checks every lever entry, not only the first, and names the one without a rate', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a', 'claude-b']);
+    s.rates.set('claude-a', snapshot(6));
+    // No display name: the external model id is the label.
+    await expect(s.oneHour()).rejects.toThrow(/batch price of "claude-b" is unknown/);
+    expect(await s.ttlOf()).toBe('keep');
+  });
+
+  it('is not blocked by an entry the bridge never serves, or one with no lever', async () => {
+    const s = setup();
+    s.entriesByTier.set('t_nightly', [
+      { id: 'e1', tierId: 't_nightly', modelId: 'claude-a', position: 0, mode: 'batch' },
+      // Unreserved, on a lever provider, with no batch price.
+      { id: 'e2', tierId: 't_nightly', modelId: 'claude-b', position: 1, mode: 'any' },
+      // Reserved, on a provider whose seam declares no TTL lever, with no batch price.
+      { id: 'e3', tierId: 't_nightly', modelId: 'gpt-x', position: 2, mode: 'batch' },
+    ]);
+    s.rates.set('claude-a', snapshot(6));
+    await expect(s.oneHour()).resolves.toMatchObject({ bridgeCacheTtl: '1h' });
+    expect(s.pricingCalls.map((c) => c[0].externalModelId)).toEqual(['claude-a']);
+  });
+
+  it('accepts keep on every tier whatever its chain or prices, asking no price', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a']);
+    for (const id of ['t_default', 't_nightly']) {
+      await expect(s.svc.updateTier(P, id, { bridgeCacheTtl: 'keep' })).resolves.toMatchObject({
+        bridgeCacheTtl: 'keep',
+      });
+    }
+    // And turning it back from 1h after the price vanished.
+    s.rates.set('claude-a', snapshot(6));
+    await s.oneHour();
+    s.rates.clear();
+    s.pricingCalls.length = 0;
+    await expect(
+      s.svc.updateTier(P, 't_nightly', { bridgeCacheTtl: 'keep' }),
+    ).resolves.toMatchObject({ bridgeCacheTtl: 'keep' });
+    expect(s.pricingCalls).toEqual([]);
+  });
+
+  it('is stored beside a refusing tier and untouched by switching the bridge', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a']);
+    s.rates.set('claude-a', snapshot(6));
+    await expect(s.oneHour()).resolves.toMatchObject({
+      interactiveMode: 'refuse',
+      bridgeCacheTtl: '1h',
+    });
+    s.pricingCalls.length = 0;
+    await expect(
+      s.svc.updateTier(P, 't_nightly', { interactiveMode: 'bridge' }),
+    ).resolves.toMatchObject({ interactiveMode: 'bridge', bridgeCacheTtl: '1h' });
+    await expect(
+      s.svc.updateTier(P, 't_nightly', { interactiveMode: 'refuse' }),
+    ).resolves.toMatchObject({ interactiveMode: 'refuse', bridgeCacheTtl: '1h' });
+    // Neither switch consulted the setting's gate.
+    expect(s.pricingCalls).toEqual([]);
+  });
+
+  it('never fails a later chain write or price change: the setting stays 1h', async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a']);
+    s.rates.set('claude-a', snapshot(6));
+    await s.oneHour();
+    // A reserved Anthropic entry with no batch price joins the chain, then the price goes.
+    await s.svc.replaceEntries(P, 't_nightly', [
+      { modelId: 'claude-b', mode: 'batch' },
+      { modelId: 'claude-a', mode: 'batch' },
+    ]);
+    expect(await s.ttlOf()).toBe('1h');
+    s.rates.clear();
+    await expect(s.svc.updateTier(P, 't_nightly', { displayName: 'Later' })).resolves.toMatchObject(
+      { bridgeCacheTtl: '1h', displayName: 'Later' },
+    );
+  });
+
+  it("another tenant's PATCH is a 404 before anything is judged, and changes nothing", async () => {
+    const s = setup();
+    s.chain('t_nightly', ['claude-a']);
+    s.rates.set('claude-a', snapshot(6));
+    const other = userPrincipal('u2');
+    for (const bridgeCacheTtl of ['1h', 'keep'] as const) {
+      await expect(s.svc.updateTier(other, 't_nightly', { bridgeCacheTtl })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    }
+    expect(s.pricingCalls).toEqual([]);
+    expect(await s.ttlOf()).toBe('keep');
   });
 });

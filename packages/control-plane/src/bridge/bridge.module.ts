@@ -4,6 +4,7 @@ import { DatabaseModule } from '../database/database.module';
 import { ObservabilityModule } from '../observability/observability.module';
 import { ProducersModule } from '../producers/producers.module';
 import { StreamDrainModule } from '../proxy/stream-drain.module';
+import { BridgeCacheRuntimeModule } from './bridge-cache-runtime.module';
 import { BridgeRuntimeModule } from './bridge-runtime.module';
 import { BridgeService } from './bridge.service';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
@@ -23,12 +24,14 @@ import { BridgeWaiterRegistry } from './bridge-waiter.registry';
  */
 @Module({
   // `ObservabilityModule` supplies the bridge series' registry (design D19), `ProducersModule`
-  // the `bridge_failed` producer (add-bridge-fallback D12).
+  // the `bridge_failed` producer (add-bridge-fallback D12), `BridgeCacheRuntimeModule` the
+  // cache policy's knobs (add-bridge-cache-policy D16).
   imports: [
     DatabaseModule,
     BatchModule,
     StreamDrainModule,
     BridgeRuntimeModule,
+    BridgeCacheRuntimeModule,
     ObservabilityModule,
     ProducersModule,
   ],

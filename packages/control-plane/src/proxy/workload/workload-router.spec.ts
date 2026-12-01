@@ -26,6 +26,7 @@ function snapshot(
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
       {
         id: 't-empty',
@@ -33,6 +34,7 @@ function snapshot(
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
     ],
     entriesByTierId:

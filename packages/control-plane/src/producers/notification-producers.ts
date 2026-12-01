@@ -194,6 +194,62 @@ export class NotificationProducers {
     }
   }
 
+  /**
+   * A bridged agent's cache-read share today is below break-even (add-bridge-cache-policy D13).
+   * The meter calls it once per bucket and day; the dedup lifecycle names that bucket, so it also
+   * holds across a Redis flush within the window. Metadata only: names, whole percents and a
+   * count. Fire-and-forget, so settlement never waits on a channel (invariant 11).
+   */
+  bridgeCacheBelowBreakeven(a: {
+    readonly ownerUserId: string;
+    readonly agentId: string;
+    /** The tier's key. */
+    readonly tier: string;
+    /** The entry: the bucket's model row, in the dedup scope only. */
+    readonly modelId: string;
+    /** The entry's model name. */
+    readonly model: string;
+    /** What the items carried: `5m`, `1h` or `none`. */
+    readonly ttl: string;
+    /** The bucket's UTC day, `yyyymmdd`, in the dedup scope only. */
+    readonly day: string;
+    readonly readPercent: number;
+    /** `never` when no cache-read share reaches break-even. */
+    readonly breakEvenPercent: number | 'never';
+    /** The turns the share is read from. */
+    readonly turns: number;
+    /** The share of the day's turns in each idle-gap bucket. */
+    readonly gapLe5mPercent: number;
+    readonly gapLe1hPercent: number;
+    readonly gapGt1hPercent: number;
+  }): void {
+    try {
+      void this.notifications.emit({
+        type: 'bridge_cache_below_breakeven',
+        scope: {
+          ownerUserId: a.ownerUserId,
+          agentId: a.agentId,
+          lifecycleId: `${a.tier}|${a.modelId}|${a.ttl}|${a.day}`,
+        },
+        fields: {
+          tier: a.tier,
+          model: a.model,
+          ttl: a.ttl,
+          readPercent: a.readPercent,
+          breakEvenPercent: a.breakEvenPercent,
+          turns: a.turns,
+          gapLe5mPercent: a.gapLe5mPercent,
+          gapLe1hPercent: a.gapLe1hPercent,
+          gapGt1hPercent: a.gapGt1hPercent,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `bridge_cache_below_breakeven emit skipped: ${String((err as Error).message)}`,
+      );
+    }
+  }
+
   /** A request was recorded as an error → bump the owner's windowed Redis
    * counter; emit a spike alert exactly when it reaches the threshold. */
   async onRequestFailed(principal: Principal): Promise<void> {

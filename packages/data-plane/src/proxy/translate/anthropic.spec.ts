@@ -70,6 +70,30 @@ describe('Anthropic adapter — request round-trip', () => {
   });
 });
 
+describe('Anthropic adapter — cache markers stay opaque (add-bridge-cache-policy)', () => {
+  it('copies a marker it does not know verbatim, in the same position', () => {
+    const marker = { type: 'persistent', ttl: '30m', scope: 'global' };
+    const wire = {
+      model: 'm',
+      max_tokens: 8,
+      cache_control: marker,
+      tools: [{ name: 't', input_schema: { type: 'object' }, cache_control: marker }],
+      system: [{ type: 'text', text: 's', cache_control: marker }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'a', cache_control: marker }] }],
+    };
+    expect(anthropicAdapter.requestOut(anthropicAdapter.requestIn(wire))).toStrictEqual(wire);
+  });
+});
+
+describe('Anthropic adapter — an OpenAI cache key (add-bridge-cache-policy)', () => {
+  it('is dropped, a documented crossing loss', () => {
+    const ir = anthropicAdapter.requestIn(plain.request);
+    expect(JSON.stringify(anthropicAdapter.requestOut({ ...ir, promptCacheKey: 'pck_abc' }))).toBe(
+      JSON.stringify(anthropicAdapter.requestOut(ir)),
+    );
+  });
+});
+
 describe('Anthropic adapter — response round-trip', () => {
   it('plain response with cache tokens', () => roundTripResponse(plain.response));
   it('tool-use response', () => roundTripResponse(tools.response));

@@ -116,6 +116,19 @@ describe('openai_responses — request out (golden)', () => {
   });
 });
 
+describe('openai_responses — an OpenAI cache key (add-bridge-cache-policy)', () => {
+  it('is dropped: the key is emitted on Chat Completions only', () => {
+    const ir: NormalizedRequest = {
+      model: 'gpt-5.4-mini',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      params: {},
+    };
+    expect(JSON.stringify(adapter.requestOut({ ...ir, promptCacheKey: 'pck_abc' }))).toBe(
+      JSON.stringify(adapter.requestOut(ir)),
+    );
+  });
+});
+
 describe('openai_responses — response in (golden)', () => {
   const base = { id: 'resp_1', model: 'gpt-5-codex', status: 'completed' };
 

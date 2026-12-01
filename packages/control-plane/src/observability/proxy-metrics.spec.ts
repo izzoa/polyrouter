@@ -1,4 +1,8 @@
-import { ProxyMetrics } from './proxy-metrics';
+import {
+  BRIDGE_CACHE_POLICY_OUTCOMES,
+  BRIDGE_CACHE_TOKEN_KINDS,
+  ProxyMetrics,
+} from './proxy-metrics';
 
 describe('ProxyMetrics (#21)', () => {
   it('emits the request/token/cost/upstream/breaker/drop series with bounded labels', async () => {
@@ -330,6 +334,79 @@ describe('ProxyMetrics (#21)', () => {
       const m = new ProxyMetrics();
       expect(() => m.observeBridgeTurnaround('p', Number.NaN)).not.toThrow();
       expect(() => m.recordBridge('bogus' as never)).not.toThrow();
+    });
+  });
+
+  // add-bridge-cache-policy design D15: two series, each under one label from a closed list.
+  describe('the cache-policy series (add-bridge-cache-policy, design D15)', () => {
+    const seriesOf = async (m: ProxyMetrics, name: string): Promise<string[]> =>
+      (await m.metricsText()).split('\n').filter((l) => l.startsWith(`${name}{`));
+    const POLICY = 'polyrouter_bridge_cache_policy_total';
+    const TOKENS = 'polyrouter_bridge_cache_tokens_total';
+
+    it("closes both label sets to the spec's lists", () => {
+      expect([...BRIDGE_CACHE_POLICY_OUTCOMES]).toEqual([
+        'applied',
+        'unchanged',
+        'no_markers',
+        'degraded_no_rate',
+        'below_minimum',
+        'refused_layout',
+        'policy_invalid_fallback',
+        'not_offered',
+      ]);
+      expect([...BRIDGE_CACHE_TOKEN_KINDS]).toEqual(['read', 'write_5m', 'write_1h', 'fresh']);
+    });
+
+    it('counts each outcome under its own label value, and no other', async () => {
+      for (const outcome of BRIDGE_CACHE_POLICY_OUTCOMES) {
+        const m = new ProxyMetrics();
+        m.recordBridgeCachePolicy(outcome);
+        expect(await seriesOf(m, POLICY)).toEqual([`${POLICY}{outcome="${outcome}"} 1`]);
+        expect(await seriesOf(m, TOKENS)).toEqual([]);
+      }
+    });
+
+    it('adds the tokens of each kind under its own label value, and no other', async () => {
+      for (const kind of BRIDGE_CACHE_TOKEN_KINDS) {
+        const m = new ProxyMetrics();
+        m.recordBridgeCacheTokens(kind, 8_000);
+        m.recordBridgeCacheTokens(kind, 500);
+        expect(await seriesOf(m, TOKENS)).toEqual([`${TOKENS}{kind="${kind}"} 8500`]);
+        expect(await seriesOf(m, POLICY)).toEqual([]);
+      }
+    });
+
+    it('carries `outcome` and `kind` as the only label names in a scrape', async () => {
+      const m = new ProxyMetrics();
+      for (const outcome of BRIDGE_CACHE_POLICY_OUTCOMES) m.recordBridgeCachePolicy(outcome);
+      for (const kind of BRIDGE_CACHE_TOKEN_KINDS) m.recordBridgeCacheTokens(kind, 1);
+      const policy = await seriesOf(m, POLICY);
+      const tokens = await seriesOf(m, TOKENS);
+      expect(policy).toHaveLength(BRIDGE_CACHE_POLICY_OUTCOMES.length);
+      expect(tokens).toHaveLength(BRIDGE_CACHE_TOKEN_KINDS.length);
+      for (const line of policy) expect(line).toMatch(/^[a-z_]+\{outcome="[a-z_]+"\} 1$/);
+      for (const line of tokens) expect(line).toMatch(/^[a-z_]+\{kind="[a-z0-9_]+"\} 1$/);
+    });
+
+    it('moves nothing for an amount that is not a positive number', async () => {
+      const m = new ProxyMetrics();
+      m.recordBridgeCacheTokens('read', 100);
+      for (const bad of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        expect(() => m.recordBridgeCacheTokens('read', bad)).not.toThrow();
+        expect(() => m.recordBridgeCacheTokens('fresh', bad)).not.toThrow();
+      }
+      expect(await seriesOf(m, TOKENS)).toEqual([`${TOKENS}{kind="read"} 100`]);
+    });
+
+    it('cannot express a value outside the closed sets (a compile-time fact)', () => {
+      const never = (m: ProxyMetrics): void => {
+        // @ts-expect-error an unknown outcome does not type-check
+        m.recordBridgeCachePolicy('bogus');
+        // @ts-expect-error nor does an unknown token kind
+        m.recordBridgeCacheTokens('write', 1);
+      };
+      expect(never).toBeInstanceOf(Function);
     });
   });
 });

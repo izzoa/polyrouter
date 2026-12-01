@@ -36,6 +36,7 @@ export {
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_BRIDGE_CACHE_TTLS,
   TIER_HEADER_NAME,
   TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
@@ -48,6 +49,7 @@ export type {
   RuleMatchType,
   SemanticWorkloadClass,
   StructuralWorkloadClass,
+  TierBridgeCacheTtl,
   TierInteractiveMode,
   WorkloadClass,
   WorkloadSource,
@@ -101,6 +103,7 @@ export {
   BATCH_COMPLETION_WINDOW_MS,
   BATCH_COMPLETION_WINDOW_TEXT,
   BATCH_ENDPOINTS,
+  BATCH_JOB_CACHE_TTLS,
   BATCH_JOB_ERROR_KINDS,
   BATCH_JOB_NON_TERMINAL_STATUSES,
   BATCH_JOB_ORIGINS,
@@ -111,12 +114,17 @@ export {
 } from './batch-jobs';
 export type {
   BatchEndpoint,
+  BatchJobCacheTtl,
   BatchJobErrorKind,
   BatchJobOrigin,
   BatchJobStatus,
   BatchJobTerminalStatus,
 } from './batch-jobs';
 export type { AttemptFailureEntry } from './attempt-failures';
+export { CACHE_WRITE_1H_BASES, DOCUMENTED_1H_WRITE_RULE } from './pricing-rules';
+export type { CacheWrite1hBasis } from './pricing-rules';
+export { breakEvenShare } from './bridge-economics';
+export type { BreakEven, BreakEvenRates } from './bridge-economics';
 export type {
   RouteCapability,
   RouteClamp,

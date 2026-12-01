@@ -95,9 +95,27 @@ describe('loadRoutingSnapshot', () => {
       ]);
       const { snapshot } = await loadRoutingSnapshot(port, principal);
       expect(snapshot.tiers).toEqual([
-        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't2', key: 'overnight', interactiveMode: 'bridge', bridgeDrainUntil: until },
-        { id: 't3', key: 'drained', interactiveMode: 'refuse', bridgeDrainUntil: until },
+        {
+          id: 't1',
+          key: 'default',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeCacheTtl: 'keep',
+        },
+        {
+          id: 't2',
+          key: 'overnight',
+          interactiveMode: 'bridge',
+          bridgeDrainUntil: until,
+          bridgeCacheTtl: 'keep',
+        },
+        {
+          id: 't3',
+          key: 'drained',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: until,
+          bridgeCacheTtl: 'keep',
+        },
       ]);
     });
 
@@ -120,8 +138,20 @@ describe('loadRoutingSnapshot', () => {
       ]);
       const { snapshot } = await loadRoutingSnapshot(port, principal);
       expect(snapshot.tiers).toEqual([
-        { id: 't1', key: 'default', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't2', key: 'odd', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        {
+          id: 't1',
+          key: 'default',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeCacheTtl: 'keep',
+        },
+        {
+          id: 't2',
+          key: 'odd',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeCacheTtl: 'keep',
+        },
       ]);
     });
 
@@ -136,6 +166,36 @@ describe('loadRoutingSnapshot', () => {
       expect(touched.filter((t) => t === 'models')).toHaveLength(1);
       expect(touched.filter((t) => t === 'entries')).toHaveLength(2);
       expect(touched).toHaveLength(5);
+    });
+  });
+
+  describe("the tier's cache lifetime (add-bridge-cache-policy)", () => {
+    it('loads a stored 1h as 1h and anything else as keep, from the one tiers read', async () => {
+      const { port } = build('any', [
+        { id: 't1', key: 'overnight', bridgeCacheTtl: '1h' },
+        { id: 't2', key: 'default', bridgeCacheTtl: 'keep' },
+        // a stale read or an unknown value must never opt a tier into the one-hour policy.
+        { id: 't3', key: 'absent' },
+        { id: 't4', key: 'odd', bridgeCacheTtl: '5m' },
+        { id: 't5', key: 'nulled', bridgeCacheTtl: null },
+      ]);
+      const { snapshot } = await loadRoutingSnapshot(port, principal);
+      expect(snapshot.tiers.map((t) => t.bridgeCacheTtl)).toEqual([
+        '1h',
+        'keep',
+        'keep',
+        'keep',
+        'keep',
+      ]);
+    });
+
+    it('makes no additional persistence call for it', async () => {
+      const without = build('any', [{ id: 't1', key: 'overnight' }]);
+      await loadRoutingSnapshot(without.port, principal);
+      const with1h = build('any', [{ id: 't1', key: 'overnight', bridgeCacheTtl: '1h' }]);
+      await loadRoutingSnapshot(with1h.port, principal);
+      expect(with1h.touched).toEqual(without.touched);
+      expect(with1h.touched).toHaveLength(4);
     });
   });
 });

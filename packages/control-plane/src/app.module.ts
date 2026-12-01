@@ -12,7 +12,11 @@ import { BatchModule } from './batch/batch.module';
 // BATCH_BRIDGE_POLL_INTERVAL_MS knobs with the config registry so that an out-of-bound value
 // fails boot by name even before the bridge module (which reads them) is wired in.
 import './bridge/bridge.config';
+// add-bridge-cache-policy: the same for the bridge's cache-policy knobs, which live in a schema
+// of their own.
+import './bridge/bridge-cache.config';
 import { BatchPollerModule } from './batch/batch-poller.module';
+import { BridgeCacheModule } from './bridge/bridge-cache.module';
 import { BodyCaptureModule } from './body-capture/body-capture.module';
 import { BudgetsModule } from './budgets/budgets.module';
 import { BudgetSchedulerModule } from './budgets/budget-scheduler.module';
@@ -51,6 +55,7 @@ import { SubscriptionPresetsModule } from './subscription-presets/subscription-p
     ProxyModule,
     BatchModule,
     BatchPollerModule,
+    BridgeCacheModule,
     RecordingModule,
     NotificationsModule,
     ObservabilityModule,

@@ -448,6 +448,65 @@ describe('notification channels — delivery core (#15a)', () => {
     expect(await waitFor(() => smtpAccept.messages.length === mails + 2)).toBe(true);
   }, 30_000);
 
+  // add-bridge-cache-policy task 10.3: "The alert is deduplicated per bucket and day"; "The event
+  // type is part of the closed vocabulary" (the subscription).
+  it('bridge_cache_below_breakeven: one delivery a day per bucket, only to a subscribed channel', async () => {
+    const principal = await newUser('bridge-cache');
+    const ownerUserId = (principal as { userId: string }).userId;
+    await svc.create(principal, {
+      name: 'cache subscribed',
+      kind: 'smtp',
+      eventsSubscribed: ['bridge_cache_below_breakeven'],
+      config: smtpConfig(smtpAccept.port),
+    });
+    await svc.create(principal, {
+      name: 'cache unsubscribed',
+      kind: 'apprise',
+      eventsSubscribed: ['bridge_failed'],
+      config: { urls: [`discord://id/${APPRISE_TOKEN}`] },
+    });
+    const producers = new NotificationProducers(notifications, inspectConn, {
+      mode: 'selfhosted',
+      allowedEndpoints: [],
+      systemSmtp: undefined,
+      failureThreshold: 3,
+      failureWindowMs: 900_000,
+      weeklyEnabled: false,
+      weeklyCron: '0 8 * * 1',
+    });
+    const mails = smtpAccept.messages.length;
+    const chats = apprise.requests.length;
+    const below = {
+      ownerUserId,
+      agentId: randomUUID(),
+      tier: `night-${randomUUID().slice(0, 8)}`,
+      modelId: randomUUID(),
+      model: 'claude-sonnet-5-5',
+      ttl: '1h',
+      day: '20261201',
+      readPercent: 60,
+      breakEvenPercent: 95,
+      turns: 20,
+      gapLe5mPercent: 40,
+      gapLe1hPercent: 35,
+      gapGt1hPercent: 25,
+    };
+    producers.bridgeCacheBelowBreakeven(below);
+    producers.bridgeCacheBelowBreakeven({ ...below, readPercent: 59, turns: 21 });
+    expect(await waitFor(() => smtpAccept.messages.length === mails + 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(smtpAccept.messages.length).toBe(mails + 1);
+    const mail = smtpAccept.messages[mails]!.data.replace(/=\r?\n/g, '').replace(/\r?\n/g, ' ');
+    expect(mail).toContain(below.tier);
+    expect(mail).toContain('claude-sonnet-5-5');
+    expect(mail).not.toContain(below.modelId);
+    // The unsubscribed channel heard nothing.
+    expect(apprise.requests.length).toBe(chats);
+    // The next day's bucket is a new lifecycle.
+    producers.bridgeCacheBelowBreakeven({ ...below, day: '20261202' });
+    expect(await waitFor(() => smtpAccept.messages.length === mails + 2)).toBe(true);
+  }, 30_000);
+
   it('isolates a failing channel: a healthy channel still delivers', async () => {
     const principal = await newUser('iso');
     const ownerUserId = (principal as { userId: string }).userId;

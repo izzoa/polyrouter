@@ -276,20 +276,20 @@ Each bridge answer is distinguishable in both protocols by its status and fixed 
 the Anthropic envelope renders no `code`. No message contains a tier key, model id, digest, spend
 figure or upstream text. Every `Retry-After` is whole seconds, at most 60.
 
-| Code                          | Status | Meaning                                                                                                                                                                 | `Retry-After`, `x-should-retry`                                                                                                                                                             |
-| ----------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `batch_pending`               | 429    | The hold ended and the turn has not finished. Retry; the retry attaches to it.                                                                                          | `BRIDGE_RETRY_AFTER_S` (10), `true`                                                                                                                                                         |
-| `bridge_capacity`             | 429    | A cap on open, held, concurrent or recently resubmitted work was reached.                                                                                               | The seconds until the oldest counted claim leaves the resubmission window, else `BRIDGE_RETRY_AFTER_S`; `true`                                                                              |
-| `batch_failed`                | 502    | The job ended with nothing to deliver, or its owner cancelled it.                                                                                                       | `BRIDGE_RETRY_AFTER_S`, `true`; for an owner's cancel, no `Retry-After` and `false`                                                                                                         |
-| `batch_expired`               | 504    | The last attempt expired, or was cancelled at the turn's deadline, with no result. A retry is new, capped work.                                                         | `BRIDGE_RETRY_AFTER_S`, `true`                                                                                                                                                              |
-| `bridge_client_unconfigured`  | 400    | The agent is not marked bridge-ready.                                                                                                                                   | none                                                                                                                                                                                        |
-| `batch_results_expired`       | 410    | The job finished but the provider no longer holds its results. A retry would be new paid work.                                                                          | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_not_supported`         | 400    | Batches are disabled on this instance, or no reserved entry can serve the request and the first has no batch API.                                                       | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_item_invalid`          | 400    | No reserved entry can serve the request, and the first refuses it because it carries an image or its `max_tokens` exceeds the model's output limit.                     | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_unbounded`             | 400    | A `block` budget applies, no reserved entry can serve the request, and the first has no bounded cost to reserve.                                                        | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_reserved_tier`         | 400    | The tier is batch-only and its bridge is off, so the request is refused as it always was.                                                                               | none                                                                                                                                                                                        |
-| _the provider's mapped error_ | varies | The turn ended on a create the provider rejected: no later entry was left, or the rejection describes the request. Same status, type and message as `POST /v1/batches`. | `false` for a deterministic kind (bad request, content or policy refusal, permission, unknown model); otherwise `true` with `BRIDGE_RETRY_AFTER_S`. Never the provider's own `Retry-After`. |
-| the draining `503`            | 503    | The server is shutting down.                                                                                                                                            | `PROXY_DRAIN_RETRY_AFTER_S` (60), `true`                                                                                                                                                    |
+| Code                          | Status | Meaning                                                                                                                                                                                                                        | `Retry-After`, `x-should-retry`                                                                                                                                                             |
+| ----------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `batch_pending`               | 429    | The hold ended and the turn has not finished. Retry; the retry attaches to it.                                                                                                                                                 | `BRIDGE_RETRY_AFTER_S` (10), `true`                                                                                                                                                         |
+| `bridge_capacity`             | 429    | A cap on open, held, concurrent or recently resubmitted work was reached.                                                                                                                                                      | The seconds until the oldest counted claim leaves the resubmission window, else `BRIDGE_RETRY_AFTER_S`; `true`                                                                              |
+| `batch_failed`                | 502    | The job ended with nothing to deliver, or its owner cancelled it.                                                                                                                                                              | `BRIDGE_RETRY_AFTER_S`, `true`; for an owner's cancel, no `Retry-After` and `false`                                                                                                         |
+| `batch_expired`               | 504    | The last attempt expired, or was cancelled at the turn's deadline, with no result. A retry is new, capped work.                                                                                                                | `BRIDGE_RETRY_AFTER_S`, `true`                                                                                                                                                              |
+| `bridge_client_unconfigured`  | 400    | The agent is not marked bridge-ready.                                                                                                                                                                                          | none                                                                                                                                                                                        |
+| `batch_results_expired`       | 410    | The job finished but the provider no longer holds its results. A retry would be new paid work.                                                                                                                                 | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_not_supported`         | 400    | Batches are disabled on this instance, or no reserved entry can serve the request and the first has no batch API.                                                                                                              | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_item_invalid`          | 400    | No reserved entry can serve the request, and the first refuses it because it carries an image, its `max_tokens` exceeds the model's output limit or its [cache markers break the provider's rules](#layouts-that-are-refused). | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_unbounded`             | 400    | A `block` budget applies, no reserved entry can serve the request, and the first has no bounded cost to reserve.                                                                                                               | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_reserved_tier`         | 400    | The tier is batch-only and its bridge is off, so the request is refused as it always was.                                                                                                                                      | none                                                                                                                                                                                        |
+| _the provider's mapped error_ | varies | The turn ended on a create the provider rejected: no later entry was left, or the rejection describes the request. Same status, type and message as `POST /v1/batches`.                                                        | `false` for a deterministic kind (bad request, content or policy refusal, permission, unknown model); otherwise `true` with `BRIDGE_RETRY_AFTER_S`. Never the provider's own `Retry-After`. |
+| the draining `503`            | 503    | The server is shutting down.                                                                                                                                                                                                   | `PROXY_DRAIN_RETRY_AFTER_S` (60), `true`                                                                                                                                                    |
 
 A failed item carries `x-should-retry: false` for a deterministic kind and `true` for any other,
 and never a `Retry-After`. When a turn [falls through](#which-model-serves), an earlier attempt's
@@ -323,7 +323,9 @@ names the tier goes to the first reserved entry only and never falls through.
 **Which entries can serve.** An entry is passed over, with no job and no cost, when its provider
 has no batch API; when the request carries an image and the entry's batch API takes text only
 (OpenRouter's does, and tool calls through it are not verified yet); when the request's
-`max_tokens` exceeds the model's output limit; or when a `block` budget applies and the job's cost
+`max_tokens` exceeds the model's output limit; when the request's cache markers
+[break the provider's rules](#layouts-that-are-refused) and the entry's batch API takes them; or
+when a `block` budget applies and the job's cost
 has no bound (no known batch rate, or no `max_tokens` and no known output limit). If no entry can
 serve, the request is refused at once with the first reserved entry's own refusal.
 
@@ -468,7 +470,8 @@ turn's row and the trail of its earlier attempts are.
   at its deadline with no result is recorded not billed.
 - **A block budget reserves each job's ceiling until that job ends**: the request's characters
   divided by 4 at the input rate the ceiling uses (the batch input rate, or the batch cache-write
-  rate where that is higher), plus its `max_tokens` (or the model's output cap) at the batch
+  rate where that is higher; an Anthropic item with a 1-hour cache marker
+  [reserves more](#the-reservation)), plus its `max_tokens` (or the model's output cap) at the batch
   output rate, at that entry's rates. An entry with no batch rate known is passed over, and the
   request is refused `400 batch_unbounded` only when no entry can serve it. A re-attach neither
   checks the budget nor reserves again, and a turn holds one reservation at a time.
@@ -480,6 +483,206 @@ turn's row and the trail of its earlier attempts are.
   Providers differ in how their batch API reports and reuses the prompt cache, so the break-even
   is not the same on every entry. Keep prompt caching on in the client.
 - Set a modest `max_tokens` for the agent. It shrinks the reservation.
+- A tier can ask Anthropic to keep a bridged turn's cache for an hour: see below.
+
+### Cache lifetime
+
+A bridged turn takes minutes to hours, and Anthropic's default cache lifetime is five minutes, so
+a cached prefix has often expired before the next turn. Anthropic also grants batch cache hits
+only "on a best-effort basis", with hit rates of "30 percent to 98 percent". A tier can ask for a
+one-hour lifetime instead. It is a trade: a 1-hour entry is written at twice the base input price
+(a five-minute one at 1.25 times), and the provider keeps your cached prompt state for an hour
+instead of five minutes. These provider facts are from Anthropic's
+[pricing](https://platform.claude.com/docs/en/about-claude/pricing),
+[prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and
+[batch processing](https://platform.claude.com/docs/en/build-with-claude/batch-processing) pages,
+retrieved 2026-11-26. **No part of this has been tried against a live provider**; what still needs
+a live check is marked _pending probe verification_.
+
+#### The tier setting
+
+`bridgeCacheTtl` is `keep` (the default) or `1h`. On the Routing page, the card of a tier whose
+bridge is on has a **Cache lifetime** control, **Keep the agent's own** or **1 hour**, and choosing
+1 hour states what it means before saving. The API form is `PATCH /api/routing/tiers/:id` with
+`{ "bridgeCacheTtl": "1h" }`. Every tier read returns the value. A tier is always created on
+`keep`, and the `default` tier can never use `1h`. The setting is stored independently of the
+bridge switch: it can be set before the tier is bridged, it is kept when the bridge is switched
+off, and it acts only while the tier bridges. Changing it never re-keys or re-submits a turn that
+is already waiting.
+
+The `PATCH` to `1h` answers `422`, naming the unmet condition, when:
+
+- the tier is `default`;
+- no batch-reserved entry is on a provider whose batch API takes a cache lifetime (only a
+  first-party Anthropic provider's does);
+- such an entry's batch input rate is unknown, so its 1-hour write cannot be priced. The message
+  names the entry; [The 1-hour write rate](#the-1-hour-write-rate) says how to supply the price.
+
+`keep` is always accepted. A later chain or price change is never refused because of the setting:
+the rate is checked again each time an item is submitted.
+
+#### What 1 hour changes
+
+It changes only bridged requests sent to an Anthropic entry. The synchronous path and
+`POST /v1/batches` items are never rewritten. On such a request, `ttl: "1h"` is set on the cache
+markers the client **already sent**, block markers and the request-level `cache_control` alike,
+and only when every marker is plain: `type: "ephemeral"`, no other field, and either no `ttl` or
+`ttl: "1h"`. Nothing is added, removed or moved. The request is sent exactly as the client wrote
+it when:
+
+- any marker says `ttl: "5m"`;
+- any marker has a shape polyrouter cannot read (another `type`, another `ttl` value, or another
+  field);
+- there is no marker at all.
+
+An OpenAI-protocol client sends no markers, so nothing changes for it. An OpenAI or OpenRouter
+entry drops markers, so `1h` changes nothing there.
+
+A client that writes `ttl: "1h"` itself keeps it on every tier, `keep` included. On an Anthropic
+entry that item is reserved as a 1-hour write, and its 1-hour cache writes are priced at the
+1-hour rate.
+
+#### What Claude Code sends
+
+Observed with Claude Code 2.1.333 against a local capture stub with a fake key, on 2026-12-01; no
+provider was called.
+
+| Claude Code setting               | Markers it sends | On a `1h` tier         |
+| --------------------------------- | ---------------- | ---------------------- |
+| none of these                     | no `ttl`         | upgraded to 1 hour     |
+| `ENABLE_PROMPT_CACHING_1H=1`      | `ttl: "1h"`      | sent as is             |
+| `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` | no `ttl`         | **upgraded to 1 hour** |
+| `FORCE_PROMPT_CACHING_5M=1`       | no `ttl`         | **upgraded to 1 hour** |
+| `DISABLE_PROMPT_CACHING=1`        | none             | left untouched         |
+
+Neither five-minute setting is visible in the request: both look exactly like the default. **To
+keep five-minute lifetimes, set the tier to `keep`.** The capture used `ANTHROPIC_API_KEY` and one
+`claude -p` request per setting; the recipe's `ANTHROPIC_AUTH_TOKEN`, interactive sessions and
+later turns of a conversation were not captured.
+
+#### The 1-hour write rate
+
+Anthropic documents a 1-hour cache write at twice the base input price and says its multipliers
+stack with the Batch API discount
+([pricing](https://platform.claude.com/docs/en/about-claude/pricing), retrieved 2026-11-26), but
+it prints no batch 1-hour figure, and LiteLLM's catalog carries none. polyrouter therefore prices
+the batch 1-hour write at **2 x the model's batch input rate, by Anthropic's documented rule**.
+This is a documented rule, not a published price, and it is _pending probe verification_: no
+billed batch item has been compared with it.
+
+- It applies to Anthropic's own models only, and to this one rate only. No other rate is computed.
+- It is labelled `documented_rule`, and the rule's page, <https://platform.claude.com/docs/en/about-claude/pricing>,
+  is stored with it: `cache_write_1h_basis` and `cache_write_1h_basis_url`, on the batch job and
+  on every ledger row (`request_log`, `request_attempt`) written from it. A recorded cost is never
+  recomputed.
+- A figure from a source (a pricing refresh or the bundled catalog) or from your own override
+  always wins over the rule.
+
+Turning `1h` on needs no override. If the `PATCH` says a batch price is unknown, press **Refresh
+now** on the Settings page in case the catalog has it by now, or supply it with
+`POST /api/pricing/:modelKey/override` (admin, self-hosted only), where the key is
+`anthropic:<model id>`. Give the batch pair, `batchInputPricePer1m` and `batchOutputPricePer1m`,
+and the rule applies to your batch input rate; `batchCacheWrite1hPricePer1m` states a different
+1-hour figure. **An override replaces the model's whole price row and freezes it against later
+refreshes**, so restate every rate and field you want to keep, the batch cache rates included
+(`inputPricePer1m` and `outputPricePer1m` are required). See
+[Self-hosting](./self-hosting.md#env-reference).
+
+If no rate resolves when an item is submitted, the item **degrades** to the client's own
+lifetimes: the request is neither refused nor delayed, and is counted `degraded_no_rate`.
+
+The rate is not only the bridge's: a `POST /v1/batches` item for an Anthropic model that writes at
+one hour now records a computed cost instead of an unknown one.
+
+#### The reservation
+
+Under a `block` budget, an item sent to Anthropic with a 1-hour marker reserves its input
+(characters / 4) at the 1-hour write rate, which is twice the batch input rate unless the model's
+price states another figure. That holds whether the client wrote the marker or the tier set it,
+and for `POST /v1/batches` items too. A bridged turn holds more of the budget until its job ends,
+and a `/v1/batches` job that fitted before may now be refused. An OpenAI or OpenRouter item drops
+the marker and reserves what it did before.
+
+#### Layouts that are refused
+
+The batch API checks its items only after the whole batch has been processed, so a bad cache
+layout would fail minutes to hours later, with nobody watching. polyrouter checks a bridged
+request first, on every tier whatever its setting, and as the client sent it. A layout is bad when
+it has more than 4 breakpoints (the request-level marker counts as one), a longer lifetime after a
+shorter one (a marker with no `ttl` counts as five minutes), or a request-level marker whose
+lifetime differs from the last block's. An entry whose batch API takes the markers cannot serve
+such a request; when no reserved entry can (an OpenAI or OpenRouter entry drops the markers, so it
+can), the request is refused at once with `400` `invalid_request_error`, code
+`batch_item_invalid`, `x-should-retry: false` and this message:
+
+```text
+this request cannot be served by a batch: its cache_control markers break the provider's rules (at most 4 breakpoints, the request-level one included; a longer lifetime before a shorter one, and the request-level marker's lifetime equal to the last block's)
+```
+
+Nothing is recorded or spent. A prompt shorter than the model's minimum cacheable length is never
+refused: the provider just does not cache it. `POST /v1/batches` items are not checked.
+
+#### Measuring it
+
+- **Counters.** For each agent, entry (model) and lifetime (`5m`, `1h` or `none`), polyrouter
+  keeps seven days of per-day (UTC) counters in Redis. Each recorded bridged item that succeeded
+  with reported usage adds one turn, its input, cache-read and cache-write tokens, and which gap
+  the agent left between its previous result on that entry and this submission (up to 5 minutes,
+  up to an hour, over an hour). An item that reported no cache figure, or one shorter than the
+  model's minimum, adds its turn and gap but no tokens. The counters hold token sums and counts
+  only, and are advisory: the ledger is the record.
+- **Reading them.** `GET /api/bridge/cache-stats?days=1..7` (default 7) answers your own agents'
+  rows: `agentId`, `modelId`, `ttl`, `turns`, `reported`, `small`, `inputTokens`,
+  `cacheReadTokens`, `cacheWrite5mTokens`, `cacheWrite1hTokens` and `gap`. The read share is
+  `cacheReadTokens` / `inputTokens`. It takes a dashboard session, not an agent key, and no
+  dashboard page shows it.
+- **Metrics.** `polyrouter_bridge_cache_policy_total{outcome}` counts what happened to each
+  submission on a `1h` tier: `applied`, `unchanged`, `no_markers`, `degraded_no_rate`,
+  `below_minimum`, `not_offered` (the entry takes no lifetime) or `policy_invalid_fallback` (the
+  rewrite itself failed the layout check and was discarded). `refused_layout` counts refused
+  requests on any tier. `polyrouter_bridge_cache_tokens_total{kind}` counts the input tokens of
+  successful bridged items whose usage the provider reported: `read`, `write_5m`, `write_1h` or
+  `fresh`.
+- **Alert.** `bridge_cache_below_breakeven` (**Batch caching not paying off** on a notification
+  channel) is sent to subscribed channels at most once a day per agent, entry and lifetime, when
+  at least `BRIDGE_CACHE_ALERT_MIN_TURNS` turns that day reported usage long enough to cache and
+  the share read from cache is below break-even. The break-even is the one the bridge dialog
+  shows. Where a batch cache read costs no less than a live one, no share breaks even and the
+  alert is sent once the turns are reached; with a rate unknown, nothing is sent. It is advice: it
+  writes no cost and changes nothing.
+
+#### Settings
+
+An invalid value fails the boot with an error that names the variable and never its value.
+
+| Variable                       | Default | Values                                                                           | What it does                                                                    |
+| ------------------------------ | ------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `BRIDGE_CACHE_ALERT_ENABLED`   | `true`  | `true` or `false`                                                                | The break-even alert. The counters, the read and the metrics run either way.    |
+| `BRIDGE_CACHE_ALERT_MIN_TURNS` | `20`    | a whole number, at least 1                                                       | How many turns in a day a share needs before it is judged.                      |
+| `BRIDGE_ANTHROPIC_BETA`        | empty   | up to 8 comma-separated values, each 1–64 of `A-Z a-z 0-9 . _ -`, with no spaces | The `anthropic-beta` header on a bridged Anthropic create with a 1-hour marker. |
+| `BRIDGE_OPENAI_CACHE_KEY`      | `off`   | `on` or `off`                                                                    | A `prompt_cache_key` on bridged items sent to OpenAI.                           |
+
+**The beta header** (_pending probe verification_). Anthropic's pages disagree: the
+[Claude Code gateway page](https://code.claude.com/docs/en/llm-gateway-protocol) says a 1-hour
+request in the Messages format needs an `extended-cache-ttl` value in `anthropic-beta`, while the
+API reference names none. Claude Code 2.1.333 does add `extended-cache-ttl-2025-04-11` to its own
+request when it asks for one hour (seen in the capture above), which shows what the client sends,
+not what the API needs. polyrouter never forwards a client's `anthropic-beta`. Whether a batch
+item needs a value has not been tested, so the variable is empty by default and no value is
+recommended. When set, it goes on the create of a bridged Anthropic job whose item carries a
+1-hour marker, and on no other call.
+
+**The OpenAI cache key** (_pending probe verification_). With `BRIDGE_OPENAI_CACHE_KEY=on`, a
+bridged item sent to OpenAI carries `prompt_cache_key`: `pck_` and 32 hex characters, a pseudonym
+of the owner alone (an HMAC of the owner id under `API_KEY_HMAC_SECRET`), the same for all of that
+owner's agents and tiers, whatever a tier's cache lifetime. It carries no prompt, name or email,
+and rotating the secret changes it. A client's own `prompt_cache_key` is never read or forwarded.
+Whether a batch item honours the key has not been tested;
+[OpenAI's guide](https://developers.openai.com/api/docs/guides/prompt-caching) says GPT-5.6 and
+later do not need one to cache well.
+
+OpenAI's 12-hour cache lifetime is **deferred**: it exists only on its Responses API, which a
+bridged item does not use.
 
 ## Privacy
 
@@ -490,9 +693,11 @@ the rule it follows is written down here.
   body on the job row (`batch_job.bridge_key`), scoped by owner, agent, tier and protocol and
   keyed from `API_KEY_HMAC_SECRET`, plus the `max_tokens` the client asked for. It is how a
   retry finds its job. It stores no prompt, no result, no client id, and no provider `custom_id`
-  (derived, never stored), and it keeps nothing in Redis. A bridged request is never
-  body-captured, whatever the capture mode. The result is read from the provider again at each
-  delivery and passes through memory only.
+  (derived, never stored), and no prompt-derived value goes to Redis: the
+  [cache counters](#measuring-it) there hold only token sums and counts under your owner, agent
+  and model ids, for seven days. A bridged request is never body-captured, whatever the capture
+  mode. The result is read from the provider again at each delivery and passes through memory
+  only.
   A turn that falls through moves the digest to its next job's row and erases it from the
   previous one in the same transaction, so a turn holds one copy at a time.
 - **It is erased.** A maintenance sweep sets `bridge_key` to NULL `BRIDGE_RESUBMIT_WINDOW_MS`
@@ -546,6 +751,9 @@ All series carry no id, key, tier or digest.
   one of the reasons of `bridge_failed`.
 - `polyrouter_bridge_hop_wait_seconds`: how long a turn was due for a hop before one was taken, on
   buckets from one second to 48 hours.
+
+The two cache series, `polyrouter_bridge_cache_policy_total` and
+`polyrouter_bridge_cache_tokens_total`, are described under [Measuring it](#measuring-it).
 
 A `bridge.hold` span records how each attempt waited and how it ended, and a `bridge.hop` span
 records each hop's trigger and outcome.

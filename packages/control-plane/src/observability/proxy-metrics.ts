@@ -54,6 +54,26 @@ export type BridgeOutcome =
   | 'refused'
   | 'capacity';
 
+/** What the bridge cache policy did with one bridged submission (add-bridge-cache-policy D15):
+ * the ONLY label of `polyrouter_bridge_cache_policy_total`. One per submission on a `1h` tier
+ * that reaches the policy step, plus `refused_layout` for a layout refusal on any tier. */
+export const BRIDGE_CACHE_POLICY_OUTCOMES = [
+  'applied',
+  'unchanged',
+  'no_markers',
+  'degraded_no_rate',
+  'below_minimum',
+  'refused_layout',
+  'policy_invalid_fallback',
+  'not_offered',
+] as const;
+export type BridgeCachePolicyOutcome = (typeof BRIDGE_CACHE_POLICY_OUTCOMES)[number];
+
+/** The input-token kinds of a landed bridged item (add-bridge-cache-policy D15): the ONLY
+ * label of `polyrouter_bridge_cache_tokens_total`. */
+export const BRIDGE_CACHE_TOKEN_KINDS = ['read', 'write_5m', 'write_1h', 'fresh'] as const;
+export type BridgeCacheTokenKind = (typeof BRIDGE_CACHE_TOKEN_KINDS)[number];
+
 /**
  * The proxy's Prometheus registry (#21, spec §3.2.6). One registry PER Nest app
  * (never prom-client's global default — Jest builds many apps per process, and a
@@ -220,6 +240,20 @@ export class ProxyMetrics {
     buckets: HOP_WAIT_BUCKETS,
     registers: [this.registry],
   });
+  /** The cache policy (add-bridge-cache-policy D15): two bounded series, each under one label
+   * from a closed list. No tenant, agent, tier, model, job or digest rides either. */
+  private readonly bridgeCachePolicy = new Counter({
+    name: 'polyrouter_bridge_cache_policy_total',
+    help: 'Bridge cache-policy decisions: applied, unchanged, no_markers, degraded_no_rate, below_minimum, refused_layout, policy_invalid_fallback, not_offered',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
+  private readonly bridgeCacheTokens = new Counter({
+    name: 'polyrouter_bridge_cache_tokens_total',
+    help: 'Input tokens of landed bridged items by cache kind: read, write_5m, write_1h, fresh',
+    labelNames: ['kind'] as const,
+    registers: [this.registry],
+  });
   private readonly batchPollLag = new Histogram({
     name: 'polyrouter_batch_poll_lag_seconds',
     help: 'Seconds between a batch job becoming pollable and the sweep reaching it',
@@ -335,6 +369,18 @@ export class ProxyMetrics {
   /** One bridge event (add-batch-bridge D19), counted when it happens. */
   recordBridge(outcome: BridgeOutcome): void {
     this.safe(() => this.bridgeRequests.inc({ outcome }));
+  }
+
+  /** One decision of the bridge cache policy (add-bridge-cache-policy D15). */
+  recordBridgeCachePolicy(outcome: BridgeCachePolicyOutcome): void {
+    this.safe(() => this.bridgeCachePolicy.inc({ outcome }));
+  }
+
+  /** Tokens of one kind on a landed bridged item; nothing for an amount that is not a positive
+   * number, so a missing or garbled figure moves no counter. */
+  recordBridgeCacheTokens(kind: BridgeCacheTokenKind, tokens: number): void {
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    this.safe(() => this.bridgeCacheTokens.inc({ kind }, tokens));
   }
 
   /** The non-terminal bridged jobs the bridged lane's latest sweep saw. */

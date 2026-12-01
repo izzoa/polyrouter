@@ -15,6 +15,7 @@ function tier(key: string): TierDto {
     interactiveMode: 'refuse',
     bridgeAttemptDeadlineMs: 10_800_000,
     bridgeTurnTotalMs: 86_400_000,
+    bridgeCacheTtl: 'keep',
   };
 }
 

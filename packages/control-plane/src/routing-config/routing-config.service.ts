@@ -1,4 +1,4 @@
-import { batchFactoryFor, type BatchSeamInput } from '@polyrouter/data-plane';
+import { batchCacheLeversFor, batchFactoryFor, type BatchSeamInput } from '@polyrouter/data-plane';
 import {
   ConflictException,
   Inject,
@@ -22,11 +22,13 @@ import {
   type ModelRow,
   type PersistencePort,
   type Principal,
+  type ProviderRow,
   type RoutingEntryRow,
   type RoutingRuleInsertInput,
   type RoutingRulePatch,
   type RoutingRuleRow,
   type RuleMatchType,
+  type TierBridgeCacheTtl,
   type TierInsertInput,
   type TierInteractiveMode,
   type TierPatch,
@@ -37,6 +39,8 @@ import {
 } from '@polyrouter/shared/server';
 import { ruleOrder } from '@polyrouter/data-plane';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../bridge/bridge.config';
+import { listedTwinOf } from '../pricing/listed-twin';
+import { PricingService } from '../pricing/pricing.service';
 import type {
   CreateRuleDto,
   CreateTierDto,
@@ -62,6 +66,10 @@ export interface SafeTier {
   /** The instance's `BRIDGE_TURN_TOTAL_MS`, the bound on a whole turn: read-only, derived from
    * configuration and never a tier column (add-bridge-fallback Q8). */
   bridgeTurnTotalMs: number;
+  /** The prompt-cache lifetime the tier's bridged items ask for (add-bridge-cache-policy):
+   * `keep` (the default) or `1h`. Returned on every tier read. Like the mode, it is stored
+   * independently of the bridge switch and has effect only while the tier bridges. */
+  bridgeCacheTtl: TierBridgeCacheTtl;
 }
 
 /** The PATCH answer. A PATCH to `refuse` also states how many of the tier's bridged jobs are
@@ -126,6 +134,8 @@ function toSafeTier(t: TierRow, bridgeTurnTotalMs: number): SafeTier {
     interactiveMode: t.interactiveMode === 'bridge' ? 'bridge' : 'refuse',
     bridgeAttemptDeadlineMs: t.bridgeAttemptDeadlineMs,
     bridgeTurnTotalMs,
+    // As above: anything but an explicit `1h` reads as `keep`.
+    bridgeCacheTtl: t.bridgeCacheTtl === '1h' ? '1h' : 'keep',
   };
 }
 
@@ -199,18 +209,38 @@ function toSafeRule(r: RoutingRuleRow): SafeRule {
   };
 }
 
+/** What the data plane's seam selectors read from a provider row, or null when it has no URL
+ * to select one by. */
+function seamInputOf(p: {
+  kind: string;
+  protocol: string;
+  baseUrl: string | null;
+}): BatchSeamInput | null {
+  if (p.baseUrl === null) return null;
+  return {
+    kind: p.kind as BatchSeamInput['kind'],
+    protocol: p.protocol as BatchSeamInput['protocol'],
+    baseUrl: p.baseUrl,
+  };
+}
+
 /** `/api/routing` service: tier / ordered-entry / rule CRUD, tenant-scoped
  * through the persistence port. No routing execution (that is #10). */
 /** Whether a provider row carries the batch adapter seam (add-batch-mode-routing). */
 function providerCanBatch(p: { kind: string; protocol: string; baseUrl: string | null }): boolean {
-  if (p.baseUrl === null) return false;
-  return (
-    batchFactoryFor({
-      kind: p.kind as BatchSeamInput['kind'],
-      protocol: p.protocol as BatchSeamInput['protocol'],
-      baseUrl: p.baseUrl,
-    }) !== undefined
-  );
+  const seam = seamInputOf(p);
+  return seam !== null && batchFactoryFor(seam) !== undefined;
+}
+
+/** Whether the provider's batch seam declares the cache TTL lever (add-bridge-cache-policy
+ * D4): the seam's own declaration, never a provider kind or URL test of this service's. */
+function providerHasTtlLever(p: {
+  kind: string;
+  protocol: string;
+  baseUrl: string | null;
+}): boolean {
+  const seam = seamInputOf(p);
+  return seam !== null && batchCacheLeversFor(seam)?.ttl === true;
 }
 
 @Injectable()
@@ -218,6 +248,7 @@ export class RoutingConfigService {
   constructor(
     @Inject(PERSISTENCE_PORT) private readonly db: PersistencePort,
     @Inject(BRIDGE_RUNTIME) private readonly bridge: Pick<BridgeRuntime, 'turnTotalMs'>,
+    private readonly pricing: PricingService,
   ) {}
 
   // --- tiers ---
@@ -262,11 +293,13 @@ export class RoutingConfigService {
     // `key` is intentionally absent — a tier key is immutable after creation.
     // Opting IN is judged against the stored chain BEFORE anything is written, so a refusal
     // changes nothing (not even a display name sent in the same body). Opting OUT is always
-    // accepted: switching the bridge off must never be blocked (add-batch-bridge D7).
+    // accepted: switching the bridge off must never be blocked (add-batch-bridge D7). The
+    // cache lifetime follows the same two rules: `1h` is gated, `keep` never is.
     if (dto.interactiveMode === 'bridge') await this.assertBridgeable(principal, id);
     if (dto.bridgeAttemptDeadlineMs !== undefined) {
       await this.assertWithinTurnTotal(principal, id, dto.bridgeAttemptDeadlineMs);
     }
+    if (dto.bridgeCacheTtl === '1h') await this.assertCacheTtlAllowed(principal, id);
     const patch: TierPatch = {
       ...(dto.displayName !== undefined ? { displayName: dto.displayName } : {}),
       ...(dto.description !== undefined ? { description: dto.description } : {}),
@@ -275,6 +308,8 @@ export class RoutingConfigService {
       ...(dto.bridgeAttemptDeadlineMs !== undefined
         ? { bridgeAttemptDeadlineMs: dto.bridgeAttemptDeadlineMs }
         : {}),
+      // Stored whatever the bridge switch says, and never cleared by it (add-bridge-cache-policy).
+      ...(dto.bridgeCacheTtl !== undefined ? { bridgeCacheTtl: dto.bridgeCacheTtl } : {}),
     };
     const row = await this.db.tiers.update(principal, id, patch);
     if (!row) throw new NotFoundException();
@@ -334,6 +369,54 @@ export class RoutingConfigService {
       throw new UnprocessableEntityException(
         "the provider of the tier's first batch entry has no batch API",
       );
+    }
+  }
+
+  /** The conditions for a tier to take the one-hour cache lifetime (add-bridge-cache-policy
+   * D5): not the seeded `default`; at least one batch-reserved entry on a provider whose batch
+   * seam declares the TTL lever; and a batch 1-hour write rate for EVERY such entry, because the
+   * bridge's walk may serve from any of them. Unreserved entries are not counted: the bridge
+   * never serves from one. Each unmet condition is a 422 that names it. The rate comes from the
+   * same resolution the submission's price snapshot uses, so a sourced figure and one computed
+   * by the documented rule count alike. Ownership is settled first (invariant 5). A later chain
+   * or price change is never refused for the setting: submission checks the rate again. */
+  private async assertCacheTtlAllowed(principal: Principal, id: string): Promise<void> {
+    const tier = await this.db.tiers.findById(principal, id);
+    if (!tier) throw new NotFoundException();
+    if (tier.key === DEFAULT_TIER_KEY) {
+      throw new UnprocessableEntityException(
+        'the default tier cannot use the one-hour cache lifetime',
+      );
+    }
+    const reserved = batchReservedEntries(await this.db.routingEntries.listForTier(principal, id));
+    const levered: { model: ModelRow; provider: ProviderRow }[] = [];
+    for (const entry of reserved) {
+      const model = await this.db.models.findById(principal, entry.modelId);
+      if (model === null) continue;
+      const provider = await this.db.providers.findById(principal, model.providerId);
+      if (provider !== null && providerHasTtlLever(provider)) levered.push({ model, provider });
+    }
+    if (levered.length === 0) {
+      throw new UnprocessableEntityException(
+        'the one-hour cache lifetime needs a batch entry on a provider whose batch API takes a cache lifetime (Anthropic): reserve such a model for batch first',
+      );
+    }
+    // The listed twin is the submission snapshot's last resort, so the gate reads the same one.
+    const models = await this.db.models.listForPrincipal(principal);
+    const now = new Date();
+    for (const { model, provider } of levered) {
+      const { snapshot } = await this.pricing.resolveBatchPricing(
+        model,
+        provider.baseUrl,
+        provider.kind,
+        now,
+        listedTwinOf(models, provider, model),
+      );
+      if (!Number.isFinite(snapshot?.cacheWrite1hPricePer1m)) {
+        throw new UnprocessableEntityException(
+          `the batch price of "${model.displayName ?? model.externalModelId}" is unknown, so its one-hour cache write cannot be priced: supply it as described in docs/batch-bridge.md under "Cache lifetime"`,
+        );
+      }
     }
   }
 

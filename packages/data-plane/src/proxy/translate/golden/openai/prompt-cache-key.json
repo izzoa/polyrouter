@@ -1,0 +1,129 @@
+{
+  "normalized": {
+    "model": "gpt-6.2-sol",
+    "system": [
+      {
+        "type": "text",
+        "text": "You are terse."
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hi."
+          }
+        ]
+      }
+    ],
+    "params": {
+      "maxOutputTokens": 64
+    },
+    "promptCacheKey": "pck_00112233445566778899aabbccddeeff"
+  },
+  "openai": {
+    "model": "gpt-6.2-sol",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are terse."
+      },
+      {
+        "role": "user",
+        "content": "Hi."
+      }
+    ],
+    "max_completion_tokens": 64,
+    "prompt_cache_key": "pck_00112233445566778899aabbccddeeff"
+  },
+  "anthropic": {
+    "model": "gpt-6.2-sol",
+    "system": "You are terse.",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hi."
+          }
+        ]
+      }
+    ],
+    "max_tokens": 64
+  },
+  "responses": {
+    "model": "gpt-6.2-sol",
+    "instructions": "You are terse.",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Hi."
+          }
+        ]
+      }
+    ],
+    "store": false,
+    "stream": false
+  },
+  "clientKey": {
+    "request": {
+      "model": "gpt-6.2-sol",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are terse."
+        },
+        {
+          "role": "user",
+          "content": "Hi."
+        }
+      ],
+      "max_completion_tokens": 64,
+      "prompt_cache_key": "client-chosen"
+    },
+    "normalized": {
+      "model": "gpt-6.2-sol",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are terse."
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Hi."
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 64
+      }
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are terse."
+        },
+        {
+          "role": "user",
+          "content": "Hi."
+        }
+      ],
+      "max_completion_tokens": 64
+    }
+  }
+}

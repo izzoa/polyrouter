@@ -50,4 +50,16 @@ describe('translation module is pure (no I/O)', () => {
       expect(src).not.toMatch(/new Date\s*\(/);
     }
   });
+
+  // add-bridge-cache-policy: a transform that picks a cache lifetime has to give a retry
+  // the same item, so nothing in this module may draw on randomness.
+  it('uses no randomness', () => {
+    const forbidden = [/Math\.random/, /randomUUID/, /randomBytes/];
+    for (const file of files) {
+      const src = readFileSync(file, 'utf8');
+      for (const re of forbidden) {
+        expect({ file, matched: re.test(src) }).toEqual({ file, matched: false });
+      }
+    }
+  });
 });

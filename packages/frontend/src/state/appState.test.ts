@@ -79,6 +79,8 @@ function mkModel(id: string): ModelDto {
     effectivePrice: {
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
       inputPricePer1m: 1,
       outputPricePer1m: 2,
       isFree: false,
@@ -140,6 +142,7 @@ function routingFake(): FakeApiClient {
       interactiveMode: 'refuse',
       bridgeAttemptDeadlineMs: 10_800_000,
       bridgeTurnTotalMs: 86_400_000,
+      bridgeCacheTtl: 'keep',
       id: 't1',
       key: 'default',
       displayName: 'Default',
@@ -1010,6 +1013,90 @@ describe('a tier’s bridge deadline (add-bridge-fallback)', () => {
   });
 });
 
+describe('a tier’s bridged cache lifetime (add-bridge-cache-policy)', () => {
+  const ANTHROPIC_MODEL = 'm1';
+  /** A bridged tier whose one reserved model's provider takes a cache lifetime. */
+  const bridged = (over: Partial<ModelDto> = {}): FakeApiClient => {
+    const fake = routingFake();
+    fake.tiers = [{ ...fake.tiers[0]!, id: 't1', key: 'nightly', interactiveMode: 'bridge' }];
+    fake.tierEntries = { t1: [{ ...mkEntry('t1', ANTHROPIC_MODEL, 0), mode: 'batch' }] };
+    fake.models = {
+      p1: [
+        {
+          ...mkModel(ANTHROPIC_MODEL),
+          batchEffectivePrice: {
+            inputPricePer1m: 1,
+            outputPricePer1m: 5,
+            cacheReadPricePer1m: 0.1,
+            cacheWritePricePer1m: 1.25,
+            cacheWrite1hPricePer1m: null,
+            cacheWrite1hBasis: null,
+            isFree: false,
+            source: 'refresh',
+            estimated: false,
+          },
+          ...over,
+        },
+      ],
+    };
+    fake.providers = [
+      { id: 'p1', kind: 'api_key', protocol: 'anthropic_compatible' } as ProviderDto,
+    ];
+    return fake;
+  };
+  const patches = (fake: FakeApiClient): unknown[] =>
+    fake.callLog.filter((c) => c.method === 'updateTier').map((c) => c.args[1]);
+
+  it('PATCHes the lifetime alone, both ways, and keeps the server’s value', async () => {
+    const fake = bridged();
+    const s = createAppStore(fake);
+    await s.loadRouting();
+    await expect(s.setTierBridgeCacheTtl(s.state.routingTiers[0]!, '1h')).resolves.toEqual({
+      ok: true,
+      openBridgedJobs: null,
+    });
+    // No interactive mode and no deadline travel with it.
+    expect(patches(fake)).toEqual([{ bridgeCacheTtl: '1h' }]);
+    expect(s.state.routingTiers[0]).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeCacheTtl: '1h',
+    });
+    await s.setTierBridgeCacheTtl(s.state.routingTiers[0]!, 'keep');
+    expect(patches(fake)).toEqual([{ bridgeCacheTtl: '1h' }, { bridgeCacheTtl: 'keep' }]);
+    expect(s.state.routingTiers[0]?.bridgeCacheTtl).toBe('keep');
+  });
+
+  it('returns a refusal’s message and leaves the tier as it was', async () => {
+    const fake = bridged({ batchEffectivePrice: null });
+    const s = createAppStore(fake);
+    await s.loadRouting();
+    const before = { ...s.state.routingTiers[0]! };
+    await expect(s.setTierBridgeCacheTtl(before, '1h')).resolves.toEqual({
+      ok: false,
+      message:
+        'the batch price of "ext-m1" is unknown, so its one-hour cache write cannot be priced: ' +
+        'supply it as described in docs/batch-bridge.md under "Cache lifetime"',
+    });
+    expect(s.state.routingTiers[0]).toEqual(before);
+
+    // No entry on a provider whose batch API takes a lifetime, then the default tier.
+    fake.providers = [{ id: 'p1', kind: 'api_key', protocol: 'openai_compatible' } as ProviderDto];
+    await expect(s.setTierBridgeCacheTtl(before, '1h')).resolves.toMatchObject({
+      ok: false,
+      message: expect.stringContaining('whose batch API takes a cache lifetime') as unknown,
+    });
+    fake.tiers = fake.tiers.map((t) => ({ ...t, key: 'default' }));
+    await expect(s.setTierBridgeCacheTtl(before, '1h')).resolves.toEqual({
+      ok: false,
+      message: 'the default tier cannot use the one-hour cache lifetime',
+    });
+    expect(s.state.routingTiers[0]?.bridgeCacheTtl).toBe('keep');
+    // `keep` is never gated.
+    await expect(s.setTierBridgeCacheTtl(before, 'keep')).resolves.toMatchObject({ ok: true });
+  });
+});
+
 describe('budgets (real CRUD)', () => {
   it('creates an alert budget with channel wiring', async () => {
     const fake = new FakeApiClient({ session: DEFAULT_SESSION });
@@ -1465,6 +1552,7 @@ describe('E12.4 — the setup guide does not wipe an existing default-tier chain
         interactiveMode: 'refuse',
         bridgeAttemptDeadlineMs: 10_800_000,
         bridgeTurnTotalMs: 86_400_000,
+        bridgeCacheTtl: 'keep',
         id: 'tier-default',
         key: 'default',
         displayName: 'Default',

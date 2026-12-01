@@ -22,7 +22,13 @@ import type {
   TierRow,
 } from './db/schema';
 import type { Principal } from './tenancy';
-import type { BatchEndpoint, BatchJobErrorKind, BatchJobStatus } from '../batch-jobs';
+import type {
+  BatchEndpoint,
+  BatchJobCacheTtl,
+  BatchJobErrorKind,
+  BatchJobStatus,
+} from '../batch-jobs';
+import type { CacheWrite1hBasis } from '../pricing-rules';
 import type { PriceMode } from './pricing/resolve';
 import type { BudgetProgressResponse } from '../budget-progress';
 
@@ -445,11 +451,21 @@ export interface BatchJobInsertInput {
   /** The 1-hour cache-write rate of the batch snapshot (add-batch-cache-pricing);
    * null = unknown. Required so a submit path cannot forget to copy it. */
   cacheWrite1hPriceSnapshot: number | null;
+  /** The provenance of that rate and the page that documents it
+   * (add-bridge-cache-policy): `documented_rule` and the URL when it was computed by a
+   * provider's documented rule, both null when it is sourced or absent. Required, like
+   * the rate. */
+  cacheWrite1hBasis: CacheWrite1hBasis | null;
+  cacheWrite1hBasisUrl: string | null;
   priceVersionId: string | null;
   priceSource: string | null;
   /** Integer µ$; null = no finite ceiling (admitted under no `block` budget). */
   reservedCeilingMicros: number | null;
   completionWindowMs: number;
+  /** The cache lifetime a bridged attempt's item carries (add-bridge-cache-policy), fixed at
+   * this insert. Absent or null: no marker, a seam with no lifetime lever, or a `/v1/batches`
+   * job, which never holds one. */
+  cacheTtl?: BatchJobCacheTtl | null;
 }
 
 /** The system-owned columns a job's lifecycle writes (submit → poll → settle).

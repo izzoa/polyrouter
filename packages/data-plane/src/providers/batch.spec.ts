@@ -17,6 +17,7 @@ const limits = (textOnly: boolean): BatchLimits => ({
   completionWindowMs: 86_400_000,
   textOnly,
   echoesJobId: false,
+  cacheLevers: { ttl: false, cacheKey: false },
 });
 
 const TEXT_ONLY = limits(true);
@@ -35,6 +36,21 @@ const req = (over: Partial<NormalizedRequest> = {}): NormalizedRequest => ({
   messages: [{ role: 'user', content: [text('hello')] }],
   params: {},
   ...over,
+});
+
+describe('BatchLimits — every seam states its cache levers (add-bridge-cache-policy)', () => {
+  it('cannot be written without the declaration', () => {
+    // @ts-expect-error `cacheLevers` is REQUIRED, so a new factory states it at compile time.
+    const missing: BatchLimits = {
+      maxItems: null,
+      maxBytes: null,
+      customIdPattern: null,
+      completionWindowMs: 86_400_000,
+      textOnly: false,
+      echoesJobId: false,
+    };
+    expect(missing.cacheLevers).toBeUndefined();
+  });
 });
 
 describe('violatesBatchLimits — a text-only batch seam', () => {

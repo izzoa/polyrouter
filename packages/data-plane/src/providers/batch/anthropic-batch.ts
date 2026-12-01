@@ -9,7 +9,13 @@ import { BATCH_COMPLETION_WINDOW_MS } from '@polyrouter/shared';
  * `custom_id` must match `^[a-zA-Z0-9_-]{1,64}$`.
  */
 import type { NormalizedResponse } from '../../proxy/translate';
-import type { BatchCounts, BatchItemOutcome, BatchListEntry, BatchUpstreamStatus } from '../batch';
+import type {
+  BatchCounts,
+  BatchItemOutcome,
+  BatchListEntry,
+  BatchUpstreamStatus,
+  CacheLevers,
+} from '../batch';
 import type { ProviderErrorKind } from '../errors';
 import { joinUrl } from '../http';
 import { bytesOf, readJsonLines } from './json-stream';
@@ -99,6 +105,9 @@ const RETENTION_MS = 29 * 86_400_000;
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
 
 export const ANTHROPIC_CUSTOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** A Messages item carries `cache_control` with a lifetime, and has no cache key. */
+export const ANTHROPIC_CACHE_LEVERS: CacheLevers = { ttl: true, cacheKey: false };
 
 interface MessageBatchMeta {
   readonly id: string;
@@ -216,6 +225,7 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
       textOnly: false,
       // A Message Batch echoes nothing polyrouter attached: only a match can find a job.
       echoesJobId: false,
+      cacheLevers: ANTHROPIC_CACHE_LEVERS,
     },
 
     async submit(input, ctx) {
@@ -229,10 +239,18 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
         }
       })();
       const body = streamJsonDocument({}, 'requests', items);
+      // The configured beta values ride this create and no other call (add-bridge-cache-policy).
+      const beta = input.betaHeaders ?? [];
       const { res, dispose } = await batchCall(
         t,
         batches,
-        { method: 'POST', body, notFoundIsBatch: false, idempotencyKey: input.jobId },
+        {
+          method: 'POST',
+          body,
+          notFoundIsBatch: false,
+          idempotencyKey: input.jobId,
+          ...(beta.length > 0 ? { headers: { 'anthropic-beta': beta.join(',') } } : {}),
+        },
         ctx,
       );
       try {

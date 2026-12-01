@@ -214,6 +214,8 @@ healthcheck:
 | `PROXY_STREAM_HEARTBEAT_MS` / `PROXY_STREAM_EARLY_COMMIT_MS`                                              | `15000` / `20000`                     | Stream keepalives: a keepalive after this much client-facing silence on a streaming response, and an early `200` + SSE headers (then keepalives) when no first token has arrived by the second value — so a CDN/proxy idle limit (Cloudflare ~100s) never drops a slow or thinking stream. Each must be `0` (off) or below 60000. With the early commit on, a stream that fails **after** it gets its error inside the stream instead of an HTTP status; `PROXY_STREAM_EARLY_COMMIT_MS=0` restores status codes for every pre-first-token failure. See [Behind a reverse proxy or CDN](#behind-a-reverse-proxy-or-cdn) |
 | `PROXY_DRAIN_RETRY_AFTER_S`                                                                               | `60`                                  | Seconds in the `Retry-After` header of the `503` that refuses new requests while the server is shutting down, so clients retry after the restart instead of failing the turn. Whole seconds, **1–60** (boot fails naming the variable otherwise). 60 is the ceiling because it is the largest delay common SDKs and Claude Code honour; beyond it they stop honouring the header or give up. Lower it if your container restarts faster.                                                                                                                                                                               |
 | `BRIDGE_*` (13 variables) / `BATCH_BRIDGE_POLL_INTERVAL_MS`                                               | see [Batch bridge](#batch-bridge)     | Sizing and bounds for the opt-in batch bridge: the hold and retry delay, the claim windows, the resubmission, open-job, held-connection and slot caps, the bridged poll lane, and the total time of a turn that falls back across a tier's entries with the least of it a further attempt needs. They change nothing until an owner turns the bridge on for a tier.                                                                                                                                                                                                                                                    |
+| `BRIDGE_CACHE_ALERT_ENABLED` / `BRIDGE_CACHE_ALERT_MIN_TURNS`                                             | `true` / `20`                         | The batch bridge's break-even cache alert, and the turns in a day it waits for. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `BRIDGE_ANTHROPIC_BETA` / `BRIDGE_OPENAI_CACHE_KEY`                                                       | unset / `off`                         | An optional `anthropic-beta` header on a bridged 1-hour create, and an optional OpenAI cache key. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `SEMANTIC_MODEL_PATH`                                                                                     | unset                                 | Opt-in **Layer 2 semantic embedder**: path to a local model bundle (see the semantic-layer section) — pair it with `semantic` in `ROUTING_AUTO_LAYERS`. Also enables the semantic **workload** source (`research` / `writing`). Unset = the module is absent entirely; a set-but-broken path fails boot loudly                                                                                                                                                                                                                                                                                                         |
 | `EVENTS_ENABLED`                                                                                          | `true`                                | Dashboard live event stream (`GET /api/events`). `false` turns it off entirely and the dashboard stays on its normal polling refresh — no feature is lost, only push                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `EVENTS_HEARTBEAT_MS`                                                                                     | `25000`                               | Keep-alive interval; must stay under your proxy's idle-reap window (boot fails if ≥ 60s). Also bounds how fast a revoked session's open stream is closed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -224,18 +226,19 @@ healthcheck:
 > **Batch and cache pricing.** The price catalog carries the rates a cached batch item needs:
 > the batch pair, the batch cache-read and cache-write rates, and the synchronous 1-hour
 > cache-write rate. They all come from LiteLLM's catalog, through the bundled snapshot and the
-> refresh above. Nothing is curated or computed from a multiplier, so a cached batch item is
-> priced once the catalog carries its batch cache rates, and a rate no source publishes stays
-> unknown. A batch submitted before an upgrade keeps the prices it was submitted with and is
-> never re-priced.
+> refresh above. With the one exception below, nothing is curated or computed from a multiplier,
+> so a cached batch item is priced once the catalog carries its batch cache rates, and a rate no
+> source publishes stays unknown. A batch submitted before an upgrade keeps the prices it was
+> submitted with and is never re-priced.
 >
 > - **After upgrading,** an admin may press **Refresh now** (Settings page) to pick the new rates
 >   up at once instead of at the next daily pull.
-> - **Anthropic's batch 1-hour cache-write rate is published by no source today.** A batch item
->   that writes the cache at the 1-hour TTL records an unknown cost (`null`) rather than an
->   understated one, until an override supplies the rate; like any unknown cost it counts as
->   zero against a budget. `POST /api/pricing/:modelKey/override` accepts the rate as
->   `batchCacheWrite1hPricePer1m`.
+> - **The one exception: Anthropic's batch 1-hour cache write.** No source publishes it, so it is
+>   computed as 2 x the model's batch input rate from Anthropic's documented rule, labelled
+>   `documented_rule` and stored with the rule's page on the job and the rows it prices. It is not
+>   a published price, and no billed item has been compared with it yet. A sourced figure wins, and
+>   so does `batchCacheWrite1hPricePer1m` in `POST /api/pricing/:modelKey/override`. See
+>   [The 1-hour write rate](./batch-bridge.md#the-1-hour-write-rate).
 > - **An override replaces the whole price set.** It appends a new `manual` version in which
 >   every rate and every other field it omits (context window, output cap, capability flags)
 >   becomes unknown, and a batch cache rate is accepted only with the batch pair in the same
@@ -243,15 +246,16 @@ healthcheck:
 >   refresh writes that model again, and no endpoint releases it.
 > - **If you overrode a model's batch pair before upgrading** (for example Claude Sonnet 5.5,
 >   which an earlier release could not price for batch), you get none of this release's batch
->   cache rates for it, and its cached batch items keep recording an unknown cost. Re-submit the
+>   cache rates for it (only an Anthropic model's 1-hour write, computed from your batch input),
+>   and its cached batch items keep recording an unknown cost. Re-submit the
 >   override with the full set: the synchronous pair and cache rates, the batch pair, and the
 >   batch cache rates, plus any context window, output cap or capability flags you want to
 >   keep. For `anthropic:claude-sonnet-5-5` the rates, per 1M tokens, are `inputPricePer1m` 2,
 >   `outputPricePer1m` 10, `cacheReadPricePer1m` 0.1, `cacheWritePricePer1m` 2.5,
 >   `cacheWrite1hPricePer1m` 4, `batchInputPricePer1m` 1, `batchOutputPricePer1m` 5,
 >   `batchCacheReadPricePer1m` 0.05 and `batchCacheWritePricePer1m` 1.25. Without an override,
->   Sonnet 5.5 is priced for batch by the bundle and the refresh, with its batch 1-hour write
->   unknown.
+>   Sonnet 5.5 is priced for batch by the bundle and the refresh, its batch 1-hour write computed
+>   by the documented rule.
 > - **A failed batch item is recorded not billed** (`billed` false, `cost` 0, its input tokens
 >   still flagged as an estimate) when its result reports the failure: an Anthropic `errored`
 >   result, a non-2xx item response, an OpenAI error-file line such as `batch_expired`, or an
@@ -341,11 +345,23 @@ How long an attempt may run before the next entry is tried is **a tier setting, 
 exceed `BRIDGE_TURN_TOTAL_MS`; if you lower the total below a stored value, new attempts are cut
 at the total. See [Batch bridge](./batch-bridge.md#deadlines).
 
+The bridge's prompt-cache policy has four settings of its own, validated at boot like the ones
+above. Which lifetime a tier asks for is again a tier setting, not a variable. See
+[Cache lifetime](./batch-bridge.md#cache-lifetime).
+
+| Variable                       | Default | Bound                                                                       | Purpose                                                                                                                                                                                          |
+| ------------------------------ | ------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `BRIDGE_CACHE_ALERT_ENABLED`   | `true`  | `true` or `false`                                                           | Whether the `bridge_cache_below_breakeven` alert is sent. The counters, the stats read and the metrics run either way.                                                                           |
+| `BRIDGE_CACHE_ALERT_MIN_TURNS` | `20`    | at least 1                                                                  | How many turns in one day an agent, entry and lifetime needs before its cache-read share is judged.                                                                                              |
+| `BRIDGE_ANTHROPIC_BETA`        | unset   | up to 8 comma-separated values, each 1–64 of `A-Z a-z 0-9 . _ -`, no spaces | The `anthropic-beta` header on the create of a bridged Anthropic job that carries a 1-hour marker, and on no other call. Whether one is needed is not yet verified, and no value is recommended. |
+| `BRIDGE_OPENAI_CACHE_KEY`      | `off`   | `on` or `off`                                                               | A per-owner pseudonymous `prompt_cache_key` on bridged OpenAI items. Whether a batch item honours it is not yet verified.                                                                        |
+
 > **Compose pass-through.** The repo's `docker-compose.yml` forwards only the keys on its app
-> service's `environment:` allowlist, as described above, and the fourteen bridge settings are not
-> on it. A value in `.env` is silently ignored by a checkout or installer install until you add the
-> key there (a bare `BRIDGE_MAX_HELD:` line passes it through). The prebuilt-image example passes
-> every variable in `.env` through.
+> service's `environment:` allowlist, as described above, and neither the fourteen bridge settings
+> nor the four cache settings are on it. A value in `.env` is silently ignored by a checkout or
+> installer install until you add the key there (a bare `BRIDGE_MAX_HELD:` or
+> `BRIDGE_OPENAI_CACHE_KEY:` line passes it through). The prebuilt-image example passes every
+> variable in `.env` through.
 
 - **Upgrade:** two additive migrations run on boot: every existing tier stays at `refuse` with the
   default 3-hour deadline, every existing agent stays not bridge-ready, and every existing batch
@@ -388,6 +404,23 @@ at the total. See [Batch bridge](./batch-bridge.md#deadlines).
   A budget reservation the failed rows held is recomputed from the remaining open rows at the next
   reconcile. Digests stay on their rows until a newer image's sweep runs again. To remove them
   now, run `UPDATE batch_job SET bridge_key = NULL;`. The row and every other column stay.
+
+- **Cache-lifetime upgrade:** one more additive migration (`0053_white_lester`) adds
+  `tier.bridge_cache_ttl` and `batch_job.cache_ttl`, and the `cache_write_1h_basis` and
+  `cache_write_1h_basis_url` pair on `batch_job`, `request_log` and `request_attempt`, with five
+  CHECK constraints, no index and no backfill. Every tier reads `keep`; every existing job's
+  `cache_ttl` and every row's basis and URL are NULL.
+- **Cache-lifetime deploy:** no request's cache lifetime changes until an owner sets a tier to
+  `1h`. These do apply from the first boot, whatever the tiers say: a bridged request whose cache
+  markers break the provider's rules is refused at once; an Anthropic item carrying a 1-hour marker
+  reserves more under a `block` budget, `/v1/batches` items included; an Anthropic batch item that
+  writes at one hour records a cost by the documented rule instead of an unknown one, where the
+  model's batch input rate is known; and the cache counters and metrics start, with the break-even
+  alert going to channels subscribed to it.
+- **Cache-lifetime rollback:** nothing to run. An older image ignores every new column: a tier
+  stored `1h` behaves as `keep`, and jobs and ledger rows keep their recorded `cache_ttl`, basis
+  and URL. No recorded cost changes. A row the older image writes carries no basis, and the Redis
+  counters expire by themselves within seven days.
 
 ### Optional: the semantic embedder (Layer 2 foundation)
 

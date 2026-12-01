@@ -18,6 +18,10 @@ const usd = (n: number): string => `$${n < 1 ? n.toFixed(4).replace(/0+$/, '') :
  * native Anthropic provider has none at all — so "about half" would be an unsourced
  * price claim (invariant 4) and simply wrong wherever the real rate is not half.
  * When it cannot be resolved the text says so.
+ *
+ * A 1-hour cache-write rate gets a line only where polyrouter COMPUTED it from Anthropic's
+ * documented rule (add-bridge-cache-policy), so the reader never takes it for a published one.
+ * A sourced figure, no figure and no batch price add nothing.
  */
 export function batchHelpLines(model: ModelDto | undefined): string[] {
   const lines = [
@@ -40,6 +44,14 @@ export function batchHelpLines(model: ModelDto | undefined): string[] {
       `Batch ${usd(bp.inputPricePer1m)} / ${usd(bp.outputPricePer1m)} per 1M${
         bp.estimated ? ' (estimate)' : ''
       } — synchronous is ${sync}.`,
+    );
+  }
+  if (
+    bp?.cacheWrite1hBasis === 'documented_rule' &&
+    typeof bp.cacheWrite1hPricePer1m === 'number'
+  ) {
+    lines.push(
+      `1-hour cache write: ${usd(bp.cacheWrite1hPricePer1m)} per 1M, from Anthropic’s documented rule.`,
     );
   }
   return lines;
@@ -90,17 +102,22 @@ export function BatchModeHelp(props: Props) {
     if (!anchorEl) return;
     const r = anchorEl.getBoundingClientRect();
     const W = 300;
+    // The card's own height, which is known only while it is displayed; 160 before then.
+    const H = cardEl?.offsetHeight || 160;
     // Kept inside the viewport on both axes; flipped above the anchor when it would
     // otherwise run off the bottom.
     const left = Math.max(8, Math.min(r.left, window.innerWidth - W - 8));
     const below = r.bottom + 6;
-    const top = below + 160 > window.innerHeight ? Math.max(8, r.top - 166) : below;
+    const top = below + H > window.innerHeight ? Math.max(8, r.top - H - 6) : below;
     setBox({ left, top });
   };
 
   const reveal = (): void => {
     measure();
     setShown(true);
+    // Placed again now that it is displayed: how tall it is depends on how many lines this
+    // model's prices give it (add-bridge-cache-policy added one).
+    measure();
   };
 
   // The app scrolls `<main>`, not the window, and scroll does not bubble — so this is

@@ -173,6 +173,7 @@ describe('Anthropic batch adapter — create', () => {
       textOnly: false,
       // A Message Batch echoes nothing polyrouter attached.
       echoesJobId: false,
+      cacheLevers: { ttl: true, cacheKey: false },
     });
     expect(ANTHROPIC_CUSTOM_ID.test('req_2')).toBe(true);
     expect(ANTHROPIC_CUSTOM_ID.test('a'.repeat(64))).toBe(true);
@@ -453,6 +454,53 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
       ),
     );
     await expect(b2.status('msgbatch_1')).rejects.toMatchObject({ kind: 'unavailable' });
+  });
+});
+
+describe('Anthropic batch adapter — beta header values (add-bridge-cache-policy)', () => {
+  /** Every `anthropic-beta` key (any case) on a recorded call's headers. */
+  const betaOf = (h: Record<string, string>): [string, string][] =>
+    Object.entries(h).filter(([k]) => k.toLowerCase() === 'anthropic-beta');
+  const responder = (url: string): HttpResponse => {
+    if (url === BATCHES) return jsonResponse(create.response);
+    if (url.endsWith('?limit=100')) return jsonResponse(list);
+    if (url.endsWith('/results')) return jsonl(results.lines);
+    return jsonResponse(ended);
+  };
+  const input = { items, model: 'claude-sonnet-4-5', jobId: 'job-1' };
+
+  it('joins them into one anthropic-beta header on the create', async () => {
+    const { batch, calls } = build(responder);
+    await batch.submit({ ...input, betaHeaders: ['a', 'b'] });
+    expect(betaOf(calls[0]!.init.headers)).toEqual([['anthropic-beta', 'a,b']]);
+  });
+
+  it('sends none without values, or with an empty list', async () => {
+    const { batch, calls } = build(responder);
+    await batch.submit(input);
+    await batch.submit({ ...input, betaHeaders: [] });
+    expect(calls.map((c) => betaOf(c.init.headers))).toEqual([[], []]);
+  });
+
+  it('replaces a transport header differing only by case, never sending two', async () => {
+    const { client, calls } = recordingClient(responder);
+    const adapter = createAnthropicProviderAdapter(
+      { ...config, extraHeaders: { 'Anthropic-Beta': 'from-the-transport' } },
+      { httpClient: client, batch: createAnthropicBatchAdapter },
+    );
+    await adapter.batch!.submit({ ...input, betaHeaders: ['a'] });
+    expect(betaOf(calls[0]!.init.headers)).toEqual([['anthropic-beta', 'a']]);
+  });
+
+  it('sends it on no poll, results read, listing or cancel', async () => {
+    const { batch, calls } = build(responder);
+    await batch.submit({ ...input, betaHeaders: ['a'] });
+    await batch.status('msgbatch_x');
+    for await (const o of batch.results('msgbatch_x')) void o;
+    await batch.list();
+    await batch.cancel('msgbatch_x');
+    expect(calls).toHaveLength(5);
+    expect(calls.slice(1).map((c) => betaOf(c.init.headers))).toEqual([[], [], [], []]);
   });
 });
 

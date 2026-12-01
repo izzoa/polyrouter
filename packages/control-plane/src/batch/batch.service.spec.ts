@@ -12,11 +12,18 @@ import {
   type CallContext,
   type NormalizedRequest,
 } from '@polyrouter/data-plane';
+import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
-import { ProxyError } from '../proxy/proxy-errors';
+import { ProxyError, bridgeError } from '../proxy/proxy-errors';
 import { TEXT_ONLY_RULE } from './batch-ingress';
+import * as cacheStep from './bridge-cache-step';
 import type { BatchConfig, BatchRuntime } from './batch.config';
-import { BatchService, type PreflightWalk, type SubmitOneInput } from './batch.service';
+import {
+  BatchService,
+  type BridgeCacheInputs,
+  type PreflightWalk,
+  type SubmitOneInput,
+} from './batch.service';
 
 const PRINCIPAL = { userId: 'u-1', orgId: null } as never;
 const AGENT = 'agent-1';
@@ -27,6 +34,7 @@ interface BatchLimitsFake {
   customIdPattern: RegExp | null;
   completionWindowMs: number;
   textOnly: boolean;
+  cacheLevers: { ttl: boolean; cacheKey: boolean };
 }
 
 interface Rig {
@@ -63,6 +71,8 @@ function rig(
     reserve?: 'reserved' | 'rejected' | 'no_block_budget';
     catalogMaxOutputTokens?: number | null;
     maxBodyBytes?: number;
+    /** Overrides on the resolved batch snapshot. */
+    price?: Record<string, unknown>;
   } = {},
 ): Rig {
   const log: string[] = [];
@@ -80,6 +90,7 @@ function rig(
     customIdPattern: null,
     completionWindowMs: 86_400_000,
     textOnly: false,
+    cacheLevers: { ttl: false, cacheKey: false },
     ...over.limits,
   };
   const models = [
@@ -153,8 +164,10 @@ function rig(
           cacheReadPricePer1m: null,
           cacheWritePricePer1m: null,
           cacheWrite1hPricePer1m: null,
+          cacheWrite1hBasis: null,
           isFree: false,
           source: 'catalog',
+          ...over.price,
         },
         maxOutputTokens:
           over.catalogMaxOutputTokens === undefined ? 1000 : over.catalogMaxOutputTokens,
@@ -559,6 +572,12 @@ interface ProviderFake {
   readonly rate?: boolean;
   /** The model is an aggregator's batch-priced twin, which no request may be sent to. */
   readonly twin?: boolean;
+  /** Overrides on this provider's resolved batch snapshot. */
+  readonly price?: Record<string, unknown>;
+  /** The seam's declared cache levers; none by default. */
+  readonly levers?: { readonly ttl: boolean; readonly cacheKey: boolean };
+  /** The provider row's wire protocol; OpenAI-compatible by default. */
+  readonly protocol?: string;
 }
 
 interface WalkRigOptions {
@@ -576,6 +595,8 @@ interface WalkRigOptions {
 function walkRig(opts: WalkRigOptions) {
   const log: string[] = [];
   const claims: Record<string, unknown>[] = [];
+  const hops: Record<string, unknown>[] = [];
+  const inserted: Record<string, unknown>[] = [];
   const submitted: Array<{ provider: string; input: BatchSubmitInput }> = [];
   const models = Object.entries(opts.providers).map(([p, spec]) =>
     spec.twin === true
@@ -605,7 +626,7 @@ function walkRig(opts: WalkRigOptions) {
         Promise.resolve({
           id,
           kind: 'local',
-          protocol: 'openai_compatible',
+          protocol: specOf(id).protocol ?? 'openai_compatible',
           baseUrl: `http://127.0.0.1:1/${id}`,
           firstByteTimeoutMs: null,
           idleTimeoutMs: null,
@@ -617,10 +638,16 @@ function walkRig(opts: WalkRigOptions) {
         claims.push(input as unknown as Record<string, unknown>);
         return Promise.resolve({ row: { ...input.job, submittedAt: new Date() } });
       },
+      hop: (_p: unknown, input: { job: Record<string, unknown> }) => {
+        log.push('hop');
+        hops.push(input as unknown as Record<string, unknown>);
+        return Promise.resolve({ row: { ...input.job, submittedAt: new Date() } });
+      },
     },
     batchJobs: {
       insert: (_p: unknown, values: Record<string, unknown>) => {
         log.push('insert');
+        inserted.push(values);
         return Promise.resolve({ ...values, submittedAt: new Date(), status: 'submitting' });
       },
       update: (_p: unknown, id: string, patch: Record<string, unknown>) => {
@@ -644,8 +671,10 @@ function walkRig(opts: WalkRigOptions) {
                 cacheReadPricePer1m: null,
                 cacheWritePricePer1m: null,
                 cacheWrite1hPricePer1m: null,
+                cacheWrite1hBasis: null,
                 isFree: false,
                 source: 'catalog',
+                ...spec.price,
               },
         maxOutputTokens: spec.cap === undefined ? 1000 : spec.cap,
       });
@@ -675,6 +704,7 @@ function walkRig(opts: WalkRigOptions) {
                 customIdPattern: null,
                 completionWindowMs: 86_400_000,
                 textOnly: spec.textOnly === true,
+                cacheLevers: spec.levers ?? { ttl: false, cacheKey: false },
               },
               submit: (input: BatchSubmitInput) => {
                 log.push('create');
@@ -704,16 +734,26 @@ function walkRig(opts: WalkRigOptions) {
         Promise.resolve({ kind: 'local', providerId: provider.id }),
     },
   });
-  return { svc, log, claims, submitted };
+  return { svc, log, claims, hops, inserted, submitted };
 }
 
 const WALK = { attemptDeadlineMs: 10_800_000, turnTotalMs: 86_400_000, hopMinRemainingMs: 900_000 };
 
-const claimFor = (walk: typeof WALK = WALK) => ({
+/** A tier on the default cache lifetime, with no cache key and no beta header configured. */
+const keepCache = (over: Partial<BridgeCacheInputs> = {}): BridgeCacheInputs => ({
+  ttl: 'keep',
+  cacheKey: null,
+  betaHeaders: [],
+  onOutcome: () => undefined,
+  ...over,
+});
+
+const claimFor = (walk: typeof WALK = WALK, cache: BridgeCacheInputs = keepCache()) => ({
   bridgeKey: 'a'.repeat(64),
   bridgeSlot: 0,
   requestedMaxTokens: 40,
   walk,
+  cache,
   limits: {
     maxOpenPerAgent: 16,
     maxResubmits: 3,
@@ -736,6 +776,78 @@ const claimFor = (walk: typeof WALK = WALK) => ({
 const bridged = (entryPosition: number) => ({
   ...input({ modelField: 'night', request: ir({ model: 'night' }) }),
   entryPosition,
+});
+
+describe("a job's 1-hour write rate keeps its provenance (add-bridge-cache-policy D7)", () => {
+  const COMPUTED = { cacheWrite1hPricePer1m: 4, cacheWrite1hBasis: 'documented_rule' };
+  const SOURCED = { cacheWrite1hPricePer1m: 3, cacheWrite1hBasis: null };
+  const labelled = {
+    cacheWrite1hPriceSnapshot: 4,
+    cacheWrite1hBasis: 'documented_rule',
+    cacheWrite1hBasisUrl: DOCUMENTED_1H_WRITE_RULE.url,
+  };
+  const unlabelled = (rate: number | null) => ({
+    cacheWrite1hPriceSnapshot: rate,
+    cacheWrite1hBasis: null,
+    cacheWrite1hBasisUrl: null,
+  });
+
+  it('records a computed rate with its basis and the documenting page', async () => {
+    const r = rig({ price: COMPUTED });
+    await r.svc.submitOne(PRINCIPAL, AGENT, input());
+    expect(r.inserted[0]).toMatchObject(labelled);
+    expect(DOCUMENTED_1H_WRITE_RULE.url).toBe(
+      'https://platform.claude.com/docs/en/about-claude/pricing',
+    );
+  });
+
+  it('records a sourced rate, and an unknown one, with no basis and no URL', async () => {
+    const sourced = rig({ price: SOURCED });
+    await sourced.svc.submitOne(PRINCIPAL, AGENT, input());
+    expect(sourced.inserted[0]).toMatchObject(unlabelled(3));
+    const unknown = rig();
+    await unknown.svc.submitOne(PRINCIPAL, AGENT, input());
+    expect(unknown.inserted[0]).toMatchObject(unlabelled(null));
+  });
+
+  it('a sourced figure published later reaches the next job only; the earlier one keeps its own', async () => {
+    const price: Record<string, unknown> = { ...COMPUTED };
+    const r = rig({ price });
+    await r.svc.submitOne(PRINCIPAL, AGENT, input());
+    Object.assign(price, SOURCED);
+    await r.svc.submitOne(PRINCIPAL, AGENT, input());
+    expect(r.inserted[0]).toMatchObject(labelled);
+    expect(r.inserted[1]).toMatchObject(unlabelled(3));
+  });
+
+  it("a claim and its hop each record their own entry's rate and provenance", async () => {
+    const r = walkRig({
+      providers: { a: { price: COMPUTED }, b: { price: SOURCED } },
+      chain: [
+        ['a', 0],
+        ['b', 2],
+      ],
+    });
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(0), { claim: claimFor() });
+    const {
+      bridgeKey: _k,
+      bridgeSlot: _s,
+      requestedMaxTokens: _m,
+      limits: _l,
+      ...attempt
+    } = claimFor();
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(2), {
+      hop: {
+        ...attempt,
+        previousJobId: 'job-previous',
+        turnId: 'job-previous',
+        turnStart: new Date(),
+        identicalSlots: 4,
+      },
+    });
+    expect((r.claims[0] as { job: unknown }).job).toMatchObject(labelled);
+    expect((r.hops[0] as { job: unknown }).job).toMatchObject(unlabelled(3));
+  });
 });
 
 describe("a bridged claim's deadline (add-bridge-fallback D8)", () => {
@@ -972,5 +1084,338 @@ describe('preflight and preflightEntries (add-bridge-fallback D2)', () => {
       position: null,
       log: [],
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The cache policy at submission (add-bridge-cache-policy task 9.2, 9.3): a claim and a hop run
+// the step on their own candidate, price what they submit, and record its lifetime.
+// ---------------------------------------------------------------------------------------------
+
+describe('a bridged attempt goes through the cache policy (add-bridge-cache-policy)', () => {
+  /** Batch input 2, output 8, a 1-hour write rate of 4 by the documented rule. */
+  const RATED = { cacheWrite1hPricePer1m: 4, cacheWrite1hBasis: 'documented_rule' };
+  /** Two seams on ONE wire protocol, differing only in what they declare. */
+  const WITH_LEVER: ProviderFake = {
+    protocol: 'anthropic_compatible',
+    levers: { ttl: true, cacheKey: false },
+    price: RATED,
+  };
+  const WITHOUT_LEVER: ProviderFake = {
+    protocol: 'anthropic_compatible',
+    levers: { ttl: false, cacheKey: false },
+    price: RATED,
+  };
+  const OPENAI_SEAM: ProviderFake = { levers: { ttl: false, cacheKey: true }, price: RATED };
+
+  const PLAIN = { type: 'ephemeral' } as const;
+  const HOUR = { type: 'ephemeral', ttl: '1h' } as const;
+  const text = (t: string, cache_control?: object) => ({
+    type: 'text',
+    text: t,
+    ...(cache_control !== undefined ? { cache_control } : {}),
+  });
+
+  const freeze = <T>(value: T): T => {
+    if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+      Object.freeze(value);
+      for (const child of Object.values(value)) freeze(child);
+    }
+    return value;
+  };
+
+  const wireBody = (content: readonly object[]) => ({
+    model: 'night',
+    max_tokens: 40,
+    messages: [{ role: 'user', content }],
+  });
+
+  const messages = (content: readonly object[] = [text('hi', PLAIN)]): NormalizedRequest =>
+    freeze(getAdapter('anthropic').requestIn(wireBody(content)));
+
+  const attempt = (request: NormalizedRequest = messages(), entryPosition = 0) => ({
+    ...input({ endpoint: '/v1/messages', modelField: 'night', request, chars: 400 }),
+    entryPosition,
+  });
+
+  /** Cache inputs that remember what the policy reported. */
+  const reporting = (over: Partial<BridgeCacheInputs> = {}) => {
+    const outcomes: string[] = [];
+    return {
+      outcomes,
+      cache: keepCache({ ttl: '1h', onOutcome: (o) => outcomes.push(o), ...over }),
+    };
+  };
+
+  const hopFor = (cache: BridgeCacheInputs) => {
+    const {
+      bridgeKey: _k,
+      bridgeSlot: _s,
+      requestedMaxTokens: _m,
+      limits: _l,
+      ...rest
+    } = claimFor(WALK, cache);
+    return {
+      ...rest,
+      previousJobId: 'job-previous',
+      turnId: 'job-previous',
+      turnStart: new Date(),
+      identicalSlots: 4,
+    };
+  };
+
+  const jobOfInput = (recorded: Record<string, unknown> | undefined) =>
+    (recorded as { job: Record<string, unknown> }).job;
+
+  /** The markers' `ttl`s of the one item a create carried, serialized as its wire would be. */
+  const itemTtls = (create: BatchSubmitInput): Array<string | null> => {
+    const wire = getAdapter('anthropic').requestOut(create.items[0]!.request) as {
+      messages: Array<{ content: Array<{ cache_control?: { ttl?: string } }> }>;
+    };
+    return wire.messages
+      .flatMap((m) => m.content)
+      .flatMap((b) => (b.cache_control === undefined ? [] : [b.cache_control.ttl ?? null]));
+  };
+
+  const two = (a: ProviderFake, b: ProviderFake) =>
+    walkRig({
+      providers: { a, b },
+      chain: [
+        ['a', 0],
+        ['b', 1],
+      ],
+    });
+
+  it('reads the seam’s declaration, never the kind or protocol: two seams on one protocol differ', async () => {
+    const r = two(WITH_LEVER, WITHOUT_LEVER);
+    const first = reporting();
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(), { claim: claimFor(WALK, first.cache) });
+    const second = reporting();
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), 1), {
+      claim: claimFor(WALK, second.cache),
+    });
+
+    expect(first.outcomes).toEqual(['applied']);
+    expect(itemTtls(r.submitted[0]!.input)).toEqual(['1h']);
+    expect(jobOfInput(r.claims[0]).cacheTtl).toBe('1h');
+
+    expect(second.outcomes).toEqual(['not_offered']);
+    expect(itemTtls(r.submitted[1]!.input)).toEqual([null]);
+    expect(jobOfInput(r.claims[1]).cacheTtl).toBeNull();
+  });
+
+  it('prices the item with its final markers, and changes nothing else about the claim', async () => {
+    const r = walkRig({ providers: { a: WITH_LEVER }, chain: [['a', 0]] });
+    const request = messages();
+    const before = JSON.stringify(request);
+    const hour = reporting();
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(request), {
+      claim: claimFor(WALK, hour.cache),
+    });
+    const keep = reporting({ ttl: 'keep' });
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(request), {
+      claim: claimFor(WALK, keep.cache),
+    });
+
+    // 400 chars are 100 input tokens; the output cap of 40 at 8.
+    expect(jobOfInput(r.claims[0])).toMatchObject({
+      cacheTtl: '1h',
+      reservedCeilingMicros: 100 * 4 + 40 * 8,
+      estimatedInputTokens: 100,
+    });
+    expect(jobOfInput(r.claims[1])).toMatchObject({
+      cacheTtl: '5m',
+      reservedCeilingMicros: 100 * 2 + 40 * 8,
+      estimatedInputTokens: 100,
+    });
+    expect(keep.outcomes).toEqual([]);
+    const other = (claim: Record<string, unknown> | undefined) => ({
+      requestedMaxTokens: claim?.['requestedMaxTokens'],
+      bridgeSlot: claim?.['bridgeSlot'],
+      bridgeKey: claim?.['bridgeKey'],
+    });
+    expect(other(r.claims[0])).toEqual(other(r.claims[1]));
+    // The two items differ in the marker's lifetime and in nothing else.
+    expect(itemTtls(r.submitted[0]!.input)).toEqual(['1h']);
+    expect(itemTtls(r.submitted[1]!.input)).toEqual([null]);
+    const stripped = (s: BatchSubmitInput) =>
+      JSON.stringify(s.items[0]!.request).replace(',"ttl":"1h"', '');
+    expect(stripped(r.submitted[0]!.input)).toBe(stripped(r.submitted[1]!.input));
+    expect(JSON.stringify(request)).toBe(before);
+  });
+
+  it('degrades with no rate: the client’s markers go through, and its own 1-hour one reserves twice the input', async () => {
+    const r = walkRig({
+      providers: { a: { ...WITH_LEVER, price: {} } },
+      chain: [['a', 0]],
+    });
+    const hour = reporting();
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(messages([text('hi', HOUR)])), {
+      claim: claimFor(WALK, hour.cache),
+    });
+    expect(hour.outcomes).toEqual(['degraded_no_rate']);
+    expect(itemTtls(r.submitted[0]!.input)).toEqual(['1h']);
+    expect(jobOfInput(r.claims[0])).toMatchObject({
+      cacheTtl: '1h',
+      reservedCeilingMicros: 100 * (2 * 2) + 40 * 8,
+      cacheWrite1hPriceSnapshot: null,
+      cacheWrite1hBasis: null,
+      cacheWrite1hBasisUrl: null,
+    });
+  });
+
+  it('POST /v1/batches and a plain submitOne never run the step and record no lifetime; a 1-hour item reserves alike', async () => {
+    const spy = jest.spyOn(cacheStep, 'runCacheStep');
+    try {
+      const r = walkRig({ providers: { a: WITH_LEVER }, chain: [['a', 0]] });
+      const post = (marker: object) =>
+        r.svc.submit(
+          PRINCIPAL,
+          AGENT,
+          Readable.from([
+            Buffer.from(
+              JSON.stringify({
+                endpoint: '/v1/messages',
+                model: 'night',
+                requests: [
+                  {
+                    custom_id: 'c1',
+                    body: {
+                      max_tokens: 40,
+                      messages: [{ role: 'user', content: [text('hi', marker)] }],
+                    },
+                  },
+                ],
+              }),
+            ),
+          ]),
+          { setProtocol: () => undefined },
+        );
+      await post(HOUR);
+      await post(PLAIN);
+      await r.svc.submitOne(PRINCIPAL, AGENT, input({ modelField: 'night', request: messages() }));
+
+      expect(spy).not.toHaveBeenCalled();
+      // No configured beta value can reach these creates: there are no cache inputs to carry one.
+      for (const s of r.submitted) expect(s.input).not.toHaveProperty('betaHeaders');
+      // Sent as written, on a seam whose tier policy is not consulted at all.
+      expect(r.submitted.map((s) => itemTtls(s.input))).toEqual([['1h'], [null], [null]]);
+      for (const values of r.inserted) expect(values).not.toHaveProperty('cacheTtl');
+      const tokens = (i: number) => r.inserted[i]!['estimatedInputTokens'] as number;
+      expect(r.inserted[0]!['reservedCeilingMicros']).toBe(tokens(0) * 4 + 40 * 8);
+      expect(r.inserted[1]!['reservedCeilingMicros']).toBe(tokens(1) * 2 + 40 * 8);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('refuses a claim whose layout the provider would reject before any row, reservation or create', async () => {
+    const violating = messages([0, 1, 2, 3, 4].map((i) => text(String(i), PLAIN)));
+    const r = walkRig({ providers: { a: WITH_LEVER }, chain: [['a', 0]] });
+    const claim = reporting({ ttl: 'keep' });
+    const err = await refusal(
+      r.svc.submitOne(PRINCIPAL, AGENT, attempt(violating), {
+        claim: claimFor(WALK, claim.cache),
+      }),
+    );
+    expect(err.publicMessage).toBe(bridgeError('batch_item_invalid_cache_control').publicMessage);
+    expect(err.status).toBe(400);
+    expect(claim.outcomes).toEqual(['refused_layout']);
+    expect(r.log).toEqual([]);
+
+    // At a hop nothing is refused to a client (the bridge passes the entry over), so the same
+    // refusal is raised and not counted.
+    const hop = reporting({ ttl: 'keep' });
+    const hopped = await refusal(
+      r.svc.submitOne(PRINCIPAL, AGENT, attempt(violating), { hop: hopFor(hop.cache) }),
+    );
+    expect(hopped.publicMessage).toBe(err.publicMessage);
+    expect(hop.outcomes).toEqual([]);
+    expect(r.log).toEqual([]);
+  });
+
+  it('a hop is rewritten on a lever entry like a claim, and records NULL on one with no lever', async () => {
+    const toAnthropic = two(OPENAI_SEAM, WITH_LEVER);
+    await toAnthropic.svc.submitOne(PRINCIPAL, AGENT, attempt(), {
+      claim: claimFor(WALK, reporting().cache),
+    });
+    const up = reporting();
+    await toAnthropic.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), 1), {
+      hop: hopFor(up.cache),
+    });
+    expect(jobOfInput(toAnthropic.claims[0]).cacheTtl).toBeNull();
+    expect(up.outcomes).toEqual(['applied']);
+    expect(itemTtls(toAnthropic.submitted[1]!.input)).toEqual(['1h']);
+    expect(jobOfInput(toAnthropic.hops[0])).toMatchObject({
+      cacheTtl: '1h',
+      reservedCeilingMicros: 100 * 4 + 40 * 8,
+    });
+
+    const toOpenAi = two(WITH_LEVER, OPENAI_SEAM);
+    await toOpenAi.svc.submitOne(PRINCIPAL, AGENT, attempt(), {
+      claim: claimFor(WALK, reporting().cache),
+    });
+    const down = reporting();
+    await toOpenAi.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), 1), {
+      hop: hopFor(down.cache),
+    });
+    expect(jobOfInput(toOpenAi.claims[0]).cacheTtl).toBe('1h');
+    expect(down.outcomes).toEqual(['not_offered']);
+    expect(itemTtls(toOpenAi.submitted[1]!.input)).toEqual([null]);
+    expect(jobOfInput(toOpenAi.hops[0])).toMatchObject({
+      cacheTtl: null,
+      reservedCeilingMicros: 100 * 2 + 40 * 8,
+    });
+  });
+
+  it('sets the cache key only on a seam that takes one', async () => {
+    const key = `pck_${'a'.repeat(32)}`;
+    const r = two(OPENAI_SEAM, WITH_LEVER);
+    for (const [position, cacheKey] of [
+      [0, key],
+      [1, key],
+      [0, null],
+    ] as const) {
+      await r.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), position), {
+        claim: claimFor(WALK, keepCache({ cacheKey })),
+      });
+    }
+    expect(r.submitted.map((s) => s.input.items[0]!.request.promptCacheKey)).toEqual([
+      key,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it('sends the configured beta values on a 1-hour bridged create, and on no other', async () => {
+    const betaHeaders = ['beta-a', 'beta-b'];
+    const r = walkRig({ providers: { a: WITH_LEVER }, chain: [['a', 0]] });
+    const claim = (request: NormalizedRequest, over: Partial<BridgeCacheInputs>) =>
+      r.svc.submitOne(PRINCIPAL, AGENT, attempt(request), {
+        claim: claimFor(WALK, keepCache(over)),
+      });
+    await claim(messages(), { ttl: '1h', betaHeaders }); // policy-made 1h
+    await claim(messages([text('hi', HOUR)]), { ttl: 'keep', betaHeaders }); // the client's 1h
+    await claim(messages(), { ttl: 'keep', betaHeaders }); // 5m
+    await claim(messages([text('hi')]), { ttl: '1h', betaHeaders }); // no marker
+    await claim(messages(), { ttl: '1h', betaHeaders: [] }); // the default
+    await r.svc.submitOne(PRINCIPAL, AGENT, attempt(), {
+      hop: hopFor(keepCache({ ttl: '1h', betaHeaders })),
+    });
+    await r.svc.submitOne(
+      PRINCIPAL,
+      AGENT,
+      input({ modelField: 'night', request: messages([text('hi', HOUR)]) }),
+    );
+    expect(r.submitted.map((s) => s.input.betaHeaders)).toEqual([
+      betaHeaders,
+      betaHeaders,
+      undefined,
+      undefined,
+      undefined,
+      betaHeaders,
+      undefined,
+    ]);
+    expect('betaHeaders' in r.submitted[4]!.input).toBe(false);
   });
 });

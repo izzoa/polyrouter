@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { userPrincipal } from '@polyrouter/shared/server';
 import { Redis } from 'ioredis';
 import { NotificationProducers } from './notification-producers';
@@ -248,5 +249,96 @@ describe('NotificationProducers.batchStalled (add-batch-inference task 4.10)', (
         modelId: 'm',
       }),
     ).not.toThrow();
+  });
+});
+
+describe('NotificationProducers.bridgeCacheBelowBreakeven (add-bridge-cache-policy D13)', () => {
+  const below = {
+    ownerUserId: 'u1',
+    agentId: 'ag1',
+    tier: 'night',
+    modelId: 'model-1',
+    model: 'claude-sonnet-5-5',
+    ttl: '1h',
+    day: '20261201',
+    readPercent: 60,
+    breakEvenPercent: 95,
+    turns: 20,
+    gapLe5mPercent: 40,
+    gapLe1hPercent: 35,
+    gapGt1hPercent: 25,
+  } as const;
+  /** The only fields the notice may carry: names, whole percents and a count. */
+  const ALLOWED = [
+    'tier',
+    'model',
+    'ttl',
+    'readPercent',
+    'breakEvenPercent',
+    'turns',
+    'gapLe5mPercent',
+    'gapLe1hPercent',
+    'gapGt1hPercent',
+  ];
+
+  it('scopes the alert to the owner, the agent and the day’s bucket', () => {
+    const { producers, emit } = make(1);
+    producers.bridgeCacheBelowBreakeven(below);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]![0]).toMatchObject({
+      type: 'bridge_cache_below_breakeven',
+      scope: {
+        ownerUserId: 'u1',
+        agentId: 'ag1',
+        lifecycleId: 'night|model-1|1h|20261201',
+      },
+    });
+    expect(Object.keys((emit.mock.calls[0]![0] as { scope: object }).scope).sort()).toEqual([
+      'agentId',
+      'lifecycleId',
+      'ownerUserId',
+    ]);
+  });
+
+  it('carries only the allowed metadata fields, each a string or a number', () => {
+    const { producers, emit } = make(1);
+    producers.bridgeCacheBelowBreakeven(below);
+    producers.bridgeCacheBelowBreakeven({ ...below, breakEvenPercent: 'never' });
+    for (const [event] of emit.mock.calls) {
+      const fields = (event as { fields: Record<string, unknown> }).fields;
+      expect(Object.keys(fields).sort()).toEqual([...ALLOWED].sort());
+      for (const value of Object.values(fields)) {
+        expect(['string', 'number']).toContain(typeof value);
+      }
+    }
+  });
+
+  it('swallows a throwing emit and logs its message without the payload', () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const producers = new NotificationProducers(
+        {
+          emit: () => {
+            throw new Error('queue down');
+          },
+        } as unknown as NotificationService,
+        {} as unknown as Redis,
+        {
+          mode: 'selfhosted',
+          allowedEndpoints: [],
+          systemSmtp: undefined,
+          failureThreshold: 3,
+          failureWindowMs: 900_000,
+          weeklyEnabled: false,
+          weeklyCron: '0 8 * * 1',
+        },
+      );
+      expect(() => producers.bridgeCacheBelowBreakeven(below)).not.toThrow();
+      expect(warn.mock.calls.flat()).toEqual([
+        'bridge_cache_below_breakeven emit skipped: queue down',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

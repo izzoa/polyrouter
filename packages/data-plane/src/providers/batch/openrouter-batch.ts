@@ -15,6 +15,7 @@ import {
   type BatchItemOutcome,
   type BatchListEntry,
   type BatchUpstreamStatus,
+  type CacheLevers,
 } from '../batch';
 import { bytesOf, scanTopLevelObject } from './json-stream';
 import {
@@ -61,6 +62,9 @@ const COMPLETION_WINDOW_MS = BATCH_COMPLETION_WINDOW_MS;
 const RETENTION_MS = 30 * 86_400_000;
 /** One inlined result (a whole completion body) or one metadata member. */
 const MAX_VALUE_BYTES = 32 * 1024 * 1024;
+
+/** The OpenAI wire drops every Anthropic marker, and no cache key is documented. */
+export const OPENROUTER_CACHE_LEVERS: CacheLevers = { ttl: false, cacheKey: false };
 
 /** The batch API lives beside `/api/v1`, not under it. */
 export function openRouterBatchesUrl(baseUrl: string): string {
@@ -204,6 +208,7 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
       textOnly: true,
       // OpenRouter echoes nothing polyrouter attached: only a match can find a job.
       echoesJobId: false,
+      cacheLevers: OPENROUTER_CACHE_LEVERS,
     },
 
     async submit(input, ctx) {

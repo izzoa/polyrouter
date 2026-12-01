@@ -52,6 +52,12 @@ import {
   type BatchAdapterFactory,
 } from '../../src/batch/batch.config';
 import { BRIDGE_RUNTIME, loadBridgeRuntime } from '../../src/bridge/bridge.config';
+import {
+  BRIDGE_CACHE_RUNTIME,
+  bridgeCacheConfigSchema,
+  resolveBridgeCacheRuntime,
+} from '../../src/bridge/bridge-cache.config';
+import { BridgeCacheMeter } from '../../src/bridge/bridge-cache.meter';
 import { BridgeService } from '../../src/bridge/bridge.service';
 import { BridgeSweeps } from '../../src/bridge/bridge-sweeps';
 import { turnEndEffects } from '../../src/bridge/turn-end';
@@ -145,6 +151,9 @@ export interface Tenant {
 
 /** One `bridge_failed` the bridge's enders handed the (stubbed) producers. */
 export type BridgeFailedRecord = Parameters<NotificationProducers['bridgeFailed']>[0];
+
+/** One break-even alert the cache meter handed the (stubbed) producers. */
+export type CacheAlertRecord = Parameters<NotificationProducers['bridgeCacheBelowBreakeven']>[0];
 
 export interface StallRecord {
   ownerUserId: string;
@@ -359,6 +368,11 @@ export interface BatchHarness {
   producers: NotificationProducers;
   /** Every `bridge_failed` they were handed, in order. */
   bridgeFailures: BridgeFailedRecord[];
+  /** Every `bridge_cache_below_breakeven` they were handed, in order. */
+  alerts: CacheAlertRecord[];
+  /** The external ids of the models priced as first-party Anthropic ones (see
+   * `supplyAnthropicRow`). */
+  anthropicModels: Set<string>;
   close(userIds: string[]): Promise<void>;
 }
 
@@ -425,6 +439,9 @@ export async function createBatchHarness(
      * suite about the lane itself passes the interval it needs (at least 1 000).
      */
     bridgePollMs?: number;
+    /** The bridge cache policy's environment (add-bridge-cache-policy D16), resolved as a boot
+     * resolves it. Left out, its defaults apply: no beta header and no cache key. */
+    bridgeCache?: Record<string, string>;
   } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
@@ -450,6 +467,7 @@ export async function createBatchHarness(
 
   const stalls: StallRecord[] = [];
   const bridgeFailures: BridgeFailedRecord[] = [];
+  const alerts: CacheAlertRecord[] = [];
   const producers = {
     providerDown: () => undefined,
     onRequestFailed: () => Promise.resolve(),
@@ -460,6 +478,9 @@ export async function createBatchHarness(
     },
     bridgeFailed: (a: BridgeFailedRecord) => {
       bridgeFailures.push(a);
+    },
+    bridgeCacheBelowBreakeven: (a: CacheAlertRecord) => {
+      alerts.push(a);
     },
   } as unknown as NotificationProducers;
 
@@ -548,7 +569,7 @@ export async function createBatchHarness(
       },
       { provide: APP_FILTER, useClass: ProxyExceptionFilter },
       { provide: APP_GUARD, useClass: TestSessionGuard },
-      ...(opts.withPoller === true ? [BatchSettlement, BatchPoller] : []),
+      ...(opts.withPoller === true ? [BatchSettlement, BatchPoller, BridgeCacheMeter] : []),
       // The module graph's `BatchModule` provides the wake bus and `BridgeRuntimeModule` the
       // runtime; this harness flattens both, as it flattens every other module. The poller reads
       // both (it runs the bridged lane), so a poller without the bridge needs them too.
@@ -556,6 +577,12 @@ export async function createBatchHarness(
         ? [
             { provide: BRIDGE_WAKE_BUS, useClass: InProcessBridgeWakeBus },
             { provide: BRIDGE_RUNTIME, useFactory: loadBridgeRuntime },
+            {
+              provide: BRIDGE_CACHE_RUNTIME,
+              useValue: resolveBridgeCacheRuntime(
+                bridgeCacheConfigSchema.parse(opts.bridgeCache ?? {}),
+              ),
+            },
           ]
         : []),
       ...(opts.withBridge === true ? [BridgeWaiterRegistry, BridgeService, InflightRegistry] : []),
@@ -568,6 +595,21 @@ export async function createBatchHarness(
   // what lets a batch body exceed it (task 3.1).
   mountBodyParsing((app as NestExpressApplication).getHttpAdapter().getInstance(), PROXY_LIMIT);
   await app.init();
+
+  // The price-family rule is host-derived and the stub's host maps to no family, so a model a
+  // suite gives a catalog row of its own (`supplyAnthropicRow`) is looked up as a first-party
+  // Anthropic one. The catalog read, the resolver and the documented rule are the real ones.
+  const anthropicModels = new Set<string>();
+  const pricing = app.get(PricingService);
+  const resolveBatch = pricing.resolveBatchPricing.bind(pricing);
+  pricing.resolveBatchPricing = (model, baseUrl, kind, at, twin) =>
+    resolveBatch(
+      model,
+      anthropicModels.has(model.externalModelId) ? 'https://api.anthropic.com' : baseUrl,
+      kind,
+      at,
+      twin,
+    );
 
   const counter = app.get(SpendCounter);
   await counter.waitReady();
@@ -616,6 +658,8 @@ export async function createBatchHarness(
     stalls,
     producers,
     bridgeFailures,
+    alerts,
+    anthropicModels,
     async close(userIds: string[]) {
       if (userIds.length > 0) {
         await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [userIds]);

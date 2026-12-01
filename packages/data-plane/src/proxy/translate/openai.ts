@@ -312,6 +312,9 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
     // Ask OpenAI-compatible upstreams for the terminal usage chunk so streamed
     // cost is exact, not chars/4-estimated (E2.2). `canon` drops stream_options.
     ...(ir.stream === true ? { stream_options: { include_usage: true } } : {}),
+    // Emit-only as well (add-bridge-cache-policy): only the bridge's cache policy sets it,
+    // and `requestIn` never reads one, so a client's own key stays dropped.
+    ...(ir.promptCacheKey !== undefined ? { prompt_cache_key: ir.promptCacheKey } : {}),
   };
 }
 

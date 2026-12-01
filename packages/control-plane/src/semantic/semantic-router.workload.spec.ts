@@ -159,6 +159,7 @@ describe('SemanticRouter.classifyBand — class scope (add-workload-scoped-bands
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
         {
           id: 't-code',
@@ -166,6 +167,7 @@ describe('SemanticRouter.classifyBand — class scope (add-workload-scoped-bands
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
       ],
       entriesByTierId: new Map([

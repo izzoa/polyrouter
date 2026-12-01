@@ -18,6 +18,7 @@ import type { AttemptFailureEntry } from '../../attempt-failures';
 import type { RouteLeg } from '../../route-legs';
 import {
   BATCH_ENDPOINTS,
+  BATCH_JOB_CACHE_TTLS,
   BATCH_JOB_ERROR_KINDS,
   BATCH_JOB_NON_TERMINAL_STATUSES,
   BATCH_JOB_ORIGINS,
@@ -29,8 +30,10 @@ import {
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_BRIDGE_CACHE_TTLS,
   TIER_INTERACTIVE_MODES,
 } from '../../routing-constants';
+import { CACHE_WRITE_1H_BASES } from '../../pricing-rules';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -501,6 +504,10 @@ export const tiers = pgTable(
     bridgeAttemptDeadlineMs: integer('bridge_attempt_deadline_ms')
       .default(TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS)
       .notNull(),
+    // The prompt-cache lifetime a bridged item of this tier asks for (add-bridge-cache-policy):
+    // `keep` (the client's own lifetimes, and what every row predating the column is) or the
+    // opt-in `1h`. NOT NULL with a default, so the migration needs no backfill.
+    bridgeCacheTtl: text('bridge_cache_ttl').default('keep').notNull(),
     createdAt: createdAt(),
   },
   (t) => [
@@ -520,6 +527,15 @@ export const tiers = pgTable(
     check(
       'tier_bridge_attempt_deadline_range',
       sql`${t.bridgeAttemptDeadlineMs} BETWEEN ${sql.raw(String(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS))} AND ${sql.raw(String(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS))}`,
+    ),
+    check(
+      'tier_bridge_cache_ttl_valid',
+      sql`${t.bridgeCacheTtl} IN (${sql.raw(TIER_BRIDGE_CACHE_TTLS.map((v) => `'${v}'`).join(', '))})`,
+    ),
+    // Like the bridge switch: the catch-all default tier never takes the one-hour policy.
+    check(
+      'tier_default_never_cache_ttl',
+      sql`${t.key} <> ${sql.raw(`'${DEFAULT_TIER_KEY}'`)} OR ${t.bridgeCacheTtl} = 'keep'`,
     ),
   ],
 );
@@ -633,7 +649,10 @@ export const modelPrices = pgTable(
     batchOutputPricePer1m: doublePrecision('batch_output_price_per_1m'),
     // Cache-write rates beyond the default TTL, and batch-tier cache rates
     // (add-batch-cache-pricing): USD per 1M, nullable, null = unknown — never "free"
-    // and never derived from a multiplier. `cache_write_price_per_1m` keeps meaning
+    // and the catalog never holds a value derived from a multiplier (the one exception, the
+    // Anthropic batch 1-hour write rate of the documented rule, is computed in price
+    // resolution and never stored here, add-bridge-cache-policy).
+    // `cache_write_price_per_1m` keeps meaning
     // the provider's DEFAULT-TTL write rate (5 minutes for Anthropic); the 1-hour
     // write rate is its own column. The three `batch_cache_*` rates exist only
     // beside the batch pair (CHECK below), and each is its own row's figure — a
@@ -731,6 +750,11 @@ export const requestLogs = pgTable(
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
     cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
+    // The provenance of `cache_write_1h_price_snapshot` (add-bridge-cache-policy): the basis and
+    // the documenting page of a rate computed by a provider's documented rule, copied verbatim
+    // from the job. NULL = that rate is sourced, or absent. No CHECK, as above.
+    cacheWrite1hBasis: text('cache_write_1h_basis'),
+    cacheWrite1hBasisUrl: text('cache_write_1h_basis_url'),
     priceVersionId: text('price_version_id'),
     // Snapshot provenance verbatim (add-native-price-fallback):
     // model|local|bundled|refresh|manual|native_family; null = unpriced or predates
@@ -1005,6 +1029,9 @@ export const requestAttempts = pgTable(
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
     cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
+    // The provenance of the 1-hour rate above, as on `request_log` (add-bridge-cache-policy).
+    cacheWrite1hBasis: text('cache_write_1h_basis'),
+    cacheWrite1hBasisUrl: text('cache_write_1h_basis_url'),
     priceVersionId: text('price_version_id'),
     // Same provenance on the attempt ledger — an estimate hiding in a superseded
     // attempt must be discoverable (add-native-price-fallback).
@@ -1434,6 +1461,11 @@ export const batchJobs = pgTable(
     cacheReadPriceSnapshot: doublePrecision('cache_read_price_snapshot'),
     cacheWritePriceSnapshot: doublePrecision('cache_write_price_snapshot'),
     cacheWrite1hPriceSnapshot: doublePrecision('cache_write_1h_price_snapshot'),
+    // The provenance of the 1-hour rate above (add-bridge-cache-policy): the basis and the
+    // documenting page of a rate computed by a provider's documented rule, fixed at submission.
+    // NULL = that rate is sourced, or absent (`batch_job_cache_write_1h_basis_valid`).
+    cacheWrite1hBasis: text('cache_write_1h_basis'),
+    cacheWrite1hBasisUrl: text('cache_write_1h_basis_url'),
     priceVersionId: text('price_version_id'),
     priceSource: text('price_source'),
     // The reserved ceiling in integer micro-USD (the spend counter's unit); null =
@@ -1498,6 +1530,10 @@ export const batchJobs = pgTable(
     bridgeDeadlineAt: timestamp('bridge_deadline_at', { withTimezone: true }),
     // Set when the attempt ended with a fallback trigger and the walk can continue (design D4).
     bridgeHopDueAt: timestamp('bridge_hop_due_at', { withTimezone: true }),
+    // The cache lifetime this job's submitted item carried (add-bridge-cache-policy): `5m`,
+    // `1h`, or NULL (no marker, or no TTL lever; every `/v1/batches` job). A fact fixed at the
+    // row's insert, never a marker's content.
+    cacheTtl: text('cache_ttl'),
   },
   (t) => [
     index('batch_job_owner_idx').on(t.ownerUserId),
@@ -1565,6 +1601,19 @@ export const batchJobs = pgTable(
     check(
       'batch_job_origin_valid',
       sql`${t.origin} IN (${sql.raw(BATCH_JOB_ORIGINS.map((o) => `'${o}'`).join(', '))})`,
+    ),
+    check(
+      'batch_job_cache_ttl_valid',
+      sql`${t.cacheTtl} IS NULL OR ${t.cacheTtl} IN (${sql.raw(BATCH_JOB_CACHE_TTLS.map((v) => `'${v}'`).join(', '))})`,
+    ),
+    // A `/v1/batches` job carries no cache state. A separate constraint, so
+    // `batch_job_api_has_no_bridge_state` is not rewritten.
+    check('batch_job_api_has_no_cache_ttl', sql`${t.origin} <> 'api' OR ${t.cacheTtl} IS NULL`),
+    // A computed rate is never stored without its label, its page and its value. The basis is
+    // tested for NOT NULL by itself: `NULL IN (...)` is NULL, which a CHECK lets through.
+    check(
+      'batch_job_cache_write_1h_basis_valid',
+      sql`(${t.cacheWrite1hBasis} IS NULL AND ${t.cacheWrite1hBasisUrl} IS NULL) OR (${t.cacheWrite1hBasis} IS NOT NULL AND ${t.cacheWrite1hBasis} IN (${sql.raw(CACHE_WRITE_1H_BASES.map((v) => `'${v}'`).join(', '))}) AND ${t.cacheWrite1hBasisUrl} IS NOT NULL AND ${t.cacheWrite1hPriceSnapshot} IS NOT NULL)`,
     ),
     // A `/v1/batches` job never carries claim state: no digest, slot, requested max tokens,
     // delivery stamp or close, and never the unverified-echo flag. Nor any turn state

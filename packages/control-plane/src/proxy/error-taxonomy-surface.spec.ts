@@ -36,6 +36,7 @@ import {
   budgetBlocked,
   budgetEnforcementUnavailable,
   internalError,
+  isFixedBridgeError,
   providerErrorToProxy,
   proxyErrorFrame,
   renderProxyError,
@@ -602,6 +603,15 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
       () => bridgeError('batch_item_invalid_max_tokens'),
     ],
     [
+      'batch_item_invalid_cache_control',
+      400,
+      'invalid_request_error',
+      'batch_item_invalid',
+      "this request cannot be served by a batch: its cache_control markers break the provider's rules (at most 4 breakpoints, the request-level one included; a longer lifetime before a shorter one, and the request-level marker's lifetime equal to the last block's)",
+      NO_RETRY,
+      () => bridgeError('batch_item_invalid_cache_control'),
+    ],
+    [
       'batch_unbounded',
       400,
       'invalid_request_error',
@@ -672,6 +682,18 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
     );
   });
 
+  it("tells the bridge's own fixed messages from any other refusal's", () => {
+    for (const [, err] of ERRORS) expect(isFixedBridgeError(err)).toBe(true);
+    expect(new Set(ERRORS.map(([, err]) => err.publicMessage)).size).toBe(
+      BRIDGE_ERROR_KINDS.length,
+    );
+    // A single-item batch refusal shares a code with three bridge kinds and names its item.
+    const item = batchItemError('pr-job-1', 'sets stream: true');
+    expect(item.code).toBe(BRIDGE_MAP.batch_item_invalid_cache_control.code);
+    expect(isFixedBridgeError(item)).toBe(false);
+    expect(isFixedBridgeError(routeError({ error: 'unresolved_target' }))).toBe(false);
+  });
+
   it('batch_pending is distinct from every other 429 by its message alone', () => {
     const message = (e: ProxyError): string => e.publicMessage;
     const pending = message(bridgePending(10));
@@ -689,7 +711,13 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
     // not bound (in words, no figure) and is exempt from the spend-wording check.
     for (const [kind, err] of ERRORS) {
       expect(err.publicMessage).not.toMatch(/custom_id|digest|sha|hmac|bridge_key/i);
-      expect(err.publicMessage).not.toMatch(/\d/); // no figure, key or id
+      // The cache-layout kind states the provider's own limit of 4 breakpoints
+      // (add-bridge-cache-policy): a rule, never a count taken from the request.
+      const said =
+        kind === 'batch_item_invalid_cache_control'
+          ? err.publicMessage.replace('at most 4 breakpoints', 'at most N breakpoints')
+          : err.publicMessage;
+      expect(said).not.toMatch(/\d/); // no figure, key or id
       expect(err.publicMessage).not.toContain('$');
       if (kind !== 'batch_unbounded') {
         expect(err.publicMessage).not.toMatch(/spend|budget|cost|credit|price/i);
@@ -892,6 +920,7 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
       'batch_not_supported_no_seam',
       'batch_item_invalid_text_only',
       'batch_item_invalid_max_tokens',
+      'batch_item_invalid_cache_control',
       'batch_unbounded',
       'batch_results_expired',
     ];

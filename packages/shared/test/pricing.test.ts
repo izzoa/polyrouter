@@ -831,7 +831,9 @@ describe('resolveModelPrice — cache rates in a snapshot (add-batch-cache-prici
       outputPricePer1m: 5,
       cacheReadPricePer1m: 0.05,
       cacheWritePricePer1m: 1.25,
-      cacheWrite1hPricePer1m: null,
+      // The row states no batch 1-hour rate, so the documented rule computes it.
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
     });
   });
 
@@ -869,7 +871,9 @@ describe('resolveModelPrice — cache rates in a snapshot (add-batch-cache-prici
       inputPricePer1m: 1,
       cacheReadPricePer1m: null,
       cacheWritePricePer1m: null,
-      cacheWrite1hPricePer1m: null,
+      // 2 x the batch input rate by the documented rule, never the synchronous 4.
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
     });
   });
 
@@ -1046,5 +1050,176 @@ describe('resolveModelPrice — cache rates in a snapshot (add-batch-cache-prici
         null,
       ),
     ).toBeNull();
+  });
+});
+
+/** add-bridge-cache-policy task 2.4 (decision U8): Anthropic's documented 1-hour batch write
+ * rate, computed for the exact `anthropic:` row that states none, and for nothing else. */
+describe('resolveModelPrice — the documented 1-hour batch write rule (add-bridge-cache-policy)', () => {
+  const VALID_FROM = new Date('2026-11-25T00:00:00Z');
+  const row = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    catalogRow({
+      id: 'v-ant',
+      modelKey: 'anthropic:claude-sonnet-5-5',
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      cacheReadPricePer1m: 0.1,
+      cacheWritePricePer1m: 2.5,
+      cacheWrite1hPricePer1m: 4,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+      source: 'refresh',
+      validFrom: VALID_FROM,
+      ...over,
+    });
+  const input: PriceResolutionInput = {
+    providerKind: 'api_key',
+    modelInputPricePer1m: null,
+    modelOutputPricePer1m: null,
+    modelIsFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: false,
+  };
+  const batch = { mode: 'batch' } as const;
+  /** The two facts under test, and nothing else. */
+  const oneHour = (s: ReturnType<typeof resolveModelPrice>) => ({
+    rate: s?.cacheWrite1hPricePer1m,
+    basis: s?.cacheWrite1hBasis,
+  });
+  const NONE = { rate: null, basis: null };
+
+  it("(i) computes 2 x the batch input rate, labelled, keeping the row's own provenance", () => {
+    const s = resolveModelPrice(input, row(), null, batch);
+    expect(oneHour(s)).toEqual({ rate: 2, basis: 'documented_rule' });
+    expect(s).toMatchObject({ source: 'refresh', priceVersionId: 'v-ant', validFrom: VALID_FROM });
+  });
+
+  it('(ii) a figure the row states always wins, an override included, with no basis', () => {
+    for (const source of ['refresh', 'bundled', 'manual']) {
+      const s = resolveModelPrice(
+        input,
+        row({ batchCacheWrite1hPricePer1m: 3, source }),
+        null,
+        batch,
+      );
+      expect(oneHour(s)).toEqual({ rate: 3, basis: null });
+    }
+    // A stated 0 is a figure, not an absence.
+    const free = resolveModelPrice(input, row({ batchCacheWrite1hPricePer1m: 0 }), null, batch);
+    expect(oneHour(free)).toEqual({ rate: 0, basis: null });
+  });
+
+  it("(iii) applies to an override's own batch input when the override states no 1-hour figure", () => {
+    const s = resolveModelPrice(
+      input,
+      row({ source: 'manual', batchInputPricePer1m: 0.6, batchOutputPricePer1m: 3 }),
+      null,
+      batch,
+    );
+    expect(oneHour(s)).toEqual({ rate: 1.2, basis: 'documented_rule' });
+    expect(s?.source).toBe('manual');
+  });
+
+  it('(iv) a row with no batch pair gives no snapshot and never a 1-hour rate', () => {
+    const noPair = row({ batchInputPricePer1m: null, batchOutputPricePer1m: null });
+    expect(resolveModelPrice(input, noPair, null, batch)).toBeNull();
+    const twin = resolveModelPrice(input, noPair, null, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 1.5,
+      listedBatchOutputPricePer1m: 7.5,
+    });
+    expect(twin?.source).toBe('listed');
+    expect(oneHour(twin)).toEqual(NONE);
+  });
+
+  it('(v) no other family gets the rule', () => {
+    for (const modelKey of [
+      'openai:gpt-6.2-sol',
+      'bedrock_converse:anthropic.claude-sonnet-5-5',
+      'openrouter:anthropic/claude-sonnet-5-5',
+      'vertex_ai-anthropic_models:claude-sonnet-5-5',
+    ]) {
+      const s = resolveModelPrice(input, row({ modelKey }), null, batch);
+      expect(s?.mode).toBe('batch');
+      expect(oneHour(s)).toEqual(NONE);
+    }
+  });
+
+  it('(vi) a native-family snapshot and a listed twin never get the rule', () => {
+    const exactNoPair = row({
+      id: 'v-exact',
+      modelKey: 'openrouter:anthropic/claude-sonnet-5-5',
+      batchInputPricePer1m: null,
+      batchOutputPricePer1m: null,
+    });
+    const native = resolveModelPrice(input, exactNoPair, row(), batch);
+    expect(native?.source).toBe('native_family');
+    expect(oneHour(native)).toEqual(NONE);
+    // A native row's OWN figure is still its own.
+    const sourced = resolveModelPrice(
+      input,
+      exactNoPair,
+      row({ batchCacheWrite1hPricePer1m: 3 }),
+      batch,
+    );
+    expect(oneHour(sourced)).toEqual({ rate: 3, basis: null });
+    const listed = resolveModelPrice(input, null, null, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 1,
+      listedBatchOutputPricePer1m: 5,
+    });
+    expect(listed?.source).toBe('listed');
+    expect(oneHour(listed)).toEqual(NONE);
+  });
+
+  it('(vii) the synchronous mode never computes, and copies a stated figure untouched', () => {
+    const none = resolveModelPrice(input, row({ cacheWrite1hPricePer1m: null }), null);
+    expect(none?.mode).toBe('sync');
+    expect(oneHour(none)).toEqual(NONE);
+    expect(oneHour(resolveModelPrice(input, row(), null))).toEqual({ rate: 4, basis: null });
+    expect(oneHour(resolveModelPrice(input, null, row()))).toEqual({ rate: 4, basis: null });
+  });
+
+  it('(viii) no other rate is derived: each stays null when the row lacks it', () => {
+    const s = resolveModelPrice(
+      input,
+      row({
+        cacheWrite1hPricePer1m: null,
+        batchCacheReadPricePer1m: null,
+        batchCacheWritePricePer1m: null,
+      }),
+      null,
+      batch,
+    );
+    expect(s).toMatchObject({
+      inputPricePer1m: 1,
+      outputPricePer1m: 5,
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+      cacheWrite1hPricePer1m: 2,
+    });
+    // The output rate is never computed either: half a pair resolves nothing.
+    expect(resolveModelPrice(input, row({ batchOutputPricePer1m: null }), null, batch)).toBeNull();
+  });
+
+  it('(x) golden: Claude Sonnet 5.5 at a 1/5 batch pair writes for one hour at 2', () => {
+    const s = resolveModelPrice(
+      input,
+      row({ batchCacheReadPricePer1m: 0.05, batchCacheWritePricePer1m: 1.25 }),
+      null,
+      batch,
+    );
+    expect(s).toMatchObject({
+      inputPricePer1m: 1,
+      outputPricePer1m: 5,
+      cacheReadPricePer1m: 0.05,
+      cacheWritePricePer1m: 1.25,
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
+      isFree: false,
+    });
   });
 });

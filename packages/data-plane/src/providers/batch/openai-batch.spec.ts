@@ -179,6 +179,7 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       textOnly: false,
       // The create carries `metadata.polyrouter_job_id` and the listing echoes it.
       echoesJobId: true,
+      cacheLevers: { ttl: false, cacheKey: true },
     });
   });
 
@@ -205,6 +206,23 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       kind: 'unavailable',
     });
     expect(calls.map((c) => c.url)).toEqual([FILES]);
+  });
+});
+
+describe('OpenAI batch adapter — beta header values (add-bridge-cache-policy)', () => {
+  it('ignores them: the upload and the create are what they were', async () => {
+    const input = { items, model: 'gpt-4o', jobId: 'job-1' };
+    const plain = build(happyPath);
+    await plain.batch.submit(input);
+    const withBeta = build(happyPath);
+    await withBeta.batch.submit({ ...input, betaHeaders: ['a', 'b'] });
+
+    expect(withBeta.calls.map((c) => Object.keys(c.init.headers))).toEqual(
+      plain.calls.map((c) => Object.keys(c.init.headers)),
+    );
+    expect(withBeta.calls[1]!.init.headers).toEqual(plain.calls[1]!.init.headers);
+    expect(withBeta.calls[1]!.init.body).toBe(plain.calls[1]!.init.body);
+    expect(JSON.stringify(withBeta.calls.map((c) => c.init.headers))).not.toMatch(/anthropic/i);
   });
 });
 

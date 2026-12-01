@@ -18,6 +18,9 @@ export interface StubRequestRecord {
    * duplicates of this header away in `req.headers`, so only `rawHeaders` can
    * prove "exactly one". */
   userAgentCount: number;
+  /** Every `anthropic-beta` header line received, in order, read from `rawHeaders` so a
+   * duplicate cannot be folded away (add-bridge-cache-policy); absent when none arrived. */
+  anthropicBeta?: string[];
   /** The parsed JSON body of a chat request (path ending in `/chat/completions`
    * or `/messages`); absent for every other path and for an unparseable body
    * (fix-tool-schema-null-keywords: proves what the proxy sent upstream). */
@@ -660,8 +663,12 @@ export async function startStubUpstream(): Promise<StubUpstream> {
       const isChatPath = /\/(?:chat\/completions|messages)$/.test(pathOnlyOf(path));
       const model = body.model ?? '';
       const stream = body.stream === true;
+      const betas = req.rawHeaders.flatMap((name, i) =>
+        i % 2 === 0 && name.toLowerCase() === 'anthropic-beta' ? [req.rawHeaders[i + 1]!] : [],
+      );
       const record: StubRequestRecord = {
         path,
+        ...(betas.length > 0 ? { anthropicBeta: betas } : {}),
         auth: req.headers.authorization,
         xApiKey:
           typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined,

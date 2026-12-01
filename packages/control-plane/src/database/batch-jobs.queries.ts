@@ -17,6 +17,8 @@ import {
   BATCH_ENDPOINTS,
   BATCH_JOB_NON_TERMINAL_STATUSES,
   BATCH_JOB_TERMINAL_STATUSES,
+  BATCH_JOB_CACHE_TTLS,
+  CACHE_WRITE_1H_BASES,
   MAX_MODELS_PER_TIER,
 } from '@polyrouter/shared';
 import {
@@ -366,6 +368,26 @@ function validateJob(job: BatchJobInsertInput): void {
     !isRate(job.cacheWrite1hPriceSnapshot)
   ) {
     reject('job.priceSnapshot');
+  }
+  // `batch_job_cache_write_1h_basis_valid`: the 1-hour rate's basis and URL are absent
+  // together, or the basis is known and the URL and the rate are present.
+  if (
+    !(job.cacheWrite1hBasis === null && job.cacheWrite1hBasisUrl === null) &&
+    !(
+      (CACHE_WRITE_1H_BASES as readonly (string | null)[]).includes(job.cacheWrite1hBasis) &&
+      isText(job.cacheWrite1hBasisUrl) &&
+      job.cacheWrite1hPriceSnapshot !== null
+    )
+  ) {
+    reject('job.priceSnapshot');
+  }
+  // `batch_job_cache_ttl_valid` (add-bridge-cache-policy).
+  if (
+    job.cacheTtl !== undefined &&
+    job.cacheTtl !== null &&
+    !(BATCH_JOB_CACHE_TTLS as readonly string[]).includes(job.cacheTtl)
+  ) {
+    reject('job.cacheTtl');
   }
   // `batch_job_price_pair`: the rate pair and its provenance are present together or absent
   // together.

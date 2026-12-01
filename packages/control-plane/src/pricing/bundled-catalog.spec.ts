@@ -1,4 +1,8 @@
-import type { BundledPrice } from '@polyrouter/shared/server';
+import {
+  resolveModelPrice,
+  type BundledPrice,
+  type ModelPriceRow,
+} from '@polyrouter/shared/server';
 import { BUNDLED_CATALOG_VERSION, BUNDLED_PRICES } from './bundled-catalog';
 
 // The 2026-11-25 re-vendor (add-batch-cache-pricing). Every figure below is the one
@@ -33,6 +37,36 @@ describe('bundled catalog — the 2026-11-25 re-vendor (add-batch-cache-pricing)
     expect(sonnet).not.toHaveProperty('batchCacheWrite1hPricePer1m');
     expect(sonnet.contextWindow).toBe(1_000_000);
     expect(sonnet.maxOutputTokens).toBe(128_000);
+  });
+
+  it('resolves a batch 1-hour rate of 2 for Sonnet 5.5 by the documented rule, the row still stating none', () => {
+    // add-bridge-cache-policy: computed at resolution from this row's own batch input,
+    // never written into the bundle (pinned above).
+    const sonnet = row('anthropic:claude-sonnet-5-5');
+    const catalogRow = {
+      ...sonnet,
+      id: 'v-bundled',
+      batchCacheWrite1hPricePer1m: null,
+      source: 'bundled',
+      validFrom: new Date(0),
+    } as unknown as ModelPriceRow;
+    const input = {
+      providerKind: 'api_key',
+      modelInputPricePer1m: null,
+      modelOutputPricePer1m: null,
+      modelIsFree: false,
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+    };
+    expect(resolveModelPrice(input, catalogRow, null, { mode: 'batch' })).toMatchObject({
+      inputPricePer1m: 1,
+      outputPricePer1m: 5,
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
+    });
   });
 
   it('refreshes Claude Sonnet 4.5 with its batch pair and cache rates', () => {

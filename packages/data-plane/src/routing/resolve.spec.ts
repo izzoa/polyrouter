@@ -43,6 +43,7 @@ const routeTier = (
   interactiveMode: 'refuse',
   bridgeDrainUntil: null,
   bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  bridgeCacheTtl: 'keep',
   ...over,
 });
 

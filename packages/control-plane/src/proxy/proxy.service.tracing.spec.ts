@@ -34,6 +34,7 @@ function makeService(mode: 'bridge' | 'refuse'): ProxyService {
             interactiveMode: mode,
             bridgeDrainUntil: null,
             bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+            bridgeCacheTtl: 'keep',
           },
         ]),
     },

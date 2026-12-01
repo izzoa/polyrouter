@@ -56,6 +56,9 @@ export interface BatchCallInit {
   /** Overrides the JSON content type for a body that is not JSON (the OpenAI
    * file upload's multipart envelope, which must carry its own boundary). */
   readonly contentType?: string;
+  /** Further protocol headers for this call (add-bridge-cache-policy: `anthropic-beta` on an
+   * Anthropic create). A transport header differing only by case is dropped, not doubled. */
+  readonly headers?: Readonly<Record<string, string>>;
   /** Treat 404/410 as "the upstream no longer knows this job" rather than as a
    * provider-misconfiguration `unavailable` (status/results/cancel only — a
    * create's 404 is a wrong path or model and classifies normally). */
@@ -88,6 +91,7 @@ export async function batchCall(
         headers: mergeHeaderLayers({}, t.headers(init.body !== undefined), {
           ...(init.contentType !== undefined ? { 'Content-Type': init.contentType } : {}),
           ...(init.idempotencyKey !== undefined ? { 'Idempotency-Key': init.idempotencyKey } : {}),
+          ...init.headers,
         }),
         ...(init.body !== undefined ? { body: init.body } : {}),
       },

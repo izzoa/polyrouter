@@ -1,9 +1,13 @@
 import { computeCost, type BatchItemOutcome, type NormalizedUsage } from '@polyrouter/data-plane';
+import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
+import { DOCUMENTED_1H_WRITE_RULE as SERVER_RULE } from '@polyrouter/shared/server';
 import type {
   BatchJobRow,
   PersistencePort,
   RequestLogInsertInput,
 } from '@polyrouter/shared/server';
+import { Logger } from '@nestjs/common';
+import type { BridgeCacheItem, BridgeCacheMeter } from '../bridge/bridge-cache.meter';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { BatchSettlement, itemRowId, snapshotOf } from './batch-settlement';
 import { bridgedCustomId } from './bridged-outcome';
@@ -32,6 +36,8 @@ const job = {
   cacheReadPriceSnapshot: null,
   cacheWritePriceSnapshot: null,
   cacheWrite1hPriceSnapshot: null,
+  cacheWrite1hBasis: null,
+  cacheWrite1hBasisUrl: null,
   priceVersionId: 'v1',
   priceSource: 'bundled',
   submittedAt: new Date('2026-10-28T00:00:00Z'),
@@ -79,7 +85,7 @@ async function* stream(items: BatchItemOutcome[]): AsyncIterable<BatchItemOutcom
 
 /** `landed` dedupes by id, like the real insert's `ON CONFLICT (id) DO NOTHING`, so a
  * replay reports zero new rows. */
-function make(): {
+function make(cacheMeter?: BridgeCacheMeter): {
   settlement: BatchSettlement;
   rows: RequestLogInsertInput[];
   metrics: ProxyMetrics;
@@ -109,7 +115,7 @@ function make(): {
   } as unknown as PersistencePort;
   const metrics = new ProxyMetrics();
   return {
-    settlement: new BatchSettlement(db, metrics),
+    settlement: new BatchSettlement(db, metrics, cacheMeter),
     rows,
     metrics,
     recordCost: jest.spyOn(metrics, 'recordCost'),
@@ -419,6 +425,68 @@ describe('BatchSettlement cached items (add-batch-cache-pricing D7, D5)', () => 
   });
 });
 
+describe("BatchSettlement copies the 1-hour rate's provenance (add-bridge-cache-policy D7)", () => {
+  const computedJob = {
+    ...cachedJob,
+    id: 'job-computed',
+    cacheWrite1hBasis: 'documented_rule',
+    cacheWrite1hBasisUrl: DOCUMENTED_1H_WRITE_RULE.url,
+  } as BatchJobRow;
+  const outcomes = (): AsyncIterable<BatchItemOutcome> =>
+    stream([
+      success('ok', { inputTokens: 10, outputTokens: 5, cacheWriteTokens: 300 }),
+      failure('err', null, 'unavailable', true),
+    ]);
+
+  it('every item row carries the rate, basis and URL of its job, and a replay inserts nothing', async () => {
+    const { settlement, rows } = make();
+    await settlement.settle(computedJob, outcomes(), SETTLED_AT, 'p');
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        cacheWrite1hPriceSnapshot: 2,
+        cacheWrite1hBasis: 'documented_rule',
+        cacheWrite1hBasisUrl: computedJob.cacheWrite1hBasisUrl,
+      });
+    }
+    const replay = await settlement.settle(computedJob, outcomes(), SETTLED_AT, 'p');
+    expect(replay.inserted).toBe(0);
+    expect(rows).toHaveLength(2);
+  });
+
+  it('a job with no basis writes rows with none', async () => {
+    const { settlement, rows } = make();
+    await settlement.settle(cachedJob, outcomes(), SETTLED_AT, 'p');
+    for (const row of rows) {
+      expect(row.cacheWrite1hBasis).toBeNull();
+      expect(row.cacheWrite1hBasisUrl).toBeNull();
+    }
+  });
+
+  it('snapshotOf round-trips the basis', () => {
+    expect(snapshotOf(computedJob)).toMatchObject({
+      cacheWrite1hPricePer1m: 2,
+      cacheWrite1hBasis: 'documented_rule',
+    });
+    expect(snapshotOf(cachedJob)?.cacheWrite1hBasis).toBeNull();
+  });
+
+  it('copies the URL the job recorded, whatever the rule says by the time it settles', async () => {
+    const { settlement, rows } = make();
+    const submitted = computedJob.cacheWrite1hBasisUrl;
+    // The rule's page "moves" after submission: both entry points' constant, restored below.
+    const rules = [DOCUMENTED_1H_WRITE_RULE, SERVER_RULE] as unknown as { url: string }[];
+    const before = rules.map((rule) => rule.url);
+    for (const rule of rules) rule.url = 'https://example.test/moved';
+    try {
+      await settlement.settle(computedJob, outcomes(), SETTLED_AT, 'p');
+    } finally {
+      rules.forEach((rule, i) => (rule.url = before[i]!));
+    }
+    for (const row of rows) expect(row.cacheWrite1hBasisUrl).toBe(submitted);
+  });
+});
+
 describe('BatchSettlement cost metrics (add-batch-cache-pricing D7)', () => {
   it('records the cost metrics once per landed row, the not-billed item as a zero, and not again on a replay', async () => {
     const { settlement, rows, recordCost, recordBatchItem } = make();
@@ -707,5 +775,159 @@ describe('BatchSettlement inside a walked turn (add-bridge-fallback)', () => {
     });
     expect(walkContinues).not.toHaveBeenCalled();
     expect(rows).toHaveLength(1);
+  });
+});
+
+// add-bridge-cache-policy task 10.2 (design D11, D15): settlement meters a landed bridged item
+// once, raising the token series in process, and never waits on or fails with the meter.
+describe('BatchSettlement cache metering (add-bridge-cache-policy)', () => {
+  const usage: NormalizedUsage = {
+    inputTokens: 500,
+    outputTokens: 20,
+    cacheReadTokens: 8_000,
+    cacheWriteTokens: 3_000,
+    cacheWrite1hTokens: 2_000,
+  };
+  const metered = (over: Record<string, unknown> = {}): BatchJobRow =>
+    ({
+      ...cachedJob,
+      id: 'job-cm',
+      itemCount: 1,
+      origin: 'bridge',
+      tierAssigned: 'night',
+      bridgeEchoUnverified: false,
+      bridgeAttempt: 1,
+      cacheTtl: '1h',
+      ...over,
+    }) as unknown as BatchJobRow;
+  const own = bridgedCustomId('job-cm');
+
+  const rig = (record = jest.fn((_item: BridgeCacheItem) => Promise.resolve(null))) => ({
+    record,
+    ...make({ record } as unknown as BridgeCacheMeter),
+  });
+
+  /** The token series by kind, as the endpoint exposes it; an unraised kind is absent. */
+  const series = async (metrics: ProxyMetrics): Promise<Record<string, number>> =>
+    Object.fromEntries(
+      (await metrics.metricsText()).split('\n').flatMap((line) => {
+        const found = /^polyrouter_bridge_cache_tokens_total\{kind="(\w+)"\} (\d+)$/.exec(line);
+        return found === null ? [] : [[found[1]!, Number(found[2])] as const];
+      }),
+    );
+
+  // "Landed items' tokens are counted by kind".
+  it("meters a landed success once and raises the four kinds by exactly the row's amounts", async () => {
+    const { settlement, metrics, record, rows } = rig();
+    const j = metered();
+    await settlement.settle(j, stream([success(own, usage)]), SETTLED_AT, 'p');
+    expect(rows).toHaveLength(1);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]![0]).toEqual({
+      owner: 'u1',
+      agentId: 'a1',
+      modelId: 'm1',
+      ttl: '1h',
+      settledAt: SETTLED_AT,
+      submittedAt: j.submittedAt,
+      fresh: 500,
+      read: 8_000,
+      write5m: 1_000,
+      write1h: 2_000,
+      reported: true,
+      tierKey: 'night',
+      batchInputPricePer1m: 1,
+      batchCacheReadPricePer1m: 0.05,
+    });
+    expect(await series(metrics)).toEqual({
+      fresh: 500,
+      read: 8_000,
+      write_5m: 1_000,
+      write_1h: 2_000,
+    });
+  });
+
+  it('meters a success served by a fallback attempt too, and a job that carried no TTL as `none`', async () => {
+    const { settlement, record, rows } = rig();
+    await settlement.settle(
+      metered({ bridgeAttempt: 2, cacheTtl: null }),
+      stream([success(own, usage)]),
+      SETTLED_AT,
+      'p',
+    );
+    expect(rows[0]!.status).toBe('fallback');
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]![0]).toMatchObject({ ttl: 'none' });
+  });
+
+  // "A replayed settlement never counts twice".
+  it('meters nothing and raises nothing when a replayed row does not land', async () => {
+    const { settlement, metrics, record } = rig();
+    await settlement.settle(metered(), stream([success(own, usage)]), SETTLED_AT, 'p');
+    const before = await series(metrics);
+    const again = await settlement.settle(
+      metered(),
+      stream([success(own, usage)]),
+      SETTLED_AT,
+      'p',
+    );
+    expect(again.inserted).toBe(0);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(await series(metrics)).toEqual(before);
+  });
+
+  // "An item that reported no cache figure is not counted as a miss" (the failed and
+  // estimated half).
+  it.each<[string, BatchJobRow, BatchItemOutcome]>([
+    ['a failed item', metered(), failure(own, 429, 'rate_limit', true)],
+    ['an estimated-usage item', metered(), success(own)],
+    ['a /v1/batches item', metered({ origin: 'api' }), success(own, usage)],
+  ])('meters nothing for %s', async (_label, j, outcome) => {
+    const { settlement, metrics, record, rows } = rig();
+    await settlement.settle(j, stream([outcome]), SETTLED_AT, 'p');
+    expect(rows).toHaveLength(1);
+    expect(record).not.toHaveBeenCalled();
+    expect(await series(metrics)).toEqual({});
+  });
+
+  // "A Redis fault skips the count and never reaches settlement".
+  it('settles the same when the meter rejects, and logs only the error class', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const record = jest.fn((_item: BridgeCacheItem) =>
+        Promise.reject(new TypeError('redis://user:s3cret@host refused')),
+      ) as unknown as jest.Mock<Promise<null>, [BridgeCacheItem]>;
+      const { settlement, metrics } = rig(record);
+      const out = await settlement.settle(
+        metered(),
+        stream([success(own, usage)]),
+        SETTLED_AT,
+        'p',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(out).toMatchObject({ completed: 1, failed: 0, inserted: 1 });
+      expect(await series(metrics)).toMatchObject({ fresh: 500, read: 8_000 });
+      expect(warn.mock.calls.flat()).toEqual(['batch job-cm: cache meter failed (TypeError)']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('counts an item that reported no cache figure as input, and tells the meter it reported none', async () => {
+    const { settlement, metrics, record } = rig();
+    await settlement.settle(
+      metered(),
+      stream([success(own, { inputTokens: 700, outputTokens: 3 })]),
+      SETTLED_AT,
+      'p',
+    );
+    expect(await series(metrics)).toEqual({ fresh: 700 });
+    expect(record.mock.calls[0]![0]).toMatchObject({
+      fresh: 700,
+      read: 0,
+      write5m: 0,
+      write1h: 0,
+      reported: false,
+    });
   });
 });

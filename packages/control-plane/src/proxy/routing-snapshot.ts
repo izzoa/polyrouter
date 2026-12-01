@@ -48,6 +48,9 @@ export async function loadRoutingSnapshot(
       bridgeDrainUntil: t.bridgeDrainUntil ?? null,
       // add-bridge-fallback: NOT NULL with a default in the database, and on the same read.
       bridgeAttemptDeadlineMs: t.bridgeAttemptDeadlineMs,
+      // add-bridge-cache-policy: the same read again. Anything but an explicit `1h` reads as
+      // `keep`, so a stale or unknown value fails closed to the client's own cache lifetimes.
+      bridgeCacheTtl: t.bridgeCacheTtl === '1h' ? '1h' : 'keep',
     })),
     entriesByTierId,
     rules: rules.map((r) => ({

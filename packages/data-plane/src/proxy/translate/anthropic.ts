@@ -98,9 +98,18 @@ function irBlockToAnt(block: ContentBlock): AntContentBlock {
   }
 }
 
+/** Whether a tool result's content reaches the Anthropic wire as ONE string. A marker on a
+ * nested block never gets there then, so the cache walk (`cache-policy.ts`) asks the same
+ * question rather than keeping a copy of the rule. */
+export function isFlattenedToolResult(
+  blocks: readonly ContentBlock[],
+): blocks is readonly TextBlock[] {
+  return blocks.every((b) => b.type === 'text');
+}
+
 function toolResultContentToAnt(blocks: readonly ContentBlock[]): string | AntContentBlock[] {
-  if (blocks.every((b) => b.type === 'text')) {
-    return (blocks as TextBlock[]).map((b) => b.text).join('');
+  if (isFlattenedToolResult(blocks)) {
+    return blocks.map((b) => b.text).join('');
   }
   return blocks.map(irBlockToAnt);
 }

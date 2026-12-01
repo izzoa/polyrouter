@@ -649,6 +649,7 @@ describe('a target tier wholly reserved for batch (task 6.3)', () => {
     interactiveMode: 'refuse',
     bridgeAttemptDeadlineMs: 10_800_000,
     bridgeTurnTotalMs: 86_400_000,
+    bridgeCacheTtl: 'keep',
     id: `t-${key}`,
     key,
     displayName: null,

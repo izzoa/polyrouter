@@ -24,6 +24,7 @@ const TIER: RouteTier = {
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
   bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  bridgeCacheTtl: 'keep',
 };
 const JOB = 'job-1';
 const TOKEN = bridgedCustomId(JOB);

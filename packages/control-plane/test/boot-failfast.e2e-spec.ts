@@ -46,6 +46,11 @@ const BRIDGE_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
   ['BRIDGE_TURN_TOTAL_MS', '424242'], // below 1 h
   ['BRIDGE_HOP_MIN_REMAINING_MS', '4242'], // below 1 minute
   ['BRIDGE_HOP_MIN_REMAINING_MS', '98765432'], // above the default 24 h turn total
+  // add-bridge-cache-policy (design D16): the cache policy's four knobs, in their own schema.
+  ['BRIDGE_CACHE_ALERT_ENABLED', 'maybe424242'],
+  ['BRIDGE_CACHE_ALERT_MIN_TURNS', '-424242'],
+  ['BRIDGE_ANTHROPIC_BETA', 'bad beta;424242'],
+  ['BRIDGE_OPENAI_CACHE_KEY', 'maybe424242'],
 ];
 
 describe('fail-fast boot (app-config)', () => {

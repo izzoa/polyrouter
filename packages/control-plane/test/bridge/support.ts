@@ -4,8 +4,12 @@
 // (Postgres, Redis, a stub upstream) wired by `createBatchHarness({ withBridge: true })`.
 import http, { type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { isBatchJobTerminal, type BatchJobStatus } from '@polyrouter/shared';
-import type { BatchJobRow } from '@polyrouter/shared/server';
+import {
+  isBatchJobTerminal,
+  type BatchJobStatus,
+  type TierBridgeCacheTtl,
+} from '@polyrouter/shared';
+import { deriveModelKey, type BatchJobRow } from '@polyrouter/shared/server';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { bridgeConfigSchema, resolveBridgeRuntime } from '../../src/bridge/bridge.config';
@@ -47,6 +51,41 @@ export async function bridgeTenant(
   return t;
 }
 
+/** A model's catalog row under its `anthropic:` key (add-bridge-cache-policy): the batch pair,
+ * and a batch 1-hour write figure when a source states one. Without that figure, the documented
+ * rule computes it. */
+export interface AnthropicRow {
+  readonly batchInput: number;
+  readonly batchOutput: number;
+  readonly batch1h?: number;
+  /** The synchronous and the batch cache-read rates, which the break-even reads. */
+  readonly cacheRead?: number;
+  readonly batchCacheRead?: number;
+}
+
+/** Gives a model of the `ant` shape a catalog version of its own, valid from now, so it is
+ * priced as a first-party Anthropic model is. The catalog is shared by every tenant and run, so
+ * a suite names its models uniquely. */
+export async function supplyAnthropicRow(
+  h: BatchHarness,
+  model: string,
+  row: AnthropicRow,
+): Promise<void> {
+  await h.port.pricing.insertVersion({
+    modelKey: deriveModelKey('https://api.anthropic.com', model)!,
+    inputPricePer1m: row.batchInput * 2,
+    outputPricePer1m: row.batchOutput * 2,
+    batchInputPricePer1m: row.batchInput,
+    batchOutputPricePer1m: row.batchOutput,
+    ...(row.batch1h !== undefined ? { batchCacheWrite1hPricePer1m: row.batch1h } : {}),
+    ...(row.cacheRead !== undefined ? { cacheReadPricePer1m: row.cacheRead } : {}),
+    ...(row.batchCacheRead !== undefined ? { batchCacheReadPricePer1m: row.batchCacheRead } : {}),
+    source: 'manual',
+    validFrom: new Date(),
+  });
+  h.anthropicModels.add(model);
+}
+
 /**
  * Adds `model` to the tenant's provider of that shape and a bridged tier `tier` whose only entry
  * it is (reserved for batch, so the chain is wholly reserved and the tier opts in). A model
@@ -57,7 +96,16 @@ export async function bridgeTenant(
 export async function addTier(
   h: BatchHarness,
   t: Tenant,
-  opts: { tier: string; shape: ProviderShape; model: string; priced?: boolean },
+  opts: {
+    tier: string;
+    shape: ProviderShape;
+    model: string;
+    priced?: boolean;
+    /** A catalog row for the model (`ant` shape only), instead of the twin's listed price. */
+    anthropicRow?: AnthropicRow;
+    /** The tier's cache lifetime, set through the port (no gate). */
+    cacheTtl?: TierBridgeCacheTtl;
+  },
 ): Promise<BridgedTier> {
   const providerId = t.providers![opts.shape];
   const created = await h.port.models.createForProvider(t.principal, providerId, {
@@ -76,7 +124,11 @@ export async function addTier(
   await h.port.routingEntries.replaceForTier(t.principal, tier.id, [
     { modelId: created.id, mode: 'batch' },
   ]);
-  await h.port.tiers.update(t.principal, tier.id, { interactiveMode: 'bridge' });
+  await h.port.tiers.update(t.principal, tier.id, {
+    interactiveMode: 'bridge',
+    ...(opts.cacheTtl !== undefined ? { bridgeCacheTtl: opts.cacheTtl } : {}),
+  });
+  if (opts.anthropicRow !== undefined) await supplyAnthropicRow(h, opts.model, opts.anthropicRow);
   return { tier: opts.tier, model: opts.model, modelId: created.id };
 }
 

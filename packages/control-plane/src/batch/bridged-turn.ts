@@ -192,6 +192,8 @@ export function ledgerRowsOf(attempts: readonly BatchJobTurnRow[]): RequestAttem
         cacheReadPriceSnapshot: row.cacheReadPriceSnapshot,
         cacheWritePriceSnapshot: row.cacheWritePriceSnapshot,
         cacheWrite1hPriceSnapshot: row.cacheWrite1hPriceSnapshot,
+        cacheWrite1hBasis: row.cacheWrite1hBasis,
+        cacheWrite1hBasisUrl: row.cacheWrite1hBasisUrl,
         priceVersionId: row.priceVersionId,
         priceSource: row.priceSource,
         providerKind: row.providerKind,

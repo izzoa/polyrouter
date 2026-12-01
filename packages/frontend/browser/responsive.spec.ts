@@ -3987,6 +3987,58 @@ for (const vp of BRIDGE_WIDTHS) {
       await expectNoSidewaysScroll(page, 'Routing (the bridge states)');
     });
 
+    // add-bridge-cache-policy: the cache lifetime beside the deadline, and its confirmation, at
+    // every width and with the keyboard alone.
+    test('a stored bridge’s settings stay in the card, the cache lifetime shows its whole value, and its 1-hour confirmation fits', async ({
+      page,
+    }) => {
+      await open(page, '#/routing', '?bridge=1');
+      for (const tier of ['t-overnight', 't-staging']) {
+        const card = `[data-tier-id="${tier}"]`;
+        await page.waitForSelector(`${card} .bridge-cache-select`);
+        const cardBox = await boxOfSel(page, card);
+        for (const part of await boxesIn(page, card, '.chain-bridge-settings > *'))
+          expect(inside(part, cardBox), `${tier}: a setting escapes its card`).toBe(true);
+        // The width the select wants for its longest choice, against the width it is given.
+        const fit = await page.locator(`${card} .bridge-cache-select`).evaluate((el) => {
+          const probe = el.cloneNode(true) as HTMLSelectElement;
+          probe.style.cssText =
+            'position:absolute;visibility:hidden;width:max-content;max-width:none';
+          el.parentElement!.appendChild(probe);
+          const wanted = probe.getBoundingClientRect().width;
+          probe.remove();
+          const r = el.getBoundingClientRect();
+          return { wanted, given: r.width, height: r.height };
+        });
+        expect(fit.given, `${tier}: the select cuts its value short`).toBeGreaterThanOrEqual(
+          fit.wanted - 0.5,
+        );
+        expect(fit.height, `${tier}: the select's target`).toBeGreaterThanOrEqual(
+          vp.width <= 768 ? 43.5 : 31.5,
+        );
+      }
+      await expectNoSidewaysScroll(page, 'Routing (the bridge settings)');
+
+      // Keyboard alone: type-ahead chooses "1 hour", the confirmation takes focus on its commit,
+      // and Escape gives focus back with nothing changed.
+      const select = page.locator('[data-tier-id="t-overnight"] .bridge-cache-select');
+      await select.focus();
+      await page.keyboard.press('1');
+      const sel = '[role="dialog"][aria-label="Use a 1-hour cache for overnight-agents?"]';
+      const dialog = page.locator(sel);
+      await expect(dialog.getByRole('button', { name: 'Use 1 hour' })).toBeFocused();
+      await dialog.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      const box = await boxOfSel(page, sel);
+      expect(
+        inside(box, { left: 0, top: 0, right: vp.width, bottom: vp.height }),
+        `the confirmation leaves the window: ${JSON.stringify(box)}`,
+      ).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+      await expect(select).toBeFocused();
+      await expect(select).toHaveValue('keep');
+    });
+
     test('a bridged Batches row keeps its marker inside the row, and the table its ten columns', async ({
       page,
     }) => {

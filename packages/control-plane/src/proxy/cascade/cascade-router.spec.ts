@@ -49,6 +49,7 @@ function snapshot(rules: RouteRule[]): RoutingSnapshot {
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
       {
         id: 't-cheap',
@@ -56,6 +57,7 @@ function snapshot(rules: RouteRule[]): RoutingSnapshot {
         interactiveMode: 'refuse',
         bridgeDrainUntil: null,
         bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeCacheTtl: 'keep',
       },
     ],
     entriesByTierId: new Map([
@@ -162,6 +164,7 @@ describe('CascadeRouter.plan — class scope + per-leg provenance (add-workload-
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
         {
           id: 't-sc',
@@ -169,6 +172,7 @@ describe('CascadeRouter.plan — class scope + per-leg provenance (add-workload-
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
         {
           id: 't-empty',
@@ -176,6 +180,7 @@ describe('CascadeRouter.plan — class scope + per-leg provenance (add-workload-
           interactiveMode: 'refuse',
           bridgeDrainUntil: null,
           bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          bridgeCacheTtl: 'keep',
         },
       ],
       entriesByTierId: new Map([

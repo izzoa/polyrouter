@@ -146,6 +146,8 @@ const batchJobValues = (): BatchJobInsertInput => ({
   cacheReadPriceSnapshot: null,
   cacheWritePriceSnapshot: null,
   cacheWrite1hPriceSnapshot: null,
+  cacheWrite1hBasis: null,
+  cacheWrite1hBasisUrl: null,
   priceVersionId: 'v1',
   priceSource: 'bundled',
   reservedCeilingMicros: 10_000,

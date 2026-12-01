@@ -95,6 +95,25 @@ describe('OpenAI adapter — response round-trip', () => {
   });
 });
 
+describe('OpenAI adapter — prompt_cache_key is emit-only (add-bridge-cache-policy)', () => {
+  it('serializes the key a normalized request carries', () => {
+    const ir = { ...a.requestIn(plain.request), promptCacheKey: 'pck_0123456789abcdef' };
+    expect(a.requestOut(ir)).toStrictEqual({
+      ...(a.requestOut(a.requestIn(plain.request)) as object),
+      prompt_cache_key: 'pck_0123456789abcdef',
+    });
+  });
+
+  it("never reads a client's own key, and re-serializes as if none had been sent", () => {
+    const ir = a.requestIn({ ...plain.request, prompt_cache_key: 'client-chosen' });
+    expect('promptCacheKey' in ir).toBe(false);
+    expect(ir).toStrictEqual(a.requestIn(plain.request));
+    expect(JSON.stringify(a.requestOut(ir))).toBe(
+      JSON.stringify(a.requestOut(a.requestIn(plain.request))),
+    );
+  });
+});
+
 describe('OpenAI adapter — malformed tool JSON', () => {
   it('is represented as inputParseError, never thrown, and re-emits raw', () => {
     const ir = a.responseIn(malformed.response);

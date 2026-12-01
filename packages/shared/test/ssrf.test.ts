@@ -319,3 +319,39 @@ describe('guardedFetch (ssrf-url-guard)', () => {
     });
   });
 });
+
+describe('assertUrlSafe rejection detail (explain-base-url-rejection)', () => {
+  const failing = (code?: unknown) => (): Promise<string[]> =>
+    Promise.reject(Object.assign(new Error('lookup failed'), { code }));
+  const rejection = (url: string, resolve: () => Promise<string[]>): Promise<unknown> =>
+    assertUrlSafe(url, { ...CLOUD, resolve }).catch((err: unknown) => err);
+
+  it('carries the resolver code on unresolvable', async () => {
+    await expect(rejection('https://x.example', failing('EAI_AGAIN'))).resolves.toMatchObject({
+      code: 'unresolvable',
+      dnsCode: 'EAI_AGAIN',
+    });
+  });
+
+  it('has no code for an empty answer or a code that is not code-shaped', async () => {
+    for (const resolve of [
+      (): Promise<string[]> => Promise.resolve([]),
+      failing(undefined),
+      failing(42),
+      failing('free text from a resolver'),
+    ]) {
+      await expect(rejection('https://x.example', resolve)).resolves.toMatchObject({
+        code: 'unresolvable',
+        dnsCode: undefined,
+      });
+    }
+  });
+
+  it('names the first address that is not permitted', async () => {
+    const mixed = (): Promise<string[]> => Promise.resolve(['93.184.216.34', '10.0.0.5']);
+    await expect(rejection('https://x.example', mixed)).resolves.toMatchObject({
+      code: 'blocked_ip',
+      address: '10.0.0.5',
+    });
+  });
+});

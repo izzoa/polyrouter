@@ -15,12 +15,25 @@ export type SsrfCode =
   | 'too_many_redirects'
   | 'cross_origin_redirect';
 
+/** Diagnostic detail for a validation rejection. It never takes part in the
+ * accept/reject decision, and the caller decides who may see it. */
+export interface SsrfDetail {
+  /** `blocked_ip`: the first candidate address that is not permitted. */
+  address?: string | undefined;
+  /** `unresolvable`: the resolver's error code (`ENOTFOUND`, `EAI_AGAIN`, …). */
+  dnsCode?: string | undefined;
+}
+
 export class SsrfError extends Error {
   readonly code: SsrfCode;
-  constructor(code: SsrfCode, message: string) {
+  readonly address: string | undefined;
+  readonly dnsCode: string | undefined;
+  constructor(code: SsrfCode, message: string, detail: SsrfDetail = {}) {
     super(`ssrf: ${message}`);
     this.name = 'SsrfError';
     this.code = code;
+    this.address = detail.address;
+    this.dnsCode = detail.dnsCode;
   }
 }
 
@@ -305,6 +318,12 @@ async function resolveAll(hostname: string, options: UrlGuardOptions): Promise<s
   return records.map((r) => r.address);
 }
 
+/** A resolver failure's code, only when it has the shape of one — never free text. */
+function dnsCodeOf(err: unknown): string | undefined {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,31}$/.test(code) ? code : undefined;
+}
+
 /**
  * Validation-time gate for an HTTP(S) URL. Rejects non-http(s), zone ids,
  * remote http, and any URL that is (or resolves to) a blocked address —
@@ -327,8 +346,16 @@ export async function assertUrlSafe(rawUrl: string, options: UrlGuardOptions): P
   const literalFamily = familyOf(host);
 
   // Determine the candidate addresses (a literal, or resolved records).
-  const candidates = literalFamily ? [host] : await resolveAll(host, options).catch(() => []);
-  if (candidates.length === 0) throw new SsrfError('unresolvable', 'host did not resolve');
+  let dnsCode: string | undefined;
+  const candidates = literalFamily
+    ? [host]
+    : await resolveAll(host, options).catch((err: unknown) => {
+        dnsCode = dnsCodeOf(err);
+        return [];
+      });
+  if (candidates.length === 0) {
+    throw new SsrfError('unresolvable', 'host did not resolve', { dnsCode });
+  }
 
   const allLoopback = candidates.every(
     (ip) => classifyIp(ip, { allowLoopback: true }) === 'ok' && classifyIp(ip, {}) === 'hard',
@@ -344,7 +371,7 @@ export async function assertUrlSafe(rawUrl: string, options: UrlGuardOptions): P
 
   for (const ip of candidates) {
     if (!isAddressPermitted(host, ip, port, options)) {
-      throw new SsrfError('blocked_ip', 'resolves to a blocked address');
+      throw new SsrfError('blocked_ip', 'resolves to a blocked address', { address: ip });
     }
   }
   return url;

@@ -354,6 +354,15 @@ describe('provider management', () => {
     }
   });
 
+  // The suite runs self-hosted: the body's `message` is what the dashboard toast shows.
+  it('says why a base_url was refused', async () => {
+    const res = await asAlice().send({ ...CUSTOM, baseUrl: 'https://10.0.0.1/v1' });
+    expect(res.status).toBe(422);
+    expect(res.body.message).toBe(
+      'base_url failed SSRF validation: 10.0.0.1 is not a public address',
+    );
+  });
+
   it('accepts a local loopback provider under self-host', async () => {
     const res = await asAlice().send({
       name: 'ollama',

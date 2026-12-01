@@ -5,6 +5,7 @@
 export const HARNESS_TYPES = [
   'openai_sdk',
   'anthropic_sdk',
+  'claude_code',
   'vercel_ai_sdk',
   'langchain',
   'openclaw',
@@ -21,6 +22,7 @@ export function isHarnessType(value: string): value is HarnessType {
 export const HARNESS_LABELS: Record<HarnessType, string> = {
   openai_sdk: 'OpenAI SDK',
   anthropic_sdk: 'Anthropic SDK',
+  claude_code: 'Claude Code',
   vercel_ai_sdk: 'Vercel AI SDK',
   langchain: 'LangChain',
   openclaw: 'OpenClaw',
@@ -28,10 +30,32 @@ export const HARNESS_LABELS: Record<HarnessType, string> = {
   curl: 'cURL / other',
 };
 
+/** Where a Claude Code agent's connection snippet is saved, and the file its key must never be
+ * put in (add-bridge-dashboard D14, D15). The connect-agent flow's caption names them; they live
+ * beside the snippet they describe so the words and the block cannot drift, and so the dashboard
+ * holds no home-directory `~` in its own painted text (a tilde there is the retired estimate
+ * marker, and its source guard would flag it). */
+export const CLAUDE_CODE_SETTINGS_FILE = '~/.claude/settings.json';
+export const CLAUDE_CODE_PROJECT_SETTINGS_FILE = '.claude/settings.json';
+
 /** Copy-paste connection snippet pointing a harness at the router. */
 export function connectionSnippet(harness: HarnessType, baseUrl: string, apiKey: string): string {
   if (harness === 'anthropic_sdk') {
     return `import anthropic\n\nclient = anthropic.Anthropic(\n    base_url="${baseUrl.replace('/v1', '')}",\n    api_key="${apiKey}")\n# model="auto" lets the router decide`;
+  }
+  if (harness === 'claude_code') {
+    // The `env` block of Claude Code's settings file. Verified against its gateway docs
+    // (https://code.claude.com/docs/en/llm-gateway-connect.md, retrieved 2026-11-26): the CLI
+    // appends `/v1/messages` to ANTHROPIC_BASE_URL, so only a TRAILING `/v1` is removed (one
+    // earlier in a path stays), and the credential goes in ANTHROPIC_AUTH_TOKEN, sent as
+    // `Authorization: Bearer`. The block is JSON on its own, built whole by JSON.stringify so no
+    // value can corrupt it, and carries no comment line. No ANTHROPIC_MODEL: whether it accepts
+    // a polyrouter tier key is UNVERIFIED (add-bridge-dashboard, probe task 13.1).
+    return JSON.stringify(
+      { env: { ANTHROPIC_BASE_URL: baseUrl.replace(/\/v1$/, ''), ANTHROPIC_AUTH_TOKEN: apiKey } },
+      null,
+      2,
+    );
   }
   if (harness === 'curl') {
     return `curl ${baseUrl}/chat/completions \\\n  -H "Authorization: Bearer ${apiKey}" \\\n  -d '{"model":"auto","messages":[...]}'`;

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { BatchJobOrigin } from '@polyrouter/shared';
 import type { InflightSnapshot, Principal } from '@polyrouter/shared/server';
 
 /**
@@ -45,9 +46,11 @@ export type DashboardEvent =
   | { readonly type: 'inflight.settled'; readonly id: string }
   | { readonly type: 'analytics.invalidated' }
   /** A batch job advanced (add-batch-inference D18). A metadata-only NUDGE: it
-   * carries ids, status and counts but NO labels, so the client band cannot
-   * synthesize a row from it — on receipt it refreshes the batch partition from
-   * the authoritative owner-scoped read, consuming the next scheduled poll. */
+   * carries ids, status, counts and the job's origin but NO labels, so the client band
+   * cannot synthesize a row from it — on receipt it refreshes the batch partition from
+   * the authoritative owner-scoped read, consuming the next scheduled poll. The origin
+   * (add-bridge-dashboard D13), a two-value vocabulary, tells it which of the bridge's
+   * reads the change touches. */
   | {
       readonly type: 'batch.updated';
       readonly id: string;
@@ -56,6 +59,7 @@ export type DashboardEvent =
       readonly failed: number;
       readonly total: number;
       readonly updatedAt: string;
+      readonly origin: BatchJobOrigin;
     }
   | { readonly type: 'heartbeat' }
   | { readonly type: 'resync' };

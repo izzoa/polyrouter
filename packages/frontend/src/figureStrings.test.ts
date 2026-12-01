@@ -37,6 +37,7 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { ESTIMATED_CHARGE_LABEL, RESERVED_LABEL, SYNC_ESTIMATE_CAPTION } from './data/figures';
 import { findSrc, renderedText, shippedSources } from './test/renderedText';
 
 const SRC = findSrc();
@@ -491,5 +492,17 @@ ${body}
         text: 'price-label call site `batchRateText` not found',
       },
     ]);
+  });
+});
+
+// add-bridge-dashboard D6, D8: the bridge's contract strings, each spelled once in
+// `data/figures.ts` beside the reservation's.
+describe('the bridge’s contract strings', () => {
+  it('captions a reservation, an estimated charge and the synchronous estimate', () => {
+    expect(RESERVED_LABEL).toBe('reserved, not spent');
+    expect(ESTIMATED_CHARGE_LABEL).toBe('charged at an estimate');
+    expect(SYNC_ESTIMATE_CAPTION).toBe(
+      'Same token counts, including the cache reads and writes each turn recorded, priced at the provider’s synchronous rates when the job was submitted. A synchronous call would have had its own cache behaviour, so this is an estimate, not what those turns would have cost.',
+    );
   });
 });

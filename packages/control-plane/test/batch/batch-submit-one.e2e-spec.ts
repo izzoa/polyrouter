@@ -205,6 +205,59 @@ describe('submitOne — a single translated request as a one-item batch (prepare
     for (const r of stored.rows) expect(r.j).not.toContain(derive(row.id));
   });
 
+  // add-bridge-dashboard D4: one shared pricing path, so both kinds of job carry the same
+  // synchronous price beside the same batch rates, and no batch object shows it.
+  it('snapshots the same synchronous price for a /v1/batches job and a submitOne job of one model', async () => {
+    const t = await tenant('one-sync', null);
+    // The catalog is shared by every run, so the model is named uniquely.
+    const model = `claude-sync-${Date.now().toString(36)}`;
+    await h.port.models.createForProvider(t.principal, t.providers!.ant, {
+      externalModelId: model,
+    });
+    await h.port.pricing.insertVersion({
+      modelKey: `anthropic:${model}`,
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: 6,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+      source: 'manual',
+      validFrom: new Date(),
+    });
+    h.anthropicModels.add(model);
+
+    const viaBatches = await batchesRoute(t.key, doc(model, [item('s1')]));
+    expect(viaBatches.status).toBe(202);
+    const apiRow = await jobOf(t, viaBatches.body.id as string);
+    const oneRow = await submitOne(t, { modelField: model, request: openAiIr({ model }) });
+
+    for (const row of [apiRow, oneRow]) {
+      expect(row).toMatchObject({
+        inputPriceSnapshot: 1.5,
+        outputPriceSnapshot: 7.5,
+        syncInputPriceSnapshot: 3,
+        syncOutputPriceSnapshot: 15,
+        syncCacheReadPriceSnapshot: 0.3,
+        syncCacheWritePriceSnapshot: 3.75,
+        syncCacheWrite1hPriceSnapshot: 6,
+        syncPriceSource: 'manual',
+        syncEquivalentMicros: null,
+      });
+    }
+
+    // The batch object an api caller reads carries none of them.
+    const read = await request(server)
+      .get(`/v1/batches/${apiRow.id}`)
+      .set('Authorization', `Bearer ${t.key}`);
+    expect(read.status).toBe(200);
+    for (const body of [viaBatches.body as object, read.body as object]) {
+      expect(Object.keys(body).filter((k) => /sync/i.test(k))).toEqual([]);
+      expect(JSON.stringify(body)).not.toMatch(/sync_|syncEquivalent|equivalent/i);
+    }
+  });
+
   it('binds an Anthropic-protocol request naming a wholly reserved tier to its lowest-position reserved entry', async () => {
     const t = await tenant('one-ant', null);
     const tier = await h.port.tiers.insert(t.principal, { key: 'bulk' });

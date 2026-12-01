@@ -26,11 +26,13 @@ import type {
   BatchEndpoint,
   BatchJobCacheTtl,
   BatchJobErrorKind,
+  BatchJobOrigin,
   BatchJobStatus,
 } from '../batch-jobs';
 import type { CacheWrite1hBasis } from '../pricing-rules';
-import type { PriceMode } from './pricing/resolve';
+import type { PriceMode, PriceSource } from './pricing/resolve';
 import type { BudgetProgressResponse } from '../budget-progress';
+import type { BridgeRowFacts, BridgeSummaryView } from '../bridge-insights';
 
 /** Bounded owner-scoped snapshot; exposes no database or maintenance handle. */
 export interface BudgetProgressAccessor {
@@ -459,6 +461,17 @@ export interface BatchJobInsertInput {
   cacheWrite1hBasisUrl: string | null;
   priceVersionId: string | null;
   priceSource: string | null;
+  /** The model's SYNCHRONOUS price at submission (add-bridge-dashboard D4), which prices the
+   * settlement's estimate and never a cost. Required so a submit path cannot forget to copy
+   * it; null = unknown, never a batch rate standing in. The input and output rates and the
+   * source are present together or absent together; the source is the price resolver's own
+   * label, stored verbatim. */
+  syncInputPriceSnapshot: number | null;
+  syncOutputPriceSnapshot: number | null;
+  syncCacheReadPriceSnapshot: number | null;
+  syncCacheWritePriceSnapshot: number | null;
+  syncCacheWrite1hPriceSnapshot: number | null;
+  syncPriceSource: PriceSource | null;
   /** Integer µ$; null = no finite ceiling (admitted under no `block` budget). */
   reservedCeilingMicros: number | null;
   completionWindowMs: number;
@@ -495,6 +508,10 @@ export interface BatchJobSettlement {
   completedCount: number;
   failedCount: number;
   settledCostMicros: number;
+  /** The synchronous-equivalent estimate of the completed items (add-bridge-dashboard D5),
+   * written by this one terminal write beside the cost and never part of it. Required; null =
+   * not comparable, never zero for unknown. */
+  syncEquivalentMicros: number | null;
   terminalAt: Date;
   errorKind?: BatchJobErrorKind | null;
   resultsExpireAt?: Date | null;
@@ -532,6 +549,9 @@ export interface BatchJobsListQuery {
   cursor?: BatchJobsCursor;
   /** Restrict to one agent's jobs (the agent-key plane's `GET /v1/batches`). */
   agentId?: string;
+  /** Restrict to one origin (add-bridge-dashboard), inside the owner scope and before the
+   * page is cut. */
+  origin?: BatchJobOrigin;
 }
 
 export interface BatchJobsPage {
@@ -547,7 +567,10 @@ export interface BatchJobAccessor {
   insert(principal: Principal, values: BatchJobInsertInput): Promise<BatchJobRow>;
   findById(principal: Principal, id: string): Promise<BatchJobRow | null>;
   /** Every non-terminal job, newest-submitted first — the live band's source. */
-  listActive(principal: Principal, opts?: { agentId?: string }): Promise<BatchJobRow[]>;
+  listActive(
+    principal: Principal,
+    opts?: { agentId?: string; origin?: BatchJobOrigin },
+  ): Promise<BatchJobRow[]>;
   list(principal: Principal, query: BatchJobsListQuery): Promise<BatchJobsPage>;
   /** Patch system-owned columns; with `whenStatusIn`, only when the row is
    * currently in one of those states (CAS). Null = not found, not owned, or not
@@ -785,6 +808,123 @@ export interface BridgeClaimAccessor {
     aheadMs: number,
     horizonMs: number,
   ): Promise<boolean>;
+}
+
+/** The figures the held read sums (add-bridge-dashboard D2): counts, the oldest running
+ * submission, and the running jobs' reserved ceilings (reserved, not spent). */
+export interface BridgeHeldTotals {
+  running: number;
+  /** Finished, waiting to be collected. */
+  awaiting: number;
+  /** Finished, waiting for the walk's next entry. */
+  betweenEntries: number;
+  oldestRunningAt: Date | null;
+  reservedMicros: number;
+  /** Running jobs with no reserved ceiling. */
+  unbounded: number;
+}
+
+/** The held jobs of one persisted `(tier, provider, model)`. */
+export interface BridgeHeldGroup extends BridgeHeldTotals {
+  tierAssigned: string | null;
+  providerId: string;
+  modelId: string;
+  /** The same figures over EVERY group of the owner, listed or not, the same on each row: the
+   * read returns at most `BRIDGE_HELD_ENTRY_CAP + 1` groups, and a total over those would
+   * under-report. */
+  overall: BridgeHeldTotals;
+}
+
+/** The wait figures of one persisted `(tier, provider, model)` as the store counts them
+ * (add-bridge-dashboard D3), over the bridged jobs submitted in a range. Spans are seconds. A
+ * turnaround is terminal time minus submission of a `completed` job; the percentiles are over
+ * however many there are, and the minimum sample is the caller's judgment. */
+export interface BridgeWaitGroup {
+  tierAssigned: string | null;
+  providerId: string;
+  modelId: string;
+  completed: number;
+  /** Null when no job completed. */
+  p50S: number | null;
+  p90S: number | null;
+  maxS: number | null;
+  /** Not terminal yet. */
+  open: number;
+  /** The age of the oldest open job at the time of the read; null when none is open. */
+  oldestOpenS: number | null;
+  failed: number;
+  expired: number;
+  /** Cancelled by the lane at its deadline. */
+  deadlineCut: number;
+}
+
+/** What the ledger holds for one bridged job (add-bridge-dashboard D8): its rows' cost, and
+ * whether a charge above zero in it was computed from estimated usage. */
+export interface BridgeJobCharge {
+  micros: number;
+  estimated: boolean;
+}
+
+/**
+ * The bridge's operating-view reads (add-bridge-dashboard): read-only aggregates over the
+ * owner's bridged jobs and their ledger rows. Owner-scoped like every accessor (invariant 5):
+ * every method takes the principal, and another tenant's row is invisible. No method selects,
+ * binds or returns the fingerprint digest, a slot or a claim timestamp, and every failure
+ * rejects with an error carrying only a SQLSTATE, never a query parameter.
+ */
+export interface BridgeInsightsAccessor {
+  /**
+   * The held jobs (an open claim) that are running, finished and waiting to be collected, or
+   * between entries, grouped per entry, oldest running first: at most
+   * `BRIDGE_HELD_ENTRY_CAP + 1` groups, each carrying the totals over all of them.
+   */
+  held(principal: Principal): Promise<BridgeHeldGroup[]>;
+  /**
+   * The bridged jobs SUBMITTED in the range, grouped per entry, the busiest first: at most
+   * `BRIDGE_WAIT_ENTRY_CAP + 1` groups.
+   */
+  waitByEntry(principal: Principal, range: AnalyticsRange): Promise<BridgeWaitGroup[]>;
+  /**
+   * The recorded batch cost beside the stored synchronous estimate (add-bridge-dashboard D6),
+   * over the bridged jobs submitted in the range that completed with a completed item: the sums
+   * are the job rows' own columns over the compared turns (those with an estimate), the others
+   * are counted by why they are not compared, and nothing is priced or recomputed. No figure is
+   * a difference or a ratio.
+   */
+  economics(principal: Principal, range: AnalyticsRange): Promise<BridgeSummaryView['economics']>;
+  /**
+   * What the ledger recorded for the bridged jobs submitted in the range that are terminal with
+   * their claim closed and no answer ever delivered: jobs that completed an item no agent
+   * received, and jobs charged with no result. A job whose claim is still open is waiting, not
+   * lost, and is in neither.
+   */
+  undeliveredSpend(
+    principal: Principal,
+    range: AnalyticsRange,
+  ): Promise<BridgeSummaryView['undelivered']>;
+  /**
+   * The job facts of those of `jobIds` that are the owner's BRIDGED jobs, by job id: a
+   * `/v1/batches` job, another tenant's job and a vanished one are simply absent. No statement
+   * is issued for an empty list.
+   */
+  factsForJobs(
+    principal: Principal,
+    jobIds: readonly string[],
+  ): Promise<Map<string, BridgeRowFacts>>;
+  /**
+   * Those of `jobIds` that are the owner's bridged jobs of a SUPERSEDED attempt: their turn has
+   * a later one (D20). Such an attempt wrote no ledger row of its own, so what it cost is on its
+   * job row. No statement is issued for an empty list.
+   */
+  supersededAmong(principal: Principal, jobIds: readonly string[]): Promise<Set<string>>;
+  /**
+   * What the ledger recorded for each of `jobIds`, by job id: only the owner's rows, and no
+   * entry for a job with none. No statement is issued for an empty list.
+   */
+  chargeForJobs(
+    principal: Principal,
+    jobIds: readonly string[],
+  ): Promise<Map<string, BridgeJobCharge>>;
 }
 
 /** A request-attempt ledger row ready to insert (id pre-allocated; owner forced
@@ -1694,6 +1834,8 @@ export interface PersistencePort {
   batchJobs: BatchJobAccessor;
   /** The batch bridge's owner-scoped claim store (add-batch-bridge). */
   bridge: BridgeClaimAccessor;
+  /** The bridge's owner-scoped operating-view reads (add-bridge-dashboard). */
+  bridgeInsights: BridgeInsightsAccessor;
   /** The owner-scoped read of a provider's plan-usage history (add-subscription-usage-history). */
   planUsageSamples: PlanUsageSampleAccessor;
   /** Idempotent, race-safe `default`-tier provisioning (spec §5); #3 calls this at user creation. */

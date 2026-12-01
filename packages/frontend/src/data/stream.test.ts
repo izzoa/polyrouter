@@ -12,6 +12,7 @@ import {
 import {
   createEventStream,
   staleAfterMs,
+  type BatchNudge,
   type EventSourceLike,
   type StreamHealth,
 } from './eventStream';
@@ -334,6 +335,33 @@ describe('createEventStream', () => {
       expect(reported).toEqual([]);
       d();
     });
+  });
+
+  it('reads a batch nudge’s origin and terminality, and never guesses either (add-bridge-dashboard)', () => {
+    const src = new FakeSource();
+    const got: BatchNudge[] = [];
+    createRoot((d) => {
+      createEventStream(
+        opts({ factory: () => src, onBatchUpdated: (n: BatchNudge) => got.push(n) }),
+      );
+      src.emit('batch.updated', { id: 'j', origin: 'bridge', status: 'in_progress' });
+      src.emit('batch.updated', { id: 'j', origin: 'bridge', status: 'completed' });
+      src.emit('batch.updated', { id: 'j', origin: 'api', status: 'expired' });
+      src.emit('batch.updated', { id: 'j', status: 'cancelled' });
+      src.emit('batch.updated', { id: 'j', origin: 'a-later-origin', status: 'a-later-status' });
+      src.emit('batch.updated', null);
+      src.emitRaw('batch.updated', '');
+      d();
+    });
+    expect(got).toEqual([
+      { origin: 'bridge', terminal: false },
+      { origin: 'bridge', terminal: true },
+      { origin: 'api', terminal: true },
+      { origin: null, terminal: true },
+      { origin: null, terminal: false },
+      { origin: null, terminal: false },
+      { origin: null, terminal: false },
+    ]);
   });
 
   it('routes deltas to their handlers', () => {

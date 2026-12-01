@@ -1,5 +1,6 @@
 import type { AvailableBudgetProgress, BudgetProgressConfig } from '@polyrouter/shared';
 import type { ApiClient, BudgetDto } from './api';
+import { isStale } from './staleness';
 
 /** A card whose progress answered for a budget configuration it no longer shows: it waits
  * for the current configuration, which is neither a failed read nor stale data. */
@@ -35,7 +36,7 @@ export function progressClock(entry: BudgetProgressEntry, now = performance.now(
   const ageMs = Math.max(0, now - (entry.receivedAt ?? now)) + (entry.durationMs ?? 0);
   return {
     ageMs,
-    stale: ageMs > 45000 || entry.error !== null,
+    stale: isStale(now - ageMs, entry.error, now),
     expired:
       entry.snapshot !== undefined &&
       entry.asOf !== undefined &&

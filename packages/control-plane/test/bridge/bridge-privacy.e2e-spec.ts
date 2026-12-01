@@ -15,6 +15,9 @@
 // A forced upstream count above the item count (while the digest is still set) must be clamped
 // and succeed, and a claim conflict must raise no database error at all: no error log line, and
 // not one rolled-back transaction in the database's own statistics.
+//
+// add-bridge-dashboard task 6.3: the dashboard's reads of the bridge are searched too, while the
+// job still holds its digest: what each answers, and what each binds.
 import { randomUUID } from 'node:crypto';
 import { ConsoleLogger, Logger } from '@nestjs/common';
 import { loadConfig } from '@polyrouter/shared';
@@ -23,6 +26,12 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import type { StubBatch } from '../proxy/stub-upstream';
 import { completeStubBatch } from '../proxy/stub-upstream';
+import {
+  DIGEST_SHAPE,
+  everyString,
+  spyOnStatements,
+  type CapturedStatement,
+} from '../analytics/bridge-insights-support';
 import { HEARTBEAT, createBatchHarness, type BatchHarness, type Tenant } from '../batch/harness';
 import {
   SUBMISSION_HOLD,
@@ -42,6 +51,9 @@ import { addWalkTier, attemptNo, failItem, heldCall, quickWaiters } from './walk
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
+/** A field no answer may carry: the digest, the slot, or a claim timestamp under its column's
+ * name. (`deliveredAt` and `claimOpen` are the facts the views are meant to state.) */
+const CLAIM_FIELD = /^(bridge_?(key|slot|closed_?at|delivered_?at)|closed_?at)$/i;
 const POLL = { 'x-polyrouter-bridge-hold': '0' } as const;
 
 /** Every log method a `Logger` or the console exposes: a line at ANY level counts, because the
@@ -146,10 +158,73 @@ describe('the bridge stores nothing prompt-shaped beyond its erasable digest (ad
   const userIds: string[] = [];
   const events: string[] = [];
 
+  /** Every dashboard read that describes a bridged job, with the statements each one issued. */
+  async function dashboardReads(
+    t: Tenant,
+    jobId: string,
+  ): Promise<Array<{ path: string; body: unknown; statements: CapturedStatement[] }>> {
+    const from = encodeURIComponent(new Date(Date.now() - 24 * HOUR).toISOString());
+    const to = encodeURIComponent(new Date(Date.now() + MINUTE).toISOString());
+    const reads = [];
+    for (const path of [
+      '/api/analytics/bridge/held',
+      `/api/analytics/bridge/summary?from=${from}&to=${to}`,
+      `/api/analytics/requests?from=${from}&to=${to}`,
+      '/api/batches',
+      `/api/batches/${jobId}`,
+    ]) {
+      const spy = spyOnStatements(h);
+      try {
+        const res = await request(server).get(path).set('x-test-user', t.userId);
+        expect({ path, status: res.status }).toEqual({ path, status: 200 });
+        reads.push({ path, body: res.body as unknown, statements: spy.statements });
+      } finally {
+        spy.restore();
+      }
+    }
+    return reads;
+  }
+
+  /** None of the reads, and none of the job's nudges, says anything prompt-shaped; no statement
+   * binds the digest the row holds, and the analytics statements name its column only as the
+   * held read's nullness predicate. */
+  function expectNothingPromptShaped(
+    reads: Awaited<ReturnType<typeof dashboardReads>>,
+    jobId: string,
+    digest: string,
+  ): void {
+    const nudges = events
+      .map((e) => JSON.parse(e) as { type: string; id?: string })
+      .filter((e) => e.type === 'batch.updated' && e.id === jobId);
+    expect(nudges.length).toBeGreaterThan(0);
+    for (const { path, body } of [...reads, { path: 'batch.updated', body: nudges }]) {
+      const strings = everyString(body);
+      expect({
+        path,
+        prompt: strings.some((s) => s.includes(PROMPT)),
+        result: strings.some((s) => s.includes(RESULT)),
+        digest: strings.filter((s) => DIGEST_SHAPE.test(s) || s.includes(digest)),
+        claim: strings.filter((s) => CLAIM_FIELD.test(s)),
+      }).toEqual({ path, prompt: false, result: false, digest: [], claim: [] });
+    }
+    for (const { path, statements } of reads) {
+      expect(statements.length).toBeGreaterThan(0);
+      expect({ path, bound: statements.some((s) => s.values.includes(digest)) }).toEqual({
+        path,
+        bound: false,
+      });
+      if (!path.startsWith('/api/analytics/')) continue;
+      const named = statements.filter((s) =>
+        s.text.replaceAll('"batch_job"."bridge_key" is not null', '').includes('bridge_key'),
+      );
+      expect({ path, named: named.map((s) => s.text) }).toEqual({ path, named: [] });
+    }
+  }
+
   beforeAll(async () => {
     // Before the harness boots, so the boot's own lines are scanned too.
     logs = captureLogs();
-    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    h = await createBatchHarness({ withBridge: true, withPoller: true, withAnalytics: true });
     await h.app.listen(0, '127.0.0.1');
     server = h.app.getHttpServer();
     // The dashboard event stream, as every owner's connection would see it (`publishToOwner`
@@ -278,6 +353,26 @@ describe('the bridge stores nothing prompt-shaped beyond its erasable digest (ad
       if ((await jobOf(h, t, job!.id)).status === 'completed') break;
     }
     expect((await jobOf(h, t, job!.id)).status).toBe('completed');
+
+    // ---- the dashboard's reads while the result waits to be collected (add-bridge-dashboard)
+    const waiting = await dashboardReads(t, job!.id);
+    // Real answers, not empty ones: the job is held, in the range, listed and marked.
+    expect(waiting[0]!.body).toMatchObject({ awaiting: 1, entries: [{ tier: 't-privacy' }] });
+    expect(waiting[1]!.body).toMatchObject({ wait: { entries: [{ tier: 't-privacy' }] } });
+    expect(waiting[2]!.body).toMatchObject({
+      rows: [{ batchId: job!.id, bridge: { claimOpen: true, deliveredAt: null } }],
+    });
+    expect(JSON.stringify([waiting[3]!.body, waiting[4]!.body])).toContain(job!.id);
+    expectNothingPromptShaped(waiting, job!.id, digest!);
+    // The positive control: the same spy does see a statement that binds the digest.
+    const control = spyOnStatements(h);
+    try {
+      await control.pool.query('SELECT 1 WHERE $1::text IS NOT NULL', [digest]);
+      expect(control.statements.some((s) => s.values.includes(digest))).toBe(true);
+    } finally {
+      control.restore();
+    }
+
     const delivered = await post(server, t, 'openai', body, SUBMISSION_HOLD);
     expect(delivered.status).toBe(200);
     // The result sentinel reaches the client that asked, in the bytes of its response.
@@ -286,6 +381,13 @@ describe('the bridge stores nothing prompt-shaped beyond its erasable digest (ad
       async () => (await jobOf(h, t, job!.id)).bridgeDeliveredAt !== null,
       'the delivery to be stamped',
     );
+
+    // ---- and after its delivery, while the row still holds the digest
+    const answeredReads = await dashboardReads(t, job!.id);
+    expect(answeredReads[2]!.body).toMatchObject({
+      rows: [{ batchId: job!.id, bridge: { deliveredAt: expect.any(String) as string } }],
+    });
+    expectNothingPromptShaped(answeredReads, job!.id, digest!);
 
     // ---- erasure: the claim closes past its grace, then its digest goes one window later
     await h.pool.query(

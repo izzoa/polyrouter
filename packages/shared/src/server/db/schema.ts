@@ -1475,6 +1475,20 @@ export const batchJobs = pgTable(
     // Σ of the job's item rows' immutable costs, written at settlement so a
     // terminal job's cost is read here, never re-summed from the ledger (D9).
     settledCostMicros: bigint('settled_cost_micros', { mode: 'number' }),
+    // The SYNCHRONOUS price of the model at submission (add-bridge-dashboard D4), beside the
+    // batch rates the job is charged at: it prices an estimate only, never a cost. NULL = the
+    // synchronous price was unknown, or the row predates the columns (never backfilled). The
+    // source is the price resolver's label, recorded verbatim.
+    syncInputPriceSnapshot: doublePrecision('sync_input_price_snapshot'),
+    syncOutputPriceSnapshot: doublePrecision('sync_output_price_snapshot'),
+    syncCacheReadPriceSnapshot: doublePrecision('sync_cache_read_price_snapshot'),
+    syncCacheWritePriceSnapshot: doublePrecision('sync_cache_write_price_snapshot'),
+    syncCacheWrite1hPriceSnapshot: doublePrecision('sync_cache_write_1h_price_snapshot'),
+    syncPriceSource: text('sync_price_source'),
+    // What the job's completed items would have cost at the rates above, in integer micro-USD,
+    // written with `settled_cost_micros` (D5). An ESTIMATE: no ledger row, counter, budget or
+    // metric ever takes it. NULL = not comparable, never zero for unknown.
+    syncEquivalentMicros: bigint('sync_equivalent_micros', { mode: 'number' }),
     // A cancel recorded before an upstream id existed; honoured by the reconciler
     // the moment an id is adopted (D6).
     cancelRequested: boolean('cancel_requested').default(false).notNull(),
@@ -1538,6 +1552,15 @@ export const batchJobs = pgTable(
   (t) => [
     index('batch_job_owner_idx').on(t.ownerUserId),
     index('batch_job_owner_submitted_idx').on(t.ownerUserId, t.submittedAt),
+    // The job list's own order (live first, then newest), per owner, so a page reads its rows
+    // instead of sorting the owner's history (add-bridge-dashboard task 3.7: without it the
+    // planner read the whole table for an owner holding most of it).
+    index('batch_job_owner_terminal_submitted_idx').on(
+      t.ownerUserId,
+      sql`(${t.status} IN (${sql.raw(BATCH_JOB_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))}))`,
+      t.submittedAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
     // The poller's sweep reads only non-terminal rows, which stay few while the
     // terminal population only grows — a partial index keeps the sweep cheap.
     index('batch_job_active_idx')
@@ -1579,6 +1602,22 @@ export const batchJobs = pgTable(
     check(
       'batch_job_price_source_valid',
       sql`${t.priceSource} IS NULL OR ${t.priceSource} IN ('bundled', 'refresh', 'manual', 'native_family', 'listed')`,
+    ),
+    // The synchronous pair and its provenance travel together, as the batch pair's do.
+    check(
+      'batch_job_sync_price_pair',
+      sql`(${t.syncInputPriceSnapshot} IS NULL) = (${t.syncOutputPriceSnapshot} IS NULL) AND (${t.syncInputPriceSnapshot} IS NULL) = (${t.syncPriceSource} IS NULL)`,
+    ),
+    // Every label the price resolver can report (`PriceSource`): a synchronous price, unlike a
+    // batch one, can be the model's own or a local one. A member this list lacked would fail
+    // that submission's insert.
+    check(
+      'batch_job_sync_price_source_valid',
+      sql`${t.syncPriceSource} IS NULL OR ${t.syncPriceSource} IN ('bundled', 'refresh', 'manual', 'native_family', 'listed', 'model', 'local')`,
+    ),
+    check(
+      'batch_job_sync_equivalent_nonneg',
+      sql`${t.syncEquivalentMicros} IS NULL OR ${t.syncEquivalentMicros} >= 0`,
     ),
     check(
       'batch_job_reserved_nonneg',

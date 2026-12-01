@@ -10,6 +10,7 @@ import {
 } from '@polyrouter/shared';
 import {
   createEventStream,
+  type BatchNudge,
   type EventSourceFactory,
   type EventStreamHandle,
   type StreamHealth,
@@ -80,6 +81,10 @@ import {
   type BodyCaptureStatus,
   type RequestBodyContent,
   type BatchJobsPage,
+  type BatchesQuery,
+  type BatchOriginFilter,
+  type BridgeHeldView,
+  type BridgeSummaryView,
   type InflightSnapshot,
   type RequestRow,
   type RuleDto,
@@ -111,6 +116,7 @@ import {
   type BatchBandState,
   type BatchDisplayRow,
 } from '../data/batchBand';
+import { BRIDGE_SUMMARY_POLL_MS } from '../data/bridgeInsights';
 import { effectiveRuleOrder } from '../data/bandTargets';
 
 /** A band rule belongs to the (band, scope) selection (add-workload-scoped-bands):
@@ -256,6 +262,17 @@ export interface RemoveTrigger {
   readonly fallbackFocus: () => HTMLElement | null;
 }
 
+/** A bridge read as the store keeps it (add-bridge-dashboard D16). A failed read keeps the last
+ * `data`, records `error` and leaves `loadedAt` where it was, so a surface can say how old its
+ * figures are. */
+export interface BridgeSlice<T> {
+  data: T | null;
+  /** When the figures held were read, in `Date.now()` milliseconds; null before a first read. */
+  loadedAt: number | null;
+  error: string | null;
+  loading: boolean;
+}
+
 export interface AppState {
   // chrome / navigation
   page: Page;
@@ -274,6 +291,14 @@ export interface AppState {
     error: string | null;
     range: Range;
   };
+  /** add-bridge-dashboard D16: what the batch bridge holds right now, read only for the Batches
+   * page. */
+  bridgeHeld: BridgeSlice<BridgeHeldView>;
+  /** The bridge over the Batches page's own range, never the global Observe range. */
+  bridgeSummary: BridgeSlice<BridgeSummaryView> & { range: Range };
+  /** The Batches page's origin filter: kept across pages, reset with the account, stored
+   * nowhere. */
+  batchesOrigin: BatchOriginFilter;
   /** Overview's agent strip (add-agent-request-attribution): per-agent request
    * counts for the SELECTED range, ranked by requests. Its own slice, NOT
    * `analyticsBreakdown.agent` — that one follows the shared spend/tokens
@@ -1076,6 +1101,21 @@ function readStoredTheme(): Theme | null {
   }
 }
 
+const emptyBridgeHeld = (): AppState['bridgeHeld'] => ({
+  data: null,
+  loadedAt: null,
+  error: null,
+  loading: false,
+});
+
+const emptyBridgeSummary = (range: Range = '7d'): AppState['bridgeSummary'] => ({
+  data: null,
+  loadedAt: null,
+  error: null,
+  loading: false,
+  range,
+});
+
 function initialState(): AppState {
   return {
     page: 'overview',
@@ -1084,6 +1124,9 @@ function initialState(): AppState {
     range: '24h',
     routingSection: 'tiers',
     autoPerf: { data: null, loaded: false, error: null, range: '7d' },
+    bridgeHeld: emptyBridgeHeld(),
+    bridgeSummary: emptyBridgeSummary(),
+    batchesOrigin: 'all',
     agentStrip: [],
     agentStripLoaded: false,
     agentStripError: null,
@@ -1380,8 +1423,22 @@ export interface AppStore {
   /** add-batch-inference: refresh the batch partition from its authoritative read. */
   loadBatchBand: () => Promise<void>;
   cancelBatch: (id: string) => Promise<void>;
-  /** add-batch-inference (Phase D): the Batches page's owner-scoped listing. */
-  listBatches: (query: { limit?: number; cursor?: string }) => Promise<BatchJobsPage>;
+  /** add-bridge-dashboard D16: read what the bridge holds, whatever was read last. */
+  loadBridgeHeld: () => Promise<void>;
+  /** Read the bridge over `range`. Another range's figures are dropped first, so a slow older
+   * answer can never stand under the new label. */
+  loadBridgeSummary: (range: Range) => Promise<void>;
+  /** The same two reads through their poll+nudge budgets: skipped when the slice was read
+   * within its own cadence, unless forced (the hidden-to-visible catch-up). */
+  refreshBridgeHeld: (force?: boolean) => Promise<void>;
+  refreshBridgeSummary: (force?: boolean) => Promise<void>;
+  setBatchesOrigin: (origin: BatchOriginFilter) => void;
+  /** The Batches page's mount flag: only while it is set does a `batch.updated` nudge start a
+   * held or summary read. */
+  setBridgeSurfacesActive: (active: boolean) => void;
+  /** add-batch-inference (Phase D): the Batches page's owner-scoped listing, optionally of one
+   * origin (add-bridge-dashboard). */
+  listBatches: (query: Pick<BatchesQuery, 'limit' | 'cursor' | 'origin'>) => Promise<BatchJobsPage>;
   /** Dashboard event stream (phase2-add-dashboard-event-stream): the app shell opens
    * it while visible + live and closes it when hidden, releasing its slot in the
    * SHARED per-origin connection pool rather than merely pausing a timer. */
@@ -2051,6 +2108,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     inflightState = emptyStream();
     batchState = emptyBatchBand();
     batchHandedOff.clear();
+    // So is the bridge's operating view (add-bridge-dashboard D16), one account's held jobs,
+    // waits and spend: the epochs retire any read still in flight, and the next account's first
+    // reads are not held back by this one's.
+    heldEpoch += 1;
+    summaryEpoch += 1;
+    lastHeldReadAt = 0;
+    lastSummaryReadAt = 0;
     bump('recent');
     // The REQUEST VIEW crosses the boundary too (fix-request-view-identity-scope): the
     // paginated list with its cursor and frozen window, and — the part that matters most —
@@ -2149,6 +2213,9 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.calHistory = { rows: [], loaded: false, error: null };
         s.semLearn = { status: null, loaded: false, error: null };
         s.autoPerf = { data: null, loaded: false, error: null, range: '7d' };
+        s.bridgeHeld = emptyBridgeHeld();
+        s.bridgeSummary = emptyBridgeSummary();
+        s.batchesOrigin = 'all';
         s.bt = {
           busy: { auto_high: false, auto_low: false },
           errors: { auto_high: null, auto_low: null },
@@ -3057,6 +3124,79 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     await requestBatchRefresh(true); // the user just acted — never suppressed
   };
 
+  // ---------------------------------------------------------------------------
+  // The bridge's operating view (add-bridge-dashboard D13, D16): the held read and the range
+  // summary the Batches page draws. Each slice has its own epoch beside the identity
+  // generation, and its own consumed budget, so a `batch.updated` nudge takes the slice's next
+  // scheduled read rather than adding one.
+  // ---------------------------------------------------------------------------
+  let bridgeSurfacesActive = false;
+  let heldEpoch = 0;
+  let summaryEpoch = 0;
+  let lastHeldReadAt = 0;
+  let lastSummaryReadAt = 0;
+
+  const loadBridgeHeld = async (): Promise<void> => {
+    const idGen = identityGen;
+    const epoch = ++heldEpoch;
+    lastHeldReadAt = Date.now();
+    // A retry is not a success: figures kept from a failed refresh keep their failure mark
+    // until fresh ones land.
+    setState(
+      'bridgeHeld',
+      state.bridgeHeld.data === null ? { error: null, loading: true } : { loading: true },
+    );
+    try {
+      const data = await client.bridgeHeld();
+      if (idGen !== identityGen || epoch !== heldEpoch) return;
+      setState('bridgeHeld', { data, loadedAt: Date.now(), error: null, loading: false });
+    } catch (e) {
+      if (idGen !== identityGen || epoch !== heldEpoch) return;
+      setState('bridgeHeld', { error: err(e), loading: false });
+    }
+  };
+
+  const loadBridgeSummary = async (range: Range): Promise<void> => {
+    const idGen = identityGen;
+    const epoch = ++summaryEpoch;
+    lastSummaryReadAt = Date.now();
+    const kept = state.bridgeSummary.range === range && state.bridgeSummary.data !== null;
+    setState(
+      'bridgeSummary',
+      kept ? { loading: true } : { ...emptyBridgeSummary(range), loading: true },
+    );
+    const { from, to } = rangeToParams(range, Date.now());
+    try {
+      const data = await client.bridgeSummary({ from, to });
+      if (idGen !== identityGen || epoch !== summaryEpoch) return;
+      setState('bridgeSummary', { data, loadedAt: Date.now(), error: null, loading: false });
+    } catch (e) {
+      if (idGen !== identityGen || epoch !== summaryEpoch) return;
+      setState('bridgeSummary', { error: err(e), loading: false });
+    }
+  };
+
+  const refreshBridgeHeld = async (force = false): Promise<void> => {
+    if (!force && Date.now() - lastHeldReadAt < BATCH_POLL_MS) return;
+    await loadBridgeHeld();
+  };
+
+  const refreshBridgeSummary = async (force = false): Promise<void> => {
+    if (!force && Date.now() - lastSummaryReadAt < BRIDGE_SUMMARY_POLL_MS) return;
+    await loadBridgeSummary(state.bridgeSummary.range);
+  };
+
+  /** Which of the bridge's reads a `batch.updated` nudges (D13): a bridged job the held read,
+   * and the summary too once it ends, which is the only time the summary changes. An origin the
+   * client does not recognise nudges both: unknown is never read as "not mine". */
+  const nudgeBridge = (nudge: BatchNudge): void => {
+    if (!bridgeSurfacesActive || nudge.origin === 'api') return;
+    // A hidden tab reads nothing; the polls' catch-up covers the return.
+    if (globalThis.document?.visibilityState === 'hidden') return;
+    void refreshBridgeHeld();
+    if (nudge.origin === null || nudge.terminal) void refreshBridgeSummary();
+  };
+
   /**
    * The SHARED aggregate-refresh budget (phase2-add-dashboard-event-stream).
    *
@@ -3236,12 +3376,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         if (!fresh()) return;
         onAnalyticsNudge();
       },
-      onBatchUpdated: () => {
+      onBatchUpdated: (nudge) => {
         if (!fresh()) return;
         // A NUDGE, not a row source: it consumes the next scheduled batch read
         // rather than adding one, so a job advancing item by item cannot become a
         // read storm (D18).
         void requestBatchRefresh();
+        nudgeBridge(nudge);
         if (state.page === 'limits') onAnalyticsNudge();
       },
       onResync: () => {
@@ -3966,6 +4107,14 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     loadBatchBand: () => requestBatchRefresh(true),
     cancelBatch,
     listBatches: (query) => client.batches(query),
+    loadBridgeHeld,
+    loadBridgeSummary,
+    refreshBridgeHeld,
+    refreshBridgeSummary,
+    setBatchesOrigin: (origin) => setState('batchesOrigin', origin),
+    setBridgeSurfacesActive: (active) => {
+      bridgeSurfacesActive = active;
+    },
     connectStream,
     disconnectStream,
     setStreamFactory: (factory: EventSourceFactory) => {

@@ -144,6 +144,12 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
     cacheWrite1hBasisUrl: null,
     priceVersionId: 'v',
     priceSource: 'bundled',
+    syncInputPriceSnapshot: null,
+    syncOutputPriceSnapshot: null,
+    syncCacheReadPriceSnapshot: null,
+    syncCacheWritePriceSnapshot: null,
+    syncCacheWrite1hPriceSnapshot: null,
+    syncPriceSource: null,
     reservedCeilingMicros: ceiling,
     completionWindowMs: 86_400_000,
   });
@@ -284,6 +290,7 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
       completedCount: 1,
       failedCount: 0,
       settledCostMicros: 1,
+      syncEquivalentMicros: null,
       terminalAt: new Date(),
     });
     await runBudgetOccurrence(
@@ -461,6 +468,7 @@ describe('batch reservations — real infra (add-batch-inference D8)', () => {
       completedCount: settled.completed,
       failedCount: settled.failed,
       settledCostMicros: settled.settledCostMicros,
+      syncEquivalentMicros: null,
       terminalAt: new Date(),
     });
     await svc.releaseForBatch(principal, 'ag', row.submittedAt, toMicros(4));

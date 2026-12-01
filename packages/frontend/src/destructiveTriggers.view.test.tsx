@@ -154,6 +154,7 @@ const ACTIVE_JOB: BatchJobDto = {
   origin: 'api',
   upstreamIdWithheld: false,
   claimOpen: false,
+  deliveredAt: null,
   id: 'j1',
   upstreamBatchId: 'up-j1',
   status: 'in_progress',
@@ -171,6 +172,7 @@ const ACTIVE_JOB: BatchJobDto = {
   terminalAt: null,
   reservedCeilingMicros: 25_000,
   settledCostMicros: null,
+  costEstimated: false,
   resultsExpireAt: null,
   errorKind: null,
 };

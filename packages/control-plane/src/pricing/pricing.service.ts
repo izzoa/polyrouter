@@ -12,6 +12,7 @@ import {
   type ModelRow,
   type PersistenceFacilities,
   type PersistencePort,
+  type PriceResolutionInput,
   type PriceSnapshot,
   type PricingStatusMeta,
 } from '@polyrouter/shared/server';
@@ -189,6 +190,36 @@ function validate(entry: BundledPrice): void {
   }
 }
 
+/** What a price resolution reads from a tenant model row. */
+type PricedModel = Pick<
+  ModelRow,
+  | 'externalModelId'
+  | 'inputPricePer1m'
+  | 'outputPricePer1m'
+  | 'isFree'
+  | 'listedInputPricePer1m'
+  | 'listedOutputPricePer1m'
+  | 'listedCacheReadPricePer1m'
+  | 'listedCacheWritePricePer1m'
+  | 'listedIsFree'
+>;
+
+/** The resolver's model context: one mapping, so the synchronous and the batch snapshots of a
+ * model are read from the same fields. */
+function priceInputOf(model: PricedModel, providerKind: string): PriceResolutionInput {
+  return {
+    providerKind,
+    modelInputPricePer1m: model.inputPricePer1m,
+    modelOutputPricePer1m: model.outputPricePer1m,
+    modelIsFree: model.isFree,
+    listedInputPricePer1m: model.listedInputPricePer1m,
+    listedOutputPricePer1m: model.listedOutputPricePer1m,
+    listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
+    listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
+    listedIsFree: model.listedIsFree ?? false,
+  };
+}
+
 @Injectable()
 export class PricingService {
   private readonly logger = new Logger('PricingService');
@@ -209,18 +240,7 @@ export class PricingService {
   }
 
   async resolveForModel(
-    model: Pick<
-      ModelRow,
-      | 'externalModelId'
-      | 'inputPricePer1m'
-      | 'outputPricePer1m'
-      | 'isFree'
-      | 'listedInputPricePer1m'
-      | 'listedOutputPricePer1m'
-      | 'listedCacheReadPricePer1m'
-      | 'listedCacheWritePricePer1m'
-      | 'listedIsFree'
-    >,
+    model: PricedModel,
     providerBaseUrl: string | null,
     providerKind: string,
     at: Date,
@@ -240,21 +260,7 @@ export class PricingService {
       );
       if (nativeKey !== null) nativeRow = await this.db.pricing.priceAt(nativeKey, at);
     }
-    return resolveModelPrice(
-      {
-        providerKind,
-        modelInputPricePer1m: model.inputPricePer1m,
-        modelOutputPricePer1m: model.outputPricePer1m,
-        modelIsFree: model.isFree,
-        listedInputPricePer1m: model.listedInputPricePer1m,
-        listedOutputPricePer1m: model.listedOutputPricePer1m,
-        listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
-        listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
-        listedIsFree: model.listedIsFree ?? false,
-      },
-      catalogRow,
-      nativeRow,
-    );
+    return resolveModelPrice(priceInputOf(model, providerKind), catalogRow, nativeRow);
   }
 
   /**
@@ -265,20 +271,15 @@ export class PricingService {
    * listed rate (`listedTwin`, an estimate), else unknown — never a synchronous
    * rate. The native row is consulted whenever the exact row has no pair, not only
    * when it is absent, because a pair is what batch mode is looking for.
+   *
+   * `syncSnapshot` (add-bridge-dashboard D4) is the SYNCHRONOUS price of the same
+   * model at the same instant, resolved from the rows already loaded for the batch
+   * snapshot and by `resolveForModel`'s own rule: no further catalog or model read.
+   * It prices the settlement estimate only, never a cost, and it is null when the
+   * synchronous price is unknown, never filled from a batch rate.
    */
   async resolveBatchPricing(
-    model: Pick<
-      ModelRow,
-      | 'externalModelId'
-      | 'inputPricePer1m'
-      | 'outputPricePer1m'
-      | 'isFree'
-      | 'listedInputPricePer1m'
-      | 'listedOutputPricePer1m'
-      | 'listedCacheReadPricePer1m'
-      | 'listedCacheWritePricePer1m'
-      | 'listedIsFree'
-    >,
+    model: PricedModel,
     providerBaseUrl: string | null,
     providerKind: string,
     at: Date,
@@ -290,7 +291,11 @@ export class PricingService {
       cacheReadPricePer1m: number | null;
       cacheWritePricePer1m: number | null;
     } | null,
-  ): Promise<{ snapshot: PriceSnapshot | null; maxOutputTokens: number | null }> {
+  ): Promise<{
+    snapshot: PriceSnapshot | null;
+    syncSnapshot: PriceSnapshot | null;
+    maxOutputTokens: number | null;
+  }> {
     const key =
       providerBaseUrl !== null ? deriveModelKey(providerBaseUrl, model.externalModelId) : null;
     const catalogRow = key !== null ? await this.db.pricing.priceAt(key, at) : null;
@@ -302,30 +307,24 @@ export class PricingService {
       );
       if (nativeKey !== null) nativeRow = await this.db.pricing.priceAt(nativeKey, at);
     }
-    const snapshot = resolveModelPrice(
-      {
-        providerKind,
-        modelInputPricePer1m: model.inputPricePer1m,
-        modelOutputPricePer1m: model.outputPricePer1m,
-        modelIsFree: model.isFree,
-        listedInputPricePer1m: model.listedInputPricePer1m,
-        listedOutputPricePer1m: model.listedOutputPricePer1m,
-        listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
-        listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
-        listedIsFree: model.listedIsFree ?? false,
-      },
+    const input = priceInputOf(model, providerKind);
+    const snapshot = resolveModelPrice(input, catalogRow, nativeRow, {
+      mode: 'batch',
+      listedBatchInputPricePer1m: listedTwin?.inputPricePer1m ?? null,
+      listedBatchOutputPricePer1m: listedTwin?.outputPricePer1m ?? null,
+      listedBatchCacheReadPricePer1m: listedTwin?.cacheReadPricePer1m ?? null,
+      listedBatchCacheWritePricePer1m: listedTwin?.cacheWritePricePer1m ?? null,
+    });
+    // The native-family row counts only when the exact row is absent, the synchronous rule,
+    // though this path also loads it when the exact row merely lacks a batch pair.
+    const syncSnapshot = resolveModelPrice(
+      input,
       catalogRow,
-      nativeRow,
-      {
-        mode: 'batch',
-        listedBatchInputPricePer1m: listedTwin?.inputPricePer1m ?? null,
-        listedBatchOutputPricePer1m: listedTwin?.outputPricePer1m ?? null,
-        listedBatchCacheReadPricePer1m: listedTwin?.cacheReadPricePer1m ?? null,
-        listedBatchCacheWritePricePer1m: listedTwin?.cacheWritePricePer1m ?? null,
-      },
+      catalogRow === null ? nativeRow : null,
     );
     return {
       snapshot,
+      syncSnapshot,
       maxOutputTokens: catalogRow?.maxOutputTokens ?? nativeRow?.maxOutputTokens ?? null,
     };
   }

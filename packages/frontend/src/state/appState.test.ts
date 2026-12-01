@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createRoot } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   type AdminUserDto,
@@ -23,8 +24,10 @@ import {
   UNRECORDED_HEALTH,
   type FakeOptions,
 } from '../test/fakeClient';
+import type { EventSourceLike } from '../data/eventStream';
 import type { ProviderForm } from '../types';
 import { FROM_DIALOG, PROVIDER_KINDS, createAppStore, type AppStore } from './appState';
+import { createBridgeWatch } from './bridgeWatch';
 import { onSubscriptionConnect as onSubscriptionConnectFor } from './fieldChecks';
 
 describe('setup-guide dismissal', () => {
@@ -2699,6 +2702,7 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
     origin: 'api',
     upstreamIdWithheld: false,
     claimOpen: false,
+    deliveredAt: null,
     id: 'j1',
     upstreamBatchId: 'up-j1',
     status: 'in_progress',
@@ -2716,6 +2720,7 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
     terminalAt: null,
     reservedCeilingMicros: 25_000,
     settledCostMicros: null,
+    costEstimated: false,
     resultsExpireAt: null,
     errorKind: null,
   };
@@ -3648,5 +3653,310 @@ describe('acknowledgeTermsRisk (add-dismissible-terms-risk task 4.1)', () => {
       kind: 'failure',
       text: 'Couldn’t dismiss the terms notice. Try again.',
     });
+  });
+});
+
+/* ---- add-bridge-dashboard (task 8.4): the bridge's slices, polls and nudge router ------- */
+
+describe('the bridge’s operating view in the store', () => {
+  /** A stand-in stream: the store's own client parses what it emits. */
+  class Source implements EventSourceLike {
+    onerror: ((this: unknown, ev: Event) => unknown) | null = null;
+    private readonly listeners = new Map<string, ((ev: MessageEvent<string>) => void)[]>();
+    addEventListener(type: string, fn: (ev: MessageEvent<string>) => void): void {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+    }
+    close(): void {
+      this.listeners.clear();
+    }
+    emit(type: string, data: unknown): void {
+      for (const fn of this.listeners.get(type) ?? []) {
+        fn({ data: JSON.stringify(data) } as MessageEvent<string>);
+      }
+    }
+  }
+
+  /** happy-dom's `visibilityState` is read-only, so redefine it and fire the event. */
+  const setVisible = (visible: boolean): void => {
+    Object.defineProperty(document, 'visibilityState', {
+      value: visible ? 'visible' : 'hidden',
+      configurable: true,
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+
+  const disposers: (() => void)[] = [];
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    for (const dispose of disposers.splice(0)) dispose();
+    setVisible(true);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function bridgeStore() {
+    // No `session` option: the fake then copies the default, so an account switch here cannot
+    // write into the shared fixture.
+    const fake = new FakeApiClient();
+    const s = createAppStore(fake);
+    await s.bootstrap();
+    let source = new Source();
+    s.setStreamFactory(() => (source = new Source()));
+    s.connectStream();
+    disposers.push(() => s.disconnectStream());
+    const nudge = async (payload: Record<string, unknown>): Promise<void> => {
+      source.emit('batch.updated', { id: 'j1', ...payload });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    /** Time passing on a healthy stream: heartbeats keep it from being declared stale. */
+    const pass = async (ms: number): Promise<void> => {
+      for (let left = ms; left > 0; left -= 1_000) {
+        await vi.advanceTimersByTimeAsync(Math.min(left, 1_000));
+        source.emit('heartbeat', {});
+      }
+    };
+    const reads = () => ({
+      batches: fake.countOf('batches'),
+      held: fake.countOf('bridgeHeld'),
+      summary: fake.countOf('bridgeSummary'),
+    });
+    /** The Batches page's watch, as its component body would call it. */
+    const watch = async (live = true): Promise<() => void> => {
+      const dispose = createRoot((d) => {
+        createBridgeWatch(s, () => live);
+        return d;
+      });
+      disposers.push(dispose);
+      await vi.advanceTimersByTimeAsync(0);
+      return dispose;
+    };
+    return { s, fake, nudge, pass, reads, watch };
+  }
+
+  const switchAccount = async (s: AppStore, fake: FakeApiClient): Promise<void> => {
+    fake.session = { ...DEFAULT_SESSION, userId: 'user-B', email: 'b@x.test' };
+    await s.bootstrap();
+  };
+  const boom = new ApiError(500, 'Internal', 'read failed');
+  const spanMs = (range: { from: string; to: string }): number =>
+    Date.parse(range.to) - Date.parse(range.from);
+
+  it.each([
+    ['a running bridged job', { origin: 'bridge', status: 'in_progress' }, 1, 0],
+    ['a finished bridged job', { origin: 'bridge', status: 'completed' }, 1, 1],
+    ['a running /v1/batches job', { origin: 'api', status: 'in_progress' }, 0, 0],
+    ['a finished /v1/batches job', { origin: 'api', status: 'completed' }, 0, 0],
+    ['no origin, as from an older server', { status: 'in_progress' }, 1, 1],
+    ['an origin it does not recognise', { origin: 'later', status: 'in_progress' }, 1, 1],
+  ])('routes a nudge for %s', async (_name, payload, held, summary) => {
+    const h = await bridgeStore();
+    h.s.setBridgeSurfacesActive(true);
+    const before = h.reads();
+    await h.nudge(payload);
+    expect(h.reads()).toEqual({
+      batches: before.batches + 1,
+      held: before.held + held,
+      summary: before.summary + summary,
+    });
+  });
+
+  it('starts no held or summary read while the Batches page is not mounted', async () => {
+    const h = await bridgeStore();
+    await h.nudge({ origin: 'bridge', status: 'completed' });
+    await h.pass(61_000);
+    await h.nudge({ status: 'completed' });
+    expect(h.reads()).toEqual({ batches: 2, held: 0, summary: 0 });
+
+    // Mounted and then left: the watch ends with the page.
+    const dispose = await h.watch();
+    dispose();
+    await h.pass(61_000);
+    await h.nudge({ origin: 'bridge', status: 'completed' });
+    expect(h.reads()).toEqual({ batches: 3, held: 1, summary: 1 });
+  });
+
+  it('refreshes the bridge reads on a bridge nudge, the summary only on a terminal one', async () => {
+    const h = await bridgeStore();
+    h.s.setBridgeSurfacesActive(true);
+    await h.nudge({ origin: 'bridge', status: 'in_progress' });
+    expect(h.reads()).toEqual({ batches: 1, held: 1, summary: 0 });
+    await h.pass(61_000);
+    await h.nudge({ origin: 'bridge', status: 'completed' });
+    expect(h.reads()).toEqual({ batches: 2, held: 2, summary: 1 });
+    await h.pass(61_000);
+    await h.nudge({ origin: 'api', status: 'completed' });
+    expect(h.reads()).toEqual({ batches: 3, held: 2, summary: 1 });
+  });
+
+  it('never raises the read rate above the poll cadence, however many nudges arrive', async () => {
+    const h = await bridgeStore();
+    h.s.setBridgeSurfacesActive(true);
+    for (let i = 0; i < 10; i += 1) {
+      await h.nudge({ origin: 'bridge', status: 'completed' });
+      await h.pass(1_000);
+    }
+    expect(h.reads()).toMatchObject({ held: 1, summary: 1 });
+
+    // With the page's polls running too, a minute of nudges adds nothing to them.
+    await h.pass(60_000);
+    const dispose = await h.watch();
+    const mounted = h.reads();
+    for (let i = 0; i < 60; i += 1) {
+      await h.pass(1_000);
+      await h.nudge({ origin: 'bridge', status: 'completed' });
+    }
+    dispose();
+    expect(h.reads().held - mounted.held).toBeLessThanOrEqual(4); // every 15 s
+    expect(h.reads().summary - mounted.summary).toBeLessThanOrEqual(2); // every 30 s
+  });
+
+  it('loses nothing the polls would not recover when no stream is connected', async () => {
+    const h = await bridgeStore();
+    h.s.disconnectStream();
+    await h.watch();
+    expect(h.reads()).toMatchObject({ held: 1, summary: 1 });
+    h.fake.bridgeHeldResult = { ...h.fake.bridgeHeldResult, running: 3 };
+    h.fake.bridgeSummaryResult = {
+      ...h.fake.bridgeSummaryResult,
+      undelivered: { resultJobs: 2, resultMicros: 5, noResultJobs: 0, noResultMicros: 0 },
+    };
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.s.state.bridgeHeld.data?.running).toBe(3);
+    expect(h.s.state.bridgeSummary.data?.undelivered.resultJobs).toBe(0);
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(h.s.state.bridgeSummary.data?.undelivered.resultJobs).toBe(2);
+    expect(h.reads()).toMatchObject({ held: 5, summary: 3 });
+  });
+
+  it('reads at mount even where nothing polls', async () => {
+    const h = await bridgeStore();
+    await h.watch(false);
+    await h.pass(120_000);
+    expect(h.reads()).toMatchObject({ held: 1, summary: 1 });
+    expect(h.s.state.bridgeSummary.range).toBe('7d');
+    expect(spanMs(h.s.state.bridgeSummary.data!.range)).toBe(7 * 86_400_000);
+  });
+
+  it('runs no read in a hidden tab, and catches up when the tab is shown', async () => {
+    const h = await bridgeStore();
+    await h.watch();
+    setVisible(false);
+    await vi.advanceTimersByTimeAsync(0);
+    await h.pass(120_000);
+    await h.nudge({ origin: 'bridge', status: 'completed' });
+    await h.nudge({ status: 'completed' });
+    expect(h.reads()).toMatchObject({ held: 1, summary: 1 });
+    setVisible(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.reads()).toMatchObject({ held: 2, summary: 2 });
+  });
+
+  it('keeps the figures and their time when a refresh fails', async () => {
+    const h = await bridgeStore();
+    await h.s.loadBridgeHeld();
+    await h.s.loadBridgeSummary('7d');
+    const held = { ...h.s.state.bridgeHeld };
+    const summary = { ...h.s.state.bridgeSummary };
+    expect(held.loadedAt).toBe(Date.now());
+
+    await h.pass(20_000);
+    h.fake.bridgeHeldFailure = boom;
+    h.fake.bridgeSummaryFailure = boom;
+    await h.s.loadBridgeHeld();
+    await h.s.loadBridgeSummary('7d');
+    for (const [slice, was] of [
+      [h.s.state.bridgeHeld, held],
+      [h.s.state.bridgeSummary, summary],
+    ] as const) {
+      expect(slice.data).toEqual(was.data);
+      expect(slice.loadedAt).toBe(was.loadedAt);
+      expect(slice.error).toBe('read failed');
+      expect(slice.loading).toBe(false);
+    }
+
+    // A retry keeps the failure mark while it runs; only fresh figures clear it.
+    h.fake.gateReads = true;
+    const retry = h.s.loadBridgeHeld();
+    expect(h.s.state.bridgeHeld).toMatchObject({ error: 'read failed', loading: true });
+    h.fake.openGate();
+    await retry;
+    h.fake.gateReads = false;
+    h.fake.bridgeHeldFailure = null;
+    await h.s.loadBridgeHeld();
+    expect(h.s.state.bridgeHeld).toMatchObject({ error: null, loadedAt: Date.now() });
+  });
+
+  it('shows a failed first read as a failure, and its retry as loading', async () => {
+    const h = await bridgeStore();
+    h.fake.bridgeHeldFailure = boom;
+    await h.s.loadBridgeHeld();
+    expect(h.s.state.bridgeHeld).toEqual({
+      data: null,
+      loadedAt: null,
+      error: 'read failed',
+      loading: false,
+    });
+    h.fake.bridgeHeldFailure = null;
+    const retry = h.s.loadBridgeHeld();
+    expect(h.s.state.bridgeHeld).toMatchObject({ error: null, loading: true });
+    await retry;
+  });
+
+  it('never answers a changed range with an older response', async () => {
+    const h = await bridgeStore();
+    await h.s.loadBridgeSummary('30d');
+    h.fake.gateReads = true;
+    const week = h.s.loadBridgeSummary('7d');
+    // Another range's figures are gone as soon as the range changes.
+    expect(h.s.state.bridgeSummary).toMatchObject({ range: '7d', data: null, loading: true });
+    h.fake.gateReads = false;
+    await h.s.loadBridgeSummary('24h');
+    h.fake.openGate(); // the 7-day answer lands after the 24-hour one was asked for
+    await week;
+    expect(h.s.state.bridgeSummary.range).toBe('24h');
+    expect(spanMs(h.s.state.bridgeSummary.data!.range)).toBe(86_400_000);
+    expect(h.s.state.range).toBe('24h'); // the Observe range was never this one
+    await h.s.loadBridgeSummary('30d');
+    expect(h.s.state.range).toBe('24h');
+  });
+
+  it('commits nothing from the previous account and clears both slices', async () => {
+    const h = await bridgeStore();
+    await h.s.loadBridgeHeld();
+    await h.s.loadBridgeSummary('30d');
+    expect(h.s.state.bridgeHeld.data).not.toBeNull();
+
+    h.fake.gateReads = true;
+    const held = h.s.loadBridgeHeld();
+    const summary = h.s.loadBridgeSummary('30d');
+    h.fake.gateReads = false;
+    await switchAccount(h.s, h.fake);
+    const empty = { data: null, loadedAt: null, error: null, loading: false };
+    expect(h.s.state.bridgeHeld).toEqual(empty);
+    expect(h.s.state.bridgeSummary).toEqual({ ...empty, range: '7d' });
+
+    h.fake.openGate();
+    await Promise.all([held, summary]);
+    expect(h.s.state.bridgeHeld).toEqual(empty);
+    expect(h.s.state.bridgeSummary).toEqual({ ...empty, range: '7d' });
+  });
+
+  it('keeps the origin choice across pages, not across accounts, and stores it nowhere', async () => {
+    const h = await bridgeStore();
+    const local = vi.spyOn(localStorage, 'setItem');
+    const session = vi.spyOn(sessionStorage, 'setItem');
+    const hash = globalThis.location.hash;
+    expect(h.s.state.batchesOrigin).toBe('all');
+    h.s.go('batches');
+    h.s.setBatchesOrigin('bridge');
+    h.s.go('requests');
+    h.s.go('batches');
+    expect(h.s.state.batchesOrigin).toBe('bridge');
+    expect(local).not.toHaveBeenCalled();
+    expect(session).not.toHaveBeenCalled();
+    expect(globalThis.location.hash).toBe(hash);
+    await switchAccount(h.s, h.fake);
+    expect(h.s.state.batchesOrigin).toBe('all');
   });
 });

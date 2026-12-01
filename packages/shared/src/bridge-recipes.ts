@@ -18,9 +18,9 @@ import { HARNESS_TYPES, type HarnessType } from './harness';
  * hold even where the client's User-Agent gives nothing away. */
 const BRIDGE_HOLD_HEADER = 'x-polyrouter-bridge-hold';
 
-/** One recipe per client the bridge has been worked out for. Claude Code is not a harness
- * type (it is a client an agent of any harness may run), so no harness maps to it; the panel
- * still offers it. */
+/** One recipe per client the bridge has been worked out for. The `claude_code` harness opens
+ * on the Claude Code recipe; because Claude Code is a client an agent of any harness may run,
+ * the panel offers that recipe to every agent. */
 export const BRIDGE_RECIPE_IDS = [
   'claude_code',
   'openai_sdk',
@@ -317,6 +317,7 @@ export type BridgeRecipeKey = BridgeRecipeId | typeof BRIDGE_CONTRACT_KEY;
 export const HARNESS_BRIDGE_RECIPE: Readonly<Record<HarnessType, BridgeRecipeKey>> = {
   openai_sdk: 'openai_sdk',
   anthropic_sdk: 'anthropic_sdk',
+  claude_code: 'claude_code',
   vercel_ai_sdk: 'vercel_ai_sdk',
   langchain: 'langchain',
   openclaw: BRIDGE_CONTRACT_KEY,

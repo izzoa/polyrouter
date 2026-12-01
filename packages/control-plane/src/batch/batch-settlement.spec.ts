@@ -9,7 +9,7 @@ import type {
 import { Logger } from '@nestjs/common';
 import type { BridgeCacheItem, BridgeCacheMeter } from '../bridge/bridge-cache.meter';
 import { ProxyMetrics } from '../observability/proxy-metrics';
-import { BatchSettlement, itemRowId, snapshotOf } from './batch-settlement';
+import { BatchSettlement, itemRowId, snapshotOf, syncSnapshotOf } from './batch-settlement';
 import { bridgedCustomId } from './bridged-outcome';
 
 // zero-cost-unbilled-errors: every batch item row is written with an EXPLICIT `billed`
@@ -40,6 +40,13 @@ const job = {
   cacheWrite1hBasisUrl: null,
   priceVersionId: 'v1',
   priceSource: 'bundled',
+  // No synchronous snapshot, as on a job from before the columns.
+  syncInputPriceSnapshot: null,
+  syncOutputPriceSnapshot: null,
+  syncCacheReadPriceSnapshot: null,
+  syncCacheWritePriceSnapshot: null,
+  syncCacheWrite1hPriceSnapshot: null,
+  syncPriceSource: null,
   submittedAt: new Date('2026-10-28T00:00:00Z'),
 } as unknown as BatchJobRow;
 
@@ -567,6 +574,7 @@ describe('BatchSettlement echo verification for a bridged job (add-batch-bridge 
       completed: 0,
       failed: 0,
       settledCostMicros: 0,
+      syncEquivalentMicros: null,
       failedItemKind: null,
       inserted: 0,
       echoMismatch: true,
@@ -929,5 +937,168 @@ describe('BatchSettlement cache metering (add-bridge-cache-policy)', () => {
       write1h: 0,
       reported: false,
     });
+  });
+});
+
+// add-bridge-dashboard design D5: beside each completed item's cost, the same usage priced at
+// the job's synchronous snapshot, through the same function. Never added to a cost.
+describe('BatchSettlement synchronous-equivalent estimate (add-bridge-dashboard)', () => {
+  /** The spec's worked example: batch rates of half the synchronous ones. */
+  const priced = (over: Record<string, unknown> = {}): BatchJobRow =>
+    ({
+      ...job,
+      id: 'job-sync',
+      protocol: 'anthropic_compatible',
+      inputPriceSnapshot: 1.5,
+      outputPriceSnapshot: 7.5,
+      cacheReadPriceSnapshot: 0.15,
+      cacheWritePriceSnapshot: 1.875,
+      syncInputPriceSnapshot: 3,
+      syncOutputPriceSnapshot: 15,
+      syncCacheReadPriceSnapshot: 0.3,
+      syncCacheWritePriceSnapshot: 3.75,
+      syncPriceSource: 'bundled',
+      ...over,
+    }) as unknown as BatchJobRow;
+  const CACHED: NormalizedUsage = {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 10_000,
+    cacheWriteTokens: 2000,
+  };
+  const settleOf = async (forJob: BatchJobRow, outcomes: BatchItemOutcome[]) => {
+    const rig = make();
+    const out = await rig.settlement.settle(forJob, stream(outcomes), SETTLED_AT, 'p');
+    return { out, ...rig };
+  };
+  const rowsSum = (rows: RequestLogInsertInput[]): number =>
+    rows.reduce((acc, r) => acc + Math.round((r.cost ?? 0) * 1_000_000), 0);
+
+  it('prices a cached item at the synchronous snapshot, beside a cost it leaves alone', async () => {
+    const forJob = priced();
+    const { out, rows, recordCost } = await settleOf(forJob, [success('c', CACHED)]);
+    expect(rows[0]!.cost).toBeCloseTo(0.00825, 12);
+    expect(out.settledCostMicros).toBe(8_250);
+    expect(out.syncEquivalentMicros).toBe(16_500);
+    // The same function and the same cache-write rule, at the other snapshot.
+    expect(out.syncEquivalentMicros).toBe(
+      Math.round(
+        computeCost({ ...CACHED, estimated: false }, syncSnapshotOf(forJob), forJob.protocol)! *
+          1_000_000,
+      ),
+    );
+    // The row and the cost metrics carry the batch figures only.
+    expect(rows[0]).toMatchObject({ inputPriceSnapshot: 1.5, cacheWritePriceSnapshot: 1.875 });
+    expect(Object.keys(rows[0]!).filter((k) => /sync/i.test(k))).toEqual([]);
+    expect(recordCost.mock.calls.map((c) => c[2])).toEqual([rows[0]!.cost]);
+  });
+
+  it('rebuilds the synchronous snapshot from the six columns, with no computed rate', () => {
+    expect(
+      syncSnapshotOf(priced({ syncCacheWrite1hPriceSnapshot: 6, syncPriceSource: 'manual' })),
+    ).toStrictEqual({
+      priceVersionId: null,
+      modelKey: null,
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: 6,
+      cacheWrite1hBasis: null,
+      isFree: false,
+      source: 'manual',
+      validFrom: null,
+      mode: 'sync',
+    });
+    expect(syncSnapshotOf(job)).toBeNull();
+    expect(syncSnapshotOf(priced({ syncOutputPriceSnapshot: null }))).toBeNull();
+    expect(
+      syncSnapshotOf(priced({ syncInputPriceSnapshot: 0, syncOutputPriceSnapshot: 0 }))?.isFree,
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      'no synchronous snapshot',
+      {
+        syncInputPriceSnapshot: null,
+        syncOutputPriceSnapshot: null,
+        syncPriceSource: null,
+      },
+      success('u', CACHED),
+    ],
+    [
+      'cache tokens with no synchronous cache rate',
+      { syncCacheReadPriceSnapshot: null },
+      success('u', CACHED),
+    ],
+    ['a null batch cost', { cacheReadPriceSnapshot: null }, success('u', CACHED)],
+    ['estimated usage', {}, success('u')],
+  ] as [string, Record<string, unknown>, BatchItemOutcome][])(
+    'leaves the estimate unknown for %s: never zero, and the cost as it was',
+    async (_label, over, outcome) => {
+      const { out, rows } = await settleOf(priced(over), [outcome]);
+      expect(out.completed).toBe(1);
+      expect(out.syncEquivalentMicros).toBeNull();
+      expect(out.settledCostMicros).toBe(rowsSum(rows));
+    },
+  );
+
+  it('is never a partial sum: one item that cannot be compared makes the whole job unknown', async () => {
+    for (const outcomes of [
+      [success('priced', { inputTokens: 100, outputTokens: 10 }), success('estimated')],
+      [success('estimated'), success('priced', { inputTokens: 100, outputTokens: 10 })],
+    ]) {
+      const { out } = await settleOf(priced(), outcomes);
+      expect(out.syncEquivalentMicros).toBeNull();
+    }
+  });
+
+  it.each([
+    ['no item at all', []],
+    ['only a failure the provider reported', [failure('f', 429, 'rate_limit', true)]],
+    ['only a failure billed at the estimate', [failure('f', 200, 'upstream_rejected', false)]],
+  ] as [string, BatchItemOutcome[]][])('has no estimate with %s', async (_label, outcomes) => {
+    const { out } = await settleOf(priced(), outcomes);
+    expect(out.completed).toBe(0);
+    expect(out.syncEquivalentMicros).toBeNull();
+  });
+
+  it('covers the completed items only, while the cost still includes a billed failure', async () => {
+    const usage: NormalizedUsage = { inputTokens: 1000, outputTokens: 200 };
+    const { out, rows } = await settleOf(priced(), [
+      success('a', usage),
+      success('b', usage),
+      failure('unreadable', 200, 'upstream_rejected', false),
+    ]);
+    expect(out).toMatchObject({ completed: 2, failed: 1 });
+    // Each completed item: 1000 x 3 + 200 x 15.
+    expect(out.syncEquivalentMicros).toBe(2 * 6_000);
+    // 2 x (1000 x 1.5 + 200 x 7.5), plus the failure at its 1000-token input estimate.
+    expect(out.settledCostMicros).toBe(2 * 3_000 + 1_500);
+    expect(out.settledCostMicros).toBe(rowsSum(rows));
+  });
+
+  it('prices an OpenAI-protocol write with no write rate at the input rate on both sides', async () => {
+    const forJob = priced({
+      protocol: 'openai_compatible',
+      cacheWritePriceSnapshot: null,
+      syncCacheWritePriceSnapshot: null,
+    });
+    const { out } = await settleOf(forJob, [
+      success('w', { inputTokens: 100, outputTokens: 20, cacheWriteTokens: 500 }),
+    ]);
+    expect(out.settledCostMicros).toBe(100 * 1.5 + 20 * 7.5 + 500 * 1.5);
+    expect(out.syncEquivalentMicros).toBe(100 * 3 + 20 * 15 + 500 * 3);
+  });
+
+  it('has no estimate when a bridged batch is not the job’s own', async () => {
+    const stranger = priced({
+      origin: 'bridge',
+      itemCount: 1,
+      bridgeEchoUnverified: false,
+    });
+    const { out } = await settleOf(stranger, [success('someone-elses', CACHED)]);
+    expect(out).toMatchObject({ echoMismatch: true, syncEquivalentMicros: null });
   });
 });

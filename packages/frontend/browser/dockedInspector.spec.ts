@@ -569,3 +569,214 @@ test.describe('the sheet head fits its controls (task 4.3)', () => {
     }
   }
 });
+
+/* ---- a bridged request, rendered (add-bridge-dashboard task 12.1) ----
+ *
+ * The inspector on a bridged request says so with a `bridged` chip beside its mode, states the job
+ * (`held`) and its delivery in two lines of figures, draws the job and the delivery as two nodes
+ * of its route trace, and, for a job that ended with no answer, words the outcome in a card of
+ * prose (`dashboard-analytics` › "A bridged request's inspector says so and shows its job", "The
+ * inspector fits at every width"). It is the same `#inspector-drawer` element in every
+ * presentation: the docked panel at 1440×900 and the modal drawer (the bottom sheet at 390 and
+ * 320) below it, so each case is measured in all three.
+ *
+ * `?operating=1` heads the list with three bridged requests: one delivered, one whose submission
+ * was lost, and a walked turn (BR-5) whose second attempt served it and whose first was cancelled
+ * at its deadline, which makes the `held` line its longest. The bounds are structural: nothing in
+ * the panel reaches past its box, no figure is cut, and every control keeps its target floor.
+ */
+const BRIDGED_ROWS = [
+  { id: 'op-bridged-delivered', what: 'a delivered turn' },
+  { id: 'op-bridged-lost', what: 'a lost submission' },
+  { id: 'op-bridged-walked', what: 'a walked turn (attempt 2)' },
+] as const;
+
+const BRIDGED_VIEWPORTS = [
+  { name: '1440×900 docked', width: 1440, height: 900 },
+  { name: '390×844 sheet', width: 390, height: 844 },
+  { name: '320×568 sheet', width: 320, height: 568 },
+] as const;
+
+async function openBridgedRequest(page: Page, id: string): Promise<void> {
+  await page.goto('/browser-harness.html?operating=1#/requests');
+  await page.waitForSelector('html[data-harness-ready="true"]');
+  const row = page.locator(`button.req-row[data-request-id="${id}"]`);
+  await row.waitFor({ state: 'attached' });
+  await row.scrollIntoViewIfNeeded();
+  await row.click();
+  await expect(panel(page).locator('[data-testid="inspector-id"]')).toHaveText(id);
+  // The sheet's entrance is a transform: measure once it has finished.
+  await page.evaluate(() =>
+    Promise.all(
+      (document.getElementById('inspector-drawer')?.getAnimations() ?? []).map((a) => a.finished),
+    ),
+  );
+}
+
+interface InspectorFit {
+  drawer: { left: number; right: number };
+  bodyScroll: { scroll: number; client: number };
+  /** In-flow descendants outside the panel's box. */
+  escapes: string[];
+  /** Controls under their target floor. */
+  small: string[];
+  /** Figures a line cuts short. */
+  cut: string[];
+  parts: Record<string, { left: number; right: number; top: number; bottom: number } | null>;
+  trace: string[];
+}
+
+async function readInspectorFit(page: Page, comfort: boolean): Promise<InspectorFit> {
+  return page.evaluate((c) => {
+    const drawer = document.getElementById('inspector-drawer')!;
+    const d = drawer.getBoundingClientRect();
+    const body = drawer.querySelector<HTMLElement>('.drawer-body')!;
+    const box = (el: Element | null): InspectorFit['parts'][string] => {
+      if (el === null) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    };
+    const escapes: string[] = [];
+    for (const el of drawer.querySelectorAll<HTMLElement>('*')) {
+      const s = getComputedStyle(el);
+      if (s.position === 'absolute' || s.position === 'fixed') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      if (r.left < d.left - 0.5 || r.right > d.right + 0.5)
+        escapes.push(
+          `${el.tagName}.${el.className.toString().split(/\s+/)[0] ?? ''} "${(el.textContent ?? '').trim().slice(0, 30)}"`,
+        );
+    }
+    const small: string[] = [];
+    for (const el of drawer.querySelectorAll<HTMLElement>(
+      'button, a[href], input, select, textarea, summary',
+    )) {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (r.height < (c ? 43.5 : 23.5) || r.width < 23.5)
+        small.push(
+          `${el.tagName}.${el.className.toString().split(/\s+/)[0] ?? ''} ${String(Math.round(r.width))}x${String(Math.round(r.height))}`,
+        );
+    }
+    const cut = [...drawer.querySelectorAll<HTMLElement>('.figure')]
+      .filter((el) => el.scrollWidth > el.clientWidth + 1)
+      .map((el) => (el.textContent ?? '').trim());
+    return {
+      drawer: { left: d.left, right: d.right },
+      bodyScroll: { scroll: body.scrollWidth, client: body.clientWidth },
+      escapes,
+      small,
+      cut,
+      parts: {
+        chip: box(drawer.querySelector('[data-testid="bridged-chip"]')),
+        held: box(drawer.querySelector('[data-testid="bridge-held-line"]')),
+        delivery: box(drawer.querySelector('[data-testid="bridge-delivery-line"]')),
+        outcome: box(drawer.querySelector('[data-testid="bridged-outcome"]')),
+        kind: box(drawer.querySelector('[data-testid="bridged-kind"]')),
+      },
+      trace: [...drawer.querySelectorAll('[data-testid="route-trace"] li')].map(
+        (li) => li.getAttribute('data-kind') ?? '',
+      ),
+    };
+  }, comfort);
+}
+
+for (const vp of BRIDGED_VIEWPORTS) {
+  test.describe(`a bridged request's inspector at ${vp.name}`, () => {
+    const comfort = vp.width <= 768;
+    for (const row of BRIDGED_ROWS) {
+      test(`${row.what}: the chip, the lines and the trace nodes fit the panel and every control keeps its floor`, async ({
+        page,
+      }) => {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await openBridgedRequest(page, row.id);
+        if (vp.width === 1440)
+          await expect(panel(page)).toHaveClass(/(?:^|\s)rs-inspector-docked(?:\s|$)/);
+        else await expect(panel(page)).toHaveAttribute('aria-modal', 'true');
+        const m = await readInspectorFit(page, comfort);
+
+        // The panel itself is inside the window; nothing in it reaches past its box.
+        expect(m.drawer.left, 'the panel starts left of the window').toBeGreaterThanOrEqual(-0.5);
+        expect(m.drawer.right, 'the panel ends right of the window').toBeLessThanOrEqual(
+          vp.width + 0.5,
+        );
+        expect(m.escapes, 'content escaping the panel').toEqual([]);
+        expect(m.bodyScroll.scroll, 'the body scrolls sideways').toBeLessThanOrEqual(
+          m.bodyScroll.client + 1,
+        );
+        expect(m.cut, 'a figure is cut').toEqual([]);
+        expect(m.small, `controls under ${comfort ? '44px' : '24px'}`).toEqual([]);
+
+        // Every row carries the bridge's job in its mode block: the chip, then the two lines, in
+        // that order down the panel, each inside the drawer's box.
+        for (const name of ['chip', 'held', 'delivery'] as const) {
+          const b = m.parts[name];
+          expect(b, `the ${name} is drawn`).not.toBeNull();
+          expect(b!.left, `the ${name} starts left of the panel`).toBeGreaterThanOrEqual(
+            m.drawer.left - 0.5,
+          );
+          expect(b!.right, `the ${name} ends right of the panel`).toBeLessThanOrEqual(
+            m.drawer.right + 0.5,
+          );
+        }
+        expect(m.parts.held!.top, 'the held line is under the chip').toBeGreaterThanOrEqual(
+          m.parts.chip!.top,
+        );
+        expect(
+          m.parts.delivery!.top,
+          'the delivery line is under the held line',
+        ).toBeGreaterThanOrEqual(m.parts.held!.bottom - 1);
+
+        // The trace draws the job and its delivery, in that order, before the outcome.
+        const kinds = m.trace;
+        expect(kinds, 'the trace draws the bridged job').toContain('job');
+        expect(kinds, 'the trace draws its delivery').toContain('delivery');
+        expect(kinds.indexOf('job'), 'the job precedes its delivery').toBeLessThan(
+          kinds.indexOf('delivery'),
+        );
+        expect(kinds.indexOf('delivery'), 'the delivery precedes the outcome').toBeLessThan(
+          kinds.indexOf('outcome'),
+        );
+        if (row.id === 'op-bridged-walked')
+          expect(
+            kinds.indexOf('attempt'),
+            'the cut attempt precedes the job that served',
+          ).toBeLessThan(kinds.indexOf('job'));
+
+        // A job that ended with no answer words its outcome in prose, then the recorded kind.
+        if (row.id === 'op-bridged-lost') {
+          expect(m.parts.outcome, 'the outcome is worded').not.toBeNull();
+          expect(m.parts.kind, 'the recorded kind stays beside it').not.toBeNull();
+          await expect(panel(page).locator('[data-testid="bridged-headline"]')).toHaveText(
+            /^The provider never received this job\.$/,
+          );
+          await expect(panel(page).locator('[data-testid="bridged-kind"]')).toHaveText(
+            'submit_lost',
+          );
+        }
+      });
+    }
+  });
+}
+
+test.describe('a bridged request stepped through at the docked width', () => {
+  test('Previous / Next step from a bridged request to the one after it, which keeps its own lines', async ({
+    page,
+  }) => {
+    await openBridgedRequest(page, 'op-bridged-delivered');
+    await expect(panel(page).locator('[data-testid="bridge-held-line"]')).toBeVisible();
+    await panel(page).getByRole('button', { name: 'Next request' }).click();
+    await expect(panel(page).locator('[data-testid="inspector-id"]')).toHaveText('op-bridged-lost');
+    await expect(panel(page).locator('[data-testid="bridged-chip"]')).toBeVisible();
+    await panel(page).getByRole('button', { name: 'Next request' }).click();
+    await expect(panel(page).locator('[data-testid="inspector-id"]')).toHaveText(
+      'op-bridged-walked',
+    );
+    // The walked turn's second attempt reads as the longer line, still inside its panel.
+    await expect(panel(page).locator('[data-testid="bridge-held-line"]')).toContainText(
+      'attempt 2',
+    );
+    const m = await readInspectorFit(page, false);
+    expect(m.escapes, 'content escaping the panel').toEqual([]);
+  });
+});

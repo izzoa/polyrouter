@@ -1010,6 +1010,55 @@ describe('batch submission — Phase B §3 (add-batch-inference)', () => {
 
   // --- 3.6 the key plane + the object --------------------------------------
 
+  it('records the synchronous price beside the batch rates, and the batch object never shows it (add-bridge-dashboard)', async () => {
+    // A local provider's synchronous price is free by rule; a model's own price wins over it.
+    const local = await submit(free.key, doc('gpt-4o', [item('sy1')]));
+    expect(local.status).toBe(202);
+    expect(await port.batchJobs.findById(free.principal, local.body.id as string)).toMatchObject({
+      inputPriceSnapshot: 1.25,
+      syncInputPriceSnapshot: 0,
+      syncOutputPriceSnapshot: 0,
+      syncCacheReadPriceSnapshot: null,
+      syncCacheWritePriceSnapshot: null,
+      syncCacheWrite1hPriceSnapshot: null,
+      syncPriceSource: 'local',
+    });
+
+    const or = (await port.providers.list(free.principal)).find(
+      (p) => p.name === 'openrouter-stub',
+    );
+    await port.models.createForProvider(free.principal, or!.id, {
+      externalModelId: 'own-priced',
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+    });
+    await port.models.createForProvider(free.principal, or!.id, {
+      externalModelId: 'own-priced:batch',
+      variant: 'batch',
+      listedInputPricePer1m: 1.25,
+      listedOutputPricePer1m: 5,
+    });
+    const own = await submit(free.key, doc('own-priced', [item('sy2')]));
+    expect(own.status).toBe(202);
+    expect(await port.batchJobs.findById(free.principal, own.body.id as string)).toMatchObject({
+      inputPriceSnapshot: 1.25,
+      outputPriceSnapshot: 5,
+      syncInputPriceSnapshot: 3,
+      syncOutputPriceSnapshot: 15,
+      syncPriceSource: 'model',
+    });
+
+    const read = await request(server)
+      .get(`/v1/batches/${own.body.id as string}`)
+      .set('x-api-key', free.key);
+    const list = await request(server)
+      .get('/v1/batches?limit=2')
+      .set('Authorization', `Bearer ${free.key}`);
+    for (const res of [own, read, list]) {
+      expect(JSON.stringify(res.body)).not.toMatch(/sync_|syncEquivalent|equivalent/i);
+    }
+  });
+
   it('renders the OpenAI-compatible batch object, readable by an OpenAI-style poller unchanged', async () => {
     const res = await submit(free.key, doc('gpt-4o', [item('o1'), item('o2')]));
     expect(res.status).toBe(202);

@@ -118,3 +118,26 @@ export function BridgeRecipes(props: {
     </section>
   );
 }
+
+/**
+ * One recipe, an agent's own, with no list around it (add-bridge-dashboard D15): what the
+ * connect-agent flow shows under a new agent's snippet. It is `recipeOrder(harness)[0]`, so a
+ * `claude_code` agent reads the Claude Code recipe, an `openai_sdk` agent the OpenAI SDK recipe
+ * and a harness no recipe covers the client contract. It carries no sentence the recipe does not
+ * already carry (the Codex note belongs to the panel on the Agents page, which is unchanged).
+ */
+export function BridgeRecipeFor(props: { harness: string }): JSX.Element {
+  const key = (): BridgeRecipeKey => recipeOrder(props.harness)[0] ?? BRIDGE_CONTRACT_KEY;
+  return (
+    <div data-testid="bridge-recipe-single" data-recipe={key()}>
+      <Show when={bridgeRecipeOf(key())} fallback={<Contract />} keyed>
+        {(recipe) => <Recipe recipe={recipe} />}
+      </Show>
+    </div>
+  );
+}
+
+/** The recipe a key names, or null for the client contract's key. */
+function bridgeRecipeOf(key: BridgeRecipeKey): BridgeRecipe | null {
+  return key === BRIDGE_CONTRACT_KEY ? null : BRIDGE_RECIPES[key];
+}

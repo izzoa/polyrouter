@@ -893,6 +893,12 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
     cacheWrite1hBasisUrl: null,
     priceVersionId: 'v1',
     priceSource: 'bundled',
+    syncInputPriceSnapshot: null,
+    syncOutputPriceSnapshot: null,
+    syncCacheReadPriceSnapshot: null,
+    syncCacheWritePriceSnapshot: null,
+    syncCacheWrite1hPriceSnapshot: null,
+    syncPriceSource: null,
     reservedCeilingMicros: 25_000,
     completionWindowMs: 86_400_000,
     ...over,
@@ -930,6 +936,7 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
       completedCount: 3,
       failedCount: 1,
       settledCostMicros: 12_345,
+      syncEquivalentMicros: null,
       terminalAt: new Date(),
     };
     // Not from `submitting`/`in_progress`…
@@ -969,6 +976,7 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
         completedCount: 4,
         failedCount: 0,
         settledCostMicros: 1,
+        syncEquivalentMicros: null,
         terminalAt: new Date(),
       });
     }
@@ -1015,6 +1023,7 @@ describe('batch job accessor semantics (add-batch-inference, task 2.3)', () => {
       completedCount: 4,
       failedCount: 0,
       settledCostMicros: 5,
+      syncEquivalentMicros: null,
       terminalAt: new Date(),
     });
     await jobs.insert(other.principal, values({ agentId: 'a', reservedCeilingMicros: 7_777 }));

@@ -1,6 +1,8 @@
 import { ApiError } from '../data/api';
 import {
   batchReservedEntries,
+  BRIDGE_WAIT_MIN_SAMPLES,
+  connectionSnippet,
   DEFAULT_TIER_KEY,
   TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
@@ -11,8 +13,11 @@ import { fakeBudgetProgress } from './budgetProgressFixture';
 import type {
   ActionResult,
   AdminInviteDto,
+  BatchesQuery,
   BatchJobDto,
   BatchJobsPage,
+  BridgeHeldView,
+  BridgeSummaryView,
   AdminUserDto,
   IssuedInviteDto,
   RegistrationSettingsDto,
@@ -371,6 +376,7 @@ export function buildRequestRows(n: number): RequestRow[] {
       priceEstimated: false,
       batchId: null,
       priceMode: null,
+      bridge: null,
       qualitySignal: i % 3 === 0 ? null : 0.7,
       // Why the cascade escalated (add-route-trace-inspector task 2.4). Only escalated
       // rows carry a source, as the recorded column's CHECK requires: the cascade rows
@@ -551,6 +557,34 @@ export const DEFAULT_AUTO_PERF: AutoPerformance = {
   },
 };
 
+/** add-bridge-dashboard: a bridge that holds nothing. */
+export const EMPTY_BRIDGE_HELD: BridgeHeldView = {
+  generatedAt: NOW,
+  running: 0,
+  awaiting: 0,
+  betweenEntries: 0,
+  oldestRunningAt: null,
+  reservedCeilingMicros: 0,
+  unboundedRunning: 0,
+  entries: [],
+  truncated: false,
+};
+
+/** add-bridge-dashboard: a range with no bridged job in it. The fake echoes the requested range
+ * over this one, as the server does. */
+export const EMPTY_BRIDGE_SUMMARY: BridgeSummaryView = {
+  range: { from: NOW, to: NOW },
+  wait: { minSamples: BRIDGE_WAIT_MIN_SAMPLES, entries: [], truncated: false },
+  economics: {
+    turns: 0,
+    paidMicros: 0,
+    syncEstimateMicros: 0,
+    notCompared: { noSynchronousRate: 0, unknownOrEstimated: 0 },
+    onEstimatedRates: 0,
+  },
+  undelivered: { resultJobs: 0, resultMicros: 0, noResultJobs: 0, noResultMicros: 0 },
+};
+
 export interface FakeOptions {
   adminUsers?: AdminUserDto[];
   adminInvites?: AdminInviteDto[];
@@ -564,6 +598,9 @@ export interface FakeOptions {
   /** add-batch-inference: the owner's batch jobs (the live band + the page). */
   batchJobs?: BatchJobDto[];
   batchesFailure?: ApiError | null;
+  /** add-bridge-dashboard: what the bridge's two reads answer. */
+  bridgeHeld?: BridgeHeldView;
+  bridgeSummary?: BridgeSummaryView;
   /** Models a sync installs for the provider it just synced, when the test needs a
    * specific catalog (e.g. a batch twin listed first) and cannot know the generated
    * provider id up front. */
@@ -785,6 +822,15 @@ export const SHIPPED_KEY_PRESETS: readonly import('../data/api').KeyPresetDto[] 
   },
 ];
 
+/** The snippet an agent create or a rotation returns. A Claude Code agent gets the real one, so a
+ * test can read back the JSON the shipped server would send; every other harness keeps the
+ * placeholder the older tests were written against. */
+function snippetFor(harness: string, key: string): string {
+  return harness === 'claude_code'
+    ? connectionSnippet('claude_code', 'https://router.example/v1', key)
+    : `# snippet for ${key}`;
+}
+
 export class FakeApiClient implements ApiClient {
   calls: string[] = [];
   callLog: { method: string; args: unknown[] }[] = [];
@@ -855,6 +901,11 @@ export class FakeApiClient implements ApiClient {
   requestRows: RequestRow[];
   batchJobs: BatchJobDto[];
   batchesFailure: ApiError | null;
+  /** add-bridge-dashboard: the bridge's two reads and their failure switches. */
+  bridgeHeldResult: BridgeHeldView;
+  bridgeHeldFailure: ApiError | null = null;
+  bridgeSummaryResult: BridgeSummaryView;
+  bridgeSummaryFailure: ApiError | null = null;
   inflightResult: InflightSnapshot;
   analyticsFailure: ApiError | null;
   planUsageHistories: Record<string, PlanUsageHistoryDto>;
@@ -931,6 +982,8 @@ export class FakeApiClient implements ApiClient {
     this.inflightResult = opts.inflight ?? { items: [], available: true, truncated: false };
     this.batchJobs = opts.batchJobs ?? [];
     this.batchesFailure = opts.batchesFailure ?? null;
+    this.bridgeHeldResult = opts.bridgeHeld ?? EMPTY_BRIDGE_HELD;
+    this.bridgeSummaryResult = opts.bridgeSummary ?? EMPTY_BRIDGE_SUMMARY;
     this.analyticsFailure = opts.analyticsFailure ?? null;
     this.planUsageHistories = opts.planUsageHistories ?? {};
     this.bodyCaptureState = opts.bodyCaptureStatus ?? {
@@ -1122,7 +1175,7 @@ export class FakeApiClient implements ApiClient {
       bridgeReady: false,
     };
     this.agents = [agent, ...this.agents];
-    return Promise.resolve({ ...agent, key, snippet: `# snippet for ${key}` });
+    return Promise.resolve({ ...agent, key, snippet: snippetFor(agent.harness, key) });
   }
 
   /** When set, `patchAgent` rejects with this error and changes nothing (a failed write). */
@@ -1145,7 +1198,7 @@ export class FakeApiClient implements ApiClient {
     const key = `poly_${this.nextId('key').replace('-', '')}yyyyyyyyyyyyyyyyyyyy`;
     const updated: AgentDto = { ...existing, prefix: key.slice(0, 9) };
     this.agents = this.agents.map((a) => (a.id === id ? updated : a));
-    return Promise.resolve({ ...updated, key, snippet: `# snippet for ${key}` });
+    return Promise.resolve({ ...updated, key, snippet: snippetFor(updated.harness, key) });
   }
 
   deleteAgent(id: string): Promise<{ deleted: boolean }> {
@@ -2254,14 +2307,40 @@ export class FakeApiClient implements ApiClient {
   }
 
   /** add-batch-inference: the owner's batch jobs. `batchesFailure` degrades the
-   * read so the band's retain-on-degraded rule is testable. */
-  batches(
-    query: { active?: boolean; limit?: number; cursor?: string } = {},
-  ): Promise<BatchJobsPage> {
+   * read so the band's retain-on-degraded rule is testable. Like the server it applies
+   * `active` and `origin` first and the page limit after, so a matching job beyond the
+   * newest rows is still returned (add-bridge-dashboard). */
+  batches(query: BatchesQuery = {}): Promise<BatchJobsPage> {
     this.record('batches', query);
     if (this.batchesFailure) return Promise.reject(this.batchesFailure);
-    const rows = query.active === true ? this.batchJobs.filter((b) => !b.terminal) : this.batchJobs;
-    return Promise.resolve({ rows, nextCursor: null });
+    const origin = query.origin === 'all' ? undefined : query.origin;
+    const rows = this.batchJobs
+      .filter((b) => query.active !== true || !b.terminal)
+      .filter((b) => origin === undefined || b.origin === origin);
+    return Promise.resolve({ rows: rows.slice(0, query.limit ?? rows.length), nextCursor: null });
+  }
+
+  /** add-bridge-dashboard: the held read. `bridgeHeldFailure` degrades it, and `gateReads`
+   * holds the answer taken at call time until `openGate()`. */
+  bridgeHeld(): Promise<BridgeHeldView> {
+    this.record('bridgeHeld');
+    const answer = this.bridgeHeldResult;
+    const failure = this.bridgeHeldFailure;
+    return this.gate().then(() => {
+      if (failure) throw failure;
+      return answer;
+    });
+  }
+
+  /** add-bridge-dashboard: the range read, with the same two seams. */
+  bridgeSummary(range: AnalyticsRangeParams): Promise<BridgeSummaryView> {
+    this.record('bridgeSummary', range);
+    const answer = { ...this.bridgeSummaryResult, range: { from: range.from, to: range.to } };
+    const failure = this.bridgeSummaryFailure;
+    return this.gate().then(() => {
+      if (failure) throw failure;
+      return answer;
+    });
   }
 
   cancelBatch(id: string): Promise<BatchJobDto> {

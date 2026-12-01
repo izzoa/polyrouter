@@ -10,6 +10,7 @@ import {
   isBatchJobTerminal,
   loadConfig,
 } from '@polyrouter/shared';
+import type { PriceSource } from '@polyrouter/shared/server';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
@@ -76,6 +77,19 @@ const CACHE_POLICY_COLUMNS: Readonly<
   request_log: ['cache_write_1h_basis', 'cache_write_1h_basis_url'],
   request_attempt: ['cache_write_1h_basis', 'cache_write_1h_basis_url'],
 };
+
+/** The columns add-bridge-dashboard adds, all to `batch_job`. Set aside the same way by every
+ * describe that migrates the whole folder and pins an earlier migration's column set or rows;
+ * that migration's own describe pins them. */
+const SYNC_PRICE_COLUMNS: readonly string[] = [
+  'sync_input_price_snapshot',
+  'sync_output_price_snapshot',
+  'sync_cache_read_price_snapshot',
+  'sync_cache_write_price_snapshot',
+  'sync_cache_write_1h_price_snapshot',
+  'sync_price_source',
+  'sync_equivalent_micros',
+];
 
 /** Everything `request_log` and `request_attempt` gained from add-batch-cache-pricing on. */
 const LATER_LEDGER_COLUMNS = [...CACHE_1H_COLUMNS, ...CACHE_POLICY_COLUMNS.request_log];
@@ -1424,8 +1438,9 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
   /** Columns a LATER migration adds to these tables (the folder is migrated in full).
    * A change that adds a `request_log`/`request_attempt`/`batch_job` column after this one
    * lists it here, so this describe keeps judging only its own migration. Today: the batch
-   * bridge's `batch_job` columns (add-batch-bridge), its walk's (add-bridge-fallback) and the
-   * cache policy's (add-bridge-cache-policy), whose basis pair the ledger tables carry too. */
+   * bridge's `batch_job` columns (add-batch-bridge), its walk's (add-bridge-fallback), the
+   * cache policy's (add-bridge-cache-policy), whose basis pair the ledger tables carry too, and
+   * the synchronous snapshot's (add-bridge-dashboard). */
   const LATER: string[] = [
     'origin',
     'bridge_key',
@@ -1436,6 +1451,7 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
     'bridge_echo_unverified',
     ...BRIDGE_FALLBACK_COLUMNS.batch_job,
     ...CACHE_POLICY_COLUMNS.batch_job,
+    ...SYNC_PRICE_COLUMNS,
   ];
   /** CHECKs a LATER migration adds that also read one of this migration's columns:
    * add-bridge-cache-policy requires the 1-hour rate beside a recorded basis. */
@@ -1894,11 +1910,19 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
   const UNTOUCHED = ['request_log', 'request_attempt'];
   const addedColumns = (table: string): string[] => Object.keys(ADDED[table] ?? {});
   /** Columns a LATER migration adds to these tables (the folder is migrated in full), so this
-   * describe keeps judging only its own migration. Today: the walk's (add-bridge-fallback)
-   * and the cache policy's (add-bridge-cache-policy). */
+   * describe keeps judging only its own migration. Today: the walk's (add-bridge-fallback), the
+   * cache policy's (add-bridge-cache-policy) and the synchronous snapshot's
+   * (add-bridge-dashboard). */
   const laterColumns = (table: string): readonly string[] => {
-    if (table === 'batch_job' || table === 'tier') {
-      return [...BRIDGE_FALLBACK_COLUMNS[table], ...CACHE_POLICY_COLUMNS[table]];
+    if (table === 'batch_job') {
+      return [
+        ...BRIDGE_FALLBACK_COLUMNS.batch_job,
+        ...CACHE_POLICY_COLUMNS.batch_job,
+        ...SYNC_PRICE_COLUMNS,
+      ];
+    }
+    if (table === 'tier') {
+      return [...BRIDGE_FALLBACK_COLUMNS.tier, ...CACHE_POLICY_COLUMNS.tier];
     }
     return table === 'request_log' || table === 'request_attempt'
       ? CACHE_POLICY_COLUMNS[table]
@@ -2272,14 +2296,14 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
   /** Tables the migration must leave exactly as they were. */
   const UNTOUCHED = ['agent', 'request_log', 'request_attempt'];
   const addedColumns = (table: string): string[] => Object.keys(ADDED[table] ?? {});
-  /** Columns a LATER migration adds to these tables (add-bridge-cache-policy). */
-  const laterColumns = (table: string): readonly string[] =>
-    table === 'tier' ||
-    table === 'batch_job' ||
-    table === 'request_log' ||
-    table === 'request_attempt'
+  /** Columns a LATER migration adds to these tables (add-bridge-cache-policy, and
+   * add-bridge-dashboard on `batch_job`). */
+  const laterColumns = (table: string): readonly string[] => {
+    if (table === 'batch_job') return [...CACHE_POLICY_COLUMNS.batch_job, ...SYNC_PRICE_COLUMNS];
+    return table === 'tier' || table === 'request_log' || table === 'request_attempt'
       ? CACHE_POLICY_COLUMNS[table]
       : [];
+  };
   const digest = (seed: string): string => seed.padEnd(64, '0').slice(0, 64);
 
   /** The migrations folder truncated just before this change's migration. */
@@ -2779,9 +2803,15 @@ describe('bridge cache policy columns migration (database-schema, add-bridge-cac
   const appliedCount = async (): Promise<number> =>
     (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
       .rows[0]!.n;
+  /** Columns a LATER migration adds to these tables (add-bridge-dashboard). */
+  const laterColumns = (table: string): readonly string[] =>
+    table === 'batch_job' ? SYNC_PRICE_COLUMNS : [];
   const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
     Object.fromEntries(
-      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+      Object.entries(row).filter(
+        ([column]) =>
+          !addedColumns(table).includes(column) && !laterColumns(table).includes(column),
+      ),
     );
   /** Every new column of every row of every table, as "every other new column NULL". */
   const expectDefaults = async (): Promise<void> => {
@@ -2943,8 +2973,8 @@ describe('bridge cache policy columns migration (database-schema, add-bridge-cac
             column_default: ADDED[table]![column_name]!.dflt,
           })),
       );
-      // Exactly the old columns plus these.
-      expect(await columnsOf(table)).toEqual(
+      // Exactly the old columns plus these (a later migration's own are not this one's).
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
         [...colsBefore[table]!, ...addedColumns(table)].sort(),
       );
       // No other value on any row changed: no cost, snapshot, `billed`, `price_source`,
@@ -3050,5 +3080,320 @@ describe('bridge cache policy columns migration (database-schema, add-bridge-cac
       [OWNER],
     );
     await expectDefaults();
+  }, 60_000);
+});
+
+describe('batch_job synchronous-price columns migration (database-schema, add-bridge-dashboard)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_syncprice_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  const OWNER = 'u-mig-syncprice';
+  const MARKER = 'ADD COLUMN "sync_input_price_snapshot"';
+  /** The one index the plan checks required (task 3.7). */
+  const NEW_INDEX = 'batch_job_owner_terminal_submitted_idx';
+
+  const TYPES: Readonly<Record<string, string>> = {
+    sync_input_price_snapshot: 'double precision',
+    sync_output_price_snapshot: 'double precision',
+    sync_cache_read_price_snapshot: 'double precision',
+    sync_cache_write_price_snapshot: 'double precision',
+    sync_cache_write_1h_price_snapshot: 'double precision',
+    sync_price_source: 'text',
+    sync_equivalent_micros: 'bigint',
+  };
+  /** Tables the migration must leave exactly as they were. */
+  const UNTOUCHED = ['agent', 'tier', 'request_log', 'request_attempt'];
+  /** Every label the price resolver can report: a union member this lacks fails the typecheck,
+   * and one the CHECK lacks fails the case below. */
+  const SOURCES: Record<PriceSource, true> = {
+    model: true,
+    local: true,
+    bundled: true,
+    refresh: true,
+    manual: true,
+    native_family: true,
+    listed: true,
+  };
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('synchronous-price migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-syncprice-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const columnsOf = async (table: string): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 ORDER BY column_name`,
+        [table],
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+  /** Every index of the database's own schema, by name. */
+  const indexesOf = async (): Promise<Map<string, string>> =>
+    new Map(
+      (
+        await pool.query<{ indexname: string; indexdef: string }>(
+          `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public'
+           ORDER BY indexname`,
+        )
+      ).rows.map((r) => [r.indexname, r.indexdef]),
+    );
+  const allNull = Object.fromEntries(Object.keys(TYPES).map((column) => [column, null]));
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    // `DROP DATABASE … WITH (FORCE)` in afterAll terminates any connection still closing; the
+    // resulting `57P01` on an idle client must not surface as an uncaught exception.
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('adds seven nullable, defaultless columns and one index without touching existing data', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    for (const column of Object.keys(TYPES)) {
+      expect(await columnsOf('batch_job')).not.toContain(column); // the "before" world
+    }
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-syncprice@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key) VALUES ('T-night', $1, 'overnight')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-1', $1, 'one', 'h1', 'poly_aaaa1111', 'claude_code')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          input_price_snapshot, output_price_snapshot, price_source, usage_estimated, cost,
+          billed, duration_ms, status, price_mode, batch_id)
+       VALUES ('L-1', $1, 'explicit', 'explicit tier overnight batch', 100, 4, 1, 5, 'bundled',
+               false, 0.0002, true, 5, 'success', 'batch', 'J-bridge-completed-settled')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens, cost,
+          status, usage_estimated)
+       VALUES ('RA-1', 'L-1', $1, 0, 100, 4, 0.001, 'error', true)`,
+      [OWNER],
+    );
+    // Jobs of every status and origin, settled and not, each with its batch snapshot and, for
+    // a bridged one, its claim and turn state.
+    for (const status of BATCH_JOB_STATUSES) {
+      const terminal = isBatchJobTerminal(status);
+      for (const origin of ['api', 'bridge'] as const) {
+        for (const settled of terminal ? [true, false] : [false]) {
+          const id = `J-${origin}-${status}${settled ? '-settled' : ''}`;
+          const bridged = origin === 'bridge';
+          await pool.query(
+            `INSERT INTO batch_job
+               (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+                item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+                output_price_snapshot, price_version_id, price_source, completion_window_ms,
+                terminal_at, settled_cost_micros, origin, bridge_slot, bridge_closed_at,
+                bridge_delivered_at, bridge_turn_id, bridge_attempt)
+             VALUES ($1, $2, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible', $3,
+                     1, 400, 'batch', 1, 5, 'MP-1', 'bundled', 86400000, $4, $5, $6, $7, $8, $9,
+                     $10, $11)`,
+            [
+              id,
+              OWNER,
+              status,
+              terminal ? new Date() : null,
+              settled ? 420 : null,
+              origin,
+              bridged ? 0 : null,
+              bridged && terminal ? new Date() : null,
+              bridged && settled ? new Date() : null,
+              bridged ? id : null,
+              bridged ? 1 : null,
+            ],
+          );
+        }
+      }
+    }
+
+    const tables = ['batch_job', ...UNTOUCHED];
+    const colsBefore: Record<string, string[]> = {};
+    const rowsBefore: Record<string, Record<string, unknown>[]> = {};
+    for (const table of tables) {
+      colsBefore[table] = await columnsOf(table);
+      rowsBefore[table] = await rowsOf(table);
+    }
+    const indexesBefore = await indexesOf();
+
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+
+    const added = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'batch_job' AND column_name = ANY($1)
+       ORDER BY column_name`,
+      [Object.keys(TYPES)],
+    );
+    expect(added.rows).toEqual(
+      Object.keys(TYPES)
+        .sort()
+        .map((column_name) => ({
+          column_name,
+          data_type: TYPES[column_name],
+          is_nullable: 'YES',
+          column_default: null,
+        })),
+    );
+    // The table holds exactly its old columns plus these, and no other table gains one.
+    expect(await columnsOf('batch_job')).toEqual(
+      [...colsBefore['batch_job']!, ...Object.keys(TYPES)].sort(),
+    );
+    for (const table of UNTOUCHED) {
+      expect(await columnsOf(table)).toEqual(colsBefore[table]);
+      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+    }
+    // Every old job reads NULL in each (no backfill), and no other value moved.
+    const after = await rowsOf('batch_job');
+    expect(after).toHaveLength(rowsBefore['batch_job']!.length);
+    expect(after).toEqual(rowsBefore['batch_job']!.map((row) => ({ ...row, ...allNull })));
+    // The index set is the prior one plus exactly the index the plan checks required.
+    const indexes = await indexesOf();
+    const definition = indexes.get(NEW_INDEX) ?? '';
+    indexes.delete(NEW_INDEX);
+    expect(indexes).toEqual(indexesBefore);
+    expect(definition).toContain('ON public.batch_job USING btree (owner_user_id, ');
+    expect(definition).toContain(
+      "'completed'::text, 'failed'::text, 'expired'::text, 'cancelled'::text",
+    );
+    expect(definition).toMatch(/submitted_at DESC, id DESC\)$/);
+  }, 120_000);
+
+  it('refuses an inconsistent snapshot, and takes every source label for either origin', async () => {
+    const reject = (p: Promise<unknown>, constraint: string) =>
+      expect(p).rejects.toMatchObject({ code: '23514', constraint });
+    const set = (id: string, values: Record<string, unknown>): Promise<unknown> => {
+      const names = Object.keys(values);
+      return pool.query(
+        `UPDATE batch_job SET ${names.map((n, i) => `${n} = $${String(i + 2)}`).join(', ')}
+         WHERE id = $1`,
+        [id, ...Object.values(values)],
+      );
+    };
+    const pair = {
+      sync_input_price_snapshot: 3,
+      sync_output_price_snapshot: 15,
+      sync_price_source: 'bundled',
+    };
+    for (const missing of Object.keys(pair)) {
+      await reject(
+        set('J-api-in_progress', { ...pair, [missing]: null }),
+        'batch_job_sync_price_pair',
+      );
+    }
+    for (const alone of Object.entries(pair)) {
+      await reject(
+        set('J-api-in_progress', Object.fromEntries([alone])),
+        'batch_job_sync_price_pair',
+      );
+    }
+    for (const id of ['J-api-in_progress', 'J-bridge-in_progress']) {
+      for (const source of Object.keys(SOURCES)) {
+        await set(id, { ...pair, sync_price_source: source });
+      }
+      // The cache rates are optional beside the pair.
+      await set(id, {
+        sync_cache_read_price_snapshot: 0.3,
+        sync_cache_write_price_snapshot: 3.75,
+        sync_cache_write_1h_price_snapshot: null,
+      });
+      for (const source of ['documented_rule', 'guess']) {
+        await reject(
+          set(id, { ...pair, sync_price_source: source }),
+          'batch_job_sync_price_source_valid',
+        );
+      }
+      await set(id, { sync_equivalent_micros: 0 });
+      await set(id, { sync_equivalent_micros: 28_000 });
+      await reject(set(id, { sync_equivalent_micros: -1 }), 'batch_job_sync_equivalent_nonneg');
+    }
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols = await columnsOf('batch_job');
+    const rows = await rowsOf('batch_job');
+    const indexes = await indexesOf();
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    expect(await columnsOf('batch_job')).toEqual(cols);
+    expect(await rowsOf('batch_job')).toEqual(rows);
+    expect(await indexesOf()).toEqual(indexes);
+  }, 60_000);
+
+  it('an older image that never names the new columns still submits and settles', async () => {
+    await pool.query(
+      `INSERT INTO batch_job
+         (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+          item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+          output_price_snapshot, price_source, completion_window_ms)
+       VALUES ('J-old', $1, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible',
+               'finalizing', 1, 10, 'batch', 1, 5, 'bundled', 86400000)`,
+      [OWNER],
+    );
+    await pool.query(
+      `UPDATE batch_job SET status = 'completed', completed_count = 1, settled_cost_micros = 42,
+         terminal_at = now(), updated_at = now()
+       WHERE id = 'J-old'`,
+    );
+    const [row] = (await pool.query(`SELECT * FROM batch_job WHERE id = 'J-old'`)).rows as Record<
+      string,
+      unknown
+    >[];
+    expect(row).toMatchObject({ status: 'completed', ...allNull });
   }, 60_000);
 });

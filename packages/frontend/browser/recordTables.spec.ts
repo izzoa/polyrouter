@@ -83,6 +83,21 @@ const TABLES: readonly Table[] = [
     identifiers: ['Model', 'Provider', 'Tier'],
   },
   {
+    // add-bridge-dashboard task 12.1 (dashboard-core "The table's fit locks are untouched"): the
+    // same table with `Bridged` chips and the `Never delivered` words in its Status cells and an
+    // estimated charge's caption in a Cost cell. Every row and figure check above holds with them
+    // present, at the table's tightest one-line grid.
+    name: 'batches (bridged markers)',
+    url: '/browser-harness.html?operating=1#/batches',
+    container: '.rs-table-batches',
+    query: 'rs-batches',
+    rows: '.rs-table-batches .rs-batch-row',
+    cells: '.rs-cell',
+    head: '.rs-table-batches .table-head',
+    figures: ['Wall time', 'Cost'],
+    identifiers: ['Model', 'Provider', 'Tier'],
+  },
+  {
     name: 'agents',
     url: '/browser-harness.html#/agents',
     container: '.rs-table-agents',
@@ -334,4 +349,52 @@ test.describe('record tables share one row, head and cell treatment (task 9.2)',
       );
     });
   }
+});
+
+test.describe('the Batches table with the bridge markers present (add-bridge-dashboard task 12.1)', () => {
+  test('keeps its ten columns, and the markers that were added are on screen', async ({ page }) => {
+    test.setTimeout(120_000);
+    const t = TABLES.find((x) => x.name === 'batches (bridged markers)')!;
+    await open(page, t.url);
+    await page.waitForSelector(t.rows);
+    const { viewport } = await tightestGrid(page, t);
+    // Not vacuous: the markers the fit locks must survive are there, in the rows they belong to.
+    const markers = await page.evaluate(() => ({
+      bridged: document.querySelectorAll('.rs-table-batches [data-testid="batch-bridged"]').length,
+      words: [...document.querySelectorAll('.rs-table-batches [data-testid="batch-marker"]')].map(
+        (e) => (e.textContent ?? '').trim(),
+      ),
+      estimated: [...document.querySelectorAll('.rs-table-batches .rs-batch-row')].filter((r) =>
+        (r.textContent ?? '').includes('estimate'),
+      ).length,
+    }));
+    expect(markers.bridged, 'the Bridged chips').toBeGreaterThanOrEqual(4);
+    expect(markers.words, 'the words under a bridged status').toEqual(['Never delivered']);
+    expect(
+      markers.estimated,
+      'a Cost cell with the estimated-charge caption',
+    ).toBeGreaterThanOrEqual(1);
+    // The head still has ten cells and every row's grid ten tracks at the tightest grid width...
+    await expect(page.locator(`${t.head} > *`)).toHaveCount(10);
+    const tracks = await page.evaluate(
+      (sel) =>
+        [...document.querySelectorAll<HTMLElement>(sel)]
+          .filter((r) => r.getBoundingClientRect().height > 0)
+          .map((r) => getComputedStyle(r).gridTemplateColumns.split(' ').length),
+      t.rows,
+    );
+    expect(new Set(tracks), `ten tracks per row at ${String(viewport)}px`).toEqual(new Set([10]));
+    // ...and one template: no marker widened its own row's tracks.
+    const templates = await page.evaluate(
+      (sel) => [
+        ...new Set(
+          [...document.querySelectorAll<HTMLElement>(sel)]
+            .filter((r) => r.getBoundingClientRect().height > 0)
+            .map((r) => getComputedStyle(r).gridTemplateColumns),
+        ),
+      ],
+      t.rows,
+    );
+    expect(templates, 'the rows do not share one template').toHaveLength(1);
+  });
 });

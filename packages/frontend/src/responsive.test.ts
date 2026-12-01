@@ -215,6 +215,11 @@ describe('page grids reflow', () => {
     'pages/Providers.tsx',
     'pages/Overview.tsx',
     'components/BodyCaptureCard.tsx',
+    // add-bridge-dashboard: the Batches page and the surfaces above its table.
+    'pages/Batches.tsx',
+    'components/BridgeHeldBand.tsx',
+    'components/BridgeWaitCard.tsx',
+    'components/BridgeCostCard.tsx',
   ];
   const sources = PAGE_GRID_FILES.map((f) => [f, readFileSync(join(SRC, f), 'utf8')] as const);
 
@@ -304,6 +309,12 @@ describe('rows, gutters and fixed widths', () => {
       'pages/Routing.tsx',
       'components/BodyCaptureCard.tsx',
       'components/Inspector.tsx',
+      // add-bridge-dashboard: nothing the Batches page draws pins a width.
+      'pages/Batches.tsx',
+      'components/BridgeHeldBand.tsx',
+      'components/BridgeWaitCard.tsx',
+      'components/BridgeCostCard.tsx',
+      'components/BridgeFigureState.tsx',
     ]) {
       const src = read(f);
       const offenders = (src.match(/(?<!max-)(?:min-)?width:\s*(\d{3,})px/g) ?? []).filter((m) => {
@@ -452,6 +463,7 @@ describe('table query containers', () => {
       'rs-pipeline',
       'rs-layers',
       'rs-picker',
+      'rs-bridge',
     ]) {
       expect(css).toContain(`container-name: ${name}`);
     }
@@ -481,6 +493,8 @@ describe('table query containers', () => {
       ['pipeline-fit` (phone)', 'rs-pipeline'],
       ['layers-fit', 'rs-layers'],
       ['picker-fit', 'rs-picker'],
+      // add-bridge-dashboard: the Wait by entry rows become records at the shared stack width.
+      ['table-stack', 'rs-bridge'],
     ] as const;
     const locked = ROWS.map(([token, container]) => {
       const esc = token.replace(/[()]/g, '\\$&');

@@ -18,6 +18,7 @@ import {
   isBatchJobTerminal,
   turnOf,
   type BatchJobErrorKind,
+  type BatchJobOrigin,
   type BatchJobStatus,
   type BatchJobTerminalStatus,
 } from '@polyrouter/shared';
@@ -856,6 +857,8 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     let completed = 0;
     let failed = 0;
     let settledCostMicros = 0;
+    // No settlement, no estimate (add-bridge-dashboard D5): it stays null.
+    let syncEquivalentMicros: number | null = null;
     // What a bridged job's claim needs to know about how it ended (design D6): the failed item's
     // provider kind, and whether the upstream ended the job `completed` but its results were gone
     // when settlement read them. The two read differently from "no line carried its custom_id".
@@ -904,6 +907,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         completed = outcome.completed;
         failed = outcome.failed;
         settledCostMicros = outcome.settledCostMicros;
+        syncEquivalentMicros = outcome.syncEquivalentMicros;
         failedItemKind = outcome.failedItemKind;
         withheld = outcome.withheld;
       } catch (err) {
@@ -919,7 +923,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       job,
       status,
       null,
-      { completed, failed, settledCostMicros },
+      { completed, failed, settledCostMicros, syncEquivalentMicros },
       {
         itemKind: failedItemKind,
         resultsGone,
@@ -952,10 +956,18 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     job: BatchJobRow,
     status: 'completed' | 'failed' | 'expired' | 'cancelled',
     errorKind: BatchJobErrorKind | null,
-    counts: { completed: number; failed: number; settledCostMicros: number } = {
+    counts: {
+      completed: number;
+      failed: number;
+      settledCostMicros: number;
+      syncEquivalentMicros: number | null;
+    } = {
       completed: 0,
       failed: 0,
       settledCostMicros: 0,
+      // A job nothing was settled for (a confirmed expiry, a lost submission, a cancel before
+      // any result, a stranger's batch) has no estimate.
+      syncEquivalentMicros: null,
     },
     facts: {
       itemKind?: ProviderErrorKind | null;
@@ -1003,6 +1015,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       completedCount: items.completed,
       failedCount: items.failed,
       settledCostMicros,
+      syncEquivalentMicros: counts.syncEquivalentMicros,
       terminalAt,
       ...(kind !== null ? { errorKind: kind } : {}),
       // The upstream's retention deadline survives the terminal write for a bridged job: its
@@ -1248,6 +1261,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         failed: row.failedCount,
         total: row.itemCount,
         updatedAt: row.updatedAt.toISOString(),
+        origin: row.origin as BatchJobOrigin,
       });
     } catch {
       /* a broken consumer must never affect the sweep */

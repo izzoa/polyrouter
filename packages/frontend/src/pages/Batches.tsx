@@ -1,9 +1,38 @@
-import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
-import type { BatchJobDto } from '../data/api';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  on,
+  onCleanup,
+  Show,
+  untrack,
+} from 'solid-js';
+import type { BatchJobDto, BatchOriginFilter } from '../data/api';
 import { BATCH_POLL_MS, fmtElapsed } from '../data/batchBand';
-import { ceilingMoney, costParts, money, RESERVED_LABEL } from '../data/figures';
+import {
+  BRIDGE_NO_ACTIVITY,
+  bridgedJobMarker,
+  bridgeSurfacesState,
+  failedSubmissionLine,
+  supersededJobIds,
+} from '../data/bridgeInsights';
+import {
+  ceilingMoney,
+  costParts,
+  ESTIMATED_CHARGE_LABEL,
+  money,
+  RESERVED_LABEL,
+} from '../data/figures';
 import { createPoller } from '../data/poller';
+import { BridgeCostCard } from '../components/BridgeCostCard';
+import { BridgeHeldBand } from '../components/BridgeHeldBand';
+import { BridgeWaitCard } from '../components/BridgeWaitCard';
 import { FigureText } from '../components/FigureText';
+import { RangeSelector } from '../components/RangeSelector';
+import { Segmented } from '../components/Segmented';
+import { createBridgeWatch } from '../state/bridgeWatch';
 import { useApp } from '../state/context';
 
 /** One list, consumed by the head and by every row's stacked presentation, so the
@@ -53,6 +82,22 @@ function Cell(props: { label: Column; children: unknown }) {
 }
 
 const TERMINAL = new Set(['completed', 'failed', 'expired', 'cancelled']);
+
+/** The origin filter's three choices (add-bridge-dashboard D9). */
+const ORIGINS: readonly { id: BatchOriginFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'bridge', label: 'Bridged' },
+  { id: 'api', label: 'API' },
+];
+
+const SUBMIT_A_BATCH = 'Submit one to POST /v1/batches with the same agent key your requests use.';
+
+/** What an empty list says: which filter found nothing, and how one is made. */
+const EMPTY_LIST: Readonly<Record<BatchOriginFilter, string>> = {
+  all: `No batches yet. ${SUBMIT_A_BATCH}`,
+  bridge: 'No bridged batches yet. Turn on the bridge for a tier on the Routing page.',
+  api: `No API batches yet. ${SUBMIT_A_BATCH}`,
+};
 
 /** What a job's status reads as on this page. The band's vocabulary, plus the
  * terminal words it never has to say. */
@@ -169,31 +214,64 @@ export const cancelBody = (job: BatchJobDto): string => {
  */
 export function Batches(props: { live: boolean }) {
   const app = useApp();
-  const [rows, setRows] = createSignal<BatchJobDto[]>([]);
-  const [loading, setLoading] = createSignal(true);
-  const [error, setError] = createSignal<string | null>(null);
+  /** The last list read, with the origin it was read for: another filter's rows are never
+   * shown under this one. */
+  const [list, setList] = createSignal<{
+    origin: BatchOriginFilter;
+    rows: BatchJobDto[];
+  } | null>(null);
+  const [failed, setFailed] = createSignal(false);
   /** The table: where focus lands when a cancel's reload took the row whose Cancel opened
    * the confirmation (D8). */
   let table: HTMLDivElement | undefined;
+  /** Bumped by each change of filter, so a read of the previous one is dropped. */
+  let filterChanges = 0;
 
   const load = async (): Promise<void> => {
+    // Untracked: the poller calls this inside its own effect, which must not follow the filter.
+    const origin = untrack(() => app.state.batchesOrigin);
+    const asked = filterChanges;
     try {
-      const page = await app.listBatches({ limit: 50 });
-      setRows(page.rows);
-      setError(null);
+      // Filtered by the server: a matching job beyond the newest 50 is still found.
+      const page = await app.listBatches(origin === 'all' ? { limit: 50 } : { limit: 50, origin });
+      if (asked !== filterChanges) return;
+      setList({ origin, rows: page.rows });
+      setFailed(false);
     } catch {
       // A failed read is not evidence that the jobs are gone: the last known list
       // stays on screen and the banner says it may be stale.
-      setError('Could not refresh batches — showing the last known list.');
-    } finally {
-      setLoading(false);
+      if (asked === filterChanges) setFailed(true);
     }
   };
 
-  onMount(() => void load());
+  // The mount's read, and the read each change of filter asks for.
+  createEffect(
+    on(
+      () => app.state.batchesOrigin,
+      () => {
+        filterChanges += 1;
+        setFailed(false);
+        void load();
+      },
+    ),
+  );
   createPoller({ fn: () => load(), intervalMs: () => BATCH_POLL_MS, enabled: () => props.live });
+  // The held read and the range summary: read and polled while this page is mounted.
+  createBridgeWatch(app, () => props.live);
+  /** The clock the bridge's ages and stale captions are read against. */
+  const [now, setNow] = createSignal(Date.now());
+  const tick = setInterval(() => setNow(Date.now()), 1000);
+  onCleanup(() => clearInterval(tick));
 
+  /** The list for the filter in force has been read at least once. */
+  const known = (): boolean => list()?.origin === app.state.batchesOrigin;
+  const rows = createMemo(() => (known() ? list()!.rows : []));
   const active = createMemo(() => rows().filter((r) => !TERMINAL.has(r.status)).length);
+  const superseded = createMemo(() => supersededJobIds(rows()));
+  const surfaces = createMemo(() =>
+    bridgeSurfacesState(app.state.batchesOrigin, app.state.bridgeHeld, app.state.bridgeSummary),
+  );
+  const originLabel = createUniqueId();
 
   /** Cancelling is destructive — the items still running are abandoned — so it asks first,
    * in the shared destructive confirmation (adopt-red-destructive-actions D6), which holds
@@ -241,16 +319,60 @@ export function Batches(props: { live: boolean }) {
         </div>
       </div>
 
-      <Show when={error()}>
-        {(msg) => (
-          <div
-            role="status"
-            class="t-dense"
-            style="padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel);color:var(--text2)"
-          >
-            {msg()}
+      {/* The origin filters the table and its count; the range frames the bridge's cards, so
+          it goes with them. */}
+      <div class="rs-batch-controls" data-testid="batch-controls">
+        <div class="rs-batch-origin">
+          <span id={originLabel} class="t-overline" style="color:var(--text3)">
+            Origin
+          </span>
+          <div role="group" aria-labelledby={originLabel}>
+            <Segmented
+              options={ORIGINS}
+              value={app.state.batchesOrigin}
+              onChange={(origin) => app.setBatchesOrigin(origin)}
+            />
           </div>
-        )}
+        </div>
+        <Show when={app.state.batchesOrigin !== 'api'}>
+          <div role="group" aria-label="Bridge figures range" data-testid="bridge-range">
+            <RangeSelector
+              value={app.state.bridgeSummary.range}
+              onChange={(range) => void app.loadBridgeSummary(range)}
+            />
+          </div>
+        </Show>
+      </div>
+
+      <Show when={surfaces() !== 'hidden'}>
+        <Show
+          when={surfaces() === 'show'}
+          fallback={
+            <div class="t-dense" style="color:var(--text3)" data-testid="bridge-no-activity">
+              {BRIDGE_NO_ACTIVITY}
+            </div>
+          }
+        >
+          <div class="rs-bridge" data-testid="bridge-surfaces">
+            <BridgeHeldBand now={now()} />
+            <div class="rs-grid-2 rs-bridge-cards">
+              <BridgeWaitCard now={now()} />
+              <BridgeCostCard now={now()} />
+            </div>
+          </div>
+        </Show>
+      </Show>
+
+      <Show when={failed()}>
+        <div
+          role="status"
+          class="t-dense"
+          style="padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel);color:var(--text2)"
+        >
+          {known()
+            ? 'Could not refresh batches — showing the last known list.'
+            : 'Could not refresh batches.'}
+        </div>
       </Show>
 
       {/* A named group, focusable from script only: a cancelled row's landing spot (D8). */}
@@ -282,13 +404,20 @@ export function Batches(props: { live: boolean }) {
           when={rows().length > 0}
           fallback={
             <div class="t-dense" style="padding:16px;color:var(--text3)">
-              {loading()
-                ? 'Loading…'
-                : 'No batches yet. Submit one to POST /v1/batches with the same agent key your requests use.'}
+              {/* An empty answer, a first read and a failed one each say which they are. */}
+              {known()
+                ? EMPTY_LIST[app.state.batchesOrigin]
+                : failed()
+                  ? 'Batches couldn’t be loaded.'
+                  : 'Loading…'}
             </div>
           }
         >
-          <For each={rows()}>{(job) => <Row job={job} onCancel={() => cancel(job)} />}</For>
+          <For each={rows()}>
+            {(job) => (
+              <Row job={job} superseded={superseded().has(job.id)} onCancel={() => cancel(job)} />
+            )}
+          </For>
         </Show>
       </div>
     </div>
@@ -315,9 +444,10 @@ function StatusLine(props: { job: BatchJobDto }) {
   );
 }
 
-function Row(props: { job: BatchJobDto; onCancel: () => void }) {
+function Row(props: { job: BatchJobDto; superseded: boolean; onCancel: () => void }) {
   const job = (): BatchJobDto => props.job;
   const terminal = (): boolean => TERMINAL.has(job().status);
+  const marker = (): string | null => bridgedJobMarker(job(), props.superseded);
   const done = (): number => job().counts.completed + job().counts.failed;
   const pct = (): number =>
     job().counts.total === 0 ? 0 : Math.min(100, Math.round((done() / job().counts.total) * 100));
@@ -333,14 +463,23 @@ function Row(props: { job: BatchJobDto; onCancel: () => void }) {
           today's column order on line one (design D11). */}
       <Cell label="Status">
         {/* A bridged job (an agent's interactive request the bridge turned into a batch job)
-            carries a text marker under its status. The cell has ONE child, because each direct
-            child of a priority cell is its own grid item; an `api` row keeps the bare line. */}
+            carries a text marker under its status, and under that, in words, an answer that
+            reached no agent or an attempt the walk replaced. The cell has ONE child, because
+            each direct child of a priority cell is its own grid item; an `api` row keeps the
+            bare line. */}
         <Show when={job().origin === 'bridge'} fallback={<StatusLine job={job()} />}>
           <span style="display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0">
             <StatusLine job={job()} />
             <span class="chip" style="white-space:nowrap" data-testid="batch-bridged">
               Bridged
             </span>
+            <Show when={marker()}>
+              {(words) => (
+                <span style="font-size:0.6875rem;color:var(--text2)" data-testid="batch-marker">
+                  {words()}
+                </span>
+              )}
+            </Show>
           </span>
         </Show>
       </Cell>
@@ -395,6 +534,11 @@ function Row(props: { job: BatchJobDto; onCancel: () => void }) {
                 );
               })()}
             </span>
+            {/* A bridged charge taken from estimated usage: the amount stays unmarked, and
+                the caption beneath says what it is. */}
+            <Show when={job().costEstimated && job().settledCostMicros !== null}>
+              <span style="font-size:0.6875rem;color:var(--text3)">{ESTIMATED_CHARGE_LABEL}</span>
+            </Show>
           </Show>
         </span>
       </Cell>
@@ -442,13 +586,10 @@ function Row(props: { job: BatchJobDto; onCancel: () => void }) {
                 {done()} / {job().counts.total}
               </span>
               {/* Two states where the raw count would mislead. A lost submission reads
-                  `0 / N` — and the thing the user needs to know is that it cost nothing. */}
-              <Show
-                when={job().errorKind === 'submit_lost' || job().errorKind === 'submit_unresolved'}
-              >
-                <span style="font-size:0.6875rem;color:var(--text3)">
-                  submission lost — nothing charged
-                </span>
+                  `0 / N` — and the thing the user needs to know is what it cost: nothing for
+                  a `/v1/batches` job, and for a bridged one whatever its view says. */}
+              <Show when={failedSubmissionLine(job())}>
+                {(line) => <span style="font-size:0.6875rem;color:var(--text3)">{line()}</span>}
               </Show>
               <Show when={job().status === 'submission_unknown'}>
                 <span style="font-size:0.6875rem;color:var(--text3)">

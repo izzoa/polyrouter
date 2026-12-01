@@ -379,6 +379,13 @@
       "when": 1796116376715,
       "tag": "0053_white_lester",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1796146489567,
+      "tag": "0054_spooky_speed_demon",
+      "breakpoints": true
     }
   ]
 }

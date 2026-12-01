@@ -794,7 +794,76 @@ const SCENARIOS: Record<string, Scenario> = {
     settled: 'gone',
   },
 
+  // The bridge surfaces' stale Retry: a refresh failed over retained figures. The cards share
+  // one read, so each is found within its own surface.
+  'components/BridgeHeldBand.tsx app.loadBridgeHeld#2': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeHeld', 'error', 'held read failed');
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-held"]'), 'Retry'),
+    settled: 'gone',
+  },
+  'components/BridgeWaitCard.tsx app.loadBridgeSummary#2': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeSummary', 'error', 'summary read failed');
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-wait"]'), 'Retry'),
+    settled: 'gone',
+  },
+  'components/BridgeCostCard.tsx app.loadBridgeSummary#2': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeSummary', 'error', 'summary read failed');
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-cost"]'), 'Retry'),
+    settled: 'gone',
+  },
+
   // ── unmounts on click ──
+  'components/BridgeHeldBand.tsx app.loadBridgeHeld#1': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeHeld', {
+        data: null,
+        loadedAt: null,
+        error: 'held read failed',
+        loading: false,
+      });
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-held"]'), 'Retry'),
+  },
+  'components/BridgeWaitCard.tsx app.loadBridgeSummary#1': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeSummary', {
+        data: null,
+        loadedAt: null,
+        error: 'summary read failed',
+        loading: false,
+      });
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-wait"]'), 'Retry'),
+  },
+  'components/BridgeCostCard.tsx app.loadBridgeSummary#1': {
+    page: 'batches',
+    prepare: async (h) => {
+      h.store.setState('bridgeSummary', {
+        data: null,
+        loadedAt: null,
+        error: 'summary read failed',
+        loading: false,
+      });
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '[data-testid="bridge-cost"]'), 'Retry'),
+  },
   'App.tsx app.retry': {
     page: 'overview',
     opts: { meFailure: new ApiError(503, 'unavailable', 'down') },

@@ -12,12 +12,16 @@ import {
 import { useInspectorSurface } from '../a11y';
 import {
   ASKED,
+  BATCH_JOB,
   COMMITTED_AT,
   DEFERRED,
   ENDED_AT,
+  FINISHED,
+  NOT_FINISHED,
   OUTPUT_CAP,
   OUTPUT_CAPPED_AT,
   QUALITY_GATE_PASSED,
+  SUBMITTED,
   SUPERSEDED_LABEL,
   toInspectorView,
   type ReceiptTokenRow,
@@ -73,7 +77,13 @@ function joined(parts: readonly (JSX.Element | null)[]): JSX.Element[] {
  * the decision, the cascade leg rows and the deferral rows sit on it (DESIGN.md Route Trace ›
  * Anatomy; add-route-trace-cascade-legs design D1: the spine is the router, a branch is a
  * provider call; record-route-legs design D7: a deferral is a router decision). */
-const BRANCHES: ReadonlySet<RouteTraceNode['kind']> = new Set(['attempt', 'superseded', 'outcome']);
+const BRANCHES: ReadonlySet<RouteTraceNode['kind']> = new Set([
+  'attempt',
+  'superseded',
+  'job',
+  'delivery',
+  'outcome',
+]);
 
 /** A figure inside a node's words (an output cap, an ask, a recorded time): tabular Geist. */
 const fig = (text: string): JSX.Element => <span class="figure">{text}</span>;
@@ -178,6 +188,33 @@ function TraceNodeText(props: { node: RouteTraceNode }): JSX.Element {
           ])}
         </>
       );
+    case 'job':
+      // A bridged request's batch job (add-bridge-dashboard D11): a provider-side branch, the
+      // job's own recorded times as figures and nothing derived from the page clock. A job with
+      // no terminal time says it did not finish and states no duration. Neutral: never lit,
+      // never the accent, never the failure red.
+      return (
+        <>
+          {joined([
+            BATCH_JOB,
+            <>
+              {SUBMITTED} {fig(n.submitted)}
+            </>,
+            n.finished === null ? (
+              NOT_FINISHED
+            ) : (
+              <>
+                {FINISHED} {fig(n.finished)}
+              </>
+            ),
+            n.elapsed === null ? null : fig(n.elapsed),
+          ])}
+        </>
+      );
+    case 'delivery':
+      // Whether an answer about that job reached the agent, in words (D11): `delivered <time>`,
+      // `waiting to be collected` or `never delivered`, so the node never rides a colour.
+      return <>{n.text}</>;
     case 'outcome':
       return (
         <>
@@ -510,7 +547,39 @@ export function Inspector() {
                         Error
                       </div>
                       <div class="kv-box" style="border-color:var(--red-bg)">
-                        <Show when={ev.headline !== ''}>
+                        {/* A bridged job's outcome in words (add-bridge-dashboard D12): what
+                            happened as a plain sentence, then what was charged, read from the
+                            row's own `billed`, then the recorded kind, still Mono, for support.
+                            Prose is Geist; the identifier keeps Mono. The fixed not-billed
+                            note is not drawn for such a row: its detail stands in its place. */}
+                        <Show when={ev.bridged} keyed>
+                          {(b) => (
+                            <>
+                              <div
+                                style="display:flex;flex-direction:column;gap:4px;font-family:'Geist',sans-serif"
+                                data-testid="bridged-outcome"
+                              >
+                                <span style="color:var(--red-text)" data-testid="bridged-headline">
+                                  {ev.headline}
+                                </span>
+                                <span style="color:var(--text2)" data-testid="bridged-detail">
+                                  {b.detail}
+                                </span>
+                              </div>
+                              <div style="display:flex;justify-content:space-between;gap:16px">
+                                <span style="color:var(--text3)">kind</span>
+                                <span
+                                  class="mono t-label"
+                                  style="color:var(--red-text)"
+                                  data-testid="bridged-kind"
+                                >
+                                  {b.kind}
+                                </span>
+                              </div>
+                            </>
+                          )}
+                        </Show>
+                        <Show when={ev.headline !== '' && ev.bridged === undefined}>
                           <div style="display:flex;justify-content:space-between;gap:16px">
                             <span style="color:var(--text3)">kind</span>
                             <span class="mono t-label" style="color:var(--red-text)">
@@ -681,7 +750,26 @@ export function Inspector() {
                     <Show when={view().batchId !== null}>
                       <div style="display:flex;justify-content:space-between;gap:16px">
                         <span style="color:var(--text3)">mode</span>
-                        <span style="color:var(--text)">batch</span>
+                        {/* A bridged request (an agent's interactive request the bridge turned
+                            into a batch job) says so beside its mode, in the semantic and
+                            workload chips' neutral treatment: a word, Ink 2 on the Chip Tone,
+                            never an indigo tone (add-bridge-dashboard D11). Known from the row's
+                            own `bridge` facts, never from its reason text. */}
+                        <Show
+                          when={view().bridge !== null}
+                          fallback={<span style="color:var(--text)">batch</span>}
+                        >
+                          <span style="color:var(--text);display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:4px 8px">
+                            batch{' '}
+                            <span
+                              class="chip"
+                              data-testid="bridged-chip"
+                              style="font:500 0.6875rem/1rem 'Geist',sans-serif;color:var(--text2)"
+                            >
+                              bridged
+                            </span>
+                          </span>
+                        </Show>
                       </div>
                       <div style="display:flex;justify-content:space-between;gap:16px">
                         <span style="color:var(--text3);flex:none">batch job</span>
@@ -698,6 +786,37 @@ export function Inspector() {
                           {view().batchId}
                         </button>
                       </div>
+                      {/* A bridged request's job in words (add-bridge-dashboard D11): how long
+                          the job ran, between which times, and whether an answer reached the
+                          agent. All from the row's own `bridge` facts; delivery is `delivered
+                          <time>`, `waiting to be collected` or `never delivered`, never a
+                          colour alone. */}
+                      <Show when={view().bridge} keyed>
+                        {(b) => (
+                          <>
+                            <div style="display:flex;justify-content:space-between;gap:16px">
+                              <span style="color:var(--text3);flex:none">held</span>
+                              <span
+                                class="figure"
+                                style="color:var(--text);text-align:right"
+                                data-testid="bridge-held-line"
+                              >
+                                {b.held}
+                              </span>
+                            </div>
+                            <div style="display:flex;justify-content:space-between;gap:16px">
+                              <span style="color:var(--text3);flex:none">delivery</span>
+                              <span
+                                class="figure"
+                                style="color:var(--text);text-align:right"
+                                data-testid="bridge-delivery-line"
+                              >
+                                {b.delivery}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                      </Show>
                     </Show>
                     <Show when={view().escalated}>
                       <div style="display:flex;justify-content:space-between">

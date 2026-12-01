@@ -5,6 +5,7 @@ import {
   type AnalyticsSummary,
   type AttemptFailureEntry,
   type BreakdownRow,
+  type BridgeRowFacts,
   type RequestRow,
   type RequestsQuery,
   type RequestStatus,
@@ -13,6 +14,7 @@ import {
   type TimeseriesPoint,
 } from './api';
 import { fmtElapsed } from './batchBand';
+import { fmtHourMinute } from './catalog';
 import {
   costParts,
   EST_USAGE_PARTS,
@@ -301,6 +303,9 @@ export interface InspectorView {
    * a different rate, so the drawer says which applied rather than leaving the
    * reader to infer it from the number. */
   batchPriced: boolean;
+  /** add-bridge-dashboard D11: a bridged request's held and delivery lines, from the row's own
+   * `bridge` facts; null for a synchronous request and a `/v1/batches` item. */
+  bridge: BridgeInspectorLines | null;
   /** The ERROR card (add-request-error-detail): non-null ONLY for a status=error
    * row with ≥1 normalized (trimmed, empty→null) detail field. */
   errorView: ErrorView | null;
@@ -336,8 +341,12 @@ export interface ReceiptTokenRow {
 }
 
 export interface ErrorView {
-  /** `rate_limit · HTTP 429` | `rate_limit` | `HTTP 429` — never a blank slot. */
+  /** `rate_limit · HTTP 429` | `rate_limit` | `HTTP 429` — never a blank slot. A bridged job's
+   * outcome reads as a sentence here instead (see `bridged`). */
   headline: string;
+  /** add-bridge-dashboard D12: present only where `headline` is a bridged job's outcome in
+   * words: the recorded kind, still shown beside it, and what was charged. */
+  bridged?: { readonly kind: string; readonly detail: string };
   message: string | null;
   requestId: string | null;
   /** The provider's retained classification (fix-bad-request-dead-end). Where
@@ -489,6 +498,26 @@ export interface RouteTraceOutcomeNode extends RouteTraceNodeBase {
   readonly committed: string | null;
 }
 
+/** The batch job that served or ended a bridged request (add-bridge-dashboard D11): a branch,
+ * from the row's own `bridge` times. They are the job's, never a commit time. */
+export interface RouteTraceJobNode extends RouteTraceNodeBase {
+  readonly kind: 'job';
+  readonly emphasis: 'neutral';
+  /** The submission, `HH:MM`. */
+  readonly submitted: string;
+  /** The finish, `HH:MM`, and the time between the two; both null when the row's job carries no
+   * terminal time, which the node says as `not finished`. */
+  readonly finished: string | null;
+  readonly elapsed: string | null;
+}
+
+/** Whether an answer about a bridged request's job reached its agent (D11): a branch whose
+ * words are its whole text. */
+export interface RouteTraceDeliveryNode extends RouteTraceNodeBase {
+  readonly kind: 'delivery';
+  readonly emphasis: 'neutral';
+}
+
 export type RouteTraceNode =
   | RouteTraceSourceNode
   | RouteTraceDecisionNode
@@ -496,6 +525,8 @@ export type RouteTraceNode =
   | RouteTraceDeferralNode
   | RouteTraceAttemptNode
   | RouteTraceSupersededNode
+  | RouteTraceJobNode
+  | RouteTraceDeliveryNode
   | RouteTraceOutcomeNode;
 
 /** The full contract string for a never-dispatched (circuit-open) member. */
@@ -565,6 +596,21 @@ export const ENDED_AT = 'at';
  * recorded instant the proxy committed to the member that served the stream. It names the commit,
  * never a token: on some upstreams the commit event precedes the first text. */
 export const COMMITTED_AT = 'committed at';
+/** The words of a bridged request's job and delivery (add-bridge-dashboard D11), used by the
+ * inspector's lines and by the trace's two nodes alike. */
+export const BATCH_JOB = 'batch job';
+export const SUBMITTED = 'submitted';
+export const FINISHED = 'finished';
+export const NOT_FINISHED = 'not finished';
+export const DELIVERED = 'delivered';
+export const WAITING_TO_BE_COLLECTED = 'waiting to be collected';
+export const NEVER_DELIVERED = 'never delivered';
+/** A walked turn's attempt number in the held line: `attempt 2`. */
+export const ATTEMPT = 'attempt';
+/** A bridged attempt the lane cancelled at its deadline (BR-5, design D20), read from the
+ * recorded kind `bridge_deadline`: plain words in place of the raw token. It carries no time,
+ * because the recorded entry holds none. */
+export const BRIDGE_DEADLINE_LABEL = 'cancelled at its deadline';
 
 const joinDot = (parts: readonly (string | null)[]): string =>
   parts.filter((p): p is string => p !== null).join(' · ');
@@ -1007,6 +1053,95 @@ function attemptCostParts(r: RequestRow): readonly FigurePart[] {
   });
 }
 
+/* ---- a bridged request's job and delivery (add-bridge-dashboard D11) ----------------- */
+
+const clockTime = (iso: string): string => fmtHourMinute(Date.parse(iso));
+
+/** The job's own times as words, from the row's `bridge` facts and never from the page's
+ * clock: a job with no terminal time states no finish and no duration. */
+function jobTimes(b: BridgeRowFacts): {
+  submitted: string;
+  finished: string | null;
+  elapsed: string | null;
+} {
+  const submitted = clockTime(b.submittedAt);
+  return b.terminalAt === null
+    ? { submitted, finished: null, elapsed: null }
+    : {
+        submitted,
+        finished: clockTime(b.terminalAt),
+        elapsed: fmtElapsed(Date.parse(b.terminalAt) - Date.parse(b.submittedAt)),
+      };
+}
+
+/** Whether an answer about the job reached the agent: when it did, else whether a retry from
+ * the agent would still collect it. */
+function deliveryWords(b: BridgeRowFacts): string {
+  if (b.deliveredAt !== null) return `${DELIVERED} ${clockTime(b.deliveredAt)}`;
+  return b.claimOpen ? WAITING_TO_BE_COLLECTED : NEVER_DELIVERED;
+}
+
+export interface BridgeInspectorLines {
+  /** `39m (submitted 14:02, finished 14:41)`, or `not finished (submitted 14:02)`. A job that
+   * served a turn that walked leads with which attempt it is, `attempt 2 · 12m (…)`, because
+   * the request's latency is the whole turn's: the two durations never read as one. Attempt 1
+   * states no number. */
+  readonly held: string;
+  /** `delivered 14:42`, `waiting to be collected` or `never delivered`. */
+  readonly delivery: string;
+}
+
+/** The inspector's lines for a bridged request, from the row alone; null for any other row. */
+export function bridgeInspectorLines(r: Pick<RequestRow, 'bridge'>): BridgeInspectorLines | null {
+  const b = r.bridge;
+  if (b === null) return null;
+  const { submitted, finished, elapsed } = jobTimes(b);
+  const times =
+    finished === null
+      ? `${NOT_FINISHED} (${SUBMITTED} ${submitted})`
+      : `${String(elapsed)} (${SUBMITTED} ${submitted}, ${FINISHED} ${finished})`;
+  return {
+    held: b.attempt > 1 ? `${ATTEMPT} ${String(b.attempt)} · ${times}` : times,
+    delivery: deliveryWords(b),
+  };
+}
+
+/** An earlier attempt of a bridged turn that the lane cancelled at its deadline, from its
+ * recorded kind alone (design D20): never from a time, the tier's configuration or the reason. */
+const isBridgeDeadlineCut = (a: AttemptFailureEntry): boolean =>
+  a.dispatched !== false && a.kind === 'bridge_deadline';
+
+/** That attempt in plain words, through the attempt machinery: the model as recorded and the
+ * cut stated as a deadline stop, so it reads as prose rather than as a raw token. The recorded
+ * entry carries no time, so the node states none. */
+function deadlineCutNode(a: AttemptFailureEntry): RouteTraceAttemptNode {
+  return attemptOf(
+    'failed',
+    a.model,
+    BRIDGE_DEADLINE_LABEL,
+    'deadline',
+    normalizeMarkers(a.markers ?? null),
+    null,
+  );
+}
+
+function jobNode(b: BridgeRowFacts): RouteTraceJobNode {
+  const { submitted, finished, elapsed } = jobTimes(b);
+  return {
+    kind: 'job',
+    emphasis: 'neutral',
+    submitted,
+    finished,
+    elapsed,
+    text: joinDot([
+      BATCH_JOB,
+      `${SUBMITTED} ${submitted}`,
+      finished === null ? NOT_FINISHED : `${FINISHED} ${finished}`,
+      elapsed,
+    ]),
+  };
+}
+
 function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): RouteTraceNode[] {
   const entries = r.attemptFailures ?? [];
   // Design D2: split the stored array after its last cheap-leg entry, and never sort it.
@@ -1031,6 +1166,20 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
     const node = stopperNode(leg, entries);
     return node === null ? [] : [node];
   };
+  // add-bridge-dashboard D11: a bridged request records no route legs. Its recorded attempts, in
+  // stored order and never mapped onto legs, then the job that served or ended it, then its
+  // delivery. Known from the row's `bridge` facts alone, never from its reason text.
+  if (r.bridge !== null) {
+    return [
+      ...head,
+      ...entries.map((a) =>
+        isBridgeDeadlineCut(a) ? deadlineCutNode(a) : attemptNode(a, undefined),
+      ),
+      jobNode(r.bridge),
+      { kind: 'delivery', emphasis: 'neutral', text: deliveryWords(r.bridge) },
+      outcomeNode(r),
+    ];
+  }
   if (!isCascadeRequest(r)) {
     // A primary chain: its deferral rows after the decision chip, its stopper after its trail.
     const primary = recordedLeg(r, 'primary');
@@ -1076,10 +1225,12 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
  * decision chip, the leg rows a cascade request draws, the deferral rows its route record lists,
  * one node per recorded attempt in stored walk order (with the superseded cascade call between
  * the legs), the sent member its route record names as stopping a walk, and one outcome node.
+ * A bridged request instead draws its recorded attempts, then its batch job and its delivery
+ * (add-bridge-dashboard D11), before the outcome.
  * Built from this row alone: never from a chain member the request did not walk (a recorded
  * deferral names one in words, on the spine), from the routing reason, or from current routing
  * configuration. A commit time is drawn only from the recorded `committedMs` (record-commit-time),
- * never derived from the latency or a leg's `endedMs`. */
+ * never derived from the latency, a leg's `endedMs` or a bridged job's own times. */
 export function toRouteTrace(r: RequestRow): RouteTraceNode[] {
   return buildRouteTrace(r, attemptCostParts(r));
 }
@@ -1116,6 +1267,100 @@ function normalizeDetail(v: string | null): string | null {
   return t === '' ? null : t;
 }
 
+/* ---- a bridged job's outcome, in words (add-bridge-dashboard D12) -------------------- */
+
+export interface BridgedOutcomeLabel {
+  /** What happened. */
+  readonly headline: string;
+  /** What was charged. */
+  readonly detail: string;
+}
+
+const NOTHING_CHARGED = 'Nothing was charged.';
+const BRIDGE_DEADLINE_WORDS =
+  'polyrouter cancelled this job because the provider hadn’t finished it before the deadline.';
+const MAY_HAVE_RUN = 'The provider may have run it, so the cost shown is an estimate.';
+
+/** Per recorded kind: the words for a row no provider billed, and for one that reads as billed.
+ * Both are stated for every kind, also where the recorder writes only one of them today, so the
+ * charge sentence can never contradict the row. */
+const BRIDGED_OUTCOMES: ReadonlyMap<
+  string,
+  { readonly notBilled: BridgedOutcomeLabel; readonly billed: BridgedOutcomeLabel }
+> = new Map([
+  [
+    'submit_lost',
+    {
+      notBilled: { headline: 'The provider never received this job.', detail: NOTHING_CHARGED },
+      billed: {
+        headline: 'polyrouter couldn’t confirm the provider received this job.',
+        detail: MAY_HAVE_RUN,
+      },
+    },
+  ],
+  [
+    'submit_unresolved',
+    {
+      notBilled: {
+        headline: 'The provider’s own listing shows this job was never created.',
+        detail: NOTHING_CHARGED,
+      },
+      billed: {
+        headline: 'polyrouter couldn’t confirm whether the provider took this job.',
+        detail: MAY_HAVE_RUN,
+      },
+    },
+  ],
+  [
+    'provider_missing',
+    {
+      notBilled: {
+        headline: 'The provider was removed while this job was running.',
+        detail: NOTHING_CHARGED,
+      },
+      billed: {
+        headline: 'The provider was removed while this job was running.',
+        detail: 'It may have run, so the cost shown is an estimate.',
+      },
+    },
+  ],
+  [
+    'expired',
+    {
+      notBilled: {
+        headline: 'The provider didn’t run this job within its completion window.',
+        detail: NOTHING_CHARGED,
+      },
+      billed: {
+        headline: 'The provider didn’t run this job within its completion window.',
+        detail: 'The cost shown is an estimate.',
+      },
+    },
+  ],
+  // The bridge's own cut: it cancelled a job the provider had not finished by the attempt's
+  // deadline (BR-5). Recorded not billed, so the second row is unreachable today and is stated
+  // so the charge sentence follows `billed` for every kind (design D12).
+  [
+    'bridge_deadline',
+    {
+      notBilled: { headline: BRIDGE_DEADLINE_WORDS, detail: NOTHING_CHARGED },
+      billed: { headline: BRIDGE_DEADLINE_WORDS, detail: 'The cost shown is an estimate.' },
+    },
+  ],
+]);
+
+/** A bridged request whose job ended with no result, in words: only for a row with `bridge`
+ * facts, status `error` and one of the job-level kinds. The charge sentence is read from the
+ * row's own `billed`, never from the kind: nothing was charged only when it is `false`. */
+export function bridgedOutcomeLabel(
+  r: Pick<RequestRow, 'bridge' | 'status' | 'errorKind' | 'billed'>,
+): BridgedOutcomeLabel | null {
+  if (r.bridge === null || r.status !== 'error') return null;
+  const words = BRIDGED_OUTCOMES.get(normalizeDetail(r.errorKind) ?? '');
+  if (words === undefined) return null;
+  return r.billed === false ? words.notBilled : words.billed;
+}
+
 /** The ERROR-card gate + headline rules. Card only for `status === 'error'`
  * AND ≥1 normalized field — legacy all-null error rows and non-error rows
  * (even ones carrying stray non-null detail) render exactly as before. The
@@ -1136,6 +1381,11 @@ export function toErrorView(r: RequestRow): ErrorView | null {
     markers === null
   ) {
     return null;
+  }
+  const outcome = bridgedOutcomeLabel(r);
+  if (outcome !== null && kind !== null) {
+    const bridged = { kind, detail: outcome.detail };
+    return { headline: outcome.headline, bridged, message, requestId, markers };
   }
   const headline =
     kind !== null && status !== null
@@ -1159,7 +1409,8 @@ export const SNAPSHOT_CAPTION_SYNC = 'Recorded with the request — later price 
 /** The receipt caption for a batch-priced row: its snapshot is fixed at the job's submission. */
 export const SNAPSHOT_CAPTION_BATCH = 'Batch rate, recorded at submission.';
 /** The note under a `billed = false` row's receipt (zero-cost-unbilled-errors). About the
- * SERVED call only, so it stays true when an attempt line carries real cost. */
+ * SERVED call only, so it stays true when an attempt line carries real cost. A bridged job's
+ * worded outcome states its own charge instead: "never sent" is false for an expired job. */
 export const NOT_BILLED_NOTE =
   'Not billed — the served call was never sent or was rejected by the provider, so nothing was charged for it.';
 /** The note under a receipt whose provider omitted usage (adopt-figure-states). */
@@ -1232,6 +1483,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
           ? 'provider-listed · estimate'
           : r.priceSource;
   const batchPriced = r.priceMode === 'batch';
+  const notBilledNote = bridgedOutcomeLabel(r)?.detail ?? NOT_BILLED_NOTE;
   return {
     title: labelOf(r.modelLabel, r.modelId),
     id: r.id,
@@ -1282,7 +1534,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
           ? `batch · ${priceSourceLabel}`
           : priceSourceLabel,
     receiptNote:
-      r.billed === false ? NOT_BILLED_NOTE : r.usageEstimated ? USAGE_ESTIMATED_NOTE : null,
+      r.billed === false ? notBilledNote : r.usageEstimated ? USAGE_ESTIMATED_NOTE : null,
     totalCost: partsText(totalParts),
     totalParts,
     totalMicros: totalCostMicros(r),
@@ -1293,6 +1545,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
     durationMs: r.durationMs,
     batchId: r.batchId,
     batchPriced,
+    bridge: bridgeInspectorLines(r),
     errorView: toErrorView(r),
     trace: buildRouteTrace(r, attemptParts),
     traceCaption: routeTraceCaption(r),

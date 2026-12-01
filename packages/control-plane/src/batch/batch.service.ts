@@ -26,6 +26,7 @@ import {
   nextBatchReservedEntry,
   type BatchEndpoint,
   type BatchJobCacheTtl,
+  type BatchJobOrigin,
   type BatchJobStatus,
   type TierBridgeCacheTtl,
 } from '@polyrouter/shared';
@@ -840,9 +841,11 @@ export class BatchService {
     );
   }
 
-  /** The submit-time snapshot, the honest ceiling over it, and the job row's insert values.
-   * Pure of any write. A bridged attempt passes the snapshot its cache step already read, with
-   * the lifetime its item carries; `/v1/batches` passes neither and records no lifetime. */
+  /** The submit-time snapshots (the batch rates the job is charged at, and the synchronous
+   * rates its estimate is priced at, add-bridge-dashboard D4), the honest ceiling over the
+   * batch one, and the job row's insert values. Pure of any write. A bridged attempt passes the
+   * prices its cache step already read, with the lifetime its item carries; `/v1/batches` passes
+   * neither and records no lifetime. */
   private async priceJob(
     agentId: string,
     target: ResolvedTarget,
@@ -851,7 +854,8 @@ export class BatchService {
     prepared?: PreparedAttempt,
   ): Promise<{ values: BatchJobInsert; ceiling: ReturnType<typeof computeCeiling> }> {
     const { decision, provider, model, batch } = target;
-    const { snapshot, maxOutputTokens } = prepared?.pricing ?? (await this.resolvePricing(target));
+    const { snapshot, syncSnapshot, maxOutputTokens } =
+      prepared?.pricing ?? (await this.resolvePricing(target));
     // Judged on each item's final markers, whatever submitted it (add-bridge-cache-policy D6):
     // a `/v1/batches` item and a bridged one reserve by one rule.
     const ceiling = computeCeiling(
@@ -889,6 +893,14 @@ export class BatchService {
           snapshot?.cacheWrite1hBasis != null ? DOCUMENTED_1H_WRITE_RULE.url : null,
         priceVersionId: snapshot?.priceVersionId ?? null,
         priceSource: snapshot?.source ?? null,
+        // Beside them, the same model's synchronous price, for every job whoever submitted it:
+        // unknown stays null, and it prices no ceiling and no cost.
+        syncInputPriceSnapshot: syncSnapshot?.inputPricePer1m ?? null,
+        syncOutputPriceSnapshot: syncSnapshot?.outputPricePer1m ?? null,
+        syncCacheReadPriceSnapshot: syncSnapshot?.cacheReadPricePer1m ?? null,
+        syncCacheWritePriceSnapshot: syncSnapshot?.cacheWritePricePer1m ?? null,
+        syncCacheWrite1hPriceSnapshot: syncSnapshot?.cacheWrite1hPricePer1m ?? null,
+        syncPriceSource: syncSnapshot?.source ?? null,
         reservedCeilingMicros: ceiling.kind === 'bounded' ? ceiling.micros : null,
         completionWindowMs: batch.limits.completionWindowMs,
         ...(prepared !== undefined ? { cacheTtl: prepared.cacheTtl } : {}),
@@ -1349,10 +1361,11 @@ export class BatchService {
    * the whole owner. `active` returns only the live rows (the band's read). */
   async listForOwner(
     principal: Principal,
-    query: { limit: number; cursor?: string; active?: boolean },
+    query: { limit: number; cursor?: string; active?: boolean; origin?: BatchJobOrigin },
   ): Promise<BatchListPage> {
+    const origin = query.origin !== undefined ? { origin: query.origin } : {};
     if (query.active === true) {
-      return { rows: await this.db.batchJobs.listActive(principal), nextCursor: null };
+      return { rows: await this.db.batchJobs.listActive(principal, origin), nextCursor: null };
     }
     const cursor = query.cursor !== undefined ? decodeBatchJobsCursor(query.cursor) : null;
     if (query.cursor !== undefined && cursor === null) {
@@ -1361,6 +1374,7 @@ export class BatchService {
     return this.db.batchJobs.list(principal, {
       limit: query.limit,
       ...(cursor !== null ? { cursor } : {}),
+      ...origin,
     });
   }
 

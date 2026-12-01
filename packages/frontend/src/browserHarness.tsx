@@ -27,6 +27,7 @@ import {
   UNRECORDED_HEALTH,
 } from './test/fakeClient';
 import { fakeBudgetProgress } from './test/budgetProgressFixture';
+import { BRIDGE_WAIT_MIN_SAMPLES } from '@polyrouter/shared';
 import type {
   AdminInviteDto,
   AgentDto,
@@ -324,6 +325,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     origin: 'api',
     upstreamIdWithheld: false,
     claimOpen: false,
+    deliveredAt: null,
     id: 'bj-active',
     upstreamBatchId: 'batch_01HZX9K2QRSTUVWXYZ0123456',
     status: 'in_progress',
@@ -341,6 +343,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     terminalAt: null,
     reservedCeilingMicros: 184_250_000,
     settledCostMicros: null,
+    costEstimated: false,
     resultsExpireAt: null,
     errorKind: null,
   },
@@ -348,6 +351,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     origin: 'api',
     upstreamIdWithheld: false,
     claimOpen: false,
+    deliveredAt: null,
     id: 'bj-reconciling',
     upstreamBatchId: null,
     status: 'submission_unknown',
@@ -365,6 +369,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     terminalAt: null,
     reservedCeilingMicros: 9_600_000,
     settledCostMicros: null,
+    costEstimated: false,
     resultsExpireAt: null,
     errorKind: null,
   },
@@ -372,6 +377,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     origin: 'api',
     upstreamIdWithheld: false,
     claimOpen: false,
+    deliveredAt: null,
     id: 'bj-done',
     upstreamBatchId: 'msgbatch_01HZX9K2QRSTUVWXYZ0123456',
     status: 'completed',
@@ -389,6 +395,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     terminalAt: '2026-08-05T09:41:00.000Z',
     reservedCeilingMicros: null,
     settledCostMicros: 172_913_400,
+    costEstimated: false,
     resultsExpireAt: '2026-09-03T09:41:00.000Z',
     errorKind: null,
   },
@@ -396,6 +403,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     origin: 'api',
     upstreamIdWithheld: false,
     claimOpen: false,
+    deliveredAt: null,
     id: 'bj-lost',
     upstreamBatchId: null,
     status: 'failed',
@@ -413,6 +421,7 @@ const BATCH_JOBS: BatchJobDto[] = [
     terminalAt: '2026-08-04T22:08:00.000Z',
     reservedCeilingMicros: null,
     settledCostMicros: 0,
+    costEstimated: false,
     resultsExpireAt: null,
     errorKind: 'submit_lost',
   },
@@ -1734,6 +1743,224 @@ if (params.get('trace') === 'paused') {
     },
     ...client.requestRows,
   ];
+}
+
+// Bridge operating-view fixture (add-bridge-dashboard task 8.1), opt-in via `?operating=1` so
+// the default harness and the `?bridge=1` suites stay byte-identical. One bridged job per state
+// the view tells apart (running, finished and waiting to be collected, never delivered, and
+// delivered), a delivered bridged request and a bridged `submit_lost` one, and the two reads the
+// Batches page draws, all on the long model id and provider label. The times are relative to the
+// load, so the ages and waits read the same on every run.
+if (params.get('operating') === '1') {
+  const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
+  const job = (id: string, over: Partial<BatchJobDto>): BatchJobDto => ({
+    ...BATCH_JOBS[0]!,
+    id,
+    upstreamBatchId: `batch_01HZX9K2QRSTUVWXYZ0${id.toUpperCase()}`,
+    origin: 'bridge',
+    turnId: id,
+    attempt: 1,
+    tierAssigned: 'nightly-reprocessing-batch-queue',
+    counts: { total: 1, completed: 0, failed: 0 },
+    ...over,
+  });
+  const finished: Partial<BatchJobDto> = {
+    status: 'completed',
+    terminal: true,
+    counts: { total: 1, completed: 1, failed: 0 },
+    reservedCeilingMicros: null,
+    settledCostMicros: 4_200,
+    resultsExpireAt: '2026-09-03T09:41:00.000Z',
+  };
+  client.batchJobs = [
+    job('bj-op-running', {
+      claimOpen: true,
+      submittedAt: ago(134),
+      updatedAt: ago(1),
+      reservedCeilingMicros: 840_000,
+    }),
+    job('bj-op-awaiting', {
+      ...finished,
+      claimOpen: true,
+      submittedAt: ago(60),
+      updatedAt: ago(21),
+      terminalAt: ago(21),
+    }),
+    job('bj-op-never-delivered', {
+      status: 'failed',
+      terminal: true,
+      claimOpen: false,
+      reservedCeilingMicros: null,
+      settledCostMicros: 3_100,
+      costEstimated: true,
+      errorKind: 'submit_unresolved',
+      submittedAt: ago(600),
+      updatedAt: ago(540),
+      terminalAt: ago(540),
+    }),
+    job('bj-op-delivered', {
+      ...finished,
+      claimOpen: false,
+      deliveredAt: ago(40),
+      submittedAt: ago(80),
+      updatedAt: ago(40),
+      terminalAt: ago(41),
+    }),
+    ...client.batchJobs,
+  ];
+
+  const head = client.requestRows[0]!;
+  const at = (n: number): string => new Date(Date.parse(head.createdAt) + n * 1000).toISOString();
+  const bridgedRow = (id: string, n: number, over: Partial<RequestRow>): RequestRow => ({
+    ...head,
+    id,
+    createdAt: at(n),
+    decisionLayer: 'explicit',
+    routingReason: 'explicit model bridge',
+    tierAssigned: 'nightly-reprocessing-batch-queue',
+    escalated: false,
+    escalationSource: null,
+    qualitySignal: null,
+    attemptCostMicros: 0,
+    priceMode: 'batch',
+    priceSource: 'bundled',
+    priceEstimated: false,
+    hasBodies: false,
+    errorKind: null,
+    errorStatus: null,
+    errorMessage: null,
+    errorRequestId: null,
+    errorMarkers: null,
+    attemptFailures: null,
+    routeLegs: null,
+    committedMs: null,
+    ...over,
+  });
+  client.requestRows = [
+    bridgedRow('op-bridged-delivered', 9, {
+      status: 'success',
+      billed: true,
+      usageEstimated: false,
+      cost: 0.0042,
+      batchId: 'bj-op-delivered',
+      durationMs: 39 * 60_000,
+      bridge: {
+        submittedAt: ago(80),
+        terminalAt: ago(41),
+        deliveredAt: ago(40),
+        claimOpen: false,
+        attempt: 1,
+      },
+    }),
+    bridgedRow('op-bridged-lost', 8, {
+      status: 'error',
+      billed: false,
+      usageEstimated: true,
+      cost: 0,
+      batchId: 'bj-op-lost',
+      durationMs: 5 * 60_000,
+      errorKind: 'submit_lost',
+      bridge: {
+        submittedAt: ago(300),
+        terminalAt: ago(295),
+        deliveredAt: null,
+        claimOpen: false,
+        attempt: 1,
+      },
+    }),
+    // A walked turn (BR-5): its first attempt was cancelled at its deadline and the second one
+    // served it. The request's latency is the whole turn's 3h 9m; the job that served it ran 12m.
+    bridgedRow('op-bridged-walked', 7, {
+      status: 'fallback',
+      billed: true,
+      usageEstimated: false,
+      cost: 0.0042,
+      batchId: 'bj-op-walked',
+      durationMs: 189 * 60_000,
+      routingReason: `explicit model bridge; fell back after: bridge_deadline@${LONG_MODEL}`,
+      attemptFailures: [
+        {
+          index: 0,
+          providerId: 'p1',
+          model: LONG_MODEL,
+          kind: 'bridge_deadline',
+          dispatched: true,
+        },
+      ],
+      bridge: {
+        submittedAt: ago(30),
+        terminalAt: ago(18),
+        deliveredAt: ago(17),
+        claimOpen: false,
+        attempt: 2,
+      },
+    }),
+    ...client.requestRows,
+  ];
+
+  const entry = {
+    tier: 'nightly-reprocessing-batch-queue',
+    providerId: 'p1',
+    providerLabel: LONG_PROVIDER,
+    modelId: 'm-0',
+    modelLabel: LONG_MODEL,
+  };
+  const unbroken = { ...entry, modelId: 'm-1', modelLabel: UNBROKEN_MODEL_ID };
+  client.bridgeHeldResult = {
+    generatedAt: ago(0),
+    running: 3,
+    awaiting: 1,
+    betweenEntries: 2,
+    oldestRunningAt: ago(134),
+    reservedCeilingMicros: 840_000,
+    unboundedRunning: 1,
+    entries: [
+      { ...entry, running: 2, awaiting: 0, betweenEntries: 2, oldestRunningAt: ago(134) },
+      { ...unbroken, running: 1, awaiting: 1, betweenEntries: 0, oldestRunningAt: ago(12) },
+    ],
+    truncated: false,
+  };
+  client.bridgeSummaryResult = {
+    range: { from: ago(7 * 24 * 60), to: ago(0) },
+    wait: {
+      minSamples: BRIDGE_WAIT_MIN_SAMPLES,
+      entries: [
+        {
+          ...entry,
+          completed: 41,
+          p50S: 38 * 60,
+          p90S: 124 * 60,
+          maxS: 362 * 60,
+          open: 2,
+          oldestOpenS: 134 * 60,
+          failed: 1,
+          expired: 0,
+          deadlineCut: 3,
+        },
+        {
+          ...unbroken,
+          completed: 7,
+          p50S: null,
+          p90S: null,
+          maxS: 541 * 60,
+          open: 0,
+          oldestOpenS: null,
+          failed: 0,
+          expired: 0,
+          deadlineCut: 0,
+        },
+      ],
+      truncated: false,
+    },
+    economics: {
+      turns: 38,
+      paidMicros: 4_231_000,
+      syncEstimateMicros: 3_104_000,
+      notCompared: { noSynchronousRate: 2, unknownOrEstimated: 1 },
+      onEstimatedRates: 4,
+    },
+    undelivered: { resultJobs: 2, resultMicros: 62_000, noResultJobs: 1, noResultMicros: 3_100 },
+  };
 }
 
 const store = createAppStore(client);

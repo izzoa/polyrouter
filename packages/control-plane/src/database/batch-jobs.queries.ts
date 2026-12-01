@@ -126,6 +126,7 @@ export function createBatchJobAccessor(db: Db): BatchJobAccessor {
     async listActive(principal, opts = {}) {
       const conds: SQL[] = [ownershipPredicate(batchJobs, principal), notTerminal()];
       if (opts.agentId !== undefined) conds.push(eq(batchJobs.agentId, opts.agentId));
+      if (opts.origin !== undefined) conds.push(eq(batchJobs.origin, opts.origin));
       return db
         .select()
         .from(batchJobs)
@@ -135,6 +136,7 @@ export function createBatchJobAccessor(db: Db): BatchJobAccessor {
     async list(principal, query) {
       const conds: SQL[] = [ownershipPredicate(batchJobs, principal)];
       if (query.agentId !== undefined) conds.push(eq(batchJobs.agentId, query.agentId));
+      if (query.origin !== undefined) conds.push(eq(batchJobs.origin, query.origin));
       if (query.cursor !== undefined) {
         // Rows AFTER the cursor in (terminal ASC, submitted_at DESC, id DESC) order.
         // Bound as ::timestamptz so Postgres compares at the column's µs precision.
@@ -195,6 +197,7 @@ export function createBatchJobAccessor(db: Db): BatchJobAccessor {
           completedCount: settlement.completedCount,
           failedCount: settlement.failedCount,
           settledCostMicros: settlement.settledCostMicros,
+          syncEquivalentMicros: settlement.syncEquivalentMicros,
           terminalAt: settlement.terminalAt,
           errorKind: settlement.errorKind ?? null,
           resultsExpireAt: settlement.resultsExpireAt ?? null,
@@ -332,6 +335,9 @@ export const CLAIM_PROTOCOLS = ['openai_compatible', 'anthropic_compatible', 'op
 export const CLAIM_PROVIDER_KINDS = ['api_key', 'subscription', 'custom', 'local'];
 export const CLAIM_PRICE_MODES = ['sync', 'batch'];
 export const CLAIM_PRICE_SOURCES = ['bundled', 'refresh', 'manual', 'native_family', 'listed'];
+/** `batch_job_sync_price_source_valid`: a synchronous price, unlike a batch one, can also be the
+ * model's own or a local one. */
+export const CLAIM_SYNC_PRICE_SOURCES = [...CLAIM_PRICE_SOURCES, 'model', 'local'];
 
 const isInt = (v: unknown, min: number, max: number): v is number =>
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
@@ -399,6 +405,25 @@ function validateJob(job: BatchJobInsertInput): void {
   }
   if (job.priceSource !== null && !CLAIM_PRICE_SOURCES.includes(job.priceSource)) {
     reject('job.priceSource');
+  }
+  if (
+    !isRate(job.syncInputPriceSnapshot) ||
+    !isRate(job.syncOutputPriceSnapshot) ||
+    !isRate(job.syncCacheReadPriceSnapshot) ||
+    !isRate(job.syncCacheWritePriceSnapshot) ||
+    !isRate(job.syncCacheWrite1hPriceSnapshot)
+  ) {
+    reject('job.syncPriceSnapshot');
+  }
+  // `batch_job_sync_price_pair` and `batch_job_sync_price_source_valid` (add-bridge-dashboard).
+  if (
+    (job.syncInputPriceSnapshot === null) !== (job.syncOutputPriceSnapshot === null) ||
+    (job.syncInputPriceSnapshot === null) !== (job.syncPriceSource === null)
+  ) {
+    reject('job.syncPricePair');
+  }
+  if (job.syncPriceSource !== null && !CLAIM_SYNC_PRICE_SOURCES.includes(job.syncPriceSource)) {
+    reject('job.syncPriceSource');
   }
   if (
     job.reservedCeilingMicros !== null &&

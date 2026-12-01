@@ -52,6 +52,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { createAnalyticsAccessor } from './analytics.queries';
 import { createBatchJobAccessor, createBridgeClaimAccessor } from './batch-jobs.queries';
 import { createBodyCaptureAccessor } from './body-capture.queries';
+import { createBridgeInsightsAccessor } from './bridge-insights.queries';
 import type { Db } from './database.internal';
 import { Pool } from 'pg';
 import { createBudgetProgressAccessor } from './budget-progress.queries';
@@ -1633,6 +1634,7 @@ export function buildPersistencePort(db: Db): PersistencePort {
     pricing: createPricingCatalog(db),
     batchJobs: createBatchJobAccessor(db),
     bridge: createBridgeClaimAccessor(db),
+    bridgeInsights: createBridgeInsightsAccessor(db),
     planUsageSamples: createPlanUsageSampleAccessor(db),
     users: {
       async count() {

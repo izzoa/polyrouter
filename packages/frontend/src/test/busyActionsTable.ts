@@ -203,7 +203,52 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
   },
 
   // Batches
-  { key: 'pages/Batches.tsx load', cls: 'not-a-button', why: 'the page’s mount load' },
+  {
+    key: 'pages/Batches.tsx load',
+    cls: 'not-a-button',
+    why: 'the page’s mount load, and the reload a change of origin asks for',
+  },
+  {
+    key: 'pages/Batches.tsx app.loadBridgeSummary',
+    cls: 'not-a-button',
+    why: 'the range choice over the bridge cards (a segmented choice; add-bridge-dashboard)',
+  },
+  {
+    key: 'components/BridgeHeldBand.tsx app.loadBridgeHeld#1',
+    cls: 'unmounts',
+    why: 'the held band’s failed-read Retry: the load clears the failure it sits in',
+  },
+  {
+    key: 'components/BridgeHeldBand.tsx app.loadBridgeHeld#2',
+    cls: 'busy',
+    busyLabel: 'Retrying…',
+    labelIn: 'components/BridgeFigureState.tsx',
+    why: 'the held band’s stale Retry: the retained figures stay while it reloads',
+  },
+  {
+    key: 'components/BridgeWaitCard.tsx app.loadBridgeSummary#1',
+    cls: 'unmounts',
+    why: 'the wait card’s failed-read Retry: the load clears the failure it sits in',
+  },
+  {
+    key: 'components/BridgeWaitCard.tsx app.loadBridgeSummary#2',
+    cls: 'busy',
+    busyLabel: 'Retrying…',
+    labelIn: 'components/BridgeFigureState.tsx',
+    why: 'the wait card’s stale Retry: the retained figures stay while it reloads',
+  },
+  {
+    key: 'components/BridgeCostCard.tsx app.loadBridgeSummary#1',
+    cls: 'unmounts',
+    why: 'the cost card’s failed-read Retry: the load clears the failure it sits in',
+  },
+  {
+    key: 'components/BridgeCostCard.tsx app.loadBridgeSummary#2',
+    cls: 'busy',
+    busyLabel: 'Retrying…',
+    labelIn: 'components/BridgeFigureState.tsx',
+    why: 'the cost card’s stale Retry: the retained figures stay while it reloads',
+  },
 
   // Costs, Overview, Limits
   { key: 'pages/Costs.tsx app.loadCosts#1', cls: 'not-a-button', why: 'the range effect' },

@@ -422,6 +422,67 @@ above. Which lifetime a tier asks for is again a tier setting, not a variable. S
   and URL. No recorded cost changes. A row the older image writes carries no basis, and the Redis
   counters expire by themselves within seven days.
 
+### The Batches page
+
+The dashboard's **Batches** page lists your batch jobs: the ones you submit to `/v1/batches` and
+the ones the [batch bridge](./batch-bridge.md) makes for an agent's request. For the bridge it
+also draws three surfaces above the table, and an origin filter. Each figure is read from what
+polyrouter has stored, and a figure that cannot be read says so: it reads as unknown, never as
+zero or as "nothing".
+
+- **Held for agents** is what the bridge holds right now: the jobs running, the jobs that
+  finished and are waiting to be collected by the agent's next retry, and the requests between two
+  entries of a tier, with the age of the oldest running job and the counts of each entry. Its one
+  amount is a ceiling, `≤ $0.84 reserved, not spent`, and never a charge. A job the bridge no
+  longer holds stays a row of the table and is not counted here.
+- **Wait by entry** is how long a bridged turn took on each entry of a tier: the median (p50), the
+  p90 and the longest, over the **completed** turns of the jobs submitted in the range you pick
+  (24h, 7d or 30d). The time is **as polyrouter observed it**: from the job's submission to the
+  poll that saw it finished, so it can run one bridged poll interval
+  (`BATCH_BRIDGE_POLL_INTERVAL_MS`) longer than the provider's own figure. A percentile appears
+  only from 10 completed turns; below that the row shows the count, the longest and "too few turns
+  for percentiles". Beside them the row counts the jobs still open (with the oldest one's age), and
+  those failed, expired or cut at their deadline, so slow jobs that have not finished are not
+  hidden by the ones that have.
+- **Cost and a synchronous estimate** puts two figures side by side over the completed bridged
+  turns of that range: **Recorded batch cost**, and the **same tokens at synchronous rates**,
+  marked as an estimate. The estimate prices the token counts each turn recorded, including the
+  cache reads and writes, at the provider's synchronous rates **as snapshotted when the job was
+  submitted**. It is computed once, when the job settles, and is never recomputed against current
+  prices. It is stored on the job only: it never reaches the cost ledger, a budget, a limit or a
+  metric. A synchronous call would have had its own cache behaviour, so it is an estimate and not
+  what those turns would have cost, and the card draws no difference, ratio or percentage between
+  the two figures. A turn that cannot be compared is counted and says why (no synchronous rate was
+  recorded, or its usage or a rate is unknown or estimated), and a line says how many compared turns
+  used an estimated rate. A job submitted before this release has no snapshot and reads "not
+  compared".
+- **Charged for answers no agent received**, under that card's comparison, is the spend on bridged
+  jobs whose answer never reached an agent: results nobody collected, and jobs charged at an
+  estimate without a result. A finished job still waiting for its agent's retry is not counted
+  here; it is in the held band.
+
+The origin filter has three choices, **All**, **Bridged** and **API**. The server applies it, so a
+matching job beyond the newest 50 is still found, and the header count follows it. The surfaces
+above the table show for All and Bridged and are hidden for API, and when the bridge has had no
+activity in the range they collapse to one line. The choice is kept while you move between pages
+and is forgotten when the account changes. A terminal bridged job whose answer never reached an agent
+carries **Never delivered** under its **Bridged** marker, so each one can be found in the table. A
+bridged job's cost cell and failure line say what was charged: for a job that ended without a
+completed item they show what the ledger charged, with "charged at an estimate" when that amount
+is one.
+
+The band polls about every 15 seconds and the summary about every 30, while the page is open and
+visible, and both refresh when a bridged job changes. A figure older than 45 seconds, or one whose
+refresh failed, stays on screen with `as of 14:02 · stale` and a Retry.
+
+- **Upgrade:** one additive migration, `0054_spooky_speed_demon`, adds seven nullable columns to
+  `batch_job` (the synchronous rate snapshot, its source and the stored estimate), three CHECK
+  constraints and the index `batch_job_owner_terminal_submitted_idx`, which serves the page's job
+  list. There is no backfill: jobs submitted before it read "not compared" and keep the cost
+  they were settled at.
+- **Rollback:** an older image ignores the new columns, so there is nothing to run. Jobs it
+  submits or settles carry no estimate and read "not compared" after you upgrade again.
+
 ### Optional: the semantic embedder (Layer 2 foundation)
 
 The optional semantic stack embeds request text locally (CPU ONNX, ~5–20 ms)

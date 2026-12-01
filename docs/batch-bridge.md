@@ -434,6 +434,63 @@ On the Batches page a bridged job carries a **Bridged** marker. Cancelling one t
 agent will see: while the claim is open, its waiting request and its retries get a failure and
 stop, and no new paid job starts; once it has closed, a retry starts a new paid job.
 
+## Watching the bridge
+
+> **The dashboard reads durable state, and a live provider has not been used to check it.** The
+> figures below are tested against the real database. Two things have not been compared with a
+> real bridged job yet: the turnaround as polyrouter observes it against the provider's own
+> console figure, and whether a real catalog row carries the synchronous rate the estimate needs
+> (a turn without one reads "not compared").
+
+### The Batches page
+
+Above the batch table the page shows what the bridge is doing and what it cost, and an **origin**
+filter of All, Bridged and API. [The Batches page](./self-hosting.md#the-batches-page) lists the
+figures and how each is read. In short:
+
+- **Held for agents** counts the bridged jobs running, the ones that finished and are waiting to
+  be collected, and the requests between entries (a turn walking to its next reserved entry),
+  with the oldest running job's age and a reserved amount labelled _reserved, not spent_.
+- **Wait by entry** gives the p50, p90 and longest turnaround of completed turns per entry, as
+  polyrouter observed them, with no percentile below 10 turns, and counts the jobs still open,
+  failed, expired or cut at their deadline.
+- **Cost and a synchronous estimate** shows the recorded batch cost beside the same tokens priced
+  at synchronous rates. The second figure is an estimate, taken from the rates snapshotted when
+  the job was submitted, and the card never subtracts one from the other.
+  **Charged for answers no agent received** sits under it.
+- A bridged row carries **Bridged**, and **Never delivered** when its answer never reached an
+  agent. An earlier attempt of a turn that fell through to its next entry reads **Superseded by
+  the next entry**. The **Bridged** marker also shows on a live batch row on the Requests page and
+  the Overview.
+
+### A bridged request in the inspector
+
+Open a bridged request on the Requests page and the inspector says so:
+
+- A **bridged** chip sits beside `mode batch`.
+- A **held** line gives how long the job ran with its submission and finish times, for example
+  `39m (submitted 14:02, finished 14:41)`. For a later attempt of a turn it begins with the
+  attempt, for example `attempt 2 · 12m (submitted 14:41, finished 14:53)`. For a walked turn the
+  request's own latency is the whole turn's, so it can be longer than the job's.
+- A **delivery** line says `delivered 14:42`, `waiting to be collected` or `never delivered`.
+- The route trace draws, after the attempts recorded for the turn, a batch job node with the same
+  times and a delivery node. An attempt the bridge cancelled at its deadline reads _cancelled at
+  its deadline_.
+
+A request whose job ended with no result words the outcome in a sentence, then what was charged
+from the request's own record, then the recorded kind in monospace for support:
+
+| Kind                | What the card says                                                                                                                                                                 |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `submit_lost`       | The provider never received this job, with nothing charged; or polyrouter couldn't confirm it did, and the cost shown is an estimate because the provider may have run it.         |
+| `submit_unresolved` | The provider's own listing shows this job was never created, with nothing charged; or polyrouter couldn't confirm whether the provider took it, and the cost shown is an estimate. |
+| `provider_missing`  | The provider was removed while this job was running, and it may have run, so the cost shown is an estimate.                                                                        |
+| `expired`           | The provider didn't run this job within its completion window, with nothing charged.                                                                                               |
+| `bridge_deadline`   | polyrouter cancelled this job because the provider hadn't finished it before the deadline, with nothing charged.                                                                   |
+
+The batch table's cost cell and failure line follow the same rule for a bridged job: they show
+what was charged, and say "charged at an estimate" when the amount is one.
+
 ## When a turn fails
 
 A turn that ends with no result, and not by its owner's cancel, emits **Batch-bridged request

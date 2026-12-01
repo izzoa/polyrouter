@@ -127,6 +127,15 @@ async function expandAllStages(page: Page): Promise<void> {
   await expect(page.locator('[data-testid="detail-loading"]')).toHaveCount(0);
 }
 
+/** The Batches page on `?operating=1` once the held read and the summary have landed: the held
+ * band lists its entries, the wait card its rows and the cost card its figures. A sweep that
+ * measured the skeletons would pass for the wrong reason. */
+async function waitForOperatingView(page: Page): Promise<void> {
+  await page.waitForSelector('[data-testid="bridge-held"] .rs-bridge-entry');
+  await page.waitForSelector('[data-testid="bridge-wait-row"]');
+  await page.waitForSelector('[data-testid="bridge-cost"] .rs-cost-figures');
+}
+
 /** Every distinct rendered state of a page that the all-page sweeps must measure.
  * Only `routing` has more than one: its tabs (redesign-auto-routing-pipeline) unmount
  * whichever one is not shown, and Auto routing's stage details mount only when opened.
@@ -137,9 +146,15 @@ async function expandAllStages(page: Page): Promise<void> {
  * already switched to it. */
 async function* pageStates(page: Page, name: string): AsyncGenerator<string> {
   // Routing runs on `?semantic=1` (split-auto-routing-readout-setup): the semantic layer
-  // effective, so its Semantic learning drawer can open and be measured too.
-  await page.goto(`/browser-harness.html${name === 'routing' ? '?semantic=1' : ''}#/${name}`);
+  // effective, so its Semantic learning drawer can open and be measured too. Batches runs on
+  // `?operating=1` (add-bridge-dashboard task 12.1): the bridge's held band, Wait by entry card,
+  // cost card, origin and range controls and its bridged rows, a superset of the default
+  // fixture's rows, so every sweep below measures the operating view at every width.
+  const query = name === 'routing' ? '?semantic=1' : name === 'batches' ? '?operating=1' : '';
+  await page.goto(`/browser-harness.html${query}#/${name}`);
   await page.waitForSelector('html[data-harness-ready="true"]');
+  // The two bridge reads land after the page does: sweep the settled surfaces, not skeletons.
+  if (name === 'batches') await waitForOperatingView(page);
   const sections: string[] = await page.evaluate(() =>
     [...document.querySelectorAll('[data-testid="routing-sections"] .rs-seg')].map((b) =>
       (b.textContent ?? '').trim(),
@@ -3361,6 +3376,9 @@ function tableFits(query: 'rs-requests' | 'rs-batches'): {
 
 interface PriorityTable {
   name: 'requests' | 'batches';
+  /** Set for a re-run of a table on a richer fixture (add-bridge-dashboard task 12.1): the
+   * harness query that selects it and the words that tell its cases apart in a title. */
+  variant?: { harness: string; label: string };
   hash: string;
   container: string;
   query: 'rs-requests' | 'rs-batches';
@@ -3417,6 +3435,21 @@ const PRIORITY_TABLES: readonly PriorityTable[] = [
     },
   },
 ];
+
+/** The same two tables on the `?operating=1` fixture (add-bridge-dashboard task 12.1,
+ * `dashboard-core` "The table's fit locks are untouched" and `dashboard-analytics` "The marker
+ * moves no column"): the Batches table with an active bridged job whose Status cell carries the
+ * `Bridged` marker, and the Requests table with bridged requests among its rows. The measured
+ * one-line (1000px) and two-line (700px) fits of the first, and the fits of the second, must hold
+ * with the markers present, so each case below is run on both fixtures. */
+const OPERATING_VARIANT = { harness: '?operating=1', label: 'with bridged rows' } as const;
+const PRIORITY_TABLES_OPERATING: readonly PriorityTable[] = PRIORITY_TABLES.map((t) => ({
+  ...t,
+  variant: OPERATING_VARIANT,
+}));
+/** A table's name in a test title and in a message: its variant's label after it. */
+const titled = (t: PriorityTable): string =>
+  t.variant === undefined ? t.name : `${t.name} ${t.variant.label}`;
 
 /** The container's content box, as `@container` compares it (`clientWidth` less padding). */
 async function priorityContainer(page: Page, sel: string): Promise<number> {
@@ -3596,7 +3629,14 @@ async function readLineOne(page: Page, t: PriorityTable): Promise<LineOneRead> {
 /** A narrowed or one-line form, held to design D11: the head and line one name the same
  * columns in the same order, each line-one cell's content centred inside its head cell, and no
  * line-one cell painting into its neighbour or cutting a figure. */
-function expectLineOne(read: LineOneRead, want: readonly string[], why: string): void {
+function expectLineOne(
+  read: LineOneRead,
+  want: readonly string[],
+  why: string,
+  /** A terminal batch job renders no row action: line one is the form's labels without the
+   * trailing action cell, while the head and the grid keep every track. */
+  opts: { noAction?: boolean } = {},
+): void {
   expect(read.overflow, `${why}: the document overflows`).toBeLessThanOrEqual(1);
   expect(
     read.head.map((h) => h.text),
@@ -3607,11 +3647,12 @@ function expectLineOne(read: LineOneRead, want: readonly string[], why: string):
     const at = `${why} row ${String(i + 1)}`;
     expect(r.display, `${at} is not a grid`).toBe('grid');
     expect(r.tracks, `${at}: tracks`).toBe(want.length);
-    // A terminal batch job renders no action, so only an active one is read (its selector).
+    // A terminal batch job renders no action, so only an active one is read (its selector),
+    // unless the caller says the rows read are terminal ones.
     expect(
       r.cells.map((c) => c.label),
       `${at}: line one`,
-    ).toEqual(want);
+    ).toEqual(opts.noAction === true ? want.filter((l) => l !== '') : want);
     for (const [j, c] of r.cells.entries()) {
       const h = read.head[j]!;
       expect(
@@ -3671,15 +3712,15 @@ async function expectStacked(page: Page, t: PriorityTable, why: string): Promise
 test.describe('column priorities: each table sheds columns before it stacks (add-docked-inspector 6.2, 6.3)', () => {
   // Each case resizes the viewport several times and reads the layout of ten rows per form.
   test.describe.configure({ timeout: 120_000 });
-  for (const t of PRIORITY_TABLES) {
-    test(`${t.name}: the one-line form at 1440, form one at 1025×768, and the form its fits select at 768×1024 — head and line one agree`, async ({
+  for (const t of [...PRIORITY_TABLES, ...PRIORITY_TABLES_OPERATING]) {
+    test(`${titled(t)}: the one-line form at 1440, form one at 1025×768, and the form its fits select at 768×1024 — head and line one agree`, async ({
       page,
     }) => {
       const fits = tableFits(t.query);
       await page.setViewportSize({ width: 1440, height: 900 });
-      await open(page, t.hash);
+      await open(page, t.hash, t.variant?.harness);
       await page.waitForSelector(t.rows);
-      expectLineOne(await readLineOne(page, t), t.forms.one, `${t.name} @ 1440×900`);
+      expectLineOne(await readLineOne(page, t), t.forms.one, `${titled(t)} @ 1440×900`);
       if (t.name === 'requests') await expectBoundaries(page, 'one-line');
 
       await page.setViewportSize({ width: 1025, height: 768 });
@@ -3689,7 +3730,7 @@ test.describe('column priorities: each table sheds columns before it stacks (add
         fits.one,
       );
       expect(c1025 > fits.two, '1025 is form one').toBe(true);
-      expectLineOne(await readLineOne(page, t), t.forms.formOne, `${t.name} @ 1025×768`);
+      expectLineOne(await readLineOne(page, t), t.forms.formOne, `${titled(t)} @ 1025×768`);
       if (t.name === 'requests') await expectBoundaries(page, 'form one');
 
       // 768×1024 is a 678px container (design D12). Which narrowed form it shows is the
@@ -3702,7 +3743,7 @@ test.describe('column priorities: each table sheds columns before it stacks (add
       expectLineOne(
         await readLineOne(page, t),
         c768 <= fits.two ? t.forms.formTwo : t.forms.formOne,
-        `${t.name} @ 768×1024`,
+        `${titled(t)} @ 768×1024`,
       );
       expect(t.name === 'batches' ? c768 <= fits.two : c768 > fits.two).toBe(true);
 
@@ -3712,32 +3753,36 @@ test.describe('column priorities: each table sheds columns before it stacks (add
       ]) {
         await page.setViewportSize(vp);
         await page.waitForTimeout(50);
-        await expectStacked(page, t, `${t.name} @ ${String(vp.width)}×${String(vp.height)}`);
+        await expectStacked(page, t, `${titled(t)} @ ${String(vp.width)}×${String(vp.height)}`);
         if (t.name === 'requests') await expectBoundaries(page, `stacked @ ${String(vp.width)}`);
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
         );
-        expect(overflow, `${t.name} @ ${String(vp.width)}: overflows`).toBeLessThanOrEqual(1);
+        expect(overflow, `${titled(t)} @ ${String(vp.width)}: overflows`).toBeLessThanOrEqual(1);
       }
     });
 
-    test(`${t.name}: form two's line one in D11's order, at a container its two-line fit selects`, async ({
+    test(`${titled(t)}: form two's line one in D11's order, at a container its two-line fit selects`, async ({
       page,
     }) => {
       const fits = tableFits(t.query);
-      await open(page, t.hash);
+      await open(page, t.hash, t.variant?.harness);
       await page.waitForSelector(t.rows);
       // The widest container form two takes (the two-line fit itself), above narrow.
       await containerAt(page, t.container, fits.two, false);
-      expectLineOne(await readLineOne(page, t), t.forms.formTwo, `${t.name} @ ${String(fits.two)}`);
+      expectLineOne(
+        await readLineOne(page, t),
+        t.forms.formTwo,
+        `${titled(t)} @ ${String(fits.two)}`,
+      );
       if (t.name === 'requests') await expectBoundaries(page, 'form two');
     });
 
-    test(`${t.name}: at each recorded fit and one pixel below it, no line-one cell overlaps or clips its neighbour (6.3)`, async ({
+    test(`${titled(t)}: at each recorded fit and one pixel below it, no line-one cell overlaps or clips its neighbour (6.3)`, async ({
       page,
     }) => {
       const fits = tableFits(t.query);
-      await open(page, t.hash);
+      await open(page, t.hash, t.variant?.harness);
       await page.waitForSelector(t.rows);
       const cases: { width: number; form: string[] | 'stacked' }[] = [
         { width: fits.one + 1, form: t.forms.one },
@@ -3751,30 +3796,92 @@ test.describe('column priorities: each table sheds columns before it stacks (add
       ];
       for (const c of cases) {
         await containerAt(page, t.container, c.width, false);
-        if (c.form === 'stacked') await expectStacked(page, t, `${t.name} @ ${String(c.width)}`);
-        else expectLineOne(await readLineOne(page, t), c.form, `${t.name} @ ${String(c.width)}`);
+        if (c.form === 'stacked') await expectStacked(page, t, `${titled(t)} @ ${String(c.width)}`);
+        else expectLineOne(await readLineOne(page, t), c.form, `${titled(t)} @ ${String(c.width)}`);
       }
     });
 
     for (const narrow of [true, false]) {
-      test(`${t.name}: the stack edge ${narrow ? 'at' : 'above'} narrow — 640 keeps line one, 639 stacks (6.3)`, async ({
+      test(`${titled(t)}: the stack edge ${narrow ? 'at' : 'above'} narrow — 640 keeps line one, 639 stacks (6.3)`, async ({
         page,
       }) => {
         const fits = tableFits(t.query);
         expect(fits.stack, 'the stack width').toBe(640);
-        await open(page, t.hash);
+        await open(page, t.hash, t.variant?.harness);
         await page.waitForSelector(t.rows);
         await containerAt(page, t.container, fits.stack, narrow);
         expectLineOne(
           await readLineOne(page, t),
           fits.stack <= fits.two ? t.forms.formTwo : t.forms.formOne,
-          `${t.name} @ 640 (${narrow ? 'narrow' : 'wide'})`,
+          `${titled(t)} @ 640 (${narrow ? 'narrow' : 'wide'})`,
         );
         await containerAt(page, t.container, fits.stack - 1, narrow);
-        await expectStacked(page, t, `${t.name} @ 639 (${narrow ? 'narrow' : 'wide'})`);
+        await expectStacked(page, t, `${titled(t)} @ 639 (${narrow ? 'narrow' : 'wide'})`);
       });
     }
   }
+
+  test('batches with bridged rows: a terminal bridged job keeps Bridged and Never delivered inside its Status cell at each fit, with line one in its order', async ({
+    page,
+  }) => {
+    const t = PRIORITY_TABLES_OPERATING[1]!;
+    const fits = tableFits(t.query);
+    await open(page, t.hash, t.variant?.harness);
+    await page.waitForSelector(t.rows);
+    // Not vacuous: the active rows the cases above measure include a bridged one, so its marker
+    // was among the rows read there.
+    await expect(page.locator(`${t.rows} [data-testid="batch-bridged"]`).first()).toBeAttached();
+    // The job that was never delivered is terminal: no action cell, and the words under its chip.
+    const terminal: PriorityTable = {
+      ...t,
+      rows: '.rs-table-batches .rs-batch-row:has([data-testid="batch-marker"])',
+    };
+    const cases: { width: number; form: string[] | 'stacked' }[] = [
+      { width: fits.one + 1, form: t.forms.one },
+      { width: fits.one, form: t.forms.formOne },
+      { width: fits.two + 1, form: t.forms.formOne },
+      { width: fits.two, form: t.forms.formTwo },
+      { width: fits.stack - 1, form: 'stacked' },
+    ];
+    for (const c of cases) {
+      await containerAt(page, t.container, c.width, false);
+      const why = `batches never delivered @ ${String(c.width)}`;
+      if (c.form === 'stacked') await expectStacked(page, terminal, why);
+      else expectLineOne(await readLineOne(page, terminal), c.form, why, { noAction: true });
+      // The chip and the words sit in the Status cell, in that order under the status line, and
+      // inside the row: a marker wider than its track would paint into its neighbour.
+      const m = await page.evaluate(() => {
+        const row = document.querySelector<HTMLElement>(
+          '[data-batch-job="bj-op-never-delivered"]',
+        )!;
+        const cell = [...row.querySelectorAll<HTMLElement>('.rs-cell')].find(
+          (el) => el.querySelector(':scope > .rs-cell-label')?.textContent?.trim() === 'Status',
+        )!;
+        const value = cell.querySelector<HTMLElement>(':scope > :not(.rs-cell-label)')!;
+        const box = (el: Element): { left: number; right: number; top: number; bottom: number } => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        };
+        return {
+          value: box(value),
+          row: box(row),
+          chip: box(row.querySelector('[data-testid="batch-bridged"]')!),
+          words: box(row.querySelector('[data-testid="batch-marker"]')!),
+        };
+      });
+      const within = (a: typeof m.chip, b: typeof m.chip): boolean =>
+        a.left >= b.left - 1 &&
+        a.right <= b.right + 1 &&
+        a.top >= b.top - 1 &&
+        a.bottom <= b.bottom + 1;
+      expect(within(m.chip, m.value), `${why}: the chip leaves its Status cell`).toBe(true);
+      expect(within(m.words, m.value), `${why}: the words leave their Status cell`).toBe(true);
+      expect(within(m.chip, m.row), `${why}: the chip leaves its row`).toBe(true);
+      expect(m.words.top, `${why}: the words sit under the chip`).toBeGreaterThanOrEqual(
+        m.chip.bottom - 1,
+      );
+    }
+  });
 
   test('requests at 1440×900 docked: the list keeps a container of at least 640px, every completed row is one line of four P1 cells, and a live row keeps its other fields on line two', async ({
     page,
@@ -4056,6 +4163,817 @@ for (const vp of BRIDGE_WIDTHS) {
       // A marker on a bridged row adds no column: the head still has ten cells.
       await expect(page.locator('.rs-table-batches .table-head > *')).toHaveCount(10);
       await expectNoSidewaysScroll(page, 'Batches (bridged rows)');
+    });
+  });
+}
+
+/* ── The Batches page's operating view (add-bridge-dashboard task 12.1) ─────────────────────────
+ *
+ * The controls row (origin, range), the held band, the Wait by entry and cost cards and the table
+ * under them, driven by the harness's `?operating=1` fixture: bridged jobs in each state the view
+ * tells apart, a held read of two entries with long model ids, and a summary whose second entry
+ * is too short a sample for percentiles. Measured at the three locked widths and at the two the
+ * wide and phone forms meet (1025x768 and 768x1024), because the cards stack at `narrow` (768) and
+ * the wait rows become records only below the shared stack width, which is read from the stylesheet
+ * (`table-stack`), never restated. STRUCTURAL bounds throughout (geometry-contract.ts): ordering,
+ * containment and floors, never a pinned size, because a figure's width follows its text. The
+ * dashboard-core scenarios "The wide layout orders its surfaces" and "The narrow layout stacks and
+ * keeps every value under its label" are the rendered half of what `src/batches*.view.test.tsx`
+ * assert as structure.
+ */
+const OPERATING_WIDTHS = [
+  { name: '1440x900', width: 1440, height: 900 },
+  { name: '1025x768', width: 1025, height: 768 },
+  { name: '768x1024', width: 768, height: 1024 },
+  { name: '390x844', width: 390, height: 844 },
+  { name: '320x568', width: 320, height: 568 },
+] as const;
+
+/** `narrow` (STYLESEED.md § Responsive): the shipped `max-width: 768px` query, where the cards
+ * stack and the comfort target (44px) takes over from the base floor (24px). */
+const NARROW_MAX = 768;
+
+async function openOperating(page: Page): Promise<void> {
+  await open(page, '#/batches', '?operating=1');
+  await waitForOperatingView(page);
+}
+
+/** The in-flow elements under `scope` that reach past its box, named. Absolutely positioned
+ * elements (the wait label's visually hidden form) are outside the flow and skipped, as the
+ * page sweeps skip them. */
+async function escapesFrom(page: Page, scope: string): Promise<string[]> {
+  return page.evaluate((sc) => {
+    const out: string[] = [];
+    for (const root of document.querySelectorAll<HTMLElement>(sc)) {
+      const box = root.getBoundingClientRect();
+      for (const el of root.querySelectorAll<HTMLElement>('*')) {
+        const s = getComputedStyle(el);
+        if (s.position === 'absolute' || s.position === 'fixed') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        if (r.left < box.left - 1 || r.right > box.right + 1) {
+          const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 30);
+          out.push(
+            `${el.tagName}.${el.className.toString().split(/\s+/)[0] ?? ''} ` +
+              `[${String(Math.round(r.left))}, ${String(Math.round(r.right))}] outside ` +
+              `[${String(Math.round(box.left))}, ${String(Math.round(box.right))}] "${text}"`,
+          );
+        }
+      }
+    }
+    return out.slice(0, 6);
+  }, scope);
+}
+
+/** Every rendered control under `scope` below its target floor. The floor is the one the page
+ * sweeps hold every control to: 24px in BOTH axes at every width, and below that, at and under
+ * `narrow`, the 44px comfort target in the block axis (a text control's width follows its label,
+ * and the sweeps above assert the same height-only form for the shared Segmented control). */
+async function belowFloor(page: Page, scope: string, comfort: boolean): Promise<string[]> {
+  return page.evaluate(
+    ([sc, c]) => {
+      const out: string[] = [];
+      for (const root of document.querySelectorAll<HTMLElement>(sc as string)) {
+        for (const el of root.querySelectorAll<HTMLElement>(
+          'button, a[href], input, select, textarea, summary',
+        )) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio'))
+            continue;
+          if (r.height < (c ? 43.5 : 23.5) || r.width < 23.5)
+            out.push(
+              `${el.tagName}.${el.className.toString().split(/\s+/)[0] ?? ''} ` +
+                `${String(Math.round(r.width))}x${String(Math.round(r.height))}`,
+            );
+        }
+      }
+      return out;
+    },
+    [scope, comfort] as const,
+  );
+}
+
+/** The width the wait rows turn into records below: the `rs-bridge` container's own prelude. */
+const WAIT_RECORD_BELOW = ((): number => {
+  const m = /@container rs-bridge \(width < (\d+)px\)/.exec(CSS_SRC);
+  if (!m?.[1]) throw new Error('no @container rs-bridge prelude in styles.css');
+  return Number(m[1]);
+})();
+
+for (const vp of OPERATING_WIDTHS) {
+  const narrow = vp.width <= NARROW_MAX;
+  test.describe(`the Batches operating view at ${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('orders its surfaces, keeps each inside its container, uses no display-size figure and never scrolls the document sideways', async ({
+      page,
+    }) => {
+      await openOperating(page);
+      const controls = await boxOfSel(page, '[data-testid="batch-controls"]');
+      const held = await boxOfSel(page, '[data-testid="bridge-held"]');
+      const wait = await boxOfSel(page, '[data-testid="bridge-wait"]');
+      const cost = await boxOfSel(page, '[data-testid="bridge-cost"]');
+      const table = await boxOfSel(page, '.rs-table-batches');
+      const pane = await boxOfSel(page, '[data-pane="content"]');
+
+      // The order of the page: controls row, held band, the two cards, the table.
+      expect(controls.bottom, 'the controls row sits above the held band').toBeLessThanOrEqual(
+        held.top + 1,
+      );
+      expect(held.bottom, 'the held band sits above the Wait card').toBeLessThanOrEqual(
+        wait.top + 1,
+      );
+      expect(held.bottom, 'the held band sits above the cost card').toBeLessThanOrEqual(
+        cost.top + 1,
+      );
+      expect(
+        Math.max(wait.bottom, cost.bottom),
+        'the table sits under both cards',
+      ).toBeLessThanOrEqual(table.top + 1);
+      for (const [name, b] of [
+        ['controls', controls],
+        ['held band', held],
+        ['Wait card', wait],
+        ['cost card', cost],
+        ['table', table],
+      ] as const)
+        // Sideways only: the pane scrolls vertically, so a surface below the fold is in it.
+        expect(
+          b.left >= pane.left - 1 && b.right <= pane.right + 1,
+          `the ${name} escapes the content pane sideways`,
+        ).toBe(true);
+
+      if (narrow) {
+        // One column: the cards are stacked, equal in width and left edge.
+        expect(cost.top, 'the cost card is under the Wait card').toBeGreaterThanOrEqual(
+          wait.bottom - 1,
+        );
+        expect(Math.abs(cost.left - wait.left), 'the cards share a left edge').toBeLessThanOrEqual(
+          1,
+        );
+        expect(
+          Math.abs(cost.right - wait.right),
+          'the cards share a right edge',
+        ).toBeLessThanOrEqual(1);
+      } else {
+        // Side by side at wide: one row, the Wait card on the left.
+        expect(Math.abs(cost.top - wait.top), 'the cards start on one row').toBeLessThanOrEqual(1);
+        expect(wait.right, 'the Wait card is left of the cost card').toBeLessThanOrEqual(
+          cost.left + 1,
+        );
+      }
+
+      // The origin control and the range selector: one row at wide, stacked at narrow.
+      const origin = await boxOfSel(page, '.rs-batch-origin');
+      const range = await boxOfSel(page, '[data-testid="bridge-range"]');
+      expect(inside(origin, controls), 'the origin control escapes the controls row').toBe(true);
+      expect(inside(range, controls), 'the range selector escapes the controls row').toBe(true);
+      if (narrow)
+        expect(
+          range.top,
+          'the range selector stacks under the origin control',
+        ).toBeGreaterThanOrEqual(origin.bottom - 1);
+      else
+        expect(
+          Math.abs(
+            origin.top +
+              (origin.bottom - origin.top) / 2 -
+              (range.top + (range.bottom - range.top) / 2),
+          ),
+          'the origin control and the range selector share a row',
+        ).toBeLessThanOrEqual(8);
+
+      for (const scope of [
+        '[data-testid="batch-controls"]',
+        '[data-testid="bridge-held"]',
+        '[data-testid="bridge-wait"]',
+        '[data-testid="bridge-cost"]',
+        '.rs-table-batches',
+      ])
+        expect(await escapesFrom(page, scope), `content escaping ${scope}`).toEqual([]);
+
+      // No figure takes the 26px display size here: this page's numbers are 11 to 15px tabular
+      // figures, and the count of them proves the check read something.
+      const sizes = await page.evaluate(() => {
+        const scopes = [
+          '[data-testid="batch-controls"]',
+          '[data-testid="bridge-surfaces"]',
+          '.rs-table-batches',
+        ];
+        const display: string[] = [];
+        let figures = 0;
+        for (const sc of scopes)
+          for (const el of document.querySelectorAll<HTMLElement>(`${sc}, ${sc} *`)) {
+            if (el.classList.contains('bridge-figure') || el.classList.contains('figure'))
+              figures += 1;
+            if (getComputedStyle(el).fontSize === '26px')
+              display.push(`${el.tagName}.${el.className.toString().split(/\s+/)[0] ?? ''}`);
+          }
+        return { display, figures };
+      });
+      expect(sizes.figures, 'no figure was read').toBeGreaterThan(8);
+      expect(sizes.display, 'a figure uses the 26px display size').toEqual([]);
+
+      await expectNoSidewaysScroll(page, `Batches (the operating view) at ${vp.name}`);
+    });
+
+    test('the held band lists its entries, wrapping their counts under the name where the band is narrow', async ({
+      page,
+    }) => {
+      await openOperating(page);
+      const band = await boxOfSel(page, '[data-testid="bridge-held"]');
+      const entries = await boxesIn(page, '[data-testid="bridge-held"]', '.rs-bridge-entry');
+      expect(entries, 'the fixture holds two entries').toHaveLength(2);
+      for (const [i, e] of entries.entries()) {
+        expect(inside(e, band), `entry ${String(i)} escapes the band`).toBe(true);
+        const parts = await boxesIn(
+          page,
+          `[data-testid="bridge-held"] .rs-bridge-entry:nth-child(${String(i + 1)})`,
+          '*',
+        );
+        for (const p of parts)
+          expect(inside(p, e), `entry ${String(i)}: a part escapes its line`).toBe(true);
+        // Twelve-pixel text on a 16px line: one line is 16px, a wrapped one 32px or more.
+        if (vp.width <= 390)
+          expect(
+            e.bottom - e.top,
+            `entry ${String(i)} did not wrap at ${vp.name}`,
+          ).toBeGreaterThanOrEqual(28);
+      }
+      // The first entry's line is long enough to wrap only where the band is narrow; at the
+      // widest viewport every line of it is one line.
+      if (vp.width === 1440)
+        expect(entries[0]!.bottom - entries[0]!.top, 'an entry wrapped at 1440').toBeLessThan(24);
+    });
+
+    test('Wait by entry is a table of figures where it fits and a record per entry, every value under its visible label, where it does not', async ({
+      page,
+    }) => {
+      await openOperating(page);
+      const rows = page.locator('[data-testid="bridge-wait-row"]');
+      await expect(rows).toHaveCount(2);
+      // The record form is the `rs-bridge` container's, which is the content width: read it, and
+      // say which form this width is in rather than assuming it.
+      const container = await page
+        .locator('.rs-bridge')
+        .evaluate(
+          (el) =>
+            el.clientWidth -
+            parseFloat(getComputedStyle(el).paddingLeft) -
+            parseFloat(getComputedStyle(el).paddingRight),
+        );
+      const records = container < WAIT_RECORD_BELOW;
+      expect(
+        records,
+        `${vp.name}: a ${String(container)}px container is ${records ? 'under' : 'over'} the ${String(WAIT_RECORD_BELOW)}px stack width`,
+      ).toBe(vp.width <= 390);
+
+      const m = await page.evaluate(() => {
+        const grid = document.querySelector<HTMLElement>('.rs-wait-grid')!;
+        const head = grid.querySelector<HTMLElement>('.rs-wait-head')!;
+        const headCells = [...head.children].map((c) => {
+          const r = c.getBoundingClientRect();
+          return { text: (c.textContent ?? '').trim(), left: r.left, right: r.right, w: r.width };
+        });
+        const rows = [...grid.querySelectorAll<HTMLElement>('[data-testid="bridge-wait-row"]')].map(
+          (row) => {
+            const rb = row.getBoundingClientRect();
+            const entry = row.querySelector<HTMLElement>('.rs-wait-entry')!;
+            const eb = entry.getBoundingClientRect();
+            const values = [...row.querySelectorAll<HTMLElement>('.rs-wait-value')]
+              .filter((v) => v.querySelector('.bridge-figure') !== null)
+              .map((v) => {
+                const vr = v.getBoundingClientRect();
+                const label = v.querySelector<HTMLElement>('.rs-wait-label')!;
+                const lr = label.getBoundingClientRect();
+                const fig = v.querySelector<HTMLElement>('.bridge-figure')!;
+                const fr = fig.getBoundingClientRect();
+                return {
+                  label: (label.textContent ?? '').trim(),
+                  figure: (fig.textContent ?? '').trim(),
+                  labelBox: { left: lr.left, right: lr.right, w: lr.width, h: lr.height },
+                  figureBox: { left: fr.left, right: fr.right },
+                  value: { left: vr.left, right: vr.right },
+                  labelPosition: getComputedStyle(label).position,
+                  cut: fig.scrollWidth > fig.clientWidth + 1,
+                };
+              });
+            return {
+              row: {
+                left: rb.left,
+                right: rb.right,
+                w: rb.width,
+                display: getComputedStyle(row).display,
+              },
+              entry: { left: eb.left, right: eb.right, w: eb.width },
+              values,
+            };
+          },
+        );
+        return {
+          headDisplay: getComputedStyle(head).display,
+          headCells,
+          rows,
+        };
+      });
+
+      // A figure is never cut mid-value, in either form.
+      for (const [i, r] of m.rows.entries())
+        for (const v of r.values)
+          expect(v.cut, `row ${String(i)}: "${v.label}" figure ${v.figure} is cut`).toBe(false);
+      // The first entry has a sample large enough for percentiles: its four values are all there.
+      expect(m.rows[0]!.values.map((v) => v.label)).toEqual(['Turns', 'p50', 'p90', 'Longest']);
+
+      if (records) {
+        expect(m.headDisplay, 'the column head is gone in the record form').toBe('none');
+        for (const [i, r] of m.rows.entries()) {
+          expect(r.row.display, `row ${String(i)} is a flex record`).toBe('flex');
+          expect(
+            r.entry.w,
+            `row ${String(i)}: the entry takes its own line`,
+          ).toBeGreaterThanOrEqual(r.row.w - 1);
+          for (const v of r.values) {
+            // The label is visible (a real box, in flow), left of its value, inside the record.
+            expect(v.labelPosition, `${v.label} is in flow`).toBe('static');
+            expect(v.labelBox.w, `the "${v.label}" label is visible`).toBeGreaterThan(8);
+            expect(v.labelBox.h, `the "${v.label}" label is visible`).toBeGreaterThan(8);
+            expect(
+              v.labelBox.right,
+              `"${v.label}" is labelled before its value`,
+            ).toBeLessThanOrEqual(v.figureBox.left + 1);
+            expect(
+              v.value.left,
+              `"${v.label}" escapes its record on the left`,
+            ).toBeGreaterThanOrEqual(r.row.left - 1);
+            expect(
+              v.value.right,
+              `"${v.label}" escapes its record on the right`,
+            ).toBeLessThanOrEqual(r.row.right + 1);
+          }
+        }
+      } else {
+        expect(m.headDisplay, 'the column head is drawn where the rows are a table').toBe(
+          'contents',
+        );
+        expect(
+          m.headCells.map((h) => h.text),
+          'the column head',
+        ).toEqual(['Entry', 'Turns', 'p50', 'p90', 'Longest']);
+        // Each figure is right-aligned under its head label, and its own label is visually hidden
+        // (clipped to a pixel), not drawn twice.
+        for (const [i, r] of m.rows.entries())
+          for (const v of r.values) {
+            const h = m.headCells.find((c) => c.text === v.label);
+            expect(h, `no head cell for "${v.label}"`).toBeDefined();
+            expect(
+              Math.abs(v.value.right - h!.right),
+              `row ${String(i)}: "${v.label}" is not under its head label`,
+            ).toBeLessThanOrEqual(1);
+            expect(
+              v.labelBox.w,
+              `the "${v.label}" label is drawn beside a head label`,
+            ).toBeLessThanOrEqual(1);
+          }
+      }
+      // The second entry is too few turns for percentiles: its p50 and p90 are absent, never a
+      // dash or a zero, and the row says so in words.
+      expect(m.rows[1]!.values.map((v) => v.label)).toEqual(['Turns', 'Longest']);
+      await expect(
+        page.locator('[data-testid="bridge-wait"]').getByText('too few turns for percentiles'),
+      ).toHaveCount(1);
+    });
+
+    test('the cost card keeps each label beside or above its figure, the estimate carries its marker and no figure is cut', async ({
+      page,
+    }) => {
+      await openOperating(page);
+      const card = await boxOfSel(page, '[data-testid="bridge-cost"]');
+      const lines = await page
+        .locator('[data-testid="bridge-cost"] .rs-cost-line')
+        .evaluateAll((els) =>
+          els.map((el) => {
+            const kids = [...el.children].map((c) => {
+              const r = c.getBoundingClientRect();
+              return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+            });
+            const fig = el.querySelector<HTMLElement>('.bridge-figure')!;
+            return {
+              kids,
+              cut: fig.scrollWidth > fig.clientWidth + 1,
+              text: (fig.textContent ?? '').trim(),
+            };
+          }),
+        );
+      expect(
+        lines.length,
+        'the cost card draws its two figures and the undelivered lines',
+      ).toBeGreaterThanOrEqual(4);
+      for (const l of lines) {
+        expect(l.cut, `the figure ${l.text} is cut`).toBe(false);
+        for (const k of l.kids)
+          expect(inside(k, card), `a part of "${l.text}" escapes the card`).toBe(true);
+      }
+      // The estimate is marked by its axis, in words, never a tilde.
+      const estimate = page
+        .locator('[data-testid="bridge-cost"]')
+        .getByText('est.', { exact: false });
+      await expect(estimate.first()).toBeVisible();
+      expect(
+        await page.locator('[data-testid="bridge-cost"]').evaluate((el) => el.textContent ?? ''),
+        'the cost card never draws a tilde or "saved"',
+      ).not.toMatch(/[~≈]|saved|saving|cheaper|discount/i);
+    });
+
+    test('every control the operating view adds meets its target floor', async ({ page }) => {
+      await openOperating(page);
+      let read = 0;
+      for (const scope of [
+        '[data-testid="batch-controls"]',
+        '[data-testid="bridge-held"]',
+        '[data-testid="bridge-wait"]',
+        '[data-testid="bridge-cost"]',
+      ]) {
+        read += await page.locator(`${scope} :is(button, a[href], select, input, summary)`).count();
+        expect(
+          await belowFloor(page, scope, narrow),
+          `controls under their ${narrow ? '44px comfort target' : '24px floor'} in ${scope}`,
+        ).toEqual([]);
+      }
+      // Not vacuous: the origin control's three options and the range selector's three.
+      expect(read, 'no control was read').toBeGreaterThanOrEqual(6);
+    });
+
+    test('a bridged row keeps its Bridged marker and its Never delivered words inside its row, and the table its ten columns', async ({
+      page,
+    }) => {
+      await openOperating(page);
+      for (const job of ['bj-op-running', 'bj-op-never-delivered', 'bj-op-delivered']) {
+        const row = `[data-batch-job="${job}"]`;
+        const rowBox = await boxOfSel(page, row);
+        const marker = await boxOfSel(page, `${row} [data-testid="batch-bridged"]`);
+        expect(inside(marker, rowBox), `${job}: the marker escapes its row`).toBe(true);
+        for (const b of await boxesIn(page, row, 'button'))
+          expect(overlaps(marker, b), `${job}: the marker overlaps a button`).toBe(false);
+        expect(await escapesFrom(page, row), `${job}: content escapes its row`).toEqual([]);
+      }
+      // The words under the status exist for the job that was never delivered, and only for it.
+      await expect(
+        page.locator('[data-batch-job="bj-op-never-delivered"] [data-testid="batch-marker"]'),
+      ).toHaveText('Never delivered');
+      await expect(page.locator('[data-testid="batch-marker"]')).toHaveCount(1);
+      await expect(page.locator('.rs-table-batches .table-head > *')).toHaveCount(10);
+      await expectNoSidewaysScroll(page, 'Batches (bridged and never delivered rows)');
+    });
+  });
+}
+
+/** No declaration in the operating view's own rules pins a width a phone could not honour. The
+ * source guard (`responsive.test.ts`) reads the components; this reads the stylesheet block the
+ * rendered checks above measure, so the two cannot drift apart. */
+test('the operating view’s rules pin no width of 100px or more', () => {
+  const start = CSS_SRC.indexOf("the bridge's surfaces on the Batches page");
+  const end = CSS_SRC.indexOf('@media (max-width: 768px)', start);
+  expect(start, 'the operating view’s rule block is in the stylesheet').toBeGreaterThan(-1);
+  expect(end, 'the block ends at the narrow prelude').toBeGreaterThan(start);
+  const offenders = (
+    CSS_SRC.slice(start, end).match(/(?<!max-)(?:min-)?width:\s*(\d{3,})px/g) ?? []
+  ).filter((m) => Number(/(\d+)px/.exec(m)?.[1] ?? 0) >= 100);
+  expect(offenders).toEqual([]);
+});
+
+/* ── The Bridged marker where a live batch row is drawn (add-bridge-dashboard task 12.1) ────────
+ *
+ * The live band on Requests and the Recent requests card on Overview draw a `/v1/batches` or
+ * bridged job as one more row of the requests grid, and a bridged job's Status cell gains a
+ * `Bridged` chip on its own line (`dashboard-analytics` › "A live batch row carries the Bridged
+ * marker", "The marker moves no column"). Every row of that grid is its own grid container, so a
+ * chip wider than its track would widen that one row's track and shift its columns: the resolved
+ * track sizes are therefore read from EVERY row, and the marker moves no column exactly when they
+ * are one template. The batch band is read once by hand (the harness mounts with `live={false}`,
+ * so no poller does), as the docked-inspector suite does.
+ */
+async function openLiveBand(page: Page, hash: '#/requests' | '#/overview'): Promise<void> {
+  await open(page, hash, '?operating=1');
+  await page.waitForSelector('button.req-row');
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __harnessStore: { loadBatchBand: () => Promise<void> } }
+    ).__harnessStore.loadBatchBand(),
+  );
+  // A bridged job and an API job, both active: the same state, one with the marker.
+  await page.waitForSelector('[data-batch-row="bj-op-running"]');
+  await page.waitForSelector('[data-batch-row="bj-active"]');
+}
+
+interface BandRow {
+  id: string | null;
+  display: string;
+  template: string;
+  row: Edges;
+  chip: Edges | null;
+  status: Edges | null;
+}
+
+async function readBandRows(page: Page): Promise<BandRow[]> {
+  return page.evaluate(() => {
+    const box = (el: Element): { left: number; right: number; top: number; bottom: number } => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    };
+    return [...document.querySelectorAll<HTMLElement>('.req-row')]
+      .filter((row) => row.getBoundingClientRect().height > 0)
+      .map((row) => {
+        const cs = getComputedStyle(row);
+        const chip = row.querySelector('[data-testid="batch-bridged"]');
+        const status = [...row.querySelectorAll<HTMLElement>('.rs-cell')].find(
+          (c) => c.querySelector(':scope > .rs-cell-label')?.textContent?.trim() === 'Status',
+        );
+        const value = status?.querySelector(':scope > :not(.rs-cell-label)') ?? null;
+        return {
+          id: row.getAttribute('data-batch-row'),
+          display: cs.display,
+          template: cs.gridTemplateColumns,
+          row: box(row),
+          chip: chip === null ? null : box(chip),
+          status: value === null ? null : box(value),
+        };
+      });
+  });
+}
+
+function expectMarkerMovesNoColumn(rows: readonly BandRow[], why: string): void {
+  const band = rows.filter((r) => r.id !== null);
+  const bridged = band.filter((r) => r.chip !== null);
+  expect(
+    bridged.map((r) => r.id),
+    `${why}: the bridged live row`,
+  ).toEqual(['bj-op-running']);
+  expect(
+    band.filter((r) => r.chip === null).map((r) => r.id),
+    `${why}: the API live rows carry no marker`,
+  ).toContain('bj-active');
+  // One template across every row of the grid: the marker widened no track in its own row.
+  expect(
+    [...new Set(rows.map((r) => `${r.display} ${r.template}`))],
+    `${why}: the rows of the table do not share one template`,
+  ).toHaveLength(1);
+  for (const r of bridged) {
+    expect(r.status, `${why}: the bridged row draws a Status cell`).not.toBeNull();
+    const chip = r.chip!;
+    const status = r.status!;
+    expect(inside(chip, status, 1), `${why}: the Bridged chip leaves its Status cell`).toBe(true);
+    expect(inside(chip, r.row, 1), `${why}: the Bridged chip leaves its row`).toBe(true);
+  }
+}
+
+for (const vp of OPERATING_WIDTHS) {
+  test.describe(`the Bridged marker on a live batch row at ${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('the Requests live band keeps its columns where they sit with the marker in the Status cell', async ({
+      page,
+    }) => {
+      await openLiveBand(page, '#/requests');
+      expectMarkerMovesNoColumn(await readBandRows(page), `Requests @ ${vp.name}`);
+      await expectNoSidewaysScroll(page, `Requests (a bridged live row) at ${vp.name}`);
+    });
+
+    test('the Overview card keeps its columns where they sit with the marker in the Status cell', async ({
+      page,
+    }) => {
+      await openLiveBand(page, '#/overview');
+      expectMarkerMovesNoColumn(await readBandRows(page), `Overview @ ${vp.name}`);
+      await expectNoSidewaysScroll(page, `Overview (a bridged live row) at ${vp.name}`);
+    });
+  });
+}
+
+test.describe('the Bridged marker beside the docked inspector (1440x900)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('the docked list keeps one template with a bridged live row in it', async ({ page }) => {
+    await openLiveBand(page, '#/requests');
+    await page.locator('button.req-row').first().click();
+    await page.waitForSelector('#inspector-drawer.rs-inspector-docked');
+    expectMarkerMovesNoColumn(await readBandRows(page), 'Requests docked @ 1440x900');
+  });
+});
+
+/* ── The connect-agent flow's snippet and recipe disclosure (add-bridge-dashboard task 12.1) ────
+ *
+ * A new agent's key is shown once, in the key-reveal modal (the bottom sheet below `narrow`) and
+ * in onboarding step 1, and under it now sit a control that copies the snippet, the snippet, for
+ * a Claude Code agent one line saying where it is saved, and a COLLAPSED disclosure holding the
+ * agent's own bridge recipe (`dashboard-core` › "It is collapsed, and the key stays the focal
+ * point"). The key has to stay the first thing read, the disclosure must be a real touch target
+ * while it is closed, and the sheet has to scroll without ever moving sideways. The agent is
+ * minted through the real UI against the fake client, which returns the real Claude Code snippet.
+ */
+async function mintClaudeCodeKeyInModal(page: Page): Promise<void> {
+  await open(page, '#/agents');
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __harnessStore: { openModal: (k: string) => void } }
+    ).__harnessStore.openModal('newAgent'),
+  );
+  await page.fill('#f-na-name', 'claude-code-desk');
+  await page.selectOption('.modal-card select', 'claude_code');
+  await page.getByRole('button', { name: 'Create & mint key' }).click();
+  await page.waitForSelector('[data-testid="connect-snippet"]');
+  // The sheet's entrance is a transform: measure once it has finished.
+  await page.evaluate(() =>
+    Promise.all(
+      (document.querySelector('.modal-card')?.getAnimations() ?? []).map((a) => a.finished),
+    ),
+  );
+}
+
+/** Where the connect surface's parts sit: top to bottom, and whether each is a real target. */
+async function readConnectSurface(
+  page: Page,
+  root: string,
+): Promise<{
+  order: string[];
+  summary: { w: number; h: number };
+  copy: { w: number; h: number };
+  caption: string | null;
+  disclosureOpen: boolean;
+  /** The whole disclosure's height, and whether its body is rendered (a closed `<details>` skips
+   * its content, so the body's own box is not the measure). */
+  disclosure: { h: number; bodyRendered: boolean };
+  snippet: string;
+}> {
+  return page.evaluate((sel) => {
+    const scope = document.querySelector<HTMLElement>(sel)!;
+    const top = (el: Element | null): number => el?.getBoundingClientRect().top ?? Infinity;
+    const key = [...scope.querySelectorAll<HTMLElement>('.mono')].find((e) =>
+      (e.textContent ?? '').startsWith('poly_'),
+    )!;
+    const parts: [string, number][] = [
+      ['key', top(key)],
+      ['copy snippet', top(scope.querySelector('[data-testid="connect-snippet-copy"]'))],
+      ['snippet', top(scope.querySelector('[data-testid="connect-snippet"]'))],
+      ['caption', top(scope.querySelector('[data-testid="connect-caption"]'))],
+      ['disclosure', top(scope.querySelector('[data-testid="bridge-connect"]'))],
+    ];
+    const size = (el: Element | null): { w: number; h: number } => {
+      const r = el?.getBoundingClientRect();
+      return { w: r?.width ?? 0, h: r?.height ?? 0 };
+    };
+    const details = scope.querySelector<HTMLDetailsElement>('[data-testid="bridge-connect"]')!;
+    return {
+      order: parts
+        .filter(([, t]) => t !== Infinity)
+        .sort((a, b) => a[1] - b[1])
+        .map(([n]) => n),
+      summary: size(details.querySelector('summary')),
+      copy: size(scope.querySelector('[data-testid="connect-snippet-copy"]')),
+      caption: scope.querySelector('[data-testid="connect-caption"]')?.textContent ?? null,
+      disclosureOpen: details.open,
+      disclosure: {
+        h: size(details).h,
+        bodyRendered: details.querySelector<HTMLElement>('.br-connect-body')!.checkVisibility(),
+      },
+      snippet: scope.querySelector('[data-testid="connect-snippet"]')?.textContent ?? '',
+    };
+  }, root);
+}
+
+for (const vp of [
+  { name: '1440x900', width: 1440, height: 900 },
+  { name: '390x844', width: 390, height: 844 },
+  { name: '320x568', width: 320, height: 568 },
+] as const) {
+  const comfort = vp.width <= NARROW_MAX;
+  test.describe(`the connect flow at ${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test('the key-reveal modal keeps the key first, a collapsed disclosure that is a real target, and a sheet that scrolls without moving sideways', async ({
+      page,
+    }) => {
+      await mintClaudeCodeKeyInModal(page);
+      const card = '.modal-card';
+      const m = await readConnectSurface(page, card);
+      // The key stays the focal point: first, then the snippet and its words, the disclosure last.
+      expect(m.order, 'what the sheet shows, top to bottom').toEqual([
+        'key',
+        'copy snippet',
+        'snippet',
+        'caption',
+        'disclosure',
+      ]);
+      // A Claude Code agent's snippet is connection-only JSON with no model line (UNVERIFIED
+      // until the live probe), and its caption names where it is saved and where it must not go.
+      const parsed = JSON.parse(m.snippet) as { env?: Record<string, string> };
+      expect(Object.keys(parsed.env ?? {}), 'the snippet is the connection `env` block').toEqual([
+        'ANTHROPIC_BASE_URL',
+        'ANTHROPIC_AUTH_TOKEN',
+      ]);
+      expect(m.snippet, 'the snippet names no model').not.toContain('ANTHROPIC_MODEL');
+      expect(m.caption).toContain('~/.claude/settings.json');
+      expect(m.caption).toContain('.claude/settings.json');
+      // Collapsed: the recipe is not on screen, and its summary is a real target.
+      expect(m.disclosureOpen, 'the disclosure opened by itself').toBe(false);
+      expect(m.disclosure.bodyRendered, 'the closed disclosure renders its recipe').toBe(false);
+      expect(
+        m.disclosure.h,
+        'the closed disclosure is its summary and no more',
+      ).toBeLessThanOrEqual(m.summary.h + 2);
+      expect(m.summary.h, 'the summary target').toBeGreaterThanOrEqual(comfort ? 43.5 : 23.5);
+      expect(m.copy.h, 'the Copy snippet target').toBeGreaterThanOrEqual(comfort ? 43.5 : 23.5);
+      expect(m.copy.w, 'the Copy snippet target').toBeGreaterThanOrEqual(23.5);
+
+      // The sheet is inside the window, scrolls by itself and never sideways.
+      const fit = await page.evaluate((sel) => {
+        const c = document.querySelector<HTMLElement>(sel)!;
+        const r = c.getBoundingClientRect();
+        const cs = getComputedStyle(c);
+        return {
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          sideways: c.scrollWidth > c.clientWidth + 1,
+          overflowY: cs.overflowY,
+          overflows: c.scrollHeight > c.clientHeight + 1,
+        };
+      }, card);
+      expect(fit.left, 'the card starts left of the window').toBeGreaterThanOrEqual(-0.5);
+      expect(fit.right, 'the card ends right of the window').toBeLessThanOrEqual(fit.vw + 0.5);
+      expect(fit.bottom, 'the card ends below the window').toBeLessThanOrEqual(fit.vh + 0.5);
+      expect(fit.sideways, 'the card scrolls sideways').toBe(false);
+      if (fit.overflows) expect(fit.overflowY, 'the overflow scrolls').toBe('auto');
+      expect(await escapesFrom(page, card), 'content escaping the card').toEqual([]);
+      await expectNoSidewaysScroll(page, `the key-reveal modal at ${vp.name}`);
+
+      // Opened, the recipe and its link stay inside the card, the link is a real target that
+      // opens a NEW tab (following it here would destroy the key shown once), and Done stays
+      // reachable at the end of the scroll.
+      await page.locator('[data-testid="bridge-connect"] > summary').click();
+      await page.waitForSelector('[data-testid="bridge-connect-link"]');
+      expect(
+        await page
+          .locator('[data-testid="bridge-connect"] .br-connect-body')
+          .evaluate((el) => el.checkVisibility()),
+        'the opened disclosure renders its recipe',
+      ).toBe(true);
+      const link = await page.locator('[data-testid="bridge-connect-link"]').evaluate((a) => {
+        const r = a.getBoundingClientRect();
+        return {
+          w: r.width,
+          h: r.height,
+          target: a.getAttribute('target'),
+          rel: a.getAttribute('rel'),
+        };
+      });
+      expect(link.target).toBe('_blank');
+      expect(link.rel).toContain('noopener');
+      expect(link.h, 'the Agents link target').toBeGreaterThanOrEqual(comfort ? 43.5 : 23.5);
+      expect(link.w, 'the Agents link target').toBeGreaterThanOrEqual(23.5);
+      expect(await escapesFrom(page, card), 'content escaping the opened card').toEqual([]);
+      await expectNoSidewaysScroll(page, `the key-reveal modal, disclosure open, at ${vp.name}`);
+      const done = page.locator('.modal-card button', { hasText: /^Done$/ });
+      await done.scrollIntoViewIfNeeded();
+      await expect(done, 'Done is reachable').toBeInViewport();
+      // The key is still there and was never changed by opening the disclosure.
+      await expect(page.locator(`${card} .mono`).first()).toContainText('poly_');
+    });
+
+    test('onboarding step 1 offers the same collapsed disclosure under the key', async ({
+      page,
+    }) => {
+      await open(page, '#/setup');
+      await page.fill('#f-ob-name', 'claude-code-desk');
+      await page.selectOption('#f-ob-harness', 'claude_code');
+      await page.getByRole('button', { name: 'Create agent & mint key' }).click();
+      await page.waitForSelector('[data-testid="connect-snippet"]');
+      const m = await readConnectSurface(page, '[data-pane="content"]');
+      expect(m.order, 'what step 1 shows, top to bottom').toEqual([
+        'key',
+        'copy snippet',
+        'snippet',
+        'caption',
+        'disclosure',
+      ]);
+      expect(m.disclosureOpen).toBe(false);
+      expect(m.disclosure.bodyRendered, 'the closed disclosure renders its recipe').toBe(false);
+      expect(
+        m.disclosure.h,
+        'the closed disclosure is its summary and no more',
+      ).toBeLessThanOrEqual(m.summary.h + 2);
+      expect(m.summary.h, 'the summary target').toBeGreaterThanOrEqual(comfort ? 43.5 : 23.5);
+      expect(m.copy.h, 'the Copy snippet target').toBeGreaterThanOrEqual(comfort ? 43.5 : 23.5);
+      await expectNoSidewaysScroll(page, `onboarding step 1 at ${vp.name}`);
+      await page.locator('[data-testid="bridge-connect"] > summary').click();
+      await page.waitForSelector('[data-testid="bridge-connect-link"]');
+      expect(
+        await escapesFrom(page, '[data-testid="bridge-connect"]'),
+        'content escaping the disclosure',
+      ).toEqual([]);
+      await expectNoSidewaysScroll(page, `onboarding step 1, disclosure open, at ${vp.name}`);
     });
   });
 }

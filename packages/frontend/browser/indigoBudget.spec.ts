@@ -202,6 +202,12 @@ async function* views(page: Page): AsyncGenerator<string> {
   // ...a bridged Batches row, whose marker is a chip in words, not a second series...
   await open(page, `/browser-harness.html${BRIDGE_QUERY}#/batches`);
   yield 'batches (bridged rows)';
+  // add-bridge-dashboard (task 12.1): the operating view, with its held band, Wait by entry card,
+  // cost card and origin and range controls above bridged rows in every state, spends no indigo.
+  await open(page, '/browser-harness.html?operating=1#/batches');
+  await page.waitForSelector('[data-testid="bridge-wait-row"]');
+  await page.waitForSelector('[data-testid="bridge-cost"] .rs-cost-figures');
+  yield 'batches (the operating view)';
   // ...and the Agents page with a recipes panel open under the first agent.
   await open(page, '/browser-harness.html#/agents');
   await page.locator('button[aria-label^="Client recipes for "]').first().click();
@@ -290,6 +296,66 @@ for (const theme of ['light', 'dark'] as const) {
         await page.keyboard.press('Escape');
         await page.waitForSelector('[aria-label="Cancel batch"]', { state: 'detached' });
       }
+    });
+
+    test('the Batches operating view’s one series is the progress fill, and the connect flow’s snippet and disclosure add no indigo', async ({
+      page,
+    }) => {
+      // add-bridge-dashboard task 12.1 (dashboard-core "The responsive and colour guards stay
+      // green"). Counted by name rather than only inside `views()`: the page may show exactly one
+      // focal measure, `batch-progress`, and neither card, the held band, the origin and range
+      // controls nor a `Bridged` chip may compute the raw accent.
+      await open(page, '/browser-harness.html?operating=1#/batches');
+      await setTheme(page, theme);
+      await page.waitForSelector('[data-testid="bridge-wait-row"]');
+      await page.waitForSelector('[data-testid="bridge-cost"] .rs-cost-figures');
+      const batches = await audit(page, null);
+      expectWithinBudget(batches, 'batches (the operating view)');
+      expect.soft(batches.measures, 'the operating view’s one series').toEqual(['batch-progress']);
+      // Not vacuous: the surfaces that were added were on screen and were read.
+      for (const sel of [
+        '[data-testid="bridge-held"]',
+        '[data-testid="bridge-wait"]',
+        '[data-testid="bridge-cost"]',
+        '[data-testid="batch-controls"]',
+        '[data-testid="batch-bridged"]',
+      ])
+        await expect(page.locator(sel).first(), `${sel} is on screen`).toBeVisible();
+
+      // The key-reveal modal of a new Claude Code agent, its disclosure opened: the snippet's
+      // control and the recipe's link are neutral, and the one indigo is Done.
+      await open(page, '/browser-harness.html#/agents');
+      await setTheme(page, theme);
+      await page.evaluate(() =>
+        (
+          globalThis as unknown as { __harnessStore: { openModal: (k: string) => void } }
+        ).__harnessStore.openModal('newAgent'),
+      );
+      await page.fill('#f-na-name', 'claude-code-desk');
+      await page.selectOption('.modal-card select', 'claude_code');
+      await page.getByRole('button', { name: 'Create & mint key' }).click();
+      await page.waitForSelector('[data-testid="connect-snippet"]');
+      await page.locator('[data-testid="bridge-connect"] > summary').click();
+      await page.waitForSelector('[data-testid="bridge-connect-link"]');
+      await page.waitForTimeout(250);
+      const modal = await audit(page, '.modal-card');
+      expectWithinBudget(modal, 'the key-reveal modal, disclosure open');
+      expect.soft(modal.primaries, 'the modal’s one primary').toHaveLength(1);
+    });
+
+    test('a bridged request’s inspector, docked beside the Requests page, counts one series: the route trace', async ({
+      page,
+    }) => {
+      await open(page, '/browser-harness.html?operating=1#/requests');
+      await setTheme(page, theme);
+      await page.locator('button.req-row[data-request-id="op-bridged-delivered"]').click();
+      await page.waitForSelector('#inspector-drawer.rs-inspector-docked');
+      await page.waitForSelector('[data-testid="bridged-chip"]');
+      await page.waitForTimeout(250);
+      // One view with the page beside it (D16), as the docked inspector is audited above.
+      const a = await audit(page, null);
+      expectWithinBudget(a, 'a bridged request docked, one view with the Requests page');
+      expect.soft(a.measures, 'the focal measure').toEqual(['route-trace']);
     });
 
     test('every overlay surface, counted in its own box', async ({ page }) => {

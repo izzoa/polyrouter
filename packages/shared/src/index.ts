@@ -66,7 +66,14 @@ export {
 export type { ConfigProblem, ConfigShape } from './config/registry';
 export { BASE_CONFIG_NAMESPACE, baseConfigSchema } from './config/base';
 export type { AppConfig, BaseConfig } from './config/base';
-export { HARNESS_TYPES, HARNESS_LABELS, connectionSnippet, isHarnessType } from './harness';
+export {
+  HARNESS_TYPES,
+  HARNESS_LABELS,
+  CLAUDE_CODE_PROJECT_SETTINGS_FILE,
+  CLAUDE_CODE_SETTINGS_FILE,
+  connectionSnippet,
+  isHarnessType,
+} from './harness';
 export type { HarnessType } from './harness';
 export {
   BRIDGE_CLIENT_CONTRACT,
@@ -120,6 +127,19 @@ export type {
   BatchJobStatus,
   BatchJobTerminalStatus,
 } from './batch-jobs';
+export {
+  BRIDGE_ESTIMATE_PRICE_SOURCES,
+  BRIDGE_HELD_ENTRY_CAP,
+  BRIDGE_WAIT_ENTRY_CAP,
+  BRIDGE_WAIT_MIN_SAMPLES,
+} from './bridge-insights';
+export type {
+  BridgeHeldEntry,
+  BridgeHeldView,
+  BridgeRowFacts,
+  BridgeSummaryView,
+  BridgeWaitEntry,
+} from './bridge-insights';
 export type { AttemptFailureEntry } from './attempt-failures';
 export { CACHE_WRITE_1H_BASES, DOCUMENTED_1H_WRITE_RULE } from './pricing-rules';
 export type { CacheWrite1hBasis } from './pricing-rules';

@@ -19,6 +19,7 @@ import { IdentitySwitch } from './IdentitySwitch';
 import { OauthSteps } from './OauthSteps';
 import { StackedLabel } from './StackedLabel';
 import { FLAT_PLAN_TOS, SubscriptionPicker } from './SubscriptionPicker';
+import { ConnectSnippet } from './ConnectSnippet';
 import { createBusyMap } from './busy';
 
 /** Friendly labels for the event-subscription checkboxes (#20 channel modal). Exported for
@@ -264,7 +265,7 @@ export function Modals() {
                   <div class="t-caption" style="color:var(--amber-text)">
                     Shown once — only an HMAC hash is stored. The old key stops working immediately.
                   </div>
-                  <div class="snippet-box">{state.kr.snippet}</div>
+                  <ConnectSnippet snippet={state.kr.snippet} harness={state.kr.harness} />
                   <div style="display:flex;justify-content:flex-end">
                     <button type="button" class="btn-primary" onClick={() => app.closeModal()}>
                       Done

@@ -1,4 +1,5 @@
 import { For, Show } from 'solid-js';
+import { ConnectSnippet } from '../components/ConnectSnippet';
 import { HarnessSelect } from '../components/Modals';
 import { PROVIDER_KINDS } from '../state/appState';
 import { useApp } from '../state/context';
@@ -12,6 +13,11 @@ export function Setup() {
   const f = useFields();
   const { state, setState } = app;
   const ob = () => state.ob;
+  /** The harness the key above was minted for. The Platform select can still be changed after
+   * minting, but the agent, its snippet and so its bridge recipe are the minted one's, so the
+   * agent is read back from the list; a select that has not been used to mint is the fallback. */
+  const mintedHarness = () =>
+    state.agents.find((a) => a.id === ob().agentId)?.harness ?? ob().harness;
   const steps = () =>
     (
       [
@@ -146,7 +152,7 @@ export function Setup() {
                 <div class="t-caption" style="color:var(--amber-text)">
                   Shown once — we store only a hash.
                 </div>
-                <div class="snippet-box">{ob().snippet}</div>
+                <ConnectSnippet snippet={ob().snippet} harness={mintedHarness()} />
                 <button
                   type="button"
                   class="btn-primary"

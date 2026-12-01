@@ -233,7 +233,15 @@ const BASELINE: Record<string, [number, number, number, number]> = {
   // value on this change's tree; the runner's capture is pending (it needs a push).
   'modal:channel': [480, 129, 480, 642],
   // RE-PINNED 2026-11-02 (was [480, 341, 480, 219]).
-  'modal:keyReveal': [480, 336, 480, 228],
+  // RE-PINNED 2026-12-02 by add-bridge-dashboard (was [480, 336, 480, 228]), a RECORDED desktop
+  // change: the snippet now has a `Copy snippet` row above it and a collapsed "Use this agent
+  // with the batch bridge" disclosure under it (a harness-less matrix key reveal carries no
+  // Claude Code caption), so the card is 80px taller (228 to 308) and, being centred, starts 40px
+  // higher (336 to 296). x and the width did not move. macOS value on this change's tree, the
+  // same on three cold runs; the runner's capture is pending (it needs a push). `y` and `h` stay
+  // the soft, measured axes they were (TEXT_SIZED and MEASURED_SLACK above), so the assertion
+  // is no weaker than before.
+  'modal:keyReveal': [480, 296, 480, 308],
   // RE-PINNED 2026-11-02 (was [500, 270, 440, 160] and [500, 270, 440, 141]): x, y and the
   // width did not move; only the text-sized height did (6px and 3px shorter).
   'confirm:bodyCapture': [500, 270, 440, 154],

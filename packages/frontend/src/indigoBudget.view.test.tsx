@@ -93,6 +93,7 @@ const job = (id: string, status: string): BatchJobDto => ({
   origin: 'api',
   upstreamIdWithheld: false,
   claimOpen: false,
+  deliveredAt: null,
   id,
   upstreamBatchId: `up-${id}`,
   status,
@@ -110,6 +111,7 @@ const job = (id: string, status: string): BatchJobDto => ({
   terminalAt: null,
   reservedCeilingMicros: 25_000,
   settledCostMicros: null,
+  costEstimated: false,
   resultsExpireAt: null,
   errorKind: null,
 });

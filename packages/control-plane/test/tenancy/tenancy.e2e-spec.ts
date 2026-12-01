@@ -150,6 +150,12 @@ const batchJobValues = (): BatchJobInsertInput => ({
   cacheWrite1hBasisUrl: null,
   priceVersionId: 'v1',
   priceSource: 'bundled',
+  syncInputPriceSnapshot: null,
+  syncOutputPriceSnapshot: null,
+  syncCacheReadPriceSnapshot: null,
+  syncCacheWritePriceSnapshot: null,
+  syncCacheWrite1hPriceSnapshot: null,
+  syncPriceSource: null,
   reservedCeilingMicros: 10_000,
   completionWindowMs: 86_400_000,
 });
@@ -457,6 +463,7 @@ describe('batch jobs are owner-scoped on every surface (add-batch-inference, tas
         completedCount: 3,
         failedCount: 0,
         settledCostMicros: 1,
+        syncEquivalentMicros: null,
         terminalAt: new Date(),
       }),
     ).toBeNull();
@@ -665,6 +672,106 @@ describe("the batch bridge's accessors are owner-scoped (add-batch-bridge, task 
     expect(await bridge.openCountForTier(bob.principal, tierKey)).toBe(1);
     expect(await bridge.stampDelivered(bob.principal, mine.id)).toBe(true);
     expect(await bridge.closeClaim(bob.principal, mine.id)).toBe(true);
+  });
+
+  it('another tenant’s identical bridged entries are invisible to the operating view (add-bridge-dashboard)', async () => {
+    const tierKey = `ten-${Math.random().toString(36).slice(2, 8)}`;
+    const agentId = `agent-${Math.random().toString(36).slice(2, 8)}`;
+    await harness.port.tiers.insert(alice.principal, { key: tierKey });
+    await harness.port.tiers.insert(bob.principal, { key: tierKey });
+    // The same agent id, tier, provider and model under both owners: one job of Alice's and two
+    // of Bob's, who must never be counted into hers.
+    for (const owner of [alice, bob, bob]) {
+      const claimed = await harness.port.bridge.claim(
+        owner.principal,
+        bridgeInput(agentId, tierKey, randomBytes(32).toString('hex')),
+        () => undefined,
+      );
+      if (!('row' in claimed)) throw new Error('a claim was not admitted');
+    }
+    const entryOf = async (owner: TestPrincipal) =>
+      (await harness.port.bridgeInsights.held(owner.principal)).filter(
+        (g) => g.tierAssigned === tierKey,
+      );
+
+    const [hers, his] = [await entryOf(alice), await entryOf(bob)];
+    expect(hers).toHaveLength(1);
+    expect(hers[0]!.running).toBe(1);
+    expect(his).toHaveLength(1);
+    expect(his[0]!.running).toBe(2);
+
+    const range = { from: new Date(Date.now() - 3_600_000), to: new Date(Date.now() + 60_000) };
+    const waitOf = async (owner: TestPrincipal) =>
+      (await harness.port.bridgeInsights.waitByEntry(owner.principal, range)).filter(
+        (g) => g.tierAssigned === tierKey,
+      );
+    expect((await waitOf(alice)).map((g) => g.open)).toEqual([1]);
+    expect((await waitOf(bob)).map((g) => g.open)).toEqual([2]);
+
+    // One of Bob's jobs ends undelivered with a charge: it is his spend and never hers.
+    const bobsJob = (
+      await harness.pool.query<{ id: string }>(
+        `UPDATE batch_job SET status = 'completed', completed_count = 1, terminal_at = now(),
+           bridge_closed_at = now()
+         WHERE id = (SELECT id FROM batch_job WHERE owner_user_id = $1 AND tier_assigned = $2
+           LIMIT 1)
+         RETURNING id`,
+        [bob.userId, tierKey],
+      )
+    ).rows[0]!.id;
+    await harness.pool.query(
+      `INSERT INTO request_log (id, owner_user_id, decision_layer, routing_reason, input_tokens,
+         output_tokens, cost, duration_ms, status, batch_id, price_mode)
+       VALUES (gen_random_uuid(), $1, 'explicit', 'seeded', 1, 1, 0.004, 1, 'success', $2, 'batch')`,
+      [bob.userId, bobsJob],
+    );
+    const lostOf = async (owner: TestPrincipal) =>
+      harness.port.bridgeInsights.undeliveredSpend(owner.principal, range);
+    expect(await lostOf(alice)).toMatchObject({ resultJobs: 0, resultMicros: 0 });
+    expect((await lostOf(bob)).resultMicros).toBeGreaterThanOrEqual(4_000);
+    // And once it stores an estimate it is his compared turn, in no figure of hers.
+    const economicsOf = (owner: TestPrincipal) =>
+      harness.port.bridgeInsights.economics(owner.principal, range);
+    const [hersBefore, hisBefore] = [await economicsOf(alice), await economicsOf(bob)];
+    await harness.pool.query(
+      `UPDATE batch_job SET settled_cost_micros = 4000, sync_equivalent_micros = 9000,
+         sync_input_price_snapshot = 1, sync_output_price_snapshot = 2,
+         sync_price_source = 'bundled' WHERE id = $1`,
+      [bobsJob],
+    );
+    expect(await economicsOf(alice)).toEqual(hersBefore);
+    expect(await economicsOf(bob)).toMatchObject({
+      turns: hisBefore.turns + 1,
+      paidMicros: hisBefore.paidMicros + 4_000,
+      syncEstimateMicros: hisBefore.syncEstimateMicros + 9_000,
+    });
+    expect(await harness.port.bridgeInsights.factsForJobs(alice.principal, [bobsJob])).toEqual(
+      new Map(),
+    );
+    expect([
+      ...(await harness.port.bridgeInsights.factsForJobs(bob.principal, [bobsJob])).keys(),
+    ]).toEqual([bobsJob]);
+    expect(await harness.port.bridgeInsights.chargeForJobs(alice.principal, [bobsJob])).toEqual(
+      new Map(),
+    );
+    expect(await harness.port.bridgeInsights.chargeForJobs(bob.principal, [bobsJob])).toEqual(
+      new Map([[bobsJob, { micros: 4_000, estimated: false }]]),
+    );
+
+    // Bob's job gets a later attempt of its turn: superseded for him, and unknown to her.
+    await harness.pool.query(
+      `UPDATE batch_job SET bridge_turn_id = $2, bridge_attempt = 2, bridge_closed_at = now(),
+         bridge_key = NULL
+       WHERE id = (SELECT id FROM batch_job WHERE owner_user_id = $1 AND tier_assigned = $3
+         AND id <> $2 LIMIT 1)`,
+      [bob.userId, bobsJob, tierKey],
+    );
+    expect(await harness.port.bridgeInsights.supersededAmong(bob.principal, [bobsJob])).toEqual(
+      new Set([bobsJob]),
+    );
+    expect(await harness.port.bridgeInsights.supersededAmong(alice.principal, [bobsJob])).toEqual(
+      new Set(),
+    );
   });
 
   it('a claim of the same agent and key under two owners is two claims that never meet', async () => {

@@ -38,6 +38,9 @@ import {
   wire,
 } from '../bridge/support';
 
+/** What a `batch.updated` nudge carries, sorted: ids, status, counts, the stamp and the origin. */
+const NUDGE_KEYS = ['completed', 'failed', 'id', 'origin', 'status', 'total', 'updatedAt'];
+
 describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () => {
   let h: BatchHarness;
   let server: App;
@@ -513,6 +516,10 @@ describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () =
       expect(updates.length).toBeGreaterThan(0);
       const last = updates[updates.length - 1]!;
       expect(last).toMatchObject({ id, status: 'completed', total: 1, completed: 1, failed: 0 });
+      // Exactly these (add-bridge-dashboard D13), beside the event's name.
+      const { type: _type, ...data } = last;
+      expect(Object.keys(data).sort()).toEqual(NUDGE_KEYS);
+      expect(data).toMatchObject({ origin: 'api' });
       // A nudge carries ids and counts only — no labels a row could be built from.
       expect(JSON.stringify(last)).not.toMatch(/gpt-4o|openrouter|p1/);
       expect(theirs.filter((e) => e.type === 'batch.updated')).toHaveLength(0);
@@ -1438,6 +1445,63 @@ describe('the bridged poll lane — add-batch-bridge task 8.2', () => {
       [old.job.id],
     );
     expect(digest.rows[0]!.held).toBe(false);
+  }, 120_000);
+
+  // add-bridge-dashboard D13: the client routes a nudge by the origin it carries.
+  it("nudges one owner with each job's origin and nothing that identifies a request", async () => {
+    await stopLane();
+    const t = await tenant('lane-nudge');
+    const other = await tenant('lane-nudge-other');
+    const mine: DashboardEvent[] = [];
+    const theirs: DashboardEvent[] = [];
+    const subscribed = [
+      h.events.subscribe(`u:${t.userId}`, {
+        enqueue: (e) => mine.push(e),
+        close: () => undefined,
+      }),
+      h.events.subscribe(`u:${other.userId}`, {
+        enqueue: (e) => theirs.push(e),
+        close: () => undefined,
+      }),
+    ];
+    try {
+      const bridged = await bridgedJob(t, 'lane-nudge');
+      const created = await request(server)
+        .post('/v1/batches')
+        .set('Authorization', `Bearer ${t.key}`)
+        .set('Content-Type', 'application/json')
+        .send(doc('gpt-4o', [item('n1')]));
+      expect(created.status).toBe(202);
+      const apiId = created.body.id as string;
+      completeStubBatch(bridged.upstream);
+      completeStubBatch(
+        h.stub.batches.get(
+          (await h.port.batchJobs.findById(t.principal, apiId))!.upstreamBatchId!,
+        )!,
+      );
+      await eventually(async () => {
+        await poller.sweepBridged();
+        await poller.sweep();
+        const api = await h.port.batchJobs.findById(t.principal, apiId);
+        return api!.status === 'completed' && (await isTerminal(t, bridged.job.id)) !== null;
+      }, 'both jobs to settle');
+
+      for (const [id, origin] of [
+        [bridged.job.id, 'bridge'],
+        [apiId, 'api'],
+      ] as const) {
+        const nudges = mine.flatMap((e) => (e.type === 'batch.updated' && e.id === id ? [e] : []));
+        expect(nudges.length).toBeGreaterThan(0);
+        for (const { type: _type, ...data } of nudges) {
+          expect(Object.keys(data).sort()).toEqual(NUDGE_KEYS);
+          expect(data.origin).toBe(origin);
+        }
+        expect(JSON.stringify(nudges)).not.toMatch(/gpt-4o|openrouter|p1|t-lane-nudge|lane-nudge/);
+      }
+      expect(theirs.filter((e) => e.type === 'batch.updated')).toEqual([]);
+    } finally {
+      for (const unsubscribe of subscribed) unsubscribe();
+    }
   }, 120_000);
 });
 

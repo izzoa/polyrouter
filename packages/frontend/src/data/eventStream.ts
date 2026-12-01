@@ -1,3 +1,9 @@
+import {
+  BATCH_JOB_ORIGINS,
+  isBatchJobTerminal,
+  type BatchJobOrigin,
+  type BatchJobStatus,
+} from '@polyrouter/shared';
 import { createSignal, type Accessor } from 'solid-js';
 import type { InflightRow, InflightSnapshot } from './api';
 
@@ -25,6 +31,25 @@ export interface StreamSnapshotPayload extends InflightSnapshot {
   reconciliationIntervalMs: number;
 }
 
+/** What a `batch.updated` nudge is routed by (add-bridge-dashboard D13). It is never a row: the
+ * labels and counts a view draws come from its own reads. */
+export interface BatchNudge {
+  /** Null for an absent or unrecognised value, as from an older server: unknown is never read
+   * as "not mine". */
+  origin: BatchJobOrigin | null;
+  /** Whether the job reached a terminal status; a missing or unknown status did not. */
+  terminal: boolean;
+}
+
+function batchNudge(data: unknown): BatchNudge {
+  const payload = (data ?? {}) as { origin?: unknown; status?: unknown };
+  return {
+    origin: BATCH_JOB_ORIGINS.find((o) => o === payload.origin) ?? null,
+    terminal:
+      typeof payload.status === 'string' && isBatchJobTerminal(payload.status as BatchJobStatus),
+  };
+}
+
 export interface EventStreamOptions {
   url?: string;
   /** The authoritative view: initial, after a `resync`, or a server re-snapshot. */
@@ -37,8 +62,9 @@ export interface EventStreamOptions {
   onInvalidated: () => void;
   /** add-batch-inference (D18): a batch job advanced. A metadata-only NUDGE — it
    * carries no labels, so the band cannot synthesize a row from it; the handler
-   * refreshes the batch partition from its authoritative read instead. */
-  onBatchUpdated?: () => void;
+   * refreshes the batch partition from its authoritative read instead. Its origin and
+   * terminality say which other reads it nudges (add-bridge-dashboard D13). */
+  onBatchUpdated?: (nudge: BatchNudge) => void;
   /** Drop delta state and re-establish from a fresh snapshot. */
   onResync: () => void;
   /**
@@ -228,7 +254,7 @@ export function createEventStream(opts: EventStreamOptions): EventStreamHandle {
     on('inflight.updated', (data) => opts.onUpdated?.((data as { row: InflightRow }).row));
     on('inflight.settled', (data) => opts.onSettled((data as { id: string }).id));
     on('analytics.invalidated', () => opts.onInvalidated());
-    on('batch.updated', () => opts.onBatchUpdated?.());
+    on('batch.updated', (data) => opts.onBatchUpdated?.(batchNudge(data)));
     on('resync', () => opts.onResync(), false); // a directive, not data
     on('heartbeat', () => undefined, false); // liveness only — markFrame already ran
 

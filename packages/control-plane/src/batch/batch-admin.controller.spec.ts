@@ -2,8 +2,12 @@
 // match-adopted upstream id until its echo verifies, and reports whether its agent's retries still
 // reach it, deriving the last from the row alone. Over a fake port: nothing here touches a database.
 import 'reflect-metadata';
-import type { BatchJobRow } from '@polyrouter/shared/server';
-import { BatchAdminController } from './batch-admin.controller';
+import { Logger } from '@nestjs/common';
+import type { BatchJobRow, BridgeJobCharge } from '@polyrouter/shared/server';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { BatchAdminController, BatchesQueryDto } from './batch-admin.controller';
+import { BatchService } from './batch.service';
 
 const PRINCIPAL = { kind: 'user', userId: 'u-1', orgId: null } as never;
 const AT = new Date('2026-11-26T00:00:00.000Z');
@@ -49,7 +53,20 @@ const row = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
     ...over,
   }) as unknown as BatchJobRow;
 
-function controllerOver(rows: BatchJobRow[]): BatchAdminController {
+/** The two reads a page's charges go through, spied. By default nothing is superseded and the
+ * ledger holds no row. */
+function insightsOf(over: { superseded?: string[]; ledger?: [string, BridgeJobCharge][] } = {}) {
+  return {
+    supersededAmong: jest.fn((_p: unknown, ids: readonly string[]) =>
+      Promise.resolve(new Set(ids.filter((id) => (over.superseded ?? []).includes(id)))),
+    ),
+    chargeForJobs: jest.fn((_p: unknown, ids: readonly string[]) =>
+      Promise.resolve(new Map((over.ledger ?? []).filter(([id]) => ids.includes(id)))),
+    ),
+  };
+}
+
+function controllerOver(rows: BatchJobRow[], insights = insightsOf()): BatchAdminController {
   const svc = {
     getForOwner: (_p: unknown, id: string) =>
       Promise.resolve(rows.find((r) => r.id === id) ?? null),
@@ -60,6 +77,7 @@ function controllerOver(rows: BatchJobRow[]): BatchAdminController {
     models: {
       listForPrincipal: () => Promise.resolve([{ id: 'model-1', externalModelId: 'gpt-4o' }]),
     },
+    bridgeInsights: insights,
   };
   return new BatchAdminController(svc as never, db as never);
 }
@@ -71,7 +89,9 @@ const viewOf = async (r: BatchJobRow) =>
 const DOCUMENTED_KEYS = [
   'agentId',
   'claimOpen',
+  'costEstimated',
   'counts',
+  'deliveredAt',
   'endpoint',
   'errorKind',
   'id',
@@ -234,5 +254,196 @@ describe('the dashboard safe batch view (add-batch-bridge task 6.4)', () => {
     const [a, b] = page.rows;
     expect(a).toMatchObject({ origin: 'bridge', upstreamBatchId: null, claimOpen: true });
     expect(b).toMatchObject({ origin: 'api', upstreamBatchId: 'up-1', claimOpen: false });
+  });
+});
+
+describe('delivery and what was charged (add-bridge-dashboard task 3.6)', () => {
+  const ended = (id: string, over: Partial<BatchJobRow> = {}): BatchJobRow =>
+    row({
+      id,
+      origin: 'bridge',
+      status: 'failed',
+      terminalAt: AT,
+      bridgeClosedAt: AT,
+      settledCostMicros: 0,
+      reservedCeilingMicros: null,
+      ...over,
+    });
+  /** Rows no ledger read is for: a running job, a settled item either way, and `/v1/batches`. */
+  const others = [
+    row({ id: 'running', origin: 'bridge' }),
+    ended('item', { status: 'completed', completedCount: 1, settledCostMicros: 500 }),
+    ended('failed-item', { failedCount: 1, settledCostMicros: 7 }),
+    row({ id: 'api', status: 'failed', terminalAt: AT, settledCostMicros: 0 }),
+  ];
+  const listed = async (rows: BatchJobRow[], insights = insightsOf()) =>
+    (await controllerOver(rows, insights).list(PRINCIPAL, {} as never)).rows;
+  const figures = (views: Awaited<ReturnType<typeof listed>>) =>
+    views.map((v) => [v.id, v.settledCostMicros, v.costEstimated]);
+
+  it('reads a bridged job’s delivery, and null for every other job', async () => {
+    const at = new Date('2026-11-26T14:42:00.000Z');
+    const views = await listed([
+      ended('delivered', { bridgeDeliveredAt: at }),
+      ended('undelivered'),
+      // A `/v1/batches` row can hold no delivery; the view reads the origin first.
+      row({ id: 'api', bridgeDeliveredAt: at }),
+    ]);
+    expect(views.map((v) => v.deliveredAt)).toEqual([at.toISOString(), null, null]);
+  });
+
+  it('asks nothing for a page with no bridged terminal job that settled no item', async () => {
+    const insights = insightsOf();
+    const views = await listed(others, insights);
+    expect(insights.supersededAmong).not.toHaveBeenCalled();
+    expect(insights.chargeForJobs).not.toHaveBeenCalled();
+    expect(figures(views)).toEqual([
+      ['running', null, false],
+      ['item', 500, false],
+      ['failed-item', 7, false],
+      ['api', 0, false],
+    ]);
+  });
+
+  it('asks the ledger once, for exactly the page’s bridged terminal no-item jobs', async () => {
+    const insights = insightsOf({
+      ledger: [
+        ['lost', { micros: 3_100, estimated: true }],
+        ['expired', { micros: 0, estimated: false }],
+        // A flagged row whose cost rounds to nothing charged nothing.
+        ['cancelled', { micros: 0, estimated: true }],
+      ],
+    });
+    const views = await listed(
+      [
+        ended('lost', { errorKind: 'submit_lost' }),
+        ...others,
+        ended('expired', { status: 'expired' }),
+        ended('cancelled', { status: 'cancelled' }),
+      ],
+      insights,
+    );
+    expect(insights.chargeForJobs.mock.calls).toEqual([
+      [PRINCIPAL, ['lost', 'expired', 'cancelled']],
+    ]);
+    expect(figures(views)).toEqual([
+      ['lost', 3_100, true],
+      ['running', null, false],
+      ['item', 500, false],
+      ['failed-item', 7, false],
+      ['api', 0, false],
+      ['expired', 0, false],
+      ['cancelled', 0, false],
+    ]);
+  });
+
+  it('reads a job with no ledger row as unknown, never zero', async () => {
+    const views = await listed([ended('unwritten')]);
+    expect(figures(views)).toEqual([['unwritten', null, false]]);
+  });
+
+  it('reads a measured charge as no estimate', async () => {
+    const views = await listed(
+      [ended('measured')],
+      insightsOf({ ledger: [['measured', { micros: 42, estimated: false }]] }),
+    );
+    expect(figures(views)).toEqual([['measured', 42, false]]);
+  });
+
+  it('reads a superseded attempt from its job row, and asks the ledger nothing about it', async () => {
+    const insights = insightsOf({ superseded: ['billed', 'unbilled'] });
+    const views = await listed(
+      [ended('billed', { settledCostMicros: 1_200 }), ended('unbilled')],
+      insights,
+    );
+    expect(insights.chargeForJobs).not.toHaveBeenCalled();
+    expect(figures(views)).toEqual([
+      ['billed', 1_200, true],
+      ['unbilled', 0, false],
+    ]);
+  });
+
+  it.each(['supersededAmong', 'chargeForJobs'] as const)(
+    'keeps the list readable when %s fails, and logs no parameter',
+    async (failing) => {
+      const insights = insightsOf();
+      insights[failing].mockRejectedValue(new TypeError('params: lost,expired'));
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      try {
+        const views = await listed(
+          [ended('lost'), ...others, ended('expired', { status: 'expired' })],
+          insights,
+        );
+        expect(figures(views)).toEqual([
+          ['lost', null, false],
+          ['running', null, false],
+          ['item', 500, false],
+          ['failed-item', 7, false],
+          ['api', 0, false],
+          ['expired', null, false],
+        ]);
+        expect(warn.mock.calls).toEqual([
+          ['batch list: the charge of 2 bridged job(s) could not be read (TypeError)'],
+        ]);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it('applies the same rule to the single-job read', async () => {
+    const view = await controllerOver(
+      [ended('lost')],
+      insightsOf({ ledger: [['lost', { micros: 3_100, estimated: true }]] }),
+    ).get(PRINCIPAL, 'lost');
+    expect(view).toMatchObject({ settledCostMicros: 3_100, costEstimated: true });
+  });
+});
+
+describe('the origin filter (add-bridge-dashboard task 3.5)', () => {
+  const errorsOf = async (query: Record<string, string>) =>
+    (await validate(plainToInstance(BatchesQueryDto, query))).map((e) => e.property);
+
+  it('admits the two origins and rejects anything else', async () => {
+    expect(await errorsOf({})).toEqual([]);
+    expect(await errorsOf({ origin: 'api' })).toEqual([]);
+    expect(await errorsOf({ origin: 'bridge' })).toEqual([]);
+    for (const origin of ['other', '', 'API', 'api,bridge']) {
+      expect(await errorsOf({ origin })).toEqual(['origin']);
+    }
+  });
+
+  it('carries the origin to the store, for the listing and for the active projection', async () => {
+    const asked: unknown[][] = [];
+    const db = {
+      batchJobs: {
+        list: (...args: unknown[]) => {
+          asked.push(['list', ...args]);
+          return Promise.resolve({ rows: [], nextCursor: null });
+        },
+        listActive: (...args: unknown[]) => {
+          asked.push(['listActive', ...args]);
+          return Promise.resolve([]);
+        },
+      },
+    };
+    // The real owner listing over a fake store: the controller's value is followed to the port.
+    const svc = {
+      listForOwner: (...args: Parameters<BatchService['listForOwner']>) =>
+        BatchService.prototype.listForOwner.apply({ db } as never, args),
+    };
+    const controller = new BatchAdminController(svc as never, db as never);
+
+    await controller.list(PRINCIPAL, { origin: 'bridge' } as never);
+    await controller.list(PRINCIPAL, { origin: 'api', active: '1' } as never);
+    await controller.list(PRINCIPAL, {} as never);
+    await controller.list(PRINCIPAL, { active: 'true' } as never);
+
+    expect(asked).toEqual([
+      ['list', PRINCIPAL, { limit: 25, origin: 'bridge' }],
+      ['listActive', PRINCIPAL, { origin: 'api' }],
+      ['list', PRINCIPAL, { limit: 25 }],
+      ['listActive', PRINCIPAL, {}],
+    ]);
   });
 });

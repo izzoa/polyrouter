@@ -37,6 +37,12 @@ import { configureApp } from '../../src/app.setup';
 import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mountBodyParsing } from '../../src/auth/mount';
 import { mintAgentKey } from '../../src/agents/agent-keys';
+import { AnalyticsController } from '../../src/analytics/analytics.controller';
+import { AnalyticsService } from '../../src/analytics/analytics.service';
+import {
+  BODY_CAPTURE_CONFIG,
+  loadBodyCaptureConfig,
+} from '../../src/body-capture/body-capture.config';
 import { BatchAdminController } from '../../src/batch/batch-admin.controller';
 import { BatchController } from '../../src/batch/batch.controller';
 import type { AuthedRequest } from '../../src/auth/principal.decorator';
@@ -76,6 +82,7 @@ import {
 } from '../../src/proxy/proxy.config';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../../src/proxy/routing.config';
 import {
+  CALIBRATION_CONFIG,
   CALIBRATION_RAILS,
   loadCalibrationConfig,
   railsOf,
@@ -442,6 +449,11 @@ export async function createBatchHarness(
     /** The bridge cache policy's environment (add-bridge-cache-policy D16), resolved as a boot
      * resolves it. Left out, its defaults apply: no beta header and no cache key. */
     bridgeCache?: Record<string, string>;
+    /**
+     * The dashboard's `/api/analytics` surface (add-bridge-dashboard): the real controller and
+     * service over the same persistence, behind `TestSessionGuard` like every `/api` route.
+     */
+    withAnalytics?: boolean;
   } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
@@ -498,6 +510,7 @@ export async function createBatchHarness(
       BatchAdminController,
       ChatCompletionsController,
       ...(opts.withBridge === true ? [MessagesController] : []),
+      ...(opts.withAnalytics === true ? [AnalyticsController] : []),
     ],
     providers: [
       AgentApiKeyGuard,
@@ -586,6 +599,15 @@ export async function createBatchHarness(
           ]
         : []),
       ...(opts.withBridge === true ? [BridgeWaiterRegistry, BridgeService, InflightRegistry] : []),
+      ...(opts.withAnalytics === true
+        ? [
+            AnalyticsService,
+            { provide: BODY_CAPTURE_CONFIG, useFactory: loadBodyCaptureConfig },
+            { provide: CALIBRATION_CONFIG, useFactory: loadCalibrationConfig },
+            // The controller injects it; the bridge already brings one.
+            ...(opts.withBridge === true ? [] : [InflightRegistry]),
+          ]
+        : []),
     ],
   }).compile();
   const app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false });
@@ -598,18 +620,22 @@ export async function createBatchHarness(
 
   // The price-family rule is host-derived and the stub's host maps to no family, so a model a
   // suite gives a catalog row of its own (`supplyAnthropicRow`) is looked up as a first-party
-  // Anthropic one. The catalog read, the resolver and the documented rule are the real ones.
+  // Anthropic one: its host and its kind, since a `local` provider's synchronous price is free
+  // by rule and would hide the row's (the batch rates ignore the kind). The catalog read, the
+  // resolver and the documented rule are the real ones.
   const anthropicModels = new Set<string>();
   const pricing = app.get(PricingService);
   const resolveBatch = pricing.resolveBatchPricing.bind(pricing);
-  pricing.resolveBatchPricing = (model, baseUrl, kind, at, twin) =>
-    resolveBatch(
+  pricing.resolveBatchPricing = (model, baseUrl, kind, at, twin) => {
+    const supplied = anthropicModels.has(model.externalModelId);
+    return resolveBatch(
       model,
-      anthropicModels.has(model.externalModelId) ? 'https://api.anthropic.com' : baseUrl,
-      kind,
+      supplied ? 'https://api.anthropic.com' : baseUrl,
+      supplied ? 'api_key' : kind,
       at,
       twin,
     );
+  };
 
   const counter = app.get(SpendCounter);
   await counter.waitReady();

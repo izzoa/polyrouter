@@ -4,6 +4,7 @@
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BatchPoller } from '../../src/batch/batch.poller';
+import { holdsDigest, secondsAgo, seedJob, seedLedger } from '../analytics/bridge-insights-support';
 import { completeStubBatch } from '../proxy/stub-upstream';
 import {
   addTier,
@@ -236,6 +237,312 @@ describe('dashboard batch surface — Phase B §4 (add-batch-inference)', () => 
     expect(
       (await request(server).get('/v1/batches').set('Authorization', `Bearer ${owner.key}`)).status,
     ).toBe(200);
+  });
+
+  describe('the origin filter (add-bridge-dashboard task 3.5)', () => {
+    interface Listed {
+      id: string;
+      origin: string;
+      terminal: boolean;
+      submittedAt: string;
+    }
+    const listOf = async (t: Tenant, query: string) => {
+      const res = await asOwner(t, `/api/batches${query}`);
+      expect(res.status).toBe(200);
+      return res.body as { rows: Listed[]; nextCursor: string | null };
+    };
+    const mine: Tenant[] = [];
+    const tenant = async (label: string): Promise<Tenant> => {
+      const t = await bridgeTenant(h, userIds, `dash-origin-${label}`);
+      mine.push(t);
+      return t;
+    };
+    // Seeded jobs name no upstream batch: removed, so no later sweep of this file meets them.
+    afterEach(async () => {
+      for (const t of mine.splice(0)) {
+        await h.pool.query(`DELETE FROM batch_job WHERE owner_user_id = $1`, [t.userId]);
+      }
+    });
+
+    it('selects one origin before it pages, keeping the listing’s order', async () => {
+      const t = await tenant('page');
+      // Ten /v1/batches jobs, then sixty bridged ones, all newer; one of each ten is live.
+      const api: string[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const job = await seedJob(h, t, {
+          origin: 'api',
+          status: i === 0 ? 'in_progress' : 'completed',
+          submittedAt: secondsAgo(10_000 - i),
+        });
+        api.push(job.id);
+      }
+      const bridged: string[] = [];
+      for (let i = 0; i < 60; i += 1) {
+        const job = await seedJob(h, t, {
+          status: i === 0 ? 'in_progress' : 'completed',
+          submittedAt: secondsAgo(1_000 - i),
+        });
+        bridged.push(job.id);
+      }
+      // Active first, then terminal newest first.
+      const ordered = (ids: string[]): string[] => [ids[0]!, ...ids.slice(1).reverse()];
+
+      const onlyApi = await listOf(t, '?origin=api&limit=50');
+      expect(onlyApi.rows.map((r) => r.id)).toEqual(ordered(api));
+      expect(onlyApi.nextCursor).toBeNull();
+
+      const paged: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: { rows: Listed[]; nextCursor: string | null } = await listOf(
+          t,
+          `?origin=bridge&limit=25${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
+        );
+        expect(page.rows.every((r) => r.origin === 'bridge')).toBe(true);
+        paged.push(...page.rows.map((r) => r.id));
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      expect(paged).toEqual(ordered(bridged));
+
+      const every = await listOf(t, '?limit=100');
+      expect(every.rows.map((r) => r.id)).toEqual([
+        bridged[0]!,
+        api[0]!,
+        ...bridged.slice(1).reverse(),
+        ...api.slice(1).reverse(),
+      ]);
+    });
+
+    it('honours the filter in the active projection', async () => {
+      const t = await tenant('active');
+      const bridged = await seedJob(h, t);
+      const api = await seedJob(h, t, { origin: 'api' });
+      await seedJob(h, t, { status: 'completed' });
+
+      expect((await listOf(t, '?active=1&origin=bridge')).rows.map((r) => r.id)).toEqual([
+        bridged.id,
+      ]);
+      expect((await listOf(t, '?active=1&origin=api')).rows.map((r) => r.id)).toEqual([api.id]);
+      expect((await listOf(t, '?active=1')).rows).toHaveLength(2);
+    });
+
+    it('rejects an unknown origin before any read', async () => {
+      const t = await tenant('unknown');
+      const list = jest.spyOn(h.port.batchJobs, 'list');
+      const active = jest.spyOn(h.port.batchJobs, 'listActive');
+      try {
+        for (const query of ['?origin=other', '?origin=other&active=1', '?origin=']) {
+          expect((await asOwner(t, `/api/batches${query}`)).status).toBe(400);
+        }
+        expect(list).not.toHaveBeenCalled();
+        expect(active).not.toHaveBeenCalled();
+      } finally {
+        list.mockRestore();
+        active.mockRestore();
+      }
+    });
+
+    it('never widens the owner scope', async () => {
+      const a = await tenant('scope-a');
+      const b = await tenant('scope-b');
+      const theirs = await seedJob(h, b);
+      await seedJob(h, b, { status: 'completed' });
+
+      expect((await listOf(a, '?origin=bridge')).rows).toEqual([]);
+      expect((await listOf(a, '?origin=bridge&active=1')).rows).toEqual([]);
+      expect((await asOwner(a, `/api/batches/${theirs.id}`)).status).toBe(404);
+    });
+  });
+
+  describe('delivery and what was charged (add-bridge-dashboard task 3.6)', () => {
+    interface Viewed {
+      id: string;
+      origin: string;
+      deliveredAt: string | null;
+      settledCostMicros: number | null;
+      costEstimated: boolean;
+    }
+    const viewsOf = async (t: Tenant): Promise<Map<string, Viewed>> => {
+      const res = await asOwner(t, '/api/batches?limit=50');
+      expect(res.status).toBe(200);
+      return new Map((res.body.rows as Viewed[]).map((r) => [r.id, r]));
+    };
+    const mine: Tenant[] = [];
+    const tenant = async (label: string): Promise<Tenant> => {
+      const t = await bridgeTenant(h, userIds, `dash-charge-${label}`);
+      mine.push(t);
+      return t;
+    };
+    afterEach(async () => {
+      for (const t of mine.splice(0)) {
+        await h.pool.query(`DELETE FROM batch_job WHERE owner_user_id = $1`, [t.userId]);
+      }
+    });
+
+    /** A bridged job that ended with no settled item: its column reads zero. */
+    const noItem = (t: Tenant, over: Parameters<typeof seedJob>[2] = {}) =>
+      seedJob(h, t, {
+        status: 'failed',
+        failed: 0,
+        claim: 'closed',
+        settledMicros: 0,
+        ...over,
+      });
+
+    it('reads a bridged job’s delivery, and keeps a settled item’s cost without a ledger read', async () => {
+      const t = await tenant('delivery');
+      const delivered = await seedJob(h, t, {
+        status: 'completed',
+        claim: 'closed',
+        delivered: true,
+        settledMicros: 500,
+      });
+      const undelivered = await seedJob(h, t, {
+        status: 'completed',
+        claim: 'closed',
+        settledMicros: 700,
+      });
+      const api = await seedJob(h, t, { origin: 'api', status: 'completed', settledMicros: 900 });
+      // A ledger row that disagrees with the column: a job with an item never reads it.
+      await seedLedger(h, t.userId, { batchId: delivered.id, cost: 9 });
+      const stamped = (
+        await h.pool.query<{ at: Date }>(
+          `SELECT bridge_delivered_at AS at FROM batch_job WHERE id = $1`,
+          [delivered.id],
+        )
+      ).rows[0]!.at;
+      const ledger = jest.spyOn(h.port.bridgeInsights, 'chargeForJobs');
+      try {
+        const views = await viewsOf(t);
+
+        expect(views.get(delivered.id)).toMatchObject({
+          deliveredAt: stamped.toISOString(),
+          settledCostMicros: 500,
+          costEstimated: false,
+        });
+        expect(views.get(undelivered.id)).toMatchObject({
+          deliveredAt: null,
+          settledCostMicros: 700,
+          costEstimated: false,
+        });
+        expect(views.get(api.id)).toMatchObject({
+          origin: 'api',
+          deliveredAt: null,
+          settledCostMicros: 900,
+          costEstimated: false,
+        });
+        expect(ledger).not.toHaveBeenCalled();
+      } finally {
+        ledger.mockRestore();
+      }
+    });
+
+    it('reads the ledger’s estimate for a no-item job, and zero where nothing was charged', async () => {
+      const t = await tenant('estimate');
+      const lost = await noItem(t, { errorKind: 'submit_lost' });
+      await seedLedger(h, t.userId, {
+        batchId: lost.id,
+        cost: 0.0031,
+        estimated: true,
+        billed: true,
+        status: 'error',
+      });
+      const expired = await noItem(t, { status: 'expired' });
+      await seedLedger(h, t.userId, {
+        batchId: expired.id,
+        cost: 0,
+        estimated: true,
+        billed: false,
+        status: 'error',
+      });
+      const unwritten = await noItem(t);
+
+      const views = await viewsOf(t);
+
+      expect(views.get(lost.id)).toMatchObject({ settledCostMicros: 3_100, costEstimated: true });
+      expect(views.get(expired.id)).toMatchObject({ settledCostMicros: 0, costEstimated: false });
+      expect(views.get(unwritten.id)).toMatchObject({
+        settledCostMicros: null,
+        costEstimated: false,
+      });
+      // The single-job read and the cancel response apply the same rule.
+      expect((await asOwner(t, `/api/batches/${lost.id}`)).body).toMatchObject({
+        settledCostMicros: 3_100,
+        costEstimated: true,
+      });
+      const cancel = await request(server)
+        .post(`/api/batches/${lost.id}/cancel`)
+        .set('x-test-user', t.userId);
+      expect(cancel.body).toMatchObject({ settledCostMicros: 3_100, costEstimated: true });
+
+      // The row written late is read by the next one.
+      await seedLedger(h, t.userId, { batchId: unwritten.id, cost: 0.000_042 });
+      expect((await viewsOf(t)).get(unwritten.id)).toMatchObject({
+        settledCostMicros: 42,
+        costEstimated: false,
+      });
+    });
+
+    it('reads the ledger once for the page’s ids, owner-scoped, and carries no claim column', async () => {
+      const t = await tenant('once');
+      const stranger = await tenant('once-stranger');
+      const jobs = [await noItem(t), await noItem(t), await noItem(t, { status: 'expired' })];
+      await seedLedger(h, t.userId, { batchId: jobs[0]!.id, cost: 0.001 });
+      // Another tenant's ledger rows naming two of the owner's job ids.
+      await seedLedger(h, stranger.userId, { batchId: jobs[0]!.id, cost: 9, estimated: true });
+      await seedLedger(h, stranger.userId, { batchId: jobs[1]!.id, cost: 9, estimated: true });
+      const ledger = jest.spyOn(h.port.bridgeInsights, 'chargeForJobs');
+      try {
+        const res = await asOwner(t, '/api/batches?limit=50');
+        const views = new Map((res.body.rows as Viewed[]).map((r) => [r.id, r]));
+
+        expect(ledger).toHaveBeenCalledTimes(1);
+        expect([...ledger.mock.calls[0]![1]].sort()).toEqual(jobs.map((j) => j.id).sort());
+        expect(views.get(jobs[0]!.id)).toMatchObject({
+          settledCostMicros: 1_000,
+          costEstimated: false,
+        });
+        expect(views.get(jobs[1]!.id)).toMatchObject({
+          settledCostMicros: null,
+          costEstimated: false,
+        });
+        for (const view of views.values()) {
+          for (const column of ['bridgeClosedAt', 'bridgeKey', 'bridgeSlot', 'closedAt']) {
+            expect(view).not.toHaveProperty(column);
+          }
+        }
+        expect(holdsDigest(res.body)).toBe(false);
+        for (const job of jobs) expect(res.text).not.toContain(job.digest!);
+      } finally {
+        ledger.mockRestore();
+      }
+    });
+
+    it('keeps the list readable when the ledger read fails', async () => {
+      const t = await tenant('failed');
+      const lost = await noItem(t);
+      const settled = await seedJob(h, t, {
+        status: 'completed',
+        claim: 'closed',
+        settledMicros: 500,
+      });
+      await seedLedger(h, t.userId, { batchId: lost.id, cost: 0.001 });
+      const ledger = jest
+        .spyOn(h.port.bridgeInsights, 'chargeForJobs')
+        .mockRejectedValueOnce(new Error('unreadable'));
+      try {
+        const views = await viewsOf(t);
+
+        expect(views.get(lost.id)).toMatchObject({
+          settledCostMicros: null,
+          costEstimated: false,
+        });
+        expect(views.get(settled.id)).toMatchObject({ settledCostMicros: 500 });
+        expect(views.size).toBe(2);
+      } finally {
+        ledger.mockRestore();
+      }
+    });
   });
 });
 

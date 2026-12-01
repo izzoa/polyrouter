@@ -5,6 +5,7 @@
  * state's precedence, and the parts each figure renders through `FigureText` with their
  * tones. The view tests (`notBilled.view.test.tsx`) assert that the parts reach the
  * screen in those tones. */
+import { BRIDGE_ESTIMATE_PRICE_SOURCES } from '@polyrouter/shared';
 import { describe, expect, it } from 'vitest';
 import type { RequestRow } from './api';
 import {
@@ -378,6 +379,15 @@ describe('figure parts and their tones (design D1)', () => {
   it('marks estimated usage as one Ink 3 unit', () => {
     expect(EST_USAGE_PARTS).toEqual([{ text: '· est. usage', tone: 'ink3' }]);
     expect(partsText(EST_USAGE_PARTS)).toBe(EST_USAGE);
+  });
+
+  // add-bridge-dashboard D6: the bridge's economics read counts compared turns on estimated
+  // rates by the shared list, so the two definitions cannot part.
+  it('agrees with the list the server counts estimated rates by, for every price source', () => {
+    const server: readonly string[] = BRIDGE_ESTIMATE_PRICE_SOURCES;
+    for (const s of ['bundled', 'refresh', 'manual', 'native_family', 'listed', 'model', 'local']) {
+      expect({ s, estimate: isEstimateSource(s) }).toEqual({ s, estimate: server.includes(s) });
+    }
   });
 
   it('reads `native_family` and `listed` as estimate sources, and nothing else', () => {

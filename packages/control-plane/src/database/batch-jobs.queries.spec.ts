@@ -3,6 +3,8 @@
 // failing row, digest included, to the database's server log (design D5). Nothing here touches
 // a database: a handle that throws on any use proves no statement was issued.
 import { PgDialect, getTableConfig } from 'drizzle-orm/pg-core';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import type { Pool } from 'pg';
 import { BATCH_JOB_CACHE_TTLS, CACHE_WRITE_1H_BASES } from '@polyrouter/shared';
 import {
   userPrincipal,
@@ -16,6 +18,8 @@ import {
   CLAIM_PRICE_SOURCES,
   CLAIM_PROTOCOLS,
   CLAIM_PROVIDER_KINDS,
+  CLAIM_SYNC_PRICE_SOURCES,
+  createBatchJobAccessor,
   createBridgeClaimAccessor,
   retryAfterFromRemaining,
 } from './batch-jobs.queries';
@@ -67,6 +71,12 @@ const valid = (): BridgeClaimInput => ({
     cacheWrite1hBasisUrl: null,
     priceVersionId: null,
     priceSource: 'bundled',
+    syncInputPriceSnapshot: 3,
+    syncOutputPriceSnapshot: 15,
+    syncCacheReadPriceSnapshot: 0.3,
+    syncCacheWritePriceSnapshot: 3.75,
+    syncCacheWrite1hPriceSnapshot: null,
+    syncPriceSource: 'bundled',
     reservedCeilingMicros: 5_000,
     completionWindowMs: 86_400_000,
   },
@@ -161,6 +171,30 @@ describe('bridge.claim input validation (before any statement)', () => {
     ['an input rate without an output rate', { outputPriceSnapshot: null }, 'job.pricePair'],
     ['a rate pair without its source', { priceSource: null }, 'job.pricePair'],
     ['an unknown price source', { priceSource: 'guess' }, 'job.priceSource'],
+    // `batch_job_sync_price_pair` and `batch_job_sync_price_source_valid`
+    // (add-bridge-dashboard).
+    ['a NaN synchronous rate', { syncCacheReadPriceSnapshot: Number.NaN }, 'job.syncPriceSnapshot'],
+    [
+      'a synchronous input rate without an output rate',
+      { syncOutputPriceSnapshot: null },
+      'job.syncPricePair',
+    ],
+    [
+      'a synchronous output rate without an input rate',
+      { syncInputPriceSnapshot: null },
+      'job.syncPricePair',
+    ],
+    ['a synchronous pair without its source', { syncPriceSource: null }, 'job.syncPricePair'],
+    [
+      'a synchronous source without its pair',
+      { syncInputPriceSnapshot: null, syncOutputPriceSnapshot: null },
+      'job.syncPricePair',
+    ],
+    [
+      'an unknown synchronous price source',
+      { syncPriceSource: 'documented_rule' as never },
+      'job.syncPriceSource',
+    ],
     ['a negative ceiling', { reservedCeilingMicros: -1 }, 'job.reservedCeilingMicros'],
     ['a fractional ceiling', { reservedCeilingMicros: 1.5 }, 'job.reservedCeilingMicros'],
     ['a zero completion window', { completionWindowMs: 0 }, 'job.completionWindowMs'],
@@ -246,12 +280,25 @@ describe('bridge.claim input validation (before any statement)', () => {
       cacheReadPriceSnapshot: null,
       cacheWritePriceSnapshot: null,
       priceSource: null,
+      syncInputPriceSnapshot: null,
+      syncOutputPriceSnapshot: null,
+      syncCacheReadPriceSnapshot: null,
+      syncCacheWritePriceSnapshot: null,
+      syncPriceSource: null,
       reservedCeilingMicros: null,
     });
     const nullBudget: BridgeClaimInput = { ...unrated, requestedMaxTokens: null };
     await expect(accessor.claim(principal, nullBudget, () => undefined)).rejects.toBeInstanceOf(
       BridgePersistenceError,
     );
+  });
+
+  it('accepts a model-own and a local synchronous source, which the batch source never takes', async () => {
+    for (const syncPriceSource of ['model', 'local'] as const) {
+      await expect(
+        accessor.claim(principal, withJob({ syncPriceSource }), () => undefined),
+      ).rejects.toBeInstanceOf(BridgePersistenceError);
+    }
   });
 
   it('accepts a labelled 1-hour rate and a sourced one with no label (add-bridge-cache-policy)', async () => {
@@ -351,9 +398,84 @@ describe("the validator's vocabularies match batch_job's CHECK constraints", () 
     ['batch_job_provider_kind_known', CLAIM_PROVIDER_KINDS],
     ['batch_job_price_mode_valid', CLAIM_PRICE_MODES],
     ['batch_job_price_source_valid', CLAIM_PRICE_SOURCES],
+    ['batch_job_sync_price_source_valid', CLAIM_SYNC_PRICE_SOURCES],
     ['batch_job_cache_write_1h_basis_valid', [...CACHE_WRITE_1H_BASES]],
     ['batch_job_cache_ttl_valid', [...BATCH_JOB_CACHE_TTLS]],
   ] as Array<[string, string[]]>)('%s', (name, mine) => {
     expect([...mine].sort()).toEqual(valuesOf(name));
+  });
+});
+
+describe('the job listing’s origin filter (add-bridge-dashboard task 3.5)', () => {
+  /** Runs `read` over a client that records the one statement and answers no rows. */
+  async function statementOf(
+    read: (accessor: ReturnType<typeof createBatchJobAccessor>) => Promise<unknown>,
+  ): Promise<{ text: string; params: unknown[] }> {
+    const seen: { text: string; params: unknown[] }[] = [];
+    const client = {
+      query: (q: string | { text: string }, params: unknown[] = []) => {
+        seen.push({ text: typeof q === 'string' ? q : q.text, params });
+        return Promise.resolve({ rows: [], fields: [] });
+      },
+    };
+    await read(createBatchJobAccessor(drizzle(client as unknown as Pool)));
+    expect(seen).toHaveLength(1);
+    return seen[0]!;
+  }
+  const owner = userPrincipal('owner-1');
+  const reads = {
+    list: (origin?: 'api' | 'bridge') =>
+      statementOf((a) => a.list(owner, { limit: 5, ...(origin ? { origin } : {}) })),
+    listActive: (origin?: 'api' | 'bridge') =>
+      statementOf((a) => a.listActive(owner, origin ? { origin } : {})),
+  };
+
+  it.each(['list', 'listActive'] as const)(
+    '%s filters by origin inside the owner scope, and only when asked',
+    async (name) => {
+      const filtered = await reads[name]('api');
+      expect(filtered.text).toMatch(
+        /\("batch_job"\."owner_user_id" = \$1 and .*"batch_job"\."origin" = \$\d/,
+      );
+      expect(filtered.params).toEqual(expect.arrayContaining(['owner-1', 'api']));
+      // The filter is a predicate of the read, so it applies before the page is cut.
+      expect(filtered.text.indexOf('"origin" = $')).toBeLessThan(filtered.text.indexOf('order by'));
+      const unfiltered = await reads[name]();
+      expect(unfiltered.text.slice(unfiltered.text.indexOf(' where '))).not.toContain('"origin"');
+    },
+  );
+});
+
+// add-bridge-dashboard design D5: the estimate rides the one terminal write, so a lost
+// compare-and-set stores neither it nor the cost.
+describe('the terminal write stores the estimate with the cost', () => {
+  it('sets both columns in one compare-and-set UPDATE', async () => {
+    const seen: { text: string; params: unknown[] }[] = [];
+    const client = {
+      query: (q: string | { text: string }, params: unknown[] = []) => {
+        seen.push({ text: typeof q === 'string' ? q : q.text, params });
+        return Promise.resolve({ rows: [], fields: [] });
+      },
+    };
+    const written = await createBatchJobAccessor(drizzle(client as unknown as Pool)).settle(
+      userPrincipal('owner-1'),
+      'job-1',
+      {
+        status: 'completed',
+        completedCount: 1,
+        failedCount: 0,
+        settledCostMicros: 8_250,
+        syncEquivalentMicros: 16_500,
+        terminalAt: new Date('2026-12-02T00:00:00Z'),
+      },
+    );
+    expect(written).toBeNull();
+    expect(seen).toHaveLength(1);
+    const { text, params } = seen[0]!;
+    expect(text).toMatch(
+      /^update "batch_job" set .*"settled_cost_micros" = \$\d+, "sync_equivalent_micros" = \$\d+.* where /,
+    );
+    expect(text.slice(text.indexOf(' where '))).toMatch(/"status" in .*"terminal_at" is null/);
+    expect(params).toEqual(expect.arrayContaining([8_250, 16_500]));
   });
 });

@@ -15,6 +15,14 @@ export function fmtTime(ts: number): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/** Local `HH:MM`: the viewer's own time, as the Batches table's Submitted column and the
+ * inspector show theirs (add-bridge-dashboard). */
+export function fmtHourMinute(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 /** Local calendar date as `YYYY-MM-DD` — unambiguous + sortable, matching the
  * inspector's technical mono treatment. */
 export function fmtDate(ts: number): string {

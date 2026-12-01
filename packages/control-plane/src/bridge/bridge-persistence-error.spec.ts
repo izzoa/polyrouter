@@ -216,6 +216,12 @@ describe('every digest-carrying accessor rethrows only the SQLSTATE', () => {
     cacheWrite1hBasisUrl: null,
     priceVersionId: null,
     priceSource: null,
+    syncInputPriceSnapshot: null,
+    syncOutputPriceSnapshot: null,
+    syncCacheReadPriceSnapshot: null,
+    syncCacheWritePriceSnapshot: null,
+    syncCacheWrite1hPriceSnapshot: null,
+    syncPriceSource: null,
     reservedCeilingMicros: null,
     completionWindowMs: 1,
   };

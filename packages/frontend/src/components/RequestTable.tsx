@@ -534,6 +534,20 @@ function BatchJobRow(props: { r: BatchDisplayRow; now: number }) {
               </span>
             )}
           </Show>
+          {/* A bridged job (an agent's interactive request the bridge turned into a batch job)
+              reads as one where requests are listed (add-bridge-dashboard D1): the Batches
+              page's own marker, the job read's `origin` and never its text, a word and never a
+              colour, neutral like every static chip (the Indigo Budget). One more line of the
+              same cell, so no column is added and none moves. */}
+          <Show when={props.r.origin === 'bridge'}>
+            <span
+              class="chip"
+              style="align-self:flex-start;white-space:nowrap"
+              data-testid="batch-bridged"
+            >
+              Bridged
+            </span>
+          </Show>
         </span>
       </Cell>
       {/* A job cannot open — it has no detail surface — so in the docked list it keeps every

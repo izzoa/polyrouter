@@ -34,13 +34,13 @@ The router applies your configured fallbacks, spend limits, and cost tracking on
 call. Explicit routing (a named model) is the reliable core; `auto` and tier routing are
 opt-in and always degrade back to explicit/default.
 
-### Terminal agents (OpenClaw, Hermes)
+### Terminal agents (Claude Code, OpenClaw, Hermes)
 
 Terminal-native agents are configured with a **config file** rather than SDK code.
-Both speak the OpenAI-compatible endpoint, so point their `base_url` at
+OpenClaw and Hermes speak the OpenAI-compatible endpoint, so point their `base_url` at
 `https://<your-instance>/v1` with your `poly_…` key and let the router pick the model
-(`auto`). The dashboard's **Agents → New** picks the harness and shows the exact block once;
-the equivalents are:
+(`auto`). Claude Code speaks the Anthropic one. The dashboard's **Agents → New** picks the harness
+and shows the exact block once, with a **Copy snippet** control; the equivalents are:
 
 **OpenClaw** — `~/.openclaw/openclaw.json` (JSON5): register the router as a provider and
 make it the default —
@@ -75,6 +75,28 @@ Prefer to keep the key out of the YAML? Hermes supports env substitution — use
 `api_key: ${POLYROUTER_KEY}` in `~/.hermes/config.yaml` and put `POLYROUTER_KEY=poly_your_key`
 in `~/.hermes/.env`.
 
+**Claude Code** — `~/.claude/settings.json`: its `env` block points the CLI at the router. Claude
+Code appends `/v1/messages` to its base URL, so the URL is your instance's origin with no `/v1`,
+and the key goes in `ANTHROPIC_AUTH_TOKEN`, which it sends as `Authorization: Bearer` —
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://<your-instance>",
+    "ANTHROPIC_AUTH_TOKEN": "poly_your_key"
+  }
+}
+```
+
+Merge the `env` block into any `env` block already in that file. Save it as your **user** file,
+`~/.claude/settings.json`, and never put the key in a project's own `.claude/settings.json`, which
+is usually committed. The snippet gives no model line: whether Claude Code accepts a polyrouter
+tier key as its model, which the batch bridge needs, is not yet verified. The bridge settings for
+Claude Code are in [Client recipes](./batch-bridge.md#claude-code) and are pending probe
+verification too. An agent is created with its harness and it cannot be changed afterwards, so an
+agent made under another harness keeps it, and the Agents page's recipes list still includes the
+Claude Code recipe.
+
 ### Unattended agents on the batch bridge
 
 An agent that can wait minutes to hours for an answer can be served by a provider's discounted
@@ -83,6 +105,12 @@ and mark the agent **bridge-ready** on the Agents page. The client has to be set
 waiting, and the settings differ by client. [Batch bridge](./batch-bridge.md#client-recipes)
 lists them for Claude Code, the OpenAI and Anthropic SDKs, LangChain and the Vercel AI SDK, and
 the Agents page shows the same recipes beside each agent's switch. Codex cannot use the bridge.
+
+When you create an agent, the key and its snippet are followed by a collapsed **Use this agent with
+the batch bridge** section holding the recipe for that agent's own harness, in the key-reveal
+dialog and in onboarding step 1. It only informs: it never marks the agent bridge-ready, because
+that is your statement that the client is set up, and a link opens the Agents page in a new tab so
+the key, which is shown once, stays on screen.
 
 ### Max-tokens field for OpenAI-compatible providers
 

@@ -6,6 +6,8 @@ import {
   ASKED,
   ATTEMPTS_NOT_RECORDED,
   breakdownToSpend,
+  bridgedOutcomeLabel,
+  bridgeInspectorLines,
   CAUSE_CHEAP_DEADLINE,
   CAUSE_CHEAP_DID_NOT_SERVE,
   CAUSE_CHEAP_EXHAUSTED,
@@ -124,6 +126,7 @@ const ROW: RequestRow = {
   priceSource: null,
   batchId: null,
   priceMode: null,
+  bridge: null,
   priceEstimated: false,
   qualitySignal: 0.8,
   escalationSource: null,
@@ -3796,5 +3799,344 @@ describe('a row without a route record reads as before (record-route-legs 7.2)',
         if (n.kind === 'outcome') expect(n.clamp).toBeNull();
       }
     }
+  });
+});
+
+/* ---- add-bridge-dashboard (task 8.3): a bridged request's lines, trace and outcome ----- */
+
+/** A wall-clock time of the viewer's own day, so `HH:MM` reads the same in any zone. */
+const clock = (hours: number, minutes: number): string =>
+  new Date(2026, 11, 2, hours, minutes).toISOString();
+
+const FACTS: NonNullable<RequestRow['bridge']> = {
+  submittedAt: clock(14, 2),
+  terminalAt: clock(14, 41),
+  deliveredAt: clock(14, 42),
+  claimOpen: false,
+  attempt: 1,
+};
+
+/** A settled bridged request. Its reason text ends as a bridged one's does, and nothing may
+ * read that. */
+const BRIDGED: RequestRow = {
+  ...ROW,
+  agentLabel: 'claude-agent',
+  providerLabel: 'Anthropic',
+  modelLabel: 'claude-sonnet-5.5',
+  decisionLayer: 'explicit',
+  routingReason: 'explicit model bridge',
+  batchId: 'job-1',
+  priceMode: 'batch',
+  durationMs: 39 * 60_000,
+  bridge: FACTS,
+};
+
+const facts = (over: Partial<NonNullable<RequestRow['bridge']>>): RequestRow => ({
+  ...BRIDGED,
+  bridge: { ...FACTS, ...over },
+});
+
+describe('bridgedOutcomeLabel — a bridged job’s outcome in words', () => {
+  const MAY_HAVE_RUN = 'The provider may have run it, so the cost shown is an estimate.';
+  const NOTHING = 'Nothing was charged.';
+  const EXPIRED = 'The provider didn’t run this job within its completion window.';
+  const REMOVED = 'The provider was removed while this job was running.';
+  const LOST = 'polyrouter couldn’t confirm the provider received this job.';
+  const UNRESOLVED = 'polyrouter couldn’t confirm whether the provider took this job.';
+  const CUT =
+    'polyrouter cancelled this job because the provider hadn’t finished it before the deadline.';
+  const TABLE: readonly (readonly [string, boolean | null, string, string])[] = [
+    ['submit_lost', false, 'The provider never received this job.', NOTHING],
+    ['submit_lost', true, LOST, MAY_HAVE_RUN],
+    ['submit_lost', null, LOST, MAY_HAVE_RUN],
+    [
+      'submit_unresolved',
+      false,
+      'The provider’s own listing shows this job was never created.',
+      NOTHING,
+    ],
+    ['submit_unresolved', true, UNRESOLVED, MAY_HAVE_RUN],
+    ['submit_unresolved', null, UNRESOLVED, MAY_HAVE_RUN],
+    ['provider_missing', false, REMOVED, NOTHING],
+    ['provider_missing', true, REMOVED, 'It may have run, so the cost shown is an estimate.'],
+    ['provider_missing', null, REMOVED, 'It may have run, so the cost shown is an estimate.'],
+    ['expired', false, EXPIRED, NOTHING],
+    ['expired', true, EXPIRED, 'The cost shown is an estimate.'],
+    ['expired', null, EXPIRED, 'The cost shown is an estimate.'],
+    // BR-5's own cut (task 10.5): stated for every `billed`, though the recorder writes only one.
+    ['bridge_deadline', false, CUT, NOTHING],
+    ['bridge_deadline', true, CUT, 'The cost shown is an estimate.'],
+    ['bridge_deadline', null, CUT, 'The cost shown is an estimate.'],
+  ];
+  const outcome = (kind: string, billed: boolean | null): RequestRow => ({
+    ...BRIDGED,
+    status: 'error',
+    errorKind: kind,
+    billed,
+    usageEstimated: true,
+  });
+
+  it.each(TABLE)('words %s with billed %s', (kind, billed, headline, detail) => {
+    expect(bridgedOutcomeLabel(outcome(kind, billed))).toEqual({ headline, detail });
+  });
+
+  it('says nothing was charged only where the row says it was not billed', () => {
+    for (const [kind, billed] of TABLE) {
+      const words = bridgedOutcomeLabel(outcome(kind, billed))!;
+      const id = `${kind} billed ${String(billed)}`;
+      expect(/nothing was charged/i.test(words.detail), id).toBe(billed === false);
+      expect(/cost shown is an estimate/.test(words.detail), id).toBe(billed !== false);
+      expect(`${words.headline} ${words.detail}`, id).not.toMatch(/claim/i);
+    }
+  });
+
+  it('heads the error card with the sentence and keeps the recorded kind beside it', () => {
+    const lost = outcome('submit_lost', false);
+    expect(toErrorView(lost)).toMatchObject({
+      headline: 'The provider never received this job.',
+      bridged: { kind: 'submit_lost', detail: NOTHING },
+    });
+    // The fixed note says the call was never sent or was rejected, so it gives way.
+    expect(toInspectorView(lost).receiptNote).toBe(NOTHING);
+    const expired = toInspectorView(outcome('expired', false));
+    expect(expired.receiptNote).toBe(NOTHING);
+    expect(expired.errorView?.bridged?.kind).toBe('expired');
+    // A billed estimate keeps its own note: only the not-billed note is replaced.
+    expect(toInspectorView(outcome('submit_lost', true)).receiptNote).toBe(USAGE_ESTIMATED_NOTE);
+  });
+
+  it('leaves every other row as before', () => {
+    const others: readonly (readonly [string, RequestRow])[] = [
+      [
+        'a synchronous error',
+        { ...ROW, status: 'error', errorKind: 'submit_lost', errorStatus: 400, billed: false },
+      ],
+      [
+        'a /v1/batches item',
+        {
+          ...BRIDGED,
+          bridge: null,
+          status: 'error',
+          errorKind: 'expired',
+          errorStatus: 408,
+          billed: false,
+        },
+      ],
+      [
+        'a bridged upstream rejection',
+        {
+          ...BRIDGED,
+          status: 'error',
+          errorKind: 'upstream_rejected',
+          errorStatus: 400,
+          billed: false,
+        },
+      ],
+    ];
+    for (const [name, r] of others) {
+      expect(bridgedOutcomeLabel(r), name).toBeNull();
+      expect(toErrorView(r), name).toEqual({
+        headline: `${String(r.errorKind)} · HTTP ${String(r.errorStatus)}`,
+        message: null,
+        requestId: null,
+        markers: null,
+      });
+      expect(toInspectorView(r).receiptNote, name).toBe(NOT_BILLED_NOTE);
+    }
+    // Only an error row is worded, and a kind is never looked up on a prototype.
+    expect(bridgedOutcomeLabel({ ...BRIDGED, status: 'success', errorKind: 'expired' })).toBeNull();
+    expect(bridgedOutcomeLabel(outcome('constructor', false))).toBeNull();
+  });
+});
+
+describe('bridgeInspectorLines — how long a bridged job ran and whether it was delivered', () => {
+  it('reads the job’s own times and its delivery', () => {
+    expect(bridgeInspectorLines(BRIDGED)).toEqual({
+      held: '39m (submitted 14:02, finished 14:41)',
+      delivery: 'delivered 14:42',
+    });
+  });
+
+  it('states delivery in words for each of its three states', () => {
+    const delivery = (r: RequestRow): string | undefined => bridgeInspectorLines(r)?.delivery;
+    expect(delivery(facts({ claimOpen: true }))).toBe('delivered 14:42');
+    expect(delivery(facts({ deliveredAt: null, claimOpen: true }))).toBe('waiting to be collected');
+    expect(delivery(facts({ deliveredAt: null, claimOpen: false }))).toBe('never delivered');
+  });
+
+  it('states which attempt served a walked turn, with that attempt’s own times, and none for the first', () => {
+    // Attempt 1 (a single-attempt turn, or the first of a walk) states no number.
+    expect(bridgeInspectorLines(facts({ attempt: 1 }))?.held).toBe(
+      '39m (submitted 14:02, finished 14:41)',
+    );
+    // A later attempt says so, and gives ITS submission, finish and duration, so it can never
+    // read as the turn's own time (the request's latency stays the whole turn's).
+    const second = facts({
+      attempt: 2,
+      submittedAt: clock(14, 41),
+      terminalAt: clock(14, 53),
+    });
+    expect(bridgeInspectorLines(second)?.held).toBe(
+      'attempt 2 · 12m (submitted 14:41, finished 14:53)',
+    );
+    expect(second.durationMs).toBe(39 * 60_000);
+    expect(toInspectorView(second).durationMs).toBe(39 * 60_000);
+    // An unfinished later attempt states no duration, and still names itself.
+    expect(bridgeInspectorLines(facts({ attempt: 3, terminalAt: null }))?.held).toBe(
+      'attempt 3 · not finished (submitted 14:02)',
+    );
+    // The delivery words are untouched by the attempt.
+    expect(bridgeInspectorLines(second)?.delivery).toBe('delivered 14:42');
+    expect(toInspectorView(second).bridge).toEqual(bridgeInspectorLines(second));
+  });
+
+  it('is null for a /v1/batches item and a synchronous request', () => {
+    expect(bridgeInspectorLines(ROW)).toBeNull();
+    expect(bridgeInspectorLines({ ...BRIDGED, bridge: null })).toBeNull();
+  });
+});
+
+describe('the route trace of a bridged request', () => {
+  const JOB = 'batch job · submitted 14:02 · finished 14:41 · 39m';
+  const SOURCE = ['claude-agent', 'router · explicit'];
+  const SERVED = 'Anthropic · claude-sonnet-5.5 · served · 39m';
+
+  it('draws its job and delivery where it records no attempt', () => {
+    expect(traceTexts(BRIDGED)).toEqual([...SOURCE, JOB, 'delivered 14:42', SERVED]);
+    const trace = toRouteTrace(BRIDGED);
+    expect(trace.map((n) => [n.kind, n.emphasis])).toEqual([
+      ['source', 'neutral'],
+      ['decision', 'neutral'],
+      ['job', 'neutral'],
+      ['delivery', 'neutral'],
+      ['outcome', 'lit'],
+    ]);
+    expect(trace[2]).toMatchObject({ submitted: '14:02', finished: '14:41', elapsed: '39m' });
+    expect(toInspectorView(BRIDGED).trace).toEqual(trace);
+  });
+
+  it('draws the recorded attempts, in stored order, before the job that ended the turn', () => {
+    const r: RequestRow = {
+      ...BRIDGED,
+      status: 'fallback',
+      attemptFailures: [
+        entry({ index: 0, model: 'model-a', status: 429 }),
+        entry({ index: 1, model: 'model-b', kind: 'unavailable', status: 503 }),
+        entry({ index: 2, model: 'model-c', kind: 'a_later_kind' }),
+      ],
+    };
+    expect(traceTexts(r)).toEqual([
+      ...SOURCE,
+      'model-a · rate_limit · HTTP 429',
+      'model-b · unavailable · HTTP 503',
+      'model-c · a_later_kind',
+      JOB,
+      'delivered 14:42',
+      SERVED,
+    ]);
+  });
+
+  it('draws a recorded deadline-cut attempt in plain words, with the model as recorded and no time', () => {
+    const cut: AttemptFailureEntry = {
+      index: 0,
+      providerId: 'p-1',
+      model: 'gpt-6.2-sol',
+      kind: 'bridge_deadline',
+      dispatched: true,
+    };
+    const r: RequestRow = {
+      ...facts({ attempt: 2 }),
+      status: 'fallback',
+      attemptFailures: [cut],
+    };
+    expect(traceTexts(r)).toEqual([
+      ...SOURCE,
+      'gpt-6.2-sol · cancelled at its deadline',
+      JOB,
+      'delivered 14:42',
+      SERVED,
+    ]);
+    const node = toRouteTrace(r).find((n) => n.kind === 'attempt');
+    // Through the attempt machinery: a failed attempt stopped at a deadline, which the view
+    // draws as prose rather than as a raw token, and states no time of its own.
+    expect(node).toMatchObject({
+      kind: 'attempt',
+      emphasis: 'failed',
+      stop: 'deadline',
+      model: 'gpt-6.2-sol',
+      label: 'cancelled at its deadline',
+      clamp: null,
+    });
+    expect(JSON.stringify(node)).not.toMatch(/\d{1,2}:\d{2}/);
+    // The raw token is gone from the words, and no attempt is invented beside the one recorded.
+    expect(traceTexts(r).join(' ')).not.toContain('bridge_deadline');
+    expect(toRouteTrace(r).filter((n) => n.kind === 'attempt')).toHaveLength(1);
+    // A recorded kind the dashboard has no case for still reads verbatim, as before.
+    const other: RequestRow = {
+      ...r,
+      attemptFailures: [{ ...cut, kind: 'a_later_kind' }],
+    };
+    expect(traceTexts(other)).toContain('gpt-6.2-sol · a_later_kind');
+    // A row that is not bridged never takes the bridged wording, whatever kind it records.
+    const sync: RequestRow = { ...ROW, status: 'fallback', attemptFailures: [cut] };
+    expect(traceTexts(sync).join(' ')).toContain('bridge_deadline');
+    expect(traceTexts(sync).join(' ')).not.toContain('cancelled at its deadline');
+  });
+
+  it('reads no routing configuration, reason text or route leg', () => {
+    const want = toRouteTrace(BRIDGED);
+    // A reordered or renamed tier and any other reason text change nothing.
+    expect(
+      toRouteTrace({ ...BRIDGED, tierAssigned: 'reordered', routingReason: 'something else' }),
+    ).toEqual(want);
+    // A row that is not bridged draws no job, however its reason reads.
+    const plainBatch = toRouteTrace({ ...BRIDGED, bridge: null });
+    expect(plainBatch.map((n) => n.kind)).toEqual(['source', 'decision', 'outcome']);
+    // Attempts are never mapped onto legs, whatever an entry or the layer says.
+    const legged = toRouteTrace({
+      ...BRIDGED,
+      decisionLayer: 'cascade',
+      escalated: true,
+      attemptFailures: [entry({ model: 'model-a', leg: 'cheap' })],
+    });
+    expect(legged.map((n) => n.kind)).toEqual([
+      'source',
+      'decision',
+      'attempt',
+      'job',
+      'delivery',
+      'outcome',
+    ]);
+  });
+
+  it('says a job with no terminal time did not finish, and derives no duration', () => {
+    const r = facts({ terminalAt: null, deliveredAt: null, claimOpen: true });
+    expect(traceTexts(r)).toEqual([
+      ...SOURCE,
+      'batch job · submitted 14:02 · not finished',
+      'waiting to be collected',
+      SERVED,
+    ]);
+    expect(toRouteTrace(r)[2]).toMatchObject({ finished: null, elapsed: null });
+    expect(bridgeInspectorLines(r)?.held).toBe('not finished (submitted 14:02)');
+  });
+
+  it('reads delivery in words in each state', () => {
+    const delivery = (r: RequestRow): string | undefined =>
+      toRouteTrace(r).find((n) => n.kind === 'delivery')?.text;
+    expect(delivery(BRIDGED)).toBe('delivered 14:42');
+    expect(delivery(facts({ deliveredAt: null, claimOpen: true }))).toBe('waiting to be collected');
+    expect(delivery(facts({ deliveredAt: null, claimOpen: false }))).toBe('never delivered');
+  });
+
+  it('keeps the archived caption on a fallback row that recorded no attempt', () => {
+    const r: RequestRow = { ...BRIDGED, status: 'fallback', attemptFailures: null };
+    expect(toInspectorView(r).traceCaption).toBe(TRACE_NOT_RECORDED);
+  });
+
+  it('draws no job time as a commit time', () => {
+    const r: RequestRow = { ...BRIDGED, committedMs: null };
+    expect(traceTexts(r).join(' ')).not.toContain(COMMITTED_AT);
+    expect(toRouteTrace(r).at(-1)).toMatchObject({ kind: 'outcome', committed: null });
   });
 });

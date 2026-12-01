@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CLAUDE_CODE_PROJECT_SETTINGS_FILE,
+  CLAUDE_CODE_SETTINGS_FILE,
   HARNESS_LABELS,
   HARNESS_TYPES,
   connectionSnippet,
@@ -90,6 +92,91 @@ describe('connectionSnippet golden output', () => {
       const out = connectionSnippet(t, BASE, KEY);
       expect(out, t).toContain('from openai import OpenAI');
       expect(out, t).toContain(`base_url="${BASE}"`);
+    }
+  });
+});
+
+/** Every other harness's snippet for (BASE, KEY), captured before the `claude_code` case was
+ * added (add-bridge-dashboard): adding a harness changes nothing an existing agent was told. */
+const UNCHANGED_SNIPPETS: Record<Exclude<HarnessType, 'claude_code'>, string> = {
+  openai_sdk:
+    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="https://router.example.com/v1",\n    api_key="poly_testkey")\n# model="auto" lets the router decide',
+  anthropic_sdk:
+    'import anthropic\n\nclient = anthropic.Anthropic(\n    base_url="https://router.example.com",\n    api_key="poly_testkey")\n# model="auto" lets the router decide',
+  vercel_ai_sdk:
+    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="https://router.example.com/v1",\n    api_key="poly_testkey")\n# model="auto" lets the router decide',
+  langchain:
+    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="https://router.example.com/v1",\n    api_key="poly_testkey")\n# model="auto" lets the router decide',
+  openclaw:
+    '// ~/.openclaw/openclaw.json  (JSON5)\n{\n  models: {\n    providers: {\n      polyrouter: {\n        baseUrl: "https://router.example.com/v1",\n        apiKey: "poly_testkey",\n        api: "openai-completions",\n        models: [{ id: "auto" }],\n      },\n    },\n  },\n  agents: { defaults: { model: { primary: "polyrouter/auto" } } },\n}',
+  hermes:
+    '# ~/.hermes/config.yaml\nmodel:\n  default: auto\n  provider: custom\n  base_url: "https://router.example.com/v1"\n  api_key: "poly_testkey"',
+  curl: 'curl https://router.example.com/v1/chat/completions \\\n  -H "Authorization: Bearer poly_testkey" \\\n  -d \'{"model":"auto","messages":[...]}\'',
+};
+
+describe('the claude_code harness (add-bridge-dashboard)', () => {
+  interface Block {
+    env: { ANTHROPIC_BASE_URL: string; ANTHROPIC_AUTH_TOKEN: string };
+  }
+  const parse = (base: string, key: string): Block =>
+    JSON.parse(connectionSnippet('claude_code', base, key)) as Block;
+
+  it('is a harness type, listed after the Anthropic SDK, with the select default unchanged', () => {
+    expect(isHarnessType('claude_code')).toBe(true);
+    expect(HARNESS_LABELS.claude_code).toBe('Claude Code');
+    expect(HARNESS_TYPES.indexOf('claude_code')).toBe(HARNESS_TYPES.indexOf('anthropic_sdk') + 1);
+    expect(HARNESS_TYPES[0]).toBe('openai_sdk');
+  });
+
+  it('is a JSON env block with the origin and the token, and nothing else', () => {
+    expect(parse('https://router.example/v1', KEY)).toStrictEqual({
+      env: {
+        ANTHROPIC_BASE_URL: 'https://router.example',
+        ANTHROPIC_AUTH_TOKEN: KEY,
+      },
+    });
+  });
+
+  it('removes only a trailing /v1 from the origin', () => {
+    expect(parse('https://example.com/v1/gateway/v1', KEY).env.ANTHROPIC_BASE_URL).toBe(
+      'https://example.com/v1/gateway',
+    );
+    expect(parse('http://localhost:3000/v1', KEY).env.ANTHROPIC_BASE_URL).toBe(
+      'http://localhost:3000',
+    );
+  });
+
+  it('reads unusual values back exactly, so they cannot corrupt the block', () => {
+    const base = 'https://ex.com/a"b\\c\u00e9\u2713';
+    const key = 'poly_"quote"\\back\u00fc';
+    const block = parse(`${base}/v1`, key);
+    expect(block.env.ANTHROPIC_BASE_URL).toBe(base);
+    expect(block.env.ANTHROPIC_AUTH_TOKEN).toBe(key);
+  });
+
+  it('names no model and no API key variable, and holds no comment line', () => {
+    const out = connectionSnippet('claude_code', BASE, KEY);
+    expect(out).not.toContain('ANTHROPIC_MODEL');
+    expect(out).not.toContain('ANTHROPIC_API_KEY');
+    for (const line of out.split('\n')) expect(line).not.toMatch(/^\s*(\/\/|#)/);
+    // The only `//` a block can hold is the one inside the origin's scheme.
+    expect(connectionSnippet('claude_code', 'router.example/v1', KEY)).not.toContain('//');
+  });
+
+  it('names the file it is saved in, and the one its key must never go in', () => {
+    // The connect-agent flow's caption reads these two; the user's global file holds the key, a
+    // project's own committed file never does.
+    expect(CLAUDE_CODE_SETTINGS_FILE).toBe('~/.claude/settings.json');
+    expect(CLAUDE_CODE_PROJECT_SETTINGS_FILE).toBe('.claude/settings.json');
+    expect(CLAUDE_CODE_SETTINGS_FILE.endsWith(CLAUDE_CODE_PROJECT_SETTINGS_FILE)).toBe(true);
+  });
+
+  it('leaves the other seven snippets byte-identical', () => {
+    const others = HARNESS_TYPES.filter((t) => t !== 'claude_code');
+    expect(others).toHaveLength(7);
+    expect(Object.keys(UNCHANGED_SNIPPETS).sort()).toEqual([...others].sort());
+    for (const t of others) {
+      expect(connectionSnippet(t, BASE, KEY), t).toBe(UNCHANGED_SNIPPETS[t]);
     }
   });
 });

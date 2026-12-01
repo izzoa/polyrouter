@@ -1279,3 +1279,235 @@ describe('PricingService — refresh-run ledger + gates (add-pricing-refresh-ui)
     await expect(svc.seed()).resolves.toBeGreaterThan(0); // boot seeding exempt
   });
 });
+
+// add-bridge-dashboard design D4: the synchronous price is snapshotted beside the batch rates,
+// from the rows the batch snapshot already loaded, by `resolveForModel`'s own rule.
+describe('PricingService — resolveBatchPricing synchronous snapshot (add-bridge-dashboard)', () => {
+  type ModelContext = Parameters<PricingService['resolveForModel']>[0];
+  type Twin = Parameters<PricingService['resolveBatchPricing']>[4];
+
+  const OPENROUTER = 'https://openrouter.ai/api/v1';
+  const ANTHROPIC = 'https://api.anthropic.com/v1';
+  const UNMAPPED = 'https://reseller.example/v1';
+  const TWIN: Twin = {
+    inputPricePer1m: 1.25,
+    outputPricePer1m: 5,
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
+  };
+  const modelOf = (externalModelId: string, over: Partial<ModelContext> = {}): ModelContext => ({
+    externalModelId,
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    isFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: null,
+    ...over,
+  });
+
+  /** A catalog with the shapes the rule distinguishes: an exact row with a batch pair, one
+   * without it beside a native-family row, an absent exact row beside a native-family row, and
+   * two exact `anthropic:` rows carrying the batch pair and no batch 1-hour figure. */
+  async function setup() {
+    const store = makeStore();
+    const row = (
+      modelKey: string,
+      over: Partial<ModelPriceInput> & Pick<ModelPriceInput, 'inputPricePer1m'>,
+    ) =>
+      store.port.pricing.insertVersion({
+        modelKey,
+        outputPricePer1m: over.inputPricePer1m * 5,
+        isFree: false,
+        source: 'manual',
+        validFrom: BUNDLED_CATALOG_VERSION,
+        ...over,
+      });
+    await row('openrouter:openai/with-pair', {
+      inputPricePer1m: 3,
+      cacheReadPricePer1m: 0.3,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: 6,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+    });
+    await row('openai:with-pair', {
+      inputPricePer1m: 100,
+      batchInputPricePer1m: 50,
+      batchOutputPricePer1m: 250,
+    });
+    await row('openrouter:openai/no-pair', { inputPricePer1m: 3 });
+    await row('openai:no-pair', {
+      inputPricePer1m: 2,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+    });
+    await row('openai:absent', {
+      inputPricePer1m: 2,
+      batchInputPricePer1m: 1,
+      batchOutputPricePer1m: 5,
+    });
+    await row('anthropic:claude-hourly', {
+      inputPricePer1m: 3,
+      cacheWritePricePer1m: 3.75,
+      cacheWrite1hPricePer1m: 6.5,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+    });
+    await row('anthropic:claude-no-hourly', {
+      inputPricePer1m: 3,
+      batchInputPricePer1m: 1.5,
+      batchOutputPricePer1m: 7.5,
+    });
+    const svc = new PricingService(store.port, store.facilities, runtime, noFetch);
+    const priceAt = jest.spyOn(store.port.pricing, 'priceAt');
+    const batch = (model: ModelContext, baseUrl: string, kind = 'api_key', twin: Twin = null) =>
+      svc.resolveBatchPricing(model, baseUrl, kind, AT, twin);
+    return { svc, priceAt, batch };
+  }
+
+  it.each([
+    ['an exact row with a batch pair', 'openai/with-pair', ['openrouter:openai/with-pair']],
+    [
+      'an exact row without one (the native row is loaded)',
+      'openai/no-pair',
+      ['openrouter:openai/no-pair', 'openai:no-pair'],
+    ],
+    ['an absent exact row', 'openai/absent', ['openrouter:openai/absent', 'openai:absent']],
+  ])('adds no catalog read: %s', async (_label, externalModelId, keys) => {
+    const { priceAt, batch } = await setup();
+    const { syncSnapshot } = await batch(modelOf(externalModelId), OPENROUTER);
+    expect(syncSnapshot).not.toBeNull();
+    expect(priceAt.mock.calls.map(([key]) => key)).toEqual(keys);
+  });
+
+  it('lets the native-family row contribute only when the exact row is absent', async () => {
+    const { batch } = await setup();
+    // Loaded for the batch pair, but the exact row prices a synchronous request.
+    const withExact = await batch(modelOf('openai/no-pair'), OPENROUTER);
+    expect(withExact.snapshot).toMatchObject({ source: 'native_family', inputPricePer1m: 1 });
+    expect(withExact.syncSnapshot).toMatchObject({
+      source: 'manual',
+      modelKey: 'openrouter:openai/no-pair',
+      inputPricePer1m: 3,
+      outputPricePer1m: 15,
+      mode: 'sync',
+    });
+    const absent = await batch(modelOf('openai/absent'), OPENROUTER);
+    expect(absent.syncSnapshot).toMatchObject({
+      source: 'native_family',
+      modelKey: 'openai:absent',
+      inputPricePer1m: 2,
+      outputPricePer1m: 10,
+      mode: 'sync',
+    });
+  });
+
+  it('resolves exactly what a synchronous request would resolve, for every shape', async () => {
+    const { svc, batch } = await setup();
+    const listed = { listedInputPricePer1m: 4, listedOutputPricePer1m: 20 };
+    const own = { inputPricePer1m: 7, outputPricePer1m: 9 };
+    const table: [string, ModelContext, string, string][] = [
+      ['exact with a pair', modelOf('openai/with-pair'), OPENROUTER, 'api_key'],
+      ['exact without a pair', modelOf('openai/no-pair', listed), OPENROUTER, 'api_key'],
+      ['native only', modelOf('openai/absent'), OPENROUTER, 'api_key'],
+      ['listed only', modelOf('gpt-x', listed), UNMAPPED, 'api_key'],
+      [
+        'listed with cache rates',
+        modelOf('gpt-x', {
+          ...listed,
+          listedCacheReadPricePer1m: 0.4,
+          listedCacheWritePricePer1m: 5,
+        }),
+        UNMAPPED,
+        'api_key',
+      ],
+      ['a model-own price', modelOf('gpt-x', own), UNMAPPED, 'custom'],
+      ['an ignored model-own price', modelOf('openai/with-pair', own), OPENROUTER, 'api_key'],
+      ['local', modelOf('llama'), 'http://localhost:11434/v1', 'local'],
+      ['anthropic exact', modelOf('claude-hourly'), ANTHROPIC, 'api_key'],
+      ['nothing known', modelOf('gpt-x'), UNMAPPED, 'api_key'],
+    ];
+    for (const [label, model, baseUrl, kind] of table) {
+      const sync = await svc.resolveForModel(model, baseUrl, kind, AT);
+      const { syncSnapshot } = await batch(model, baseUrl, kind, TWIN);
+      expect({ label, snapshot: syncSnapshot }).toStrictEqual({ label, snapshot: sync });
+    }
+  });
+
+  // A catalog row always states a synchronous pair, so "a batch price and no synchronous one" is
+  // a model no catalog row prices, whose batch pair is the aggregator twin's listed rate.
+  it.each([
+    ['no price of its own', {}],
+    ['half a listed price', { listedInputPricePer1m: 4 }],
+    [
+      'a listed 0/0 that is not free',
+      { listedInputPricePer1m: 0, listedOutputPricePer1m: 0, listedIsFree: false },
+    ],
+  ] as [string, Partial<ModelContext>][])(
+    'stores an unknown synchronous price as unknown, never as the batch rate: %s',
+    async (_label, over) => {
+      const { batch } = await setup();
+      const { snapshot, syncSnapshot } = await batch(
+        modelOf('gpt-x', over),
+        UNMAPPED,
+        'api_key',
+        TWIN,
+      );
+      expect(syncSnapshot).toBeNull();
+      expect(snapshot).toMatchObject({
+        source: 'listed',
+        mode: 'batch',
+        inputPricePer1m: 1.25,
+        outputPricePer1m: 5,
+      });
+    },
+  );
+
+  it('carries a model-own price and a local price with their sources', async () => {
+    const { batch } = await setup();
+    const own = await batch(
+      modelOf('gpt-x', { inputPricePer1m: 7, outputPricePer1m: 9 }),
+      UNMAPPED,
+      'custom',
+      TWIN,
+    );
+    expect(own.syncSnapshot).toMatchObject({
+      source: 'model',
+      inputPricePer1m: 7,
+      outputPricePer1m: 9,
+      mode: 'sync',
+    });
+    const local = await batch(modelOf('llama'), 'http://localhost:11434/v1', 'local');
+    expect(local.syncSnapshot).toMatchObject({
+      source: 'local',
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      isFree: true,
+    });
+    // Batch mode resolves neither.
+    expect(local.snapshot).toBeNull();
+  });
+
+  it.each([
+    ['claude-hourly', 6.5],
+    ['claude-no-hourly', null],
+  ])(
+    'takes the synchronous 1-hour write rate from the row alone, never the computed one: %s',
+    async (externalModelId, own1h) => {
+      const { batch } = await setup();
+      const { snapshot, syncSnapshot } = await batch(modelOf(externalModelId), ANTHROPIC);
+      expect(snapshot).toMatchObject({
+        cacheWrite1hPricePer1m: 3,
+        cacheWrite1hBasis: 'documented_rule',
+      });
+      expect(syncSnapshot).toMatchObject({
+        source: 'manual',
+        cacheWrite1hPricePer1m: own1h,
+        cacheWrite1hBasis: null,
+      });
+    },
+  );
+});

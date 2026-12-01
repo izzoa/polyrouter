@@ -1591,3 +1591,245 @@ describe('the commit line on screen (record-commit-time 7.3)', () => {
     }
   });
 });
+
+/* ---- add-bridge-dashboard (task 10.3): a bridged request's job and delivery ------------ */
+
+/** A wall-clock time of the viewer's own day, so `HH:MM` reads the same in any zone. */
+const clockAt = (hours: number, minutes: number): string =>
+  new Date(2026, 11, 2, hours, minutes).toISOString();
+
+const BRIDGE_FACTS: NonNullable<RequestRow['bridge']> = {
+  submittedAt: clockAt(14, 2),
+  terminalAt: clockAt(14, 41),
+  deliveredAt: clockAt(14, 42),
+  claimOpen: false,
+  attempt: 1,
+};
+
+/** A settled bridged request: its reason text ends as a bridged one's does, and nothing may
+ * read that. */
+const bridgedRow = (
+  id: string,
+  n: number,
+  facts: Partial<NonNullable<RequestRow['bridge']>> = {},
+  over: Partial<RequestRow> = {},
+): RequestRow => ({
+  ...ROWS.batch,
+  id,
+  createdAt: at(10 + n),
+  agentLabel: 'claude-agent',
+  providerLabel: 'Anthropic',
+  modelLabel: 'claude-sonnet-5.5',
+  routingReason: 'explicit model bridge',
+  batchId: 'job-1',
+  durationMs: 39 * 60_000,
+  bridge: { ...BRIDGE_FACTS, ...facts },
+  ...over,
+});
+
+describe("a bridged request's trace draws its job and delivery (add-bridge-dashboard 10.3)", () => {
+  const JOB = 'batch job · submitted 14:02 · finished 14:41 · 39m';
+  const SERVED = 'Anthropic · claude-sonnet-5.5 · served · 39m';
+
+  it('draws source, decision, the job, its delivery and the served outcome, only the outcome lit', async () => {
+    h = await mount([bridgedRow('br-plain', 0)]);
+    const drawer = await openRow('br-plain');
+    expect(texts(drawer)).toEqual([
+      'claude-agent',
+      'router · explicit',
+      JOB,
+      'delivered 14:42',
+      SERVED,
+    ]);
+    const lis = items(drawer);
+    expect(lis.map((li) => li.dataset['kind'])).toEqual([
+      'source',
+      'decision',
+      'job',
+      'delivery',
+      'outcome',
+    ]);
+    // The provider side of the spine: the job and its delivery are branches, like an attempt.
+    for (const kind of ['job', 'delivery']) {
+      const li = lis.find((n) => n.dataset['kind'] === kind)!;
+      expect(li.querySelector('.rt-branch'), `${kind} is a branch`).not.toBeNull();
+      expect(li.classList.contains('rt-node--neutral'), `${kind} is neutral`).toBe(true);
+      expect(li.classList.contains('rt-node--lit'), `${kind} is lit`).toBe(false);
+      expect(li.getAttribute('data-series')).toBeNull();
+    }
+    // Only the served outcome is lit, and it is the one focal series.
+    expect(lis.filter((li) => li.classList.contains('rt-node--lit'))).toEqual([lis.at(-1)]);
+    expect([...drawer.querySelectorAll('[data-series="focal"]')]).toEqual([lis.at(-1)]);
+    // The job's times are figures; the words around them are not.
+    const job = lis.find((li) => li.dataset['kind'] === 'job')!;
+    expect([...job.querySelectorAll('.figure')].map((f) => f.textContent)).toEqual([
+      '14:02',
+      '14:41',
+      '39m',
+    ]);
+    // No job time is drawn as a commit.
+    expect(trace(drawer).textContent).not.toMatch(/committed|commit/);
+    expect(drawer.querySelector('[data-testid="rt-commit"]')).toBeNull();
+  });
+
+  it('draws the recorded attempts in stored order, before the job that ended the turn', async () => {
+    h = await mount([
+      bridgedRow(
+        'br-walk',
+        0,
+        {},
+        {
+          status: 'fallback',
+          attemptFailures: [
+            {
+              index: 0,
+              providerId: 'p1',
+              model: 'model-a',
+              kind: 'rate_limit',
+              status: 429,
+              dispatched: true,
+            },
+            {
+              index: 1,
+              providerId: 'p2',
+              model: 'model-b',
+              kind: 'unavailable',
+              status: 503,
+              dispatched: true,
+            },
+          ],
+        },
+      ),
+    ]);
+    const drawer = await openRow('br-walk');
+    expect(texts(drawer)).toEqual([
+      'claude-agent',
+      'router · explicit',
+      'model-a · rate_limit · HTTP 429',
+      'model-b · unavailable · HTTP 503',
+      JOB,
+      'delivered 14:42',
+      SERVED,
+    ]);
+    // Neither attempt is lit, and no attempt the row did not record is drawn.
+    expect(items(drawer).filter((li) => li.dataset['kind'] === 'attempt')).toHaveLength(2);
+    expect(items(drawer).filter((li) => li.classList.contains('rt-node--lit'))).toHaveLength(1);
+  });
+
+  it('says a job with no terminal time did not finish', async () => {
+    h = await mount([
+      bridgedRow('br-open', 0, { terminalAt: null, deliveredAt: null, claimOpen: true }),
+    ]);
+    const drawer = await openRow('br-open');
+    expect(texts(drawer).slice(2, 4)).toEqual([
+      'batch job · submitted 14:02 · not finished',
+      'waiting to be collected',
+    ]);
+    // No elapsed time is derived from the page's clock.
+    expect(items(drawer)[2]!.querySelectorAll('.figure')).toHaveLength(1);
+  });
+
+  it('reads in order for a screen reader on a never-delivered job, with the decoration hidden', async () => {
+    h = await mount([bridgedRow('br-never', 0, { deliveredAt: null, claimOpen: false })]);
+    const drawer = await openRow('br-never');
+    const list = trace(drawer);
+    expect(list.getAttribute('role')).toBe('list');
+    expect(texts(drawer).slice(2)).toEqual([JOB, 'never delivered', SERVED]);
+    for (const li of items(drawer)) {
+      expect(li.getAttribute('aria-hidden')).toBeNull();
+      const marks = [...li.querySelectorAll<HTMLElement>('.rt-spine, .rt-branch, .rt-dot')];
+      expect(marks.length).toBeGreaterThan(1);
+      for (const m of marks) {
+        expect(m.getAttribute('aria-hidden')).toBe('true');
+        expect(m.textContent).toBe('');
+      }
+      expect(li.querySelector('svg')).toBeNull();
+    }
+    // The delivery state is its words alone: no dot or colour carries it.
+    const delivery = items(drawer).find((li) => li.dataset['kind'] === 'delivery')!;
+    expect(delivery.querySelector('.rt-text')!.textContent).toBe('never delivered');
+    expect(delivery.querySelector('.rt-failure')).toBeNull();
+  });
+
+  it('draws the same final state under either motion preference, with no animation', async () => {
+    const rendered: string[] = [];
+    for (const reduce of [false, true]) {
+      h?.dispose();
+      const real = window.matchMedia;
+      // Only the reduced-motion query is answered, and nothing changes after mount.
+      window.matchMedia = ((q: string) => ({
+        matches: q.includes('prefers-reduced-motion') ? reduce : false,
+        media: q,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })) as unknown as typeof window.matchMedia;
+      try {
+        h = await mount([bridgedRow('br-motion', 0)]);
+        const drawer = await openRow('br-motion');
+        rendered.push(trace(drawer).outerHTML);
+        for (const el of [trace(drawer), ...trace(drawer).querySelectorAll<HTMLElement>('*')]) {
+          const cls = el.getAttribute('class') ?? '';
+          expect(cls, 'an animation class').not.toMatch(/anim|enter|fade|slide|draw|transition/i);
+          const cs = getComputedStyle(el);
+          expect(cs.animationName === '' || cs.animationName === 'none').toBe(true);
+          expect(el.getAttribute('style') ?? '').not.toMatch(/animation|transition/);
+        }
+      } finally {
+        window.matchMedia = real;
+      }
+    }
+    expect(rendered[0]).toBe(rendered[1]);
+  });
+
+  it('keeps the archived caption on a fallback row that recorded no attempt', async () => {
+    h = await mount([
+      bridgedRow('br-caption', 0, {}, { status: 'fallback', attemptFailures: null }),
+    ]);
+    const drawer = await openRow('br-caption');
+    expect(drawer.querySelector('.rt-caption')?.textContent).toBe(TRACE_NOT_RECORDED);
+  });
+
+  it('draws no leg row, deferral row or stopper for a bridged row, and no job for any other', async () => {
+    h = await mount([
+      bridgedRow(
+        'br-legs',
+        0,
+        {},
+        {
+          decisionLayer: 'cascade',
+          escalated: true,
+          escalationSource: 'quality_gate',
+          routeLegs: [
+            {
+              leg: 'cheap',
+              end: 'quality_failed',
+              endedMs: 800,
+              members: [],
+              deferrals: [{ index: 0, model: 'model-x', lacks: 'tools' }],
+            } as never,
+          ],
+        },
+      ),
+      { ...ROWS.batch, id: 'br-none', routingReason: 'explicit model requested bridge' },
+    ]);
+    const drawer = await openRow('br-legs');
+    const kinds = items(drawer).map((li) => li.dataset['kind']);
+    expect(kinds).not.toContain('leg');
+    expect(kinds).not.toContain('deferral');
+    expect(kinds.filter((k) => k === 'job' || k === 'delivery')).toEqual(['job', 'delivery']);
+    // A `/v1/batches` item whose reason ends in `bridge` is not bridged: it says nothing of a job.
+    const none = await openRow('br-none');
+    expect(items(none).map((li) => li.dataset['kind'])).toEqual(['source', 'decision', 'outcome']);
+    expect(none.textContent).not.toMatch(/batch job ·|never delivered|waiting to be collected/);
+  });
+
+  it('is unchanged when the tier it named has since been reordered or its reason reworded', async () => {
+    h = await mount([
+      bridgedRow('br-a', 0),
+      bridgedRow('br-b', 1, {}, { tierAssigned: 'a-tier-that-moved', routingReason: 'anything' }),
+    ]);
+    const a = texts(await openRow('br-a'));
+    const b = texts(await openRow('br-b'));
+    expect(b).toEqual(a);
+  });
+});

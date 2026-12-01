@@ -1,5 +1,10 @@
 import { userPrincipal } from '@polyrouter/shared/server';
-import { DashboardEvents, ownerKeyOf, type DashboardSubscriber } from './dashboard-events';
+import {
+  DashboardEvents,
+  ownerKeyOf,
+  type DashboardEvent,
+  type DashboardSubscriber,
+} from './dashboard-events';
 
 /** phase2-add-dashboard-event-stream: isolation lives in the FANOUT, so no event type
  * can bypass it (invariant 5). */
@@ -19,7 +24,7 @@ const A = userPrincipal('user-A');
 const B = userPrincipal('user-B');
 
 describe('DashboardEvents', () => {
-  it('delivers only an owner\'s own events — two owners never cross', () => {
+  it("delivers only an owner's own events — two owners never cross", () => {
     const bus = new DashboardEvents();
     const a = recorder();
     const b = recorder();
@@ -31,6 +36,26 @@ describe('DashboardEvents', () => {
 
     expect(a.got).toEqual(['inflight.settled']);
     expect(b.got).toEqual(['analytics.invalidated']);
+  });
+
+  // add-bridge-dashboard D13: the nudge gained `origin` and nothing else. The `Record` is
+  // exhaustive over the wire type, so a field added to it fails the typecheck here until it is
+  // argued for; the poller's e2e pins the values.
+  it('types a batch nudge as exactly seven metadata keys, beside its event name', () => {
+    type BatchNudge = Extract<DashboardEvent, { type: 'batch.updated' }>;
+    const keys: Record<Exclude<keyof BatchNudge, 'type'>, true> = {
+      id: true,
+      status: true,
+      completed: true,
+      failed: true,
+      total: true,
+      updatedAt: true,
+      origin: true,
+    };
+    expect(Object.keys(keys)).toHaveLength(7);
+    // The origin is a closed vocabulary, never a free string a label could ride in.
+    const origins: Record<BatchNudge['origin'], true> = { api: true, bridge: true };
+    expect(Object.keys(origins)).toEqual(['api', 'bridge']);
   });
 
   it('is a no-op with no subscriber, and stops after unsubscribe', () => {

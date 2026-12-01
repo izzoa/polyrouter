@@ -6,6 +6,12 @@ import {
 } from '@nestjs/common';
 import { ruleOrder } from '@polyrouter/data-plane';
 import {
+  BRIDGE_WAIT_MIN_SAMPLES,
+  type BridgeHeldView,
+  type BridgeRowFacts,
+  type BridgeSummaryView,
+} from '@polyrouter/shared';
+import {
   PERSISTENCE_PORT,
   decryptSecret,
   parseRoutingTarget,
@@ -41,6 +47,13 @@ import type {
   SummaryQueryDto,
   TimeseriesQueryDto,
 } from './analytics.dto';
+import {
+  distinctJobIds,
+  foldHeld,
+  foldWait,
+  labelWait,
+  type BridgeEntryLabels,
+} from './bridge-insights.fold';
 
 /** The auto-performance response: accessor aggregates + the resolved savings
  * presentation (USD from micros, discriminated basis) — or null savings when
@@ -100,6 +113,9 @@ const DEFAULT_REQUESTS_LIMIT = 50;
  * flag (add-body-capture; content NEVER rides the listing). */
 export type SafeRequestRow = Omit<AnalyticsRequestRow, 'ownerUserId' | 'orgId'> & {
   hasBodies: boolean;
+  /** The row's bridged job, or null for a synchronous row and a `/v1/batches` item
+   * (add-bridge-dashboard). Read from the job row, never from the reason text. */
+  bridge: BridgeRowFacts | null;
 };
 export interface RequestsPageView {
   rows: SafeRequestRow[];
@@ -350,9 +366,67 @@ export class AnalyticsService {
       principal,
       page.rows.map((r) => r.id),
     );
+    // The same shape for the bridge marker (add-bridge-dashboard D10): ONE owner-scoped read
+    // for the page's distinct job ids, and none for a page without batch rows.
+    const jobIds = distinctJobIds(page.rows);
+    const bridged =
+      jobIds.length > 0
+        ? await this.db.bridgeInsights.factsForJobs(principal, jobIds)
+        : new Map<string, BridgeRowFacts>();
     return {
-      rows: page.rows.map((r) => ({ ...toSafeRequest(r), hasBodies: withBodies.has(r.id) })),
+      rows: page.rows.map((r) => ({
+        ...toSafeRequest(r),
+        hasBodies: withBodies.has(r.id),
+        bridge: (r.batchId !== null ? bridged.get(r.batchId) : undefined) ?? null,
+      })),
       nextCursor: page.nextCursor,
+    };
+  }
+
+  /** What the bridge holds right now (add-bridge-dashboard D2). A failed read propagates: the
+   * dashboard reads it as degraded, never as "nothing is held". */
+  async bridgeHeld(principal: Principal): Promise<BridgeHeldView> {
+    const [groups, labels] = await Promise.all([
+      this.db.bridgeInsights.held(principal),
+      this.bridgeEntryLabels(principal),
+    ]);
+    return { generatedAt: new Date().toISOString(), ...foldHeld(groups, labels) };
+  }
+
+  /** The bridge over a range (add-bridge-dashboard D3, D6, D7, D18), for the bridged jobs
+   * submitted in it: the wait per entry, the recorded cost beside the stored synchronous
+   * estimate, and the spend no agent received an answer for. The range is validated before any
+   * read, and a failed read propagates, never zeros. */
+  async bridgeSummary(principal: Principal, q: SummaryQueryDto): Promise<BridgeSummaryView> {
+    const range = this.parseRange(q.from, q.to);
+    const [groups, economics, undelivered, labels] = await Promise.all([
+      this.db.bridgeInsights.waitByEntry(principal, range),
+      this.db.bridgeInsights.economics(principal, range),
+      this.db.bridgeInsights.undeliveredSpend(principal, range),
+      this.bridgeEntryLabels(principal),
+    ]);
+    const wait = foldWait(groups, BRIDGE_WAIT_MIN_SAMPLES);
+    return {
+      range: { from: range.from.toISOString(), to: range.to.toISOString() },
+      wait: {
+        minSamples: BRIDGE_WAIT_MIN_SAMPLES,
+        entries: labelWait(wait.entries, labels),
+        truncated: wait.truncated,
+      },
+      economics,
+      undelivered,
+    };
+  }
+
+  /** The owner's labels for the bridge's entries, for the held view and the summary. */
+  private async bridgeEntryLabels(principal: Principal): Promise<BridgeEntryLabels> {
+    const [providers, models] = await Promise.all([
+      this.db.providers.list(principal),
+      this.db.models.listForPrincipal(principal),
+    ]);
+    return {
+      providers: new Map(providers.map((p) => [p.id, p.name])),
+      models: new Map(models.map((m) => [m.id, m.externalModelId])),
     };
   }
 
@@ -415,7 +489,7 @@ export class AnalyticsService {
   }
 }
 
-function toSafeRequest(r: AnalyticsRequestRow): Omit<SafeRequestRow, 'hasBodies'> {
+function toSafeRequest(r: AnalyticsRequestRow): Omit<SafeRequestRow, 'hasBodies' | 'bridge'> {
   const { ownerUserId: _owner, orgId: _org, ...safe } = r;
   return safe;
 }

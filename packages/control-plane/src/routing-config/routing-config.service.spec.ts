@@ -259,7 +259,7 @@ function makePricing() {
     resolveBatchPricing: (...args) => {
       calls.push(args);
       const snapshot = snapshots.get(args[0].externalModelId) ?? null;
-      return Promise.resolve({ snapshot, maxOutputTokens: null });
+      return Promise.resolve({ snapshot, syncSnapshot: null, maxOutputTokens: null });
     },
   };
   return { pricing: pricing as PricingService, snapshots, calls };

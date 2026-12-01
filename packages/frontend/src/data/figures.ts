@@ -33,6 +33,16 @@ export const NOT_APPLICABLE = 'not applicable';
 export const PENDING = '—';
 /** The fixed label beneath a batch job's reserved ceiling. */
 export const RESERVED_LABEL = 'reserved, not spent';
+/** The fixed caption beneath a bridged job's charge computed from estimated usage
+ * (add-bridge-dashboard D8). The amount itself stays unmarked: estimated usage never marks
+ * money. */
+export const ESTIMATED_CHARGE_LABEL = 'charged at an estimate';
+/** The method of the bridge's synchronous estimate, and its limit (add-bridge-dashboard D6):
+ * the words that stand beside the two figures wherever they are drawn. */
+export const SYNC_ESTIMATE_CAPTION =
+  'Same token counts, including the cache reads and writes each turn recorded, priced at the ' +
+  'provider’s synchronous rates when the job was submitted. A synchronous call would have had ' +
+  'its own cache behaviour, so this is an estimate, not what those turns would have cost.';
 /** Retained data from a period that has ended. */
 export const EXPIRED = 'expired · awaiting refresh';
 

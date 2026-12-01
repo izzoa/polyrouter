@@ -13,6 +13,7 @@ import {
   type NormalizedRequest,
 } from '@polyrouter/data-plane';
 import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
+import type { BatchJobInsertInput } from '@polyrouter/shared/server';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { AdapterBuildError, type AdapterBuildFailure } from '../providers/adapter-builder';
 import { ProxyError, bridgeError } from '../proxy/proxy-errors';
@@ -575,6 +576,8 @@ interface ProviderFake {
   readonly twin?: boolean;
   /** Overrides on this provider's resolved batch snapshot. */
   readonly price?: Record<string, unknown>;
+  /** This provider's resolved SYNCHRONOUS snapshot; unknown by default. */
+  readonly sync?: Record<string, unknown>;
   /** The seam's declared cache levers; none by default. */
   readonly levers?: { readonly ttl: boolean; readonly cacheKey: boolean };
   /** The provider row's wire protocol; OpenAI-compatible by default. */
@@ -679,6 +682,7 @@ function walkRig(opts: WalkRigOptions) {
                 source: 'catalog',
                 ...spec.price,
               },
+        syncSnapshot: spec.sync ?? null,
         maxOutputTokens: spec.cap === undefined ? 1000 : spec.cap,
       });
     },
@@ -858,6 +862,143 @@ describe("a job's 1-hour write rate keeps its provenance (add-bridge-cache-polic
     });
     expect((r.claims[0] as { job: unknown }).job).toMatchObject(labelled);
     expect((r.hops[0] as { job: unknown }).job).toMatchObject(unlabelled(3));
+  });
+});
+
+describe('a job snapshots the synchronous price beside its batch rates (add-bridge-dashboard D4)', () => {
+  const SYNC = {
+    inputPricePer1m: 4,
+    outputPricePer1m: 16,
+    cacheReadPricePer1m: 0.4,
+    cacheWritePricePer1m: 5,
+    cacheWrite1hPricePer1m: null,
+    source: 'manual',
+  };
+  const COPIED = {
+    syncInputPriceSnapshot: 4,
+    syncOutputPriceSnapshot: 16,
+    syncCacheReadPriceSnapshot: 0.4,
+    syncCacheWritePriceSnapshot: 5,
+    syncCacheWrite1hPriceSnapshot: null,
+    syncPriceSource: 'manual',
+  };
+  const syncOf = (values: unknown) =>
+    Object.fromEntries(
+      Object.entries(values as Record<string, unknown>).filter(([key]) => key.startsWith('sync')),
+    );
+  const wire = Buffer.from(
+    JSON.stringify({
+      endpoint: '/v1/chat/completions',
+      model: 'night',
+      requests: [
+        { custom_id: 'c1', body: { messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 } },
+      ],
+    }),
+  );
+
+  /** One job of each kind the shared path serves: `POST /v1/batches`, a plain `submitOne`, a
+   * bridged claim and a hop. */
+  async function everyPath(entry: ProviderFake): Promise<unknown[]> {
+    const r = walkRig({
+      providers: { a: entry, b: entry },
+      chain: [
+        ['a', 0],
+        ['b', 2],
+      ],
+    });
+    await r.svc.submit(PRINCIPAL, AGENT, Readable.from([wire]), { setProtocol: () => undefined });
+    await r.svc.submitOne(PRINCIPAL, AGENT, input({ modelField: 'night' }));
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(0), { claim: claimFor() });
+    const {
+      bridgeKey: _k,
+      bridgeSlot: _s,
+      requestedMaxTokens: _m,
+      limits: _l,
+      ...attempt
+    } = claimFor();
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(2), {
+      hop: {
+        ...attempt,
+        previousJobId: 'job-previous',
+        turnId: 'job-previous',
+        turnStart: new Date(),
+        identicalSlots: 4,
+      },
+    });
+    return [
+      ...r.inserted,
+      (r.claims[0] as { job: unknown }).job,
+      (r.hops[0] as { job: unknown }).job,
+    ];
+  }
+
+  it('copies the six fields for every path, identically for the same model', async () => {
+    const jobs = await everyPath({ sync: SYNC });
+    expect(jobs).toHaveLength(4);
+    for (const job of jobs) expect(syncOf(job)).toStrictEqual(COPIED);
+  });
+
+  it('records an unknown synchronous price as six nulls, whatever the batch rates are', async () => {
+    for (const job of await everyPath({})) {
+      expect(job).toMatchObject({ inputPriceSnapshot: 2, outputPriceSnapshot: 8 });
+      expect(syncOf(job)).toStrictEqual({
+        syncInputPriceSnapshot: null,
+        syncOutputPriceSnapshot: null,
+        syncCacheReadPriceSnapshot: null,
+        syncCacheWritePriceSnapshot: null,
+        syncCacheWrite1hPriceSnapshot: null,
+        syncPriceSource: null,
+      });
+    }
+  });
+
+  it('leaves the ceiling to the batch rates: the synchronous price reserves nothing', async () => {
+    const ceilings = async (entry: ProviderFake) =>
+      (await everyPath(entry)).map(
+        (job) => (job as { reservedCeilingMicros: number }).reservedCeilingMicros,
+      );
+    expect(await ceilings({ sync: SYNC })).toEqual(await ceilings({}));
+  });
+
+  it('a job insert without the synchronous fields does not compile', () => {
+    const rest = {
+      id: 'job-1',
+      agentId: AGENT,
+      providerId: 'prov',
+      modelId: 'm-gpt',
+      tierAssigned: null,
+      endpoint: '/v1/chat/completions',
+      protocol: 'openai_compatible',
+      providerKind: 'api_key',
+      itemCount: 1,
+      estimatedInputTokens: 1,
+      priceMode: 'batch',
+      inputPriceSnapshot: 2,
+      outputPriceSnapshot: 8,
+      cacheReadPriceSnapshot: null,
+      cacheWritePriceSnapshot: null,
+      cacheWrite1hPriceSnapshot: null,
+      cacheWrite1hBasis: null,
+      cacheWrite1hBasisUrl: null,
+      priceVersionId: null,
+      priceSource: 'bundled',
+      reservedCeilingMicros: null,
+      completionWindowMs: 86_400_000,
+    } satisfies Omit<BatchJobInsertInput, `sync${string}`>;
+    // The positive control: the six explicit nulls complete it.
+    const complete: BatchJobInsertInput = {
+      ...rest,
+      syncInputPriceSnapshot: null,
+      syncOutputPriceSnapshot: null,
+      syncCacheReadPriceSnapshot: null,
+      syncCacheWritePriceSnapshot: null,
+      syncCacheWrite1hPriceSnapshot: null,
+      syncPriceSource: null,
+    };
+    // @ts-expect-error — required, so a submit path cannot omit the snapshot (an optional field
+    // would leave this directive unused, which fails the typecheck).
+    const without: BatchJobInsertInput = rest;
+    expect(Object.keys(complete)).toHaveLength(Object.keys(without).length + 6);
   });
 });
 

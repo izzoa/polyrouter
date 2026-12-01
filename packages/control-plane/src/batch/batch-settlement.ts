@@ -57,6 +57,28 @@ export function snapshotOf(job: BatchJobTurnRow): PriceSnapshot | null {
   };
 }
 
+/** The job's stored SYNCHRONOUS snapshot (add-bridge-dashboard D5), the twin of `snapshotOf`: it
+ * prices the estimate only, never a cost. Null when the synchronous price was unknown at
+ * submission, or the job predates the columns: no price is ever resolved for it again. */
+export function syncSnapshotOf(job: BatchJobTurnRow): PriceSnapshot | null {
+  if (job.syncInputPriceSnapshot === null || job.syncOutputPriceSnapshot === null) return null;
+  return {
+    priceVersionId: null,
+    modelKey: null,
+    inputPricePer1m: job.syncInputPriceSnapshot,
+    outputPricePer1m: job.syncOutputPriceSnapshot,
+    cacheReadPricePer1m: job.syncCacheReadPriceSnapshot,
+    cacheWritePricePer1m: job.syncCacheWritePriceSnapshot,
+    cacheWrite1hPricePer1m: job.syncCacheWrite1hPriceSnapshot,
+    // No synchronous rate is ever computed: the documented rule is a batch rate's.
+    cacheWrite1hBasis: null,
+    isFree: job.syncInputPriceSnapshot === 0 && job.syncOutputPriceSnapshot === 0,
+    source: job.syncPriceSource as PriceSnapshot['source'],
+    validFrom: null,
+    mode: 'sync',
+  };
+}
+
 export interface SettlementOutcome {
   /** Items seen in the result stream, after de-duplication by `custom_id`. */
   readonly seen: number;
@@ -64,6 +86,11 @@ export interface SettlementOutcome {
   readonly failed: number;
   /** Sum of every item's immutable cost in micro-USD: `settled_cost_micros`. */
   readonly settledCostMicros: number;
+  /** What the COMPLETED items would have cost at the job's synchronous snapshot, in micro-USD
+   * (`sync_equivalent_micros`, add-bridge-dashboard D5). An estimate and never a cost. Null when
+   * no item completed, or when any completed item cannot be compared: never zero for unknown and
+   * never a partial sum. */
+  readonly syncEquivalentMicros: number | null;
   /** The provider-error kind of the first item that settled as failed, `null` when none did. A
    * bridged job holds one item, so this is THE item's kind: the poller reads it to decide
    * whether the job's claim closes at once or keeps answering (add-batch-bridge, design D6). */
@@ -139,6 +166,7 @@ export class BatchSettlement {
   ): Promise<SettlementOutcome> {
     const principal: Principal = userPrincipal(job.ownerUserId);
     const snapshot = snapshotOf(job);
+    const syncSnapshot = syncSnapshotOf(job);
     // Missing usage falls back to the job's routing-grade aggregate, divided
     // evenly: a number on the job row, never a body (D9).
     const perItemInput =
@@ -159,6 +187,10 @@ export class BatchSettlement {
     let completed = 0;
     let failed = 0;
     let costMicros = 0;
+    // The synchronous-equivalent estimate over the completed items, kept apart from the cost:
+    // nothing below ever adds one to the other.
+    let syncMicros = 0;
+    let syncUnknown = false;
     let inserted = 0;
     let failedItemKind: ProviderErrorKind | null = null;
     let pending: RequestLogInsertInput[] = [];
@@ -186,6 +218,7 @@ export class BatchSettlement {
           completed: 0,
           failed: 0,
           settledCostMicros: 0,
+          syncEquivalentMicros: null,
           failedItemKind: null,
           inserted: 0,
           echoMismatch: true,
@@ -211,8 +244,16 @@ export class BatchSettlement {
       // The job's snapshotted UPSTREAM wire protocol prices a cache write, so a replay
       // prices under the protocol the items were sent in, whatever the provider says later.
       const cost = notBilled ? 0 : computeCost(usage, snapshot, job.protocol);
-      if (outcome.ok) completed += 1;
-      else {
+      if (outcome.ok) {
+        completed += 1;
+        // The same usage through the same cost function and cache-write rule, at the rates a
+        // synchronous call was priced at when the job was submitted. One item that cannot be
+        // compared (no synchronous rate for what it recorded, an unknown batch cost, usage the
+        // provider omitted) makes the whole estimate unknown.
+        const syncCost = computeCost(usage, syncSnapshot, job.protocol);
+        if (syncCost === null || cost === null || usage.estimated) syncUnknown = true;
+        else syncMicros += Math.round(syncCost * 1_000_000);
+      } else {
         failed += 1;
         failedItemKind ??= outcome.kind;
       }
@@ -290,6 +331,7 @@ export class BatchSettlement {
       completed,
       failed,
       settledCostMicros: costMicros,
+      syncEquivalentMicros: syncUnknown || completed === 0 ? null : syncMicros,
       failedItemKind,
       inserted,
       echoMismatch: false,

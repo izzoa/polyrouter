@@ -10,6 +10,7 @@
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from './App';
+import { NOT_BILLED_NOTE } from './data/analytics';
 import type { RequestRow } from './data/api';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
@@ -559,5 +560,212 @@ describe('latency and token counts render at one precision in the table and the 
       h.host.querySelector<HTMLButtonElement>('button.drawer-close')?.click();
       await flush();
     }
+  });
+});
+
+/* ---- add-bridge-dashboard (task 10.4): a bridged job's outcome, in the error card ------- */
+
+/** The words of design D12's table, one row per kind and per charge state. */
+const OUTCOME_WORDS = {
+  submit_lost: {
+    notBilled: ['The provider never received this job.', 'Nothing was charged.'],
+    billed: [
+      'polyrouter couldn’t confirm the provider received this job.',
+      'The provider may have run it, so the cost shown is an estimate.',
+    ],
+  },
+  submit_unresolved: {
+    notBilled: [
+      'The provider’s own listing shows this job was never created.',
+      'Nothing was charged.',
+    ],
+    billed: [
+      'polyrouter couldn’t confirm whether the provider took this job.',
+      'The provider may have run it, so the cost shown is an estimate.',
+    ],
+  },
+  provider_missing: {
+    notBilled: ['The provider was removed while this job was running.', 'Nothing was charged.'],
+    billed: [
+      'The provider was removed while this job was running.',
+      'It may have run, so the cost shown is an estimate.',
+    ],
+  },
+  expired: {
+    notBilled: [
+      'The provider didn’t run this job within its completion window.',
+      'Nothing was charged.',
+    ],
+    billed: [
+      'The provider didn’t run this job within its completion window.',
+      'The cost shown is an estimate.',
+    ],
+  },
+  // BR-5's own cut at an attempt's deadline (task 10.5). Recorded not billed today, so its
+  // billed rows are stated, not reached: the charge sentence still follows the row.
+  bridge_deadline: {
+    notBilled: [
+      'polyrouter cancelled this job because the provider hadn’t finished it before the deadline.',
+      'Nothing was charged.',
+    ],
+    billed: [
+      'polyrouter cancelled this job because the provider hadn’t finished it before the deadline.',
+      'The cost shown is an estimate.',
+    ],
+  },
+} as const;
+
+const JOB_FACTS: NonNullable<RequestRow['bridge']> = {
+  submittedAt: new Date(2026, 11, 2, 14, 2).toISOString(),
+  terminalAt: new Date(2026, 11, 2, 14, 7).toISOString(),
+  deliveredAt: null,
+  claimOpen: false,
+  attempt: 1,
+};
+
+/** A settled error row of a batch job, bridged unless `bridge` is overridden to null. */
+const jobError = (
+  id: string,
+  n: number,
+  kind: string,
+  billed: boolean | null,
+  over: Partial<RequestRow> = {},
+): RequestRow => ({
+  ...BASE,
+  id,
+  createdAt: new Date(Date.parse('2026-12-02T15:00:00Z') - n * 1000).toISOString(),
+  status: 'error',
+  escalated: false,
+  cacheReadTokens: null,
+  cacheWriteTokens: null,
+  cacheReadPriceSnapshot: null,
+  cacheWritePriceSnapshot: null,
+  attemptFailures: null,
+  hasBodies: false,
+  errorKind: kind,
+  errorStatus: null,
+  errorMessage: null,
+  errorRequestId: null,
+  errorMarkers: null,
+  batchId: `job-${id}`,
+  priceMode: 'batch',
+  priceSource: 'bundled',
+  priceEstimated: false,
+  usageEstimated: true,
+  attemptCostMicros: 0,
+  billed,
+  cost: billed === false ? 0 : 0.0042,
+  bridge: JOB_FACTS,
+  ...over,
+});
+
+describe("a bridged job's outcome is worded in the error card (add-bridge-dashboard 10.4)", () => {
+  let h: Harness | null = null;
+  afterEach(() => {
+    h?.dispose();
+    h = null;
+  });
+
+  const openRow = async (id: string): Promise<HTMLElement> => {
+    h!.store.select(id);
+    await flush();
+    return h!.host.querySelector<HTMLElement>('#inspector-drawer')!;
+  };
+  const card = (drawer: HTMLElement): HTMLElement =>
+    drawer.querySelector<HTMLElement>('[data-testid="inspector-error"]')!;
+  const at = (drawer: HTMLElement, id: string): HTMLElement | null =>
+    drawer.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+
+  const GRID = (Object.keys(OUTCOME_WORDS) as (keyof typeof OUTCOME_WORDS)[]).flatMap((kind) =>
+    ([false, true, null] as const).map((billed) => [kind, billed] as const),
+  );
+
+  it.each(GRID)(
+    'words %s, billed %s: the sentence, what was charged, and the recorded kind in Mono',
+    async (kind, billed) => {
+      h = await mountRequests([jobError('o1', 0, kind, billed)]);
+      const drawer = await openRow('o1');
+      const [headline, detail] = OUTCOME_WORDS[kind][billed === false ? 'notBilled' : 'billed'];
+      expect(at(drawer, 'bridged-headline')!.textContent).toBe(headline);
+      expect(at(drawer, 'bridged-detail')!.textContent).toBe(detail);
+      // The recorded kind stays visible, as an identifier: Mono, in the failure red.
+      const raw = at(drawer, 'bridged-kind')!;
+      expect(raw.textContent).toBe(kind);
+      expect(raw.classList.contains('mono')).toBe(true);
+      expect(card(drawer).textContent).toContain(kind);
+      // The sentence is prose, not Mono, and the card draws no `kind · HTTP` headline.
+      expect(at(drawer, 'bridged-headline')!.classList.contains('mono')).toBe(false);
+      expect(card(drawer).textContent).not.toMatch(/HTTP/);
+      // Nothing was charged only where the row says it was not billed.
+      expect(/nothing was charged/i.test(detail)).toBe(billed === false);
+      // The fixed note, which says the call was never sent or was rejected, is not shown; a
+      // not-billed row's receipt note is the detail in its place.
+      expect(drawer.textContent).not.toContain(NOT_BILLED_NOTE);
+      expect(drawer.textContent).not.toContain('never sent or was rejected');
+      const note = at(drawer, 'not-billed-note');
+      if (billed === false) expect(note?.textContent).toBe(detail);
+      else expect(note).toBeNull();
+      // The user-facing words never say `claim`.
+      expect(drawer.textContent).not.toMatch(/claim/i);
+    },
+  );
+
+  it('keeps the row’s cost and its estimated-usage markers as the figure states define them', async () => {
+    h = await mountRequests([
+      jobError('o-free', 0, 'submit_lost', false),
+      jobError('o-est', 1, 'submit_lost', true),
+    ]);
+    // Not billed: `$0 · not billed`, in both halves of Ink 2, and the counts still say their usage
+    // was estimated.
+    const free = await openRow('o-free');
+    expect(partsOf(at(free, 'inspector-total-cost')!)).toEqual([
+      ['$0 ·', 'var(--text2)'],
+      ['not billed', 'var(--text2)'],
+    ]);
+    expect(usageMarker(at(free, 'inspector-input-tokens')!)).not.toBeNull();
+    // Billed: the estimate stays an amount in Ink, the usage marker on the counts, and the usage
+    // note (a billed row's own) under the receipt.
+    h.host.querySelector<HTMLButtonElement>('button.drawer-close')?.click();
+    await flush();
+    const est = await openRow('o-est');
+    expect(partsOf(at(est, 'inspector-total-cost')!)).toEqual([['$0.0042', '']]);
+    expect(usageMarker(at(est, 'inspector-input-tokens')!)).not.toBeNull();
+    expect(est.textContent).toContain('Provider omitted usage — token counts are estimated.');
+  });
+
+  it('leaves every other row as before, byte for byte', async () => {
+    // A synchronous error, a `/v1/batches` item that expired, and a bridged row whose kind is a
+    // provider's own rejection: each keeps the raw `kind · HTTP` headline and the fixed note.
+    const sync = jobError('x-sync', 0, 'submit_lost', false, {
+      bridge: null,
+      batchId: null,
+      priceMode: null,
+      errorStatus: 400,
+    });
+    const api = jobError('x-api', 1, 'expired', false, { bridge: null, errorStatus: 408 });
+    const rejected = jobError('x-rejected', 2, 'upstream_rejected', false, { errorStatus: 400 });
+    h = await mountRequests([sync, api, rejected]);
+    for (const [row, headline] of [
+      [sync, 'submit_lost · HTTP 400'],
+      [api, 'expired · HTTP 408'],
+      [rejected, 'upstream_rejected · HTTP 400'],
+    ] as const) {
+      const drawer = await openRow(row.id);
+      expect(card(drawer).textContent, row.id).toContain(headline);
+      expect(
+        drawer.querySelector(
+          '[data-testid="bridged-outcome"], [data-testid="bridged-headline"], [data-testid="bridged-detail"], [data-testid="bridged-kind"]',
+        ),
+        row.id,
+      ).toBeNull();
+      expect(at(drawer, 'not-billed-note')!.textContent, row.id).toBe(NOT_BILLED_NOTE);
+    }
+    // The card of the bridged row equals its non-bridged twin's, markup and all.
+    const twin = { ...rejected, id: 'x-twin', bridge: null };
+    h.dispose();
+    h = await mountRequests([rejected, twin]);
+    const a = card(await openRow('x-rejected')).outerHTML;
+    const b = card(await openRow('x-twin')).outerHTML;
+    expect(a).toBe(b);
   });
 });

@@ -21,7 +21,7 @@ import { App } from './App';
 import type { BatchJobDto, RequestRow } from './data/api';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
-import { FakeApiClient } from './test/fakeClient';
+import { DEFAULT_SESSION, FakeApiClient } from './test/fakeClient';
 
 const flush = async (): Promise<void> => {
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
@@ -31,6 +31,7 @@ const job = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto => ({
   origin: 'api',
   upstreamIdWithheld: false,
   claimOpen: false,
+  deliveredAt: null,
   id,
   upstreamBatchId: `up-${id}`,
   status: 'in_progress',
@@ -48,6 +49,7 @@ const job = (id: string, over: Partial<BatchJobDto> = {}): BatchJobDto => ({
   terminalAt: null,
   reservedCeilingMicros: 25_000,
   settledCostMicros: null,
+  costEstimated: false,
   resultsExpireAt: null,
   errorKind: null,
   ...over,
@@ -412,6 +414,117 @@ describe('settled batch items and the Mode filter (5.4)', () => {
         JSON.stringify(fake.callLog.filter((c) => c.method === 'requests').at(-1)!.args),
       ).not.toContain('mode');
       expect(batchRows(h.host)).toHaveLength(1);
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+/** add-bridge-dashboard task 10.1: a bridged job's live row says so, from the job read's `origin`
+ * and never from its text. The Requests page and the Overview card draw one component, so both
+ * are pinned here. */
+describe('a bridged job reads as bridged wherever its live row is drawn (add-bridge-dashboard 10.1)', () => {
+  const marker = (rowEl: HTMLElement): HTMLElement | null =>
+    rowEl.querySelector<HTMLElement>('[data-testid="batch-bridged"]');
+  const labelsOf = (rowEl: HTMLElement): string[] =>
+    [...rowEl.querySelectorAll('.rs-cell')].map(
+      (c) => c.querySelector('.rs-cell-label')?.textContent ?? '',
+    );
+  const pair = (): FakeApiClient =>
+    new FakeApiClient({
+      batchJobs: [
+        job('held-1', { origin: 'bridge', tierAssigned: 'batch' }),
+        job('api-1', { origin: 'api' }),
+      ],
+    });
+  const rowFor = (host: HTMLElement, id: string): HTMLElement =>
+    batchRows(host).find((r) => r.dataset['batchRow'] === id)!;
+
+  it.each(['Requests', 'Overview'] as const)(
+    'A held bridged job is recognisable in the live band: the %s page',
+    async (page) => {
+      const h = await mount(pair(), page);
+      try {
+        expect(batchRows(h.host)).toHaveLength(2);
+        const bridged = marker(rowFor(h.host, 'held-1'));
+        expect(bridged, 'the bridged row carries no marker').not.toBeNull();
+        // Words, in the neutral static chip family: never an accent tone, never colour alone.
+        expect(bridged!.textContent?.trim()).toBe('Bridged');
+        expect(bridged!.classList.contains('chip')).toBe(true);
+        expect(bridged!.getAttribute('style') ?? '').not.toMatch(/accent|4F5DFF|indigo/i);
+        // A `/v1/batches` job's row carries none, and there is exactly one marker in the band.
+        expect(marker(rowFor(h.host, 'api-1'))).toBeNull();
+        expect(h.host.querySelectorAll('[data-testid="batch-bridged"]')).toHaveLength(1);
+        // It sits in the Status cell, under the status line, in that one cell.
+        const status = [...rowFor(h.host, 'held-1').querySelectorAll('.rs-cell')].find(
+          (c) => c.querySelector('.rs-cell-label')?.textContent === 'Status',
+        )!;
+        expect(status.contains(bridged)).toBe(true);
+        expect(status.textContent).toMatch(/In progress[\s\S]*Bridged/);
+      } finally {
+        h.dispose();
+      }
+    },
+  );
+
+  it.each(['Requests', 'Overview'] as const)(
+    'The marker moves no column: the %s row keeps its cells, in order',
+    async (page) => {
+      const h = await mount(pair(), page);
+      try {
+        const bridged = labelsOf(rowFor(h.host, 'held-1'));
+        const plain = labelsOf(rowFor(h.host, 'api-1'));
+        expect(bridged.length).toBeGreaterThan(0);
+        expect(bridged).toEqual(plain);
+        // One marker is one more line of the Status cell, not a cell of its own.
+        expect(
+          marker(rowFor(h.host, 'held-1'))!.closest('.rs-cell')!.querySelector('.rs-cell-label')
+            ?.textContent,
+        ).toBe('Status');
+      } finally {
+        h.dispose();
+      }
+    },
+  );
+
+  it('reads the marker from the job read, never from the text of its other fields', async () => {
+    const h = await mount(
+      new FakeApiClient({
+        batchJobs: [
+          // Every text field of an API job says "bridge"; only `origin` decides.
+          job('texty', {
+            origin: 'api',
+            modelLabel: 'bridge model',
+            tierAssigned: 'bridge',
+            providerLabel: 'bridge provider',
+            errorKind: 'bridge_deadline',
+          }),
+          // A bridged job whose text mentions nothing of the kind still carries it.
+          job('quiet', { origin: 'bridge', modelLabel: 'plain', tierAssigned: 'nightly' }),
+        ],
+      }),
+    );
+    try {
+      expect(marker(rowFor(h.host, 'texty'))).toBeNull();
+      expect(marker(rowFor(h.host, 'quiet'))).not.toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("The marker follows the owner's data only: an account change clears the row and its marker", async () => {
+    const fake = pair();
+    const h = await mount(fake);
+    try {
+      expect(h.host.querySelectorAll('[data-testid="batch-bridged"]')).toHaveLength(1);
+      // The next owner's read fails, so nothing but a row the boundary left behind could show.
+      fake.batchesFailure = Object.assign(new Error('down'), { status: 503 }) as never;
+      fake.session = { ...DEFAULT_SESSION, userId: 'user-B', email: 'b@x.test' };
+      await h.store.bootstrap();
+      await flush();
+      expect(batchRows(h.host), "the previous owner's rows survived the switch").toHaveLength(0);
+      expect(h.host.querySelector('[data-testid="batch-bridged"]')).toBeNull();
+      expect(h.store.state.batchRows).toEqual([]);
     } finally {
       h.dispose();
     }

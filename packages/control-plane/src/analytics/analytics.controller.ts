@@ -1,4 +1,5 @@
 import { Controller, Delete, Get, Header, Param, Query } from '@nestjs/common';
+import type { BridgeHeldView, BridgeSummaryView } from '@polyrouter/shared';
 import type { InflightSnapshot, Principal } from '@polyrouter/shared/server';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { InflightRegistry } from '../inflight/inflight-registry';
@@ -52,6 +53,26 @@ export class AnalyticsController {
   @Header('Cache-Control', 'no-store')
   inflightSnapshot(@CurrentPrincipal() principal: Principal): Promise<InflightSnapshot> {
     return this.inflight.list(principal);
+  }
+
+  /** add-bridge-dashboard: what the batch bridge holds right now — owner-scoped, `no-store`,
+   * no parameters. A failed read is a server error, never zeros. */
+  @Get('bridge/held')
+  @Header('Cache-Control', 'no-store')
+  bridgeHeld(@CurrentPrincipal() principal: Principal): Promise<BridgeHeldView> {
+    return this.svc.bridgeHeld(principal);
+  }
+
+  /** add-bridge-dashboard: the bridged wait per entry, the recorded cost beside a stored
+   * synchronous estimate and the undelivered spend over a range — owner-scoped, `no-store`. A
+   * non-ISO bound is a 400, a bad window a 422, a failed read a server error. */
+  @Get('bridge/summary')
+  @Header('Cache-Control', 'no-store')
+  bridgeSummary(
+    @CurrentPrincipal() principal: Principal,
+    @Query() q: SummaryQueryDto,
+  ): Promise<BridgeSummaryView> {
+    return this.svc.bridgeSummary(principal, q);
   }
 
   /** add-body-capture: the inspector's lazily-fetched payloads — decrypt-on-

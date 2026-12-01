@@ -40,6 +40,22 @@ describe('the bridge recipes — one source for the dashboard and the docs', () 
     }
   });
 
+  it('opens a claude_code agent on the Claude Code recipe, and moves no other harness', () => {
+    expect(bridgeRecipeKeyFor('claude_code')).toBe('claude_code');
+    // add-bridge-dashboard: every other harness's first recipe is what it was before the
+    // `claude_code` harness joined, and every member of the list resolves to one.
+    expect(Object.fromEntries(HARNESS_TYPES.map((h) => [h, bridgeRecipeKeyFor(h)]))).toStrictEqual({
+      openai_sdk: 'openai_sdk',
+      anthropic_sdk: 'anthropic_sdk',
+      claude_code: 'claude_code',
+      vercel_ai_sdk: 'vercel_ai_sdk',
+      langchain: 'langchain',
+      openclaw: BRIDGE_CONTRACT_KEY,
+      hermes: BRIDGE_CONTRACT_KEY,
+      curl: BRIDGE_CONTRACT_KEY,
+    });
+  });
+
   it('opens a harness it does not know on the contract, never on nothing', () => {
     expect(bridgeRecipeKeyFor('a_harness_from_a_newer_server')).toBe(BRIDGE_CONTRACT_KEY);
     expect(bridgeRecipeKeyFor('')).toBe(BRIDGE_CONTRACT_KEY);

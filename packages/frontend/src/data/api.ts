@@ -1,6 +1,9 @@
 import type {
   AttemptFailureEntry,
   BatchJobOrigin,
+  BridgeHeldView,
+  BridgeRowFacts,
+  BridgeSummaryView,
   CacheWrite1hBasis,
   HarnessType,
   RouteLeg,
@@ -10,6 +13,10 @@ import type {
 } from '@polyrouter/shared';
 import { API_BASE, PROXY_BASE } from './catalog';
 import { validBudgetProgressIds, type BudgetProgressResponse } from '@polyrouter/shared';
+
+/** The bridge's operating-view contracts (add-bridge-dashboard): one definition for the server
+ * that answers and the pages that draw. */
+export type { BridgeHeldView, BridgeRowFacts, BridgeSummaryView };
 
 /**
  * Typed `fetch` layer over the real backend (#18). Everything is same-origin in
@@ -1039,6 +1046,9 @@ export interface RequestRow {
   /** add-body-capture: this request has stored bodies (content NEVER rides the
    * listing — the inspector fetches lazily via `requestBodies`). */
   hasBodies: boolean;
+  /** add-bridge-dashboard: the job of a bridged row, read from the job itself and never from
+   * the reason text; null for a synchronous row and for a `/v1/batches` item. */
+  bridge: BridgeRowFacts | null;
 }
 
 /** The auto-performance aggregation (add-auto-performance-view) — the AR-3
@@ -1246,9 +1256,12 @@ export interface BatchJobDto {
   /** True while `upstreamBatchId` is withheld because the provider match is unverified. */
   upstreamIdWithheld: boolean;
   /** Whether the agent's retries still reach this job: true while a bridged job's claim is
-   * open, false once it closed and on every `/v1/batches` job. The only claim state a read
-   * carries. */
+   * open, false once it closed and on every `/v1/batches` job. Beyond it and the turn fields,
+   * `deliveredAt` is the one claim fact a read carries. */
   claimOpen: boolean;
+  /** add-bridge-dashboard: when an answer about a bridged job finished reaching its agent, an
+   * error answer included; null for none yet and on every `/v1/batches` job. */
+  deliveredAt: string | null;
   status: string;
   terminal: boolean;
   endpoint: string;
@@ -1265,16 +1278,37 @@ export interface BatchJobDto {
   /** µ$ reserved while the job is live; null once terminal. A reservation is
    * never rendered as spend (D13). */
   reservedCeilingMicros: number | null;
+  /** µ$ settled, once terminal. For a bridged job that settled no item this is what the ledger
+   * charged it, and null when that is unknown, never zero (add-bridge-dashboard). */
   settledCostMicros: number | null;
+  /** True only when `settledCostMicros` is a charge above zero computed from estimated usage. */
+  costEstimated: boolean;
   /** When the UPSTREAM stops serving results; null = the provider states none,
    * which the UI shows as "retention unknown" rather than inventing a date. */
   resultsExpireAt: string | null;
   errorKind: string | null;
+  /** A bridged job's turn, its first attempt's job id; absent on a `/v1/batches` job. */
+  turnId?: string;
+  /** Which attempt of its turn a bridged job is, from 1; absent on a `/v1/batches` job. */
+  attempt?: number;
 }
 
 export interface BatchJobsPage {
   rows: BatchJobDto[];
   nextCursor: string | null;
+}
+
+/** The batch listing's origin filter. `all` is the dashboard's own word for "no filter": it
+ * sends no parameter (add-bridge-dashboard). */
+export type BatchOriginFilter = 'all' | BatchJobOrigin;
+
+/** A `GET /batches` query. `origin` is applied server-side, inside the owner's own jobs, so a
+ * matching job beyond the page's newest rows is never hidden. */
+export interface BatchesQuery {
+  active?: boolean;
+  limit?: number;
+  cursor?: string;
+  origin?: BatchOriginFilter;
 }
 
 /** Micros-exact total request cost = served `cost` (µ$) + this request's attempt
@@ -1441,8 +1475,13 @@ export interface ApiClient {
   inflight(): Promise<InflightSnapshot>;
   /** add-batch-inference: the owner's batch jobs. `active` is the live-row band's
    * authoritative read; the full listing pages by cursor. */
-  batches(query?: { active?: boolean; limit?: number; cursor?: string }): Promise<BatchJobsPage>;
+  batches(query?: BatchesQuery): Promise<BatchJobsPage>;
   cancelBatch(id: string): Promise<BatchJobDto>;
+  /** add-bridge-dashboard: what the batch bridge holds right now. */
+  bridgeHeld(): Promise<BridgeHeldView>;
+  /** add-bridge-dashboard: the bridge over a range: wait per entry, recorded cost beside a
+   * stored synchronous estimate, and spend no agent received an answer for. */
+  bridgeSummary(range: AnalyticsRangeParams): Promise<BridgeSummaryView>;
   bodyCaptureStatus(): Promise<BodyCaptureStatus>;
   bodyCaptureUpdate(patch: {
     mode?: 'off' | 'errors_only' | 'all';
@@ -1774,10 +1813,16 @@ export const realClient: ApiClient = {
         active: query.active === true ? '1' : undefined,
         limit: query.limit,
         cursor: query.cursor,
+        origin: query.origin === 'all' ? undefined : query.origin,
       })}`,
     ),
   cancelBatch: (id) =>
     http<BatchJobDto>(`${API_BASE}/batches/${encodeURIComponent(id)}/cancel`, jsonInit('POST', {})),
+  bridgeHeld: () => http<BridgeHeldView>(`${API_BASE}/analytics/bridge/held`),
+  bridgeSummary: (range) =>
+    http<BridgeSummaryView>(
+      `${API_BASE}/analytics/bridge/summary${queryString({ from: range.from, to: range.to })}`,
+    ),
   bodyCaptureStatus: () => http<BodyCaptureStatus>(`${API_BASE}/body-capture`),
   bodyCaptureUpdate: (patch) =>
     http<BodyCaptureStatus>(`${API_BASE}/body-capture`, jsonInit('PATCH', patch)),

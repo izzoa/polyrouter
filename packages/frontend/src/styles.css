@@ -2962,6 +2962,268 @@ button:disabled[aria-busy='true'] {
   height: 24px;
 }
 
+/* ---- the bridge's surfaces on the Batches page (add-bridge-dashboard D17) ----
+ *
+ * The origin and range controls, the held band and the two cards above the batch table. No
+ * indigo (the page's one series stays the progress fill), no fixed width, and every template
+ * here in a class a query can reach. Declared before the narrow block, whose overrides win.
+ */
+.rs-batch-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.rs-batch-origin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* The query container is this wrapper, as wide as the page's content, so the wait rows become
+   records at the same shared stack width the table does. */
+.rs-bridge {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  container-type: inline-size;
+  container-name: rs-bridge;
+}
+.rs-bridge-cards {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+.rs-bridge-cards > * {
+  min-width: 0;
+}
+.rs-bridge-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.rs-bridge-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+.rs-bridge-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rs-bridge-reserved {
+  display: flex;
+  flex-direction: column;
+}
+.rs-bridge-stale {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.rs-bridge-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* An entry's counts take a line of their own where its name leaves them no room. */
+.rs-bridge-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+  font:
+    400 0.75rem/1rem 'Geist',
+    sans-serif;
+}
+.rs-bridge-entry-name {
+  flex: 1 1 24ch;
+  color: var(--text);
+}
+.rs-bridge-more {
+  align-self: flex-start;
+}
+/* A card's money and waits: 15px tabular figures, never cut mid-figure. */
+.bridge-figure {
+  margin: 0;
+  font:
+    500 0.9375rem/1.25rem 'Geist',
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+/* Wait by entry. A row is no box of its own here, so every row's figures share the grid's
+   columns; the entry gives up width first (`minmax(0, 1fr)`). */
+.rs-wait-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(4, max-content);
+  align-items: baseline;
+  gap: 4px 12px;
+  font:
+    400 0.75rem/1rem 'Geist',
+    sans-serif;
+}
+.rs-wait-head,
+.rs-wait-row {
+  display: contents;
+}
+.rs-wait-head > * {
+  font:
+    500 0.6875rem/1rem 'Geist',
+    sans-serif;
+  color: var(--text3);
+}
+.rs-wait-head > :not(:first-child),
+.rs-wait-value {
+  text-align: right;
+}
+.rs-wait-entry {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.rs-wait-tail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border2);
+}
+/* Visually hidden under the column head, which says the same: the label a record shows. */
+.rs-wait-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+/* Below the shared stack width (`table-stack`, 640px) each row is a record: the entry on its
+   own line, then every figure under its visible label. */
+@container rs-bridge (width < 640px) {
+  .rs-wait-grid {
+    display: block;
+  }
+  .rs-wait-head {
+    display: none;
+  }
+  .rs-wait-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 16px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border2);
+  }
+  .rs-wait-entry {
+    flex: 1 1 100%;
+  }
+  .rs-wait-value {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+  }
+  .rs-wait-value:empty {
+    display: none;
+  }
+  .rs-wait-label {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    color: var(--text3);
+  }
+  .rs-wait-tail {
+    flex: 1 1 100%;
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+}
+/* The cost card: a label beside its figure, the figure on a line of its own when they do not
+   both fit. */
+.rs-cost-figures {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+.rs-cost-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.rs-cost-line > :first-child {
+  flex: 1 1 20ch;
+  min-width: 0;
+}
+.rs-cost-line > :last-child {
+  margin-left: auto;
+}
+.rs-cost-amounts {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+}
+.rs-cost-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rs-cost-undelivered {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border2);
+}
+
+/* The connect-agent flow's disclosure (add-bridge-dashboard D15), under a new agent's snippet in
+   the key-reveal modal and in onboarding step 1: one recipe, collapsed, so the shown-once key
+   stays the first thing read. The summary is the 24px target floor, and 44px in the comfort
+   blocks below. This block sits ABOVE them on purpose: a later rule of the same specificity
+   would outrank their `min-height` (measured at 390 and 320, `browser/responsive.spec.ts`). The
+   caption under the snippet breaks inside a long path rather than overflowing. */
+.br-connect {
+  min-width: 0;
+}
+.br-connect > summary {
+  padding: 4px 0;
+  min-height: 24px;
+  cursor: pointer;
+  color: var(--text);
+}
+.br-connect-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 0;
+  min-width: 0;
+}
+.connect-caption {
+  margin: 0;
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
 @media (max-width: 768px) {
   /* Implicit flex rows stack or wrap. Opt-in per site — some rows must stay rows
      (a status dot beside its label, an icon beside its title). */
@@ -2974,6 +3236,11 @@ button:disabled[aria-busy='true'] {
   .rs-grid-label,
   .rs-grid-main-side {
     grid-template-columns: 1fr;
+  }
+  /* The Batches controls stack: the origin, then the range (add-bridge-dashboard D17). */
+  .rs-batch-controls {
+    flex-direction: column;
+    align-items: flex-start;
   }
   .rs-grid-3,
   .rs-grid-4 {
@@ -3065,7 +3332,8 @@ button:disabled[aria-busy='true'] {
      target by on-scale padding and a floor, never the centring flex above, so the summary keeps
      its native marker. */
   .pu-graph-buckets > summary,
-  .br-section > summary {
+  .br-section > summary,
+  .br-connect > summary {
     padding: 12px 0;
     min-height: 44px;
   }
@@ -3481,7 +3749,8 @@ button:disabled[aria-busy='true'] {
     min-height: 44px;
   }
   .pu-graph-buckets > summary,
-  .br-section > summary {
+  .br-section > summary,
+  .br-connect > summary {
     padding: 12px 0;
     min-height: 44px;
   }

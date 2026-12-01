@@ -93,6 +93,7 @@ export const NOT_A_SPACE: Readonly<Record<string, string>> = {
   '.ar-fieldlabel': 'visually hidden: the clip idiom',
   '.ar-act-label': 'visually hidden: the clip idiom',
   '.tm-label': 'visually hidden: the clip idiom',
+  '.rs-wait-label': 'visually hidden: the clip idiom (add-bridge-dashboard)',
   '.ar-note-link':
     "a negative block margin handing the target floor's surplus back to its line (a target, not a space)",
   '.rs-docked':

@@ -204,7 +204,8 @@ function ipToBigInt(addr: string, family: Family): bigint {
   const h: string[] = head ? head.split(':').filter(Boolean) : [];
   const t: string[] | null =
     tail === undefined ? null : tail ? tail.split(':').filter(Boolean) : [];
-  const fill: string[] = t === null ? [] : Array.from({ length: 8 - h.length - t.length }, () => '0');
+  const fill: string[] =
+    t === null ? [] : Array.from({ length: 8 - h.length - t.length }, () => '0');
   const groups: string[] = t === null ? h : [...h, ...fill, ...t];
   return groups.reduce((acc, g) => (acc << 16n) + BigInt(parseInt(g || '0', 16)), 0n);
 }
@@ -247,7 +248,8 @@ export function assertEndpointsSafe(endpoints: AllowedEndpoint[] | undefined): v
     // (`%eth0`) — so noncanonical/scoped inputs are a typed rejection, never a
     // parser `RangeError` reaching the caller (codex r2).
     const slash = e.cidr.split('/');
-    if (slash.length !== 2 || e.cidr.includes('%') || !/^\d+$/.test(slash[1] ?? '')) throw invalid();
+    if (slash.length !== 2 || e.cidr.includes('%') || !/^\d+$/.test(slash[1] ?? ''))
+      throw invalid();
     const addr = slash[0]!;
     const prefix = Number(slash[1]!);
     const family = familyOf(addr);

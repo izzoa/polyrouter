@@ -24,7 +24,13 @@ import {
   BATCH_JOB_STATUSES,
   BATCH_JOB_TERMINAL_STATUSES,
 } from '../../batch-jobs';
-import { DEFAULT_TIER_KEY, TIER_INTERACTIVE_MODES } from '../../routing-constants';
+import {
+  DEFAULT_TIER_KEY,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  TIER_INTERACTIVE_MODES,
+} from '../../routing-constants';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -488,6 +494,13 @@ export const tiers = pgTable(
     // still answer a lookup. It lets a tier switched back to `refuse` keep re-attaching to
     // work already bought until then (D7), and is only ever raised by the bridge.
     bridgeDrainUntil: timestamp('bridge_drain_until', { withTimezone: true }),
+    // How long a non-final attempt of a bridged turn may run before it is cancelled and the
+    // next reserved entry is tried (add-bridge-fallback, design D13). NOT NULL with a default,
+    // so the migration needs no backfill; an attempt stores its own computed deadline, so a
+    // later change here rewrites none.
+    bridgeAttemptDeadlineMs: integer('bridge_attempt_deadline_ms')
+      .default(TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS)
+      .notNull(),
     createdAt: createdAt(),
   },
   (t) => [
@@ -503,6 +516,10 @@ export const tiers = pgTable(
     check(
       'tier_default_never_bridged',
       sql`${t.key} <> ${sql.raw(`'${DEFAULT_TIER_KEY}'`)} OR ${t.interactiveMode} = 'refuse'`,
+    ),
+    check(
+      'tier_bridge_attempt_deadline_range',
+      sql`${t.bridgeAttemptDeadlineMs} BETWEEN ${sql.raw(String(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS))} AND ${sql.raw(String(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS))}`,
     ),
   ],
 );
@@ -1464,6 +1481,23 @@ export const batchJobs = pgTable(
     bridgeClosedAt: timestamp('bridge_closed_at', { withTimezone: true }),
     // Set on a match adoption (D10) until the `custom_id` echo verifies.
     bridgeEchoUnverified: boolean('bridge_echo_unverified').default(false).notNull(),
+    // The bridge's fallback walk (add-bridge-fallback, design D1). One client request is a TURN
+    // and each batch job it submits is an attempt. None of these five is prompt-derived: an id,
+    // two small numbers and two instants. All are NULL on an `api` row, and NO check ties them
+    // to `origin = 'bridge'`, so an older image's bridged insert keeps working.
+    //
+    // The turn id: the FIRST attempt's job id, carried by every attempt of the turn. NULL on a
+    // bridged row reads as the row's own single-attempt turn (`turnOf`).
+    bridgeTurnId: text('bridge_turn_id'),
+    // 1-based attempt number. No CHECK (a violation would print the failing row, digest
+    // included, in the server log): the inserter validates `1..MAX_MODELS_PER_TIER`.
+    bridgeAttempt: smallint('bridge_attempt'),
+    // The `routing_entry.position` this attempt was submitted to, snapshotted.
+    bridgeEntryPosition: smallint('bridge_entry_position'),
+    // The instant the poller's lane cancels this attempt (design D8); never rewritten.
+    bridgeDeadlineAt: timestamp('bridge_deadline_at', { withTimezone: true }),
+    // Set when the attempt ended with a fallback trigger and the walk can continue (design D4).
+    bridgeHopDueAt: timestamp('bridge_hop_due_at', { withTimezone: true }),
   },
   (t) => [
     index('batch_job_owner_idx').on(t.ownerUserId),
@@ -1533,10 +1567,11 @@ export const batchJobs = pgTable(
       sql`${t.origin} IN (${sql.raw(BATCH_JOB_ORIGINS.map((o) => `'${o}'`).join(', '))})`,
     ),
     // A `/v1/batches` job never carries claim state: no digest, slot, requested max tokens,
-    // delivery stamp or close, and never the unverified-echo flag.
+    // delivery stamp or close, and never the unverified-echo flag. Nor any turn state
+    // (add-bridge-fallback): no turn id, attempt, entry position, deadline or hop-due stamp.
     check(
       'batch_job_api_has_no_bridge_state',
-      sql`${t.origin} <> 'api' OR (${t.bridgeKey} IS NULL AND ${t.bridgeSlot} IS NULL AND ${t.requestedMaxTokens} IS NULL AND ${t.bridgeDeliveredAt} IS NULL AND ${t.bridgeClosedAt} IS NULL AND ${t.bridgeEchoUnverified} = false)`,
+      sql`${t.origin} <> 'api' OR (${t.bridgeKey} IS NULL AND ${t.bridgeSlot} IS NULL AND ${t.requestedMaxTokens} IS NULL AND ${t.bridgeDeliveredAt} IS NULL AND ${t.bridgeClosedAt} IS NULL AND ${t.bridgeEchoUnverified} = false AND ${t.bridgeTurnId} IS NULL AND ${t.bridgeAttempt} IS NULL AND ${t.bridgeEntryPosition} IS NULL AND ${t.bridgeDeadlineAt} IS NULL AND ${t.bridgeHopDueAt} IS NULL)`,
     ),
     // One OPEN claim per (owner, agent, digest, slot) while the job is live. A concurrent
     // second claim is an `ON CONFLICT DO NOTHING` no-op (so Postgres writes no `Key (…)=(…)`
@@ -1574,6 +1609,26 @@ export const batchJobs = pgTable(
     index('batch_job_upstream_batch_idx')
       .on(t.upstreamBatchId)
       .where(sql`${t.upstreamBatchId} IS NOT NULL`),
+    // The walk (add-bridge-fallback, design D1). One row per (turn, attempt), so two hops of
+    // one turn cannot both insert.
+    uniqueIndex('batch_job_turn_attempt_unique')
+      .on(t.bridgeTurnId, t.bridgeAttempt)
+      .where(sql`${t.bridgeTurnId} IS NOT NULL`),
+    // At most ONE open claim per turn at any instant: "never two live claims" as a constraint.
+    // A losing hop is an `ON CONFLICT DO NOTHING` no-op, like a losing claim above.
+    uniqueIndex('batch_job_turn_open_claim_unique')
+      .on(t.ownerUserId, t.bridgeTurnId)
+      .where(sql`${t.bridgeTurnId} IS NOT NULL AND ${t.bridgeClosedAt} IS NULL`),
+    // The lane's deadline scan: live bridged rows that carry a deadline.
+    index('batch_job_bridge_deadline_idx')
+      .on(t.bridgeDeadlineAt)
+      .where(
+        sql`${t.origin} = 'bridge' AND ${t.bridgeDeadlineAt} IS NOT NULL AND ${t.status} NOT IN (${sql.raw(BATCH_JOB_TERMINAL_STATUSES.map((s) => `'${s}'`).join(', '))})`,
+      ),
+    // The lane's abandoned-turn scan: hop-due heads whose claim is still open.
+    index('batch_job_bridge_hop_due_idx')
+      .on(t.bridgeHopDueAt)
+      .where(sql`${t.bridgeHopDueAt} IS NOT NULL AND ${t.bridgeClosedAt} IS NULL`),
   ],
 );
 

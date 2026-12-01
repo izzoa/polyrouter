@@ -29,6 +29,10 @@ return 0
 /** The lease's Redis key for a job. */
 export const jobLeaseKey = (jobId: string): string => `batch:bridge:lease:{${jobId}}`;
 
+/** The marker that a job's deadline cancel has been counted (add-bridge-fallback D15). */
+export const deadlineCountedKey = (jobId: string): string =>
+  `batch:bridge:deadline-counted:{${jobId}}`;
+
 /** A lease held on one job: hand it back with `release()`. */
 export interface JobLease {
   release(): Promise<void>;

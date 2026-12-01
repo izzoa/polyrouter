@@ -620,6 +620,8 @@ const client = new FakeApiClient({
             description: null,
             createdAt: '2026-08-01T09:00:00.000Z',
             interactiveMode: 'refuse' as const,
+            bridgeAttemptDeadlineMs: 10_800_000,
+            bridgeTurnTotalMs: 86_400_000,
           },
         ],
       }
@@ -1234,6 +1236,8 @@ if (params.get('targets') === '1' || params.get('targets') === 'batch') {
     description: null,
     createdAt: '2026-08-01T09:00:00.000Z',
     interactiveMode: 'refuse' as const,
+    bridgeAttemptDeadlineMs: 10_800_000,
+    bridgeTurnTotalMs: 86_400_000,
   });
   client.tiers = [
     tier('tier-default', 'default'),
@@ -1410,6 +1414,8 @@ if (params.get('bridge') === '1') {
     description: null,
     createdAt: '2026-08-01T09:00:00.000Z',
     interactiveMode,
+    bridgeAttemptDeadlineMs: 10_800_000,
+    bridgeTurnTotalMs: 86_400_000,
   });
   client.tiers = [
     tier('tier-default', 'default'),

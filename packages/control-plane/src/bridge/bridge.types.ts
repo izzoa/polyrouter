@@ -61,9 +61,15 @@ export type BridgeHandoff =
   | {
       readonly kind: 'attach';
       readonly tier: RouteTier;
-      /** The row the request attaches to: the decision's row, for the callers that need only it. */
+      /** The row the request attaches to, its turn's newest job: the decision's row, for the callers
+       * that need only it. The waiter is bound to its TURN (add-bridge-fallback D7). */
       readonly job: BatchJobRow;
       readonly decision: AttachDecision;
+      /** The client's request in the IR with its wire length (add-bridge-fallback D5), set where
+       * the proxy had parsed it, so the waiter can hop. The budget-refusal probe attaches before
+       * parsing and sets neither: its waiter waits and delivers, but cannot hop. */
+      readonly request?: NormalizedRequest;
+      readonly chars?: number;
     }
   | {
       readonly kind: 'claim';

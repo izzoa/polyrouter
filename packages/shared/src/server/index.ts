@@ -22,6 +22,9 @@ export type {
   BridgeClaimInput,
   BridgeClaimLimits,
   BridgeClaimResult,
+  BridgeHopInput,
+  BridgeHopResult,
+  BatchJobTurnRow,
   BridgeClosedClaim,
   BridgeReleasedClaim,
   AnalyticsAccessor,
@@ -166,11 +169,15 @@ export {
   DEFAULT_TIER_KEY,
   isWhollyBatchReserved,
   MAX_MODELS_PER_TIER,
+  nextBatchReservedEntry,
   RULE_MATCH_TYPES,
   SEMANTIC_WORKLOAD_CLASSES,
   SEMANTIC_WORKLOAD_CLASSIFIER_VERSION,
   STRUCTURAL_WORKLOAD_CLASSES,
   STRUCTURAL_WORKLOAD_CLASSIFIER_VERSION,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
   TIER_HEADER_NAME,
   TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
@@ -193,6 +200,9 @@ export type {
 // parser — one source of truth, no server-side churn.
 export { formatRoutingTarget, parseRoutingTarget } from '../routing-target';
 export type { RoutingTarget } from '../routing-target';
+// The bridge walk's turn rule (add-bridge-fallback), re-exported verbatim from the shared
+// root like the routing helpers above.
+export { turnOf } from '../batch-jobs';
 export { decryptSecret, encryptSecret } from './security/encryption';
 export {
   POLYCRED_MARKER,

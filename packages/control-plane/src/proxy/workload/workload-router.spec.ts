@@ -1,4 +1,5 @@
 import type { RouteRule, RoutingSnapshot, WorkloadVerdict } from '@polyrouter/data-plane';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS } from '@polyrouter/shared/server';
 import { WorkloadRouter } from './workload-router';
 
 function rule(id: string, cls: string, target: string, priority = 0): RouteRule {
@@ -19,8 +20,20 @@ function snapshot(
 ): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-code', key: 'coding', interactiveMode: 'refuse', bridgeDrainUntil: null },
-      { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      {
+        id: 't-code',
+        key: 'coding',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
+      {
+        id: 't-empty',
+        key: 'empty',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
     ],
     entriesByTierId:
       entries ??

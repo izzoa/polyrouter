@@ -11,6 +11,7 @@ export type EventType =
   | 'request_failures_spike'
   | 'weekly_spend_summary'
   | 'batch_stalled'
+  | 'bridge_failed'
   | 'test';
 
 export const EVENT_TYPES: readonly EventType[] = [
@@ -20,6 +21,7 @@ export const EVENT_TYPES: readonly EventType[] = [
   'request_failures_spike',
   'weekly_spend_summary',
   'batch_stalled',
+  'bridge_failed',
   'test',
 ];
 
@@ -93,6 +95,9 @@ const WINDOW_MS: Record<EventType, number> = {
   // `lifecycleId` is `<jobId>|<kind>`, so re-entering a stall after recovery is a
   // NEW lifecycle and is not suppressed (add-batch-inference D26).
   batch_stalled: 3_600_000,
+  // The `lifecycleId` is the tier's key, beside the owner and the agent: an unattended agent that
+  // re-issues a failing request is announced once an hour per tier (add-bridge-fallback D12).
+  bridge_failed: 3_600_000,
 };
 export function windowMs(type: EventType): number {
   return WINDOW_MS[type];
@@ -109,6 +114,24 @@ export function channelMatchesEvent(
   if (!channel.eventsSubscribed.split(',').includes(event.type)) return false;
   if (event.channelIds !== undefined && !event.channelIds.includes(channel.id)) return false;
   return true;
+}
+
+/** `bridge_failed`'s fixed reason words, as a reader reads them. */
+const BRIDGE_FAILED_REASONS: Readonly<Record<string, string>> = {
+  exhausted: 'no other reserved entry was left that could serve it',
+  deadline: 'the turn ran out of time',
+  terminal: 'the request itself was refused, which no other entry would answer differently',
+  budget: 'a spend limit refused another attempt',
+  gated: 'another attempt was no longer allowed to start',
+  unattended: 'no client came back to continue it',
+};
+
+/** How many attempts ran, of how many reserved entries; the second is left out once unknown. */
+function attemptsNote(attempts: unknown, entries: unknown): string {
+  const tried = `${typeof attempts === 'number' ? String(attempts) : '?'} attempt${attempts === 1 ? '' : 's'}`;
+  return typeof entries === 'number' && entries > 0
+    ? `${tried} (reserved entries on the tier: ${String(entries)})`
+    : tried;
 }
 
 /** Render the human title/body from the structured fields (in the worker). */
@@ -169,6 +192,13 @@ export function renderEvent(event: NotificationEvent): { title: string; body: st
           f['reason'] === 'submission_unknown'
             ? `Batch ${f['jobId'] ?? ''} (${f['model'] ?? 'a model'}) has been reconciling with the provider for ${f['stalledMinutes'] ?? '?'} minutes: polyrouter cannot yet confirm whether the provider accepted it. Its reserved budget is held until it resolves.`
             : `Batch ${f['jobId'] ?? ''} (${f['model'] ?? 'a model'}) has been reporting a status polyrouter does not recognize ("${f['status'] ?? '?'}") for ${f['stalledMinutes'] ?? '?'} minutes. It keeps polling and its reserved budget is held.`,
+      };
+    case 'bridge_failed':
+      return {
+        // Metadata only (invariant 8): the owner's tier key, counts and a fixed reason. Never a
+        // request, a model, a URL or upstream text.
+        title: 'polyrouter — a batch-bridged request failed',
+        body: `A batch-bridged request on tier "${String(f['tier'] ?? '')}" ended without a result after ${attemptsNote(f['attempts'], f['entries'])}: ${BRIDGE_FAILED_REASONS[String(f['reason'])] ?? 'it could not be completed'}. No model output was sent.`,
       };
     case 'weekly_spend_summary':
       return {

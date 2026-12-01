@@ -14,6 +14,8 @@ const facts = (over: Partial<TerminalFacts>): TerminalFacts => ({
   itemKind: null,
   resultsGone: false,
   ownerCancel: false,
+  hopDue: false,
+  deadlineCut: false,
   ...over,
 });
 
@@ -108,6 +110,72 @@ describe('closesAtTransition (add-batch-bridge design D6)', () => {
       ];
       for (const outcome of outcomes) {
         expect(closesAtTransition({ ...outcome, ownerCancel: true })).toBe(false);
+      }
+    });
+  });
+});
+
+// add-bridge-fallback task 3.4: the walk's two facts (design D4, D8).
+describe('closesAtTransition with the walk (add-bridge-fallback design D4, D8)', () => {
+  describe('a hop-due head keeps its claim for the hop', () => {
+    it.each([
+      facts({ status: 'failed' }),
+      facts({ status: 'expired' }),
+      failedItem('rate_limit'),
+      failedItem('permission'),
+      failedItem(null),
+      facts({ status: 'completed' }),
+      facts({ status: 'cancelled', deadlineCut: true }),
+    ])('$status, $failed failed ($itemKind) stays open', (outcome) => {
+      expect(closesAtTransition({ ...outcome, hopDue: true })).toBe(false);
+    });
+
+    it('and the same outcomes close once the walk cannot continue', () => {
+      for (const outcome of [
+        facts({ status: 'failed' }),
+        facts({ status: 'expired' }),
+        failedItem('rate_limit'),
+      ]) {
+        expect(closesAtTransition(outcome)).toBe(true);
+      }
+    });
+
+    it('keeps a deterministic final attempt on its claim: redelivered, as before the walk', () => {
+      for (const kind of ['permission', 'unknown_model'] as const) {
+        expect(closesAtTransition(failedItem(kind))).toBe(false);
+      }
+      // Not on the bridge's deterministic list, though the walk stops on it.
+      expect(closesAtTransition(failedItem('oversized_response'))).toBe(true);
+    });
+  });
+
+  describe('a deadline cut (a cancelled row that is not the owner’s)', () => {
+    const cut = (over: Partial<TerminalFacts> = {}) =>
+      facts({ status: 'cancelled', deadlineCut: true, ...over });
+
+    it('with no item closes at once, like an expiry', () => {
+      expect(closesAtTransition(cut())).toBe(true);
+      expect(closesAtTransition(cut({ resultsGone: true }))).toBe(true);
+    });
+
+    it('with a settled result keeps its claim: the result beat the cancel and is owed', () => {
+      expect(closesAtTransition(cut({ completed: 1 }))).toBe(false);
+    });
+
+    it('with a failed item follows the item’s kind, as a completed job does', () => {
+      expect(closesAtTransition(cut({ failed: 1, itemKind: 'upstream_rejected' }))).toBe(true);
+      expect(closesAtTransition(cut({ failed: 1, itemKind: null }))).toBe(true);
+      expect(closesAtTransition(cut({ failed: 1, itemKind: 'bad_request' }))).toBe(false);
+    });
+
+    it("never closes under the owner's cancel, with a deadline that has also passed", () => {
+      expect(closesAtTransition(cut({ ownerCancel: true }))).toBe(false);
+      expect(closesAtTransition(cut({ ownerCancel: true, completed: 1 }))).toBe(false);
+    });
+
+    it('a cancelled row that is not a deadline cut never closes, whatever it settled', () => {
+      for (const over of [{}, { completed: 1 }, { failed: 1, itemKind: 'rate_limit' as const }]) {
+        expect(closesAtTransition(facts({ status: 'cancelled', ...over }))).toBe(false);
       }
     });
   });

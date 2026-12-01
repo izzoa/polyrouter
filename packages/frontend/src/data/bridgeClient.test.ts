@@ -50,6 +50,52 @@ describe('the batch-bridge client calls (add-batch-bridge)', () => {
     expect(out.openBridgedJobs).toBe(3);
   });
 
+  it('PATCHes the deadline alone for a stored bridge, naming no interactive mode', async () => {
+    const fetcher = stubFetch({
+      id: 't1',
+      key: 'k',
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+      bridgeTurnTotalMs: 86_400_000,
+    });
+    const out = await realClient.updateTier('t1', { bridgeAttemptDeadlineMs: 7_200_000 });
+    expect(sent(fetcher)).toMatchObject({
+      url: '/api/routing/tiers/t1',
+      method: 'PATCH',
+      body: JSON.stringify({ bridgeAttemptDeadlineMs: 7_200_000 }),
+    });
+    expect(out.bridgeAttemptDeadlineMs).toBe(7_200_000);
+    expect(out.bridgeTurnTotalMs).toBe(86_400_000);
+  });
+
+  it('sends the mode and the deadline in one PATCH when the bridge is turned on', async () => {
+    const fetcher = stubFetch({ id: 't1', key: 'k', interactiveMode: 'bridge' });
+    await realClient.updateTier('t1', {
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+    expect(sent(fetcher).body).toBe(
+      JSON.stringify({ interactiveMode: 'bridge', bridgeAttemptDeadlineMs: 7_200_000 }),
+    );
+  });
+
+  it('carries the server’s reason for a refused deadline', async () => {
+    stubFetch(
+      {
+        statusCode: 400,
+        error: 'Bad Request',
+        message: ['bridgeAttemptDeadlineMs must not be less than 600000'],
+      },
+      400,
+    );
+    await expect(realClient.updateTier('t1', { bridgeAttemptDeadlineMs: 1 })).rejects.toMatchObject(
+      {
+        status: 400,
+        message: 'bridgeAttemptDeadlineMs must not be less than 600000',
+      },
+    );
+  });
+
   it('reads the open bridged-job count off a tier delete', async () => {
     const fetcher = stubFetch({ deleted: true, openBridgedJobs: 2 });
     const out = await realClient.deleteTier('t1');

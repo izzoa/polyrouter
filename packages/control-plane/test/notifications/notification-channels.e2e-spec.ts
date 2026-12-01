@@ -21,6 +21,7 @@ import { NotificationService } from '../../src/notifications/notification.servic
 import { NotifyQueue, withDeadline } from '../../src/notifications/notify.queue';
 import { resolveNotifyRuntime } from '../../src/notifications/notify.config';
 import type { NotificationEvent } from '../../src/notifications/notification.types';
+import { NotificationProducers } from '../../src/producers/notification-producers';
 import { startAppriseStub, startSmtpStub, waitFor, type AppriseStub, type SmtpStub } from './stubs';
 
 const SENTINEL = 'S3NT1NEL-smtp-pass-do-not-leak';
@@ -228,7 +229,9 @@ describe('notification channels — delivery core (#15a)', () => {
 
     // A-34: changing the config invalidates the prior test result — a stale
     // "success" for the OLD config must not linger in the UI.
-    await svc.update(principal, smtp.id, { config: smtpConfig(smtpAccept.port, { from: 'new@x.io' }) });
+    await svc.update(principal, smtp.id, {
+      config: smtpConfig(smtpAccept.port, { from: 'new@x.io' }),
+    });
     expect(await lastTestStatusOf(smtp.id)).toBeNull();
     // A metadata-only update (no config change) keeps the last test result.
     await svc.testSend(principal, smtp.id);
@@ -384,6 +387,66 @@ describe('notification channels — delivery core (#15a)', () => {
     await new Promise((r) => setTimeout(r, 500));
     expect(apprise.requests.length).toBe(before + 1);
   }, 20_000);
+
+  it('bridge_failed: a subscribed channel hears one metadata-only notice an hour per agent and tier, beside a failing one', async () => {
+    const principal = await newUser('bridge-failed');
+    const ownerUserId = (principal as { userId: string }).userId;
+    await svc.create(principal, {
+      name: 'bridge subscribed',
+      kind: 'smtp',
+      eventsSubscribed: ['bridge_failed'],
+      config: smtpConfig(smtpAccept.port),
+    });
+    await svc.create(principal, {
+      name: 'bridge dead',
+      kind: 'smtp',
+      eventsSubscribed: ['bridge_failed'],
+      config: smtpConfig(smtpReject.port),
+    });
+    await svc.create(principal, {
+      name: 'bridge unsubscribed',
+      kind: 'apprise',
+      eventsSubscribed: ['provider_down'],
+      config: { urls: [`discord://id/${APPRISE_TOKEN}`] },
+    });
+    // The real producer over the real queue and worker.
+    const producers = new NotificationProducers(notifications, inspectConn, {
+      mode: 'selfhosted',
+      allowedEndpoints: [],
+      systemSmtp: undefined,
+      failureThreshold: 3,
+      failureWindowMs: 900_000,
+      weeklyEnabled: false,
+      weeklyCron: '0 8 * * 1',
+    });
+    const mails = smtpAccept.messages.length;
+    const chats = apprise.requests.length;
+    const turn = {
+      ownerUserId,
+      agentId: randomUUID(),
+      tier: `night-${randomUUID().slice(0, 8)}`,
+      attempts: 2,
+      entries: 3,
+      reason: 'exhausted' as const,
+      lastKind: 'rate_limit',
+    };
+    // Three turns of one unattended agent on one tier inside the hour.
+    for (const turnId of ['turn-a', 'turn-b', 'turn-c'])
+      producers.bridgeFailed({ ...turn, turnId });
+    expect(await waitFor(() => smtpAccept.messages.length === mails + 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(smtpAccept.messages.length).toBe(mails + 1);
+    // Quoted-printable folds the lines; unfold before reading the words.
+    const mail = smtpAccept.messages[mails]!.data.replace(/=\r?\n/g, '').replace(/\r?\n/g, ' ');
+    expect(mail).toContain(turn.tier);
+    expect(mail).toMatch(/No model output was sent/);
+    expect(mail).not.toMatch(/turn-a|rate_limit/);
+    // The unsubscribed channel heard nothing.
+    expect(apprise.requests.length).toBe(chats);
+    // Another tier is a different scope.
+    producers.bridgeFailed({ ...turn, tier: `${turn.tier}-other`, turnId: 'turn-d' });
+    expect(await waitFor(() => smtpAccept.messages.length === mails + 2)).toBe(true);
+  }, 30_000);
 
   it('isolates a failing channel: a healthy channel still delivers', async () => {
     const principal = await newUser('iso');

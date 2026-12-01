@@ -7,11 +7,11 @@ import {
 import type { BatchJobErrorKind } from '@polyrouter/shared';
 import {
   userPrincipal,
-  type BatchJobRow,
+  type BatchJobTurnRow,
   type PersistencePort,
   type RequestLogInsertInput,
 } from '@polyrouter/shared/server';
-import { itemRowId, reasonFor, snapshotOf } from './batch-settlement';
+import { itemRowId, reasonFor, snapshotOf, type TurnParentFields } from './batch-settlement';
 
 /** The derived item id a bridged job carries (design D9): computable from the row, so it is
  * stored nowhere, and never client-authored. Settlement verifies the upstream echoes exactly
@@ -43,7 +43,8 @@ export interface BridgedOutcome {
 export interface BridgedFinishFacts {
   /** The terminal status the job takes. */
   readonly status: 'completed' | 'failed' | 'expired' | 'cancelled';
-  /** The kind the job row records: null for an upstream-reported `failed` (which records none). */
+  /** The kind the job row records: null for an upstream-reported `failed` (which records none),
+   * `bridge_deadline` for a cut at the bridge's own deadline. */
   readonly errorKind: BatchJobErrorKind | null;
   /** The provider PROVABLY did not run the job: an id-echo listing that reaches back past
    * `submitted_at` without the row's id, or an upstream 404 (design D15). False is the safe
@@ -59,6 +60,8 @@ export interface BridgedFinishFacts {
  * the same evidence.
  *
  * - `cancelled`: status `cancelled`, not billed (no provider bills an unprocessed request).
+ * - a deadline cut (`bridge_deadline`, add-bridge-fallback D10): `error`, never `cancelled`, and
+ *   not billed: the provider does not bill a cancelled request it never ran.
  * - `expired`: `error` / `expired`, not billed.
  * - `completed` with no settled item (results unreadable, or no line carrying the job's
  *   `custom_id`): `error` / `upstream_rejected`, BILLED at the estimate: the provider completed
@@ -72,7 +75,9 @@ export interface BridgedFinishFacts {
 export function bridgedOutcomeOf(facts: BridgedFinishFacts): BridgedOutcome {
   switch (facts.status) {
     case 'cancelled':
-      return { status: 'cancelled', billed: false };
+      return facts.errorKind === 'bridge_deadline'
+        ? { status: 'error', kind: 'bridge_deadline', billed: false }
+        : { status: 'cancelled', billed: false };
     case 'expired':
       return { status: 'error', kind: 'expired', billed: false };
     case 'completed':
@@ -103,13 +108,17 @@ export function bridgedOutcomeOf(facts: BridgedFinishFacts): BridgedOutcome {
  * Nothing prompt-shaped is written: the reason carries the tier key, the estimate is a number,
  * and the error detail is whatever the capture layer already admitted.
  *
+ * For a turn's final attempt after its first (add-bridge-fallback D10), `turn` carries what the
+ * parent records about the turn in place of the job's own: its trail, its reason and its wall time.
+ *
  * Returns whether THIS call inserted the row.
  */
 export async function recordBridgedJobOutcome(
   db: Pick<PersistencePort, 'requestLogs'>,
-  job: BatchJobRow,
+  job: BatchJobTurnRow,
   outcome: BridgedOutcome,
   now: Date = new Date(),
+  turn?: TurnParentFields,
 ): Promise<boolean> {
   const snapshot = snapshotOf(job);
   const usage: ResolvedUsage = {
@@ -165,6 +174,7 @@ export async function recordBridgedJobOutcome(
     ...(isError && requestId !== undefined ? { errorRequestId: requestId } : {}),
     ...(isError && markers.length > 0 ? { errorMarkers: markers } : {}),
     escalated: false,
+    ...turn,
   };
   const { insertedIds } = await db.requestLogs.insertManyReturning(userPrincipal(job.ownerUserId), [
     row,

@@ -213,7 +213,7 @@ healthcheck:
 | `PROXY_FIRST_EVENT_TIMEOUT_MS` / `PROXY_IDLE_TIMEOUT_MS`                                                  | `30000` / `30000`                     | Time-to-first-token / buffered-read idle bound — **raise both for slow local models** (a 30s prefill would otherwise 503 and trip the breaker). For ONE slow provider in a mixed chain, prefer its per-provider override (the provider form's "Advanced — patience for slow models") over raising the instance default: timeouts trip that provider's breaker, and while its recovery probe runs with doubled patience, a provider slower than 2× its bound stays in a skip loop until its patience is raised                                                                                                          |
 | `PROXY_STREAM_HEARTBEAT_MS` / `PROXY_STREAM_EARLY_COMMIT_MS`                                              | `15000` / `20000`                     | Stream keepalives: a keepalive after this much client-facing silence on a streaming response, and an early `200` + SSE headers (then keepalives) when no first token has arrived by the second value — so a CDN/proxy idle limit (Cloudflare ~100s) never drops a slow or thinking stream. Each must be `0` (off) or below 60000. With the early commit on, a stream that fails **after** it gets its error inside the stream instead of an HTTP status; `PROXY_STREAM_EARLY_COMMIT_MS=0` restores status codes for every pre-first-token failure. See [Behind a reverse proxy or CDN](#behind-a-reverse-proxy-or-cdn) |
 | `PROXY_DRAIN_RETRY_AFTER_S`                                                                               | `60`                                  | Seconds in the `Retry-After` header of the `503` that refuses new requests while the server is shutting down, so clients retry after the restart instead of failing the turn. Whole seconds, **1–60** (boot fails naming the variable otherwise). 60 is the ceiling because it is the largest delay common SDKs and Claude Code honour; beyond it they stop honouring the header or give up. Lower it if your container restarts faster.                                                                                                                                                                               |
-| `BRIDGE_*` (11 variables) / `BATCH_BRIDGE_POLL_INTERVAL_MS`                                               | see [Batch bridge](#batch-bridge)     | Sizing and bounds for the opt-in batch bridge: the hold and retry delay, the claim windows, the resubmission, open-job, held-connection and slot caps, and the bridged poll lane. They change nothing until an owner turns the bridge on for a tier.                                                                                                                                                                                                                                                                                                                                                                   |
+| `BRIDGE_*` (13 variables) / `BATCH_BRIDGE_POLL_INTERVAL_MS`                                               | see [Batch bridge](#batch-bridge)     | Sizing and bounds for the opt-in batch bridge: the hold and retry delay, the claim windows, the resubmission, open-job, held-connection and slot caps, the bridged poll lane, and the total time of a turn that falls back across a tier's entries with the least of it a further attempt needs. They change nothing until an owner turns the bridge on for a tier.                                                                                                                                                                                                                                                    |
 | `SEMANTIC_MODEL_PATH`                                                                                     | unset                                 | Opt-in **Layer 2 semantic embedder**: path to a local model bundle (see the semantic-layer section) — pair it with `semantic` in `ROUTING_AUTO_LAYERS`. Also enables the semantic **workload** source (`research` / `writing`). Unset = the module is absent entirely; a set-but-broken path fails boot loudly                                                                                                                                                                                                                                                                                                         |
 | `EVENTS_ENABLED`                                                                                          | `true`                                | Dashboard live event stream (`GET /api/events`). `false` turns it off entirely and the dashboard stays on its normal polling refresh — no feature is lost, only push                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `EVENTS_HEARTBEAT_MS`                                                                                     | `25000`                               | Keep-alive interval; must stay under your proxy's idle-reap window (boot fails if ≥ 60s). Also bounds how fast a revoked session's open stream is closed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -311,7 +311,8 @@ longer than your proxy's limit.
 ### Batch bridge
 
 The [batch bridge](./batch-bridge.md) serves an interactive request that names an opted-in,
-batch-only tier through one real provider batch job. It is off until an owner turns it on for a
+batch-only tier through real provider batch jobs, one at a time: a job, then, if it fails or gets
+stuck, a job on the tier's next reserved entry. It is off until an owner turns it on for a
 tier, so none of the settings below changes a deployment that does not use it: they only size and
 bound it once it is on. Each is validated at boot against its bound, and a value out of bounds
 fails boot with an error that names the variable and never its value. A millisecond or count
@@ -331,29 +332,43 @@ setting also has a ceiling of 2147483647.
 | `BRIDGE_MAX_HELD`               | `256`      | at least 1                            | The most connections one instance holds open for waiting bridged requests.                                                                                                                                             |
 | `BRIDGE_IDENTICAL_SLOTS`        | `4`        | 1–16                                  | How many concurrent open claims one fingerprint may have, for clients that send the same call several times at once.                                                                                                   |
 | `BATCH_BRIDGE_POLL_INTERVAL_MS` | `10000`    | at least 1000                         | How often the bridged poll lane checks open bridged jobs. It is separate from `BATCH_POLL_INTERVAL_MS`, which paces `/v1/batches` jobs.                                                                                |
+| `BRIDGE_TURN_TOTAL_MS`          | `86400000` | 3600000–259200000                     | The most one turn may take across all its attempts, counted from the first job's submission. The last attempt runs until it; a turn nobody returns to is closed when it passes.                                        |
+| `BRIDGE_HOP_MIN_REMAINING_MS`   | `900000`   | 60000 up to `BRIDGE_TURN_TOTAL_MS`    | The least of the total that must be left for the next entry to be tried, so a job that could not plausibly finish is never paid for.                                                                                   |
+
+How long an attempt may run before the next entry is tried is **a tier setting, not a variable**:
+**Cancel an attempt after (hours)** on the Routing page, or `bridgeAttemptDeadlineMs` on
+`PATCH /api/routing/tiers/:id`. It defaults to 3 hours, accepts 10 minutes to 24 hours and cannot
+exceed `BRIDGE_TURN_TOTAL_MS`; if you lower the total below a stored value, new attempts are cut
+at the total. See [Batch bridge](./batch-bridge.md#deadlines).
 
 > **Compose pass-through.** The repo's `docker-compose.yml` forwards only the keys on its app
-> service's `environment:` allowlist, as described above, and the twelve bridge settings are not on
-> it. A value in `.env` is silently ignored by a checkout or installer install until you add the
+> service's `environment:` allowlist, as described above, and the fourteen bridge settings are not
+> on it. A value in `.env` is silently ignored by a checkout or installer install until you add the
 > key there (a bare `BRIDGE_MAX_HELD:` line passes it through). The prebuilt-image example passes
 > every variable in `.env` through.
 
-- **Upgrade:** one additive migration runs on boot, with no backfill: every existing tier stays
-  at `refuse`, every existing agent stays not bridge-ready, and every existing batch job stays a
-  `/v1/batches` job. Nothing is bridged until an owner opts a tier in and marks an agent ready.
+- **Upgrade:** two additive migrations run on boot: every existing tier stays at `refuse` with the
+  default 3-hour deadline, every existing agent stays not bridge-ready, and every existing batch
+  job stays a `/v1/batches` job. The second backfills only rows the bridge itself wrote, as turns
+  of one attempt. Nothing is bridged until an owner opts a tier in and marks an agent ready.
+- **Cost of fallback:** each further entry a turn tries is a new full-price batch job at that
+  entry's rate, with a cold cache. See [Which model serves](./batch-bridge.md#which-model-serves).
+  Live provider behaviour, cancel latency included, is not yet verified.
 - **Deploys:** a bridged request still waiting for its result carries no model output, so at the
   start of a shutdown it is released at once, before the 15 s stream drain: with a `503`,
   `Retry-After: PROXY_DRAIN_RETRY_AFTER_S` and `x-should-retry: true` before any header, or one
   in-stream error frame after an early commit. **Its job keeps running at the provider** and is
   never cancelled. After the restart the poller resumes it from Postgres and the client's retry
   attaches to it. A bridged result that is already being written drains like any other stream.
-  Buffered bridged requests no longer hold the shutdown until Compose's 45 s `SIGKILL`.
+  Buffered bridged requests no longer hold the shutdown until Compose's 45 s `SIGKILL`. A shutdown
+  cancels no attempt: the poller's deadline cancels resume after the restart.
 - **Privacy:** the digest the bridge stores, how long it lives and what keeps it alive are in
   [Operations](#operations), beside the backup note.
-- **Rollback:** an older image ignores the new columns. A tier left opted in gets the older
-  `batch_reserved_tier` refusal, and open bridged jobs keep being polled and settled by the older
-  sweep as ordinary batch rows, without delivery. One thing needs your hand **before** you
-  downgrade: an older image does not know the `bridge_echo_unverified` flag, so it would settle,
+- **Rollback:** an older image ignores the new columns, the fallback's included, so a turn it
+  finds mid-way ends at its current attempt and nothing further is tried. A tier left opted in gets
+  the older `batch_reserved_tier` refusal, and open bridged jobs keep being polled and settled by
+  the older sweep as ordinary batch rows, without delivery. One thing needs your hand **before**
+  you downgrade: an older image does not know the `bridge_echo_unverified` flag, so it would settle,
   and honour an owner's cancel on, a job polyrouter adopted by matching it to a provider's batch
   list whose identity it never confirmed, and that batch may not be ours. Fail those non-terminal
   rows first:

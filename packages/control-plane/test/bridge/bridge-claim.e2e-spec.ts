@@ -48,6 +48,8 @@ interface ClaimOptions {
   tier?: string;
   maxTokens?: number | null;
   limits?: Partial<BridgeClaimLimits>;
+  entryPosition?: number;
+  deadlineAt?: Date;
 }
 
 const claimInput = (agent: string, o: ClaimOptions = {}): BridgeClaimInput => ({
@@ -77,6 +79,8 @@ const claimInput = (agent: string, o: ClaimOptions = {}): BridgeClaimInput => ({
   bridgeSlot: o.slot ?? 0,
   requestedMaxTokens: o.maxTokens === undefined ? 4_096 : o.maxTokens,
   limits: limits(o.limits),
+  entryPosition: o.entryPosition ?? 0,
+  deadlineAt: o.deadlineAt ?? new Date(Date.now() + 3 * 3_600_000),
 });
 
 const rowOf = (r: BridgeClaimResult): BatchJobRow => {
@@ -226,6 +230,61 @@ describe('bridge.claim (task 4.2)', () => {
     expect(ahead).not.toBeNull();
     // The full horizon (about 49 h 15 min), less the seconds this test has taken.
     expect(Math.abs((ahead as number) - HORIZON_MS)).toBeLessThan(30_000);
+  });
+
+  it("records the turn's first attempt: its turn is its own id, attempt 1, the entry position and the deadline (add-bridge-fallback D1)", async () => {
+    await ensureTier(alice);
+    const deadlineAt = new Date(Date.now() + 3 * 3_600_000);
+    const row = await claimOk(alice, newName('agent'), { entryPosition: 2, deadlineAt });
+    expect(row).toMatchObject({
+      bridgeTurnId: row.id,
+      bridgeAttempt: 1,
+      bridgeEntryPosition: 2,
+      bridgeHopDueAt: null,
+    });
+    expect(row.bridgeDeadlineAt?.toISOString()).toBe(deadlineAt.toISOString());
+  });
+
+  it("never rewrites a stored deadline: not when the tier's value or BRIDGE_TURN_TOTAL_MS changes, and not by any later write of the row", async () => {
+    await ensureTier(alice);
+    const deadlineAt = new Date(Date.now() + 3 * 3_600_000);
+    const row = await claimOk(alice, newName('agent'), { deadlineAt });
+    const stored = async (): Promise<string | null> =>
+      (await port.batchJobs.findById(alice.principal, row.id))?.bridgeDeadlineAt?.toISOString() ??
+      null;
+
+    // Both of the values the deadline was computed from change afterwards.
+    await harness.pool.query(
+      `UPDATE tier SET bridge_attempt_deadline_ms = 600000 WHERE owner_user_id = $1 AND key = 'overnight'`,
+      [alice.userId],
+    );
+    expect(
+      resolveBridgeRuntime(bridgeConfigSchema.parse({ BRIDGE_TURN_TOTAL_MS: '3600000' }))
+        .turnTotalMs,
+    ).toBe(3_600_000);
+    // The deadline is not a patchable column, even for a caller that casts it in.
+    await port.batchJobs.update(alice.principal, row.id, {
+      status: 'in_progress',
+      bridgeDeadlineAt: new Date(0),
+    } as never);
+    await port.batchJobs.settle(
+      alice.principal,
+      row.id,
+      {
+        status: 'expired',
+        completedCount: 0,
+        failedCount: 0,
+        settledCostMicros: 0,
+        terminalAt: new Date(),
+        closeClaim: true,
+      },
+      { whenStatusIn: ['in_progress'] },
+    );
+    expect(await stored()).toBe(deadlineAt.toISOString());
+    await harness.pool.query(
+      `UPDATE tier SET bridge_attempt_deadline_ms = 10800000 WHERE owner_user_id = $1 AND key = 'overnight'`,
+      [alice.userId],
+    );
   });
 
   it('stores a null requested_max_tokens for a client that sent none', async () => {

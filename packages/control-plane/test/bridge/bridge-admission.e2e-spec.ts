@@ -396,6 +396,8 @@ describe('bridge admission and re-attach over HTTP (add-batch-bridge task 5.4)',
           retryAfterS: runtime.retryAfterS,
           drainHorizonMs: 90_000_000,
         },
+        entryPosition: 0,
+        deadlineAt: new Date(Date.now() + 3 * 3_600_000),
       },
       () => undefined,
     );

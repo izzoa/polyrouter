@@ -16,6 +16,7 @@ import {
 } from '@polyrouter/data-plane';
 import {
   isBatchJobTerminal,
+  turnOf,
   type BatchJobErrorKind,
   type BatchJobStatus,
   type BatchJobTerminalStatus,
@@ -24,30 +25,43 @@ import {
   PERSISTENCE_MAINTENANCE,
   PERSISTENCE_PORT,
   REDIS_CLIENT,
+  nextBatchReservedEntry,
   userPrincipal,
   type BatchJobRow,
   type PersistenceMaintenance,
   type PersistencePort,
   type Principal,
   type ProviderRow,
+  type RequestLogInsertInput,
 } from '@polyrouter/shared/server';
 import { Queue, Worker, type Job } from 'bullmq';
 import { Redis } from 'ioredis';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../bridge/bridge.config';
 import { BridgeSweeps } from '../bridge/bridge-sweeps';
 import { closesAtTransition } from '../bridge/close-rule';
+import { deadlineReached, isDeadlineCut, turnDeadlineOf } from '../bridge/deadline-rule';
+import {
+  attemptTurnOutcome,
+  concludeTurn,
+  turnEndEffects,
+  type TurnEndEffects,
+} from '../bridge/turn-end';
+import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { DashboardEvents } from '../events/dashboard-events';
 import { jobFailureReason, withDeadline } from '../notifications/notify.queue';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { NotificationProducers } from '../producers/notification-producers';
+import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import { BudgetService } from '../budgets/budget-service';
 import { BatchService } from './batch.service';
+import { BATCH_KIND_OF } from './batch-error-kind';
 import { BatchSettlement } from './batch-settlement';
 import { BATCH_CONFIG, SUBMITTING_GRACE_MS, type BatchConfig } from './batch.config';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from './bridge-wake.bus';
-import { bridgedOutcomeOf, recordBridgedJobOutcome } from './bridged-outcome';
+import { bridgedOutcomeOf } from './bridged-outcome';
+import { billedEstimateMicros, turnParentFields, type TurnParentSource } from './bridged-turn';
 import { bridgedErrorKind, clampBridgedCounts } from './bridged-writes';
-import { JobLeases, type JobLease } from './job-lease';
+import { JobLeases, deadlineCountedKey, type JobLease } from './job-lease';
 
 const QUEUE_NAME = 'batch-poll';
 const SCHEDULER_ID = 'batch-poll';
@@ -64,6 +78,9 @@ const BRIDGE_JOB_NAME = 'batch_bridge_poll';
 const BRIDGE_BACKSTOP_INTERVALS = 3;
 const RECONCILE_TIMEOUT_MS = 3_000;
 const RECONCILE_RETRY_MS = 30_000;
+/** How long an attempt's counted deadline cancel is remembered: far past the longest a turn or a
+ * provider's batch can run, so a re-issue is never counted again. */
+const DEADLINE_COUNTED_TTL_MS = 30 * 86_400_000;
 /** Jobs advanced per sweep. Bounds one occurrence's upstream calls; the next
  * sweep continues from the oldest-updated rows (the accessor's order). */
 const SWEEP_LIMIT = 200;
@@ -127,6 +144,90 @@ function oldestPolledFirst(rows: readonly BatchJobRow[]): BatchJobRow[] {
   );
 }
 
+/** What a terminal attempt does to its turn: left hop-due, with the turn's start its deadline
+ * is counted from, or the turn ends with it. */
+type TurnDecision =
+  | {
+      readonly step: Extract<ReturnType<typeof decideTurnStep>, 'hop_due'>;
+      readonly turnStart: Date;
+    }
+  | { readonly step: Extract<ReturnType<typeof decideTurnStep>, 'end'> };
+
+const TURN_ENDS: TurnDecision = { step: 'end' };
+
+/**
+ * The status a settled job ends in. A job asked to be cancelled ends `cancelled` whatever the
+ * upstream calls it, so what it completed is recorded under the cancel, with one exception: a
+ * bridged attempt cut at its deadline (no owner's cancel) that the upstream ended `failed` or
+ * `expired` of its own accord keeps that reading (add-bridge-fallback D8).
+ */
+function settledStatus(job: BatchJobRow, upstream: BatchJobTerminalStatus): BatchJobTerminalStatus {
+  if (upstream === 'cancelled') return 'cancelled';
+  if (job.status !== 'cancelling') return upstream;
+  const deadlineCancel =
+    job.origin === 'bridge' && !job.cancelRequested && deadlineReached(job, new Date());
+  return deadlineCancel && upstream !== 'completed' ? upstream : 'cancelled';
+}
+
+/** What a terminal bridged attempt settled, as its kind and its walk are judged from. */
+interface AttemptEnd {
+  readonly status: 'completed' | 'failed' | 'expired' | 'cancelled';
+  readonly completed: number;
+  readonly failed: number;
+  /** The provider kind of its failed item, null when none settled. */
+  readonly itemKind: ProviderErrorKind | null;
+  /** It ends by the bridge's own deadline cancel (`isDeadlineCut`). */
+  readonly cut: boolean;
+}
+
+/**
+ * The kind a bridged attempt's row records (add-bridge-fallback D3, D8): the one the caller found
+ * (`provider_missing`, `submit_lost`...); else a failed item's own batch kind, for a job that
+ * completed (or was cut) with no result, which the retry rule, the close rule and the walk's later
+ * readers use; else `bridge_deadline` for a cut that settled nothing. A `/v1/batches` job records
+ * only what its caller found.
+ */
+function bridgedAttemptKind(
+  found: BatchJobErrorKind | null,
+  end: AttemptEnd,
+): BatchJobErrorKind | null {
+  const known = bridgedErrorKind(found);
+  if (known !== null) return known;
+  const failedItem = end.completed === 0 && end.failed > 0;
+  if (failedItem && end.itemKind !== null && (end.status === 'completed' || end.cut)) {
+    return BATCH_KIND_OF[end.itemKind];
+  }
+  return end.cut && end.completed + end.failed === 0 ? 'bridge_deadline' : null;
+}
+
+/** A terminal attempt as the walk judges it: the item's own kind before the row's. */
+function attemptOutcomeOf(
+  job: BatchJobRow,
+  end: AttemptEnd,
+  recorded: BatchJobErrorKind | null,
+): AttemptOutcome {
+  return {
+    status: end.status,
+    completed: end.completed,
+    failed: end.failed,
+    kind: end.itemKind ?? recorded,
+    createRejected: false,
+    deadlineCut: end.cut,
+    ownerCancel: job.cancelRequested && job.bridgeClosedAt === null,
+    claimOpen: job.bridgeClosedAt === null,
+  };
+}
+
+/** Whether a job ending `status` now ends by the bridge's own deadline cancel. */
+const endsCut = (job: BatchJobRow, status: AttemptEnd['status'], at: Date): boolean =>
+  job.origin === 'bridge' &&
+  isDeadlineCut({
+    status,
+    cancelRequested: job.cancelRequested,
+    bridgeDeadlineAt: job.bridgeDeadlineAt,
+    terminalAt: at,
+  });
+
 /** What one job's advance produced, for the sweep's accounting. */
 interface Advance {
   readonly settled: boolean;
@@ -164,6 +265,9 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
   private readonly bridgeWorker: Worker;
   private readonly leases: JobLeases;
   private readonly sweeps: BridgeSweeps;
+  /** What the one winner of a turn's end does (add-bridge-fallback D4, D10): the same effects for
+   * a turn that ends at an attempt's terminal transition and for the lane's abandoned hop. */
+  private readonly turnEnd: TurnEndEffects;
   private reconcileTimer: NodeJS.Timeout | undefined;
   private reconciling = false;
   private reconciled = false;
@@ -230,6 +334,11 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     // The lease rides the fail-fast connection: a Redis that cannot answer in two seconds means
     // no lease, and the job waits for the next occurrence.
     this.leases = new JobLeases(this.producerConn);
+    this.turnEnd = turnEndEffects({
+      db: this.db,
+      producers: this.producers,
+      metrics: this.metrics,
+    });
     // The bridge's maintenance sweeps, built from what this poller already holds: they read the
     // instance-level maintenance accessors, which only a controller-free module may import.
     this.sweeps = new BridgeSweeps({
@@ -238,6 +347,8 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       batch: this.batches,
       rt: this.bridgeRt,
       metrics: this.metrics,
+      leases: this.leases,
+      turnEnd: this.turnEnd,
     });
   }
 
@@ -368,14 +479,16 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
   /**
    * The bridge's claim maintenance, once per lane occurrence (design D6, D10, D12): release the
    * claim of an ambiguous create past its window, close every terminal claim past its fixed
-   * window, and NULL the digest of a claim closed for a resubmission window. Each is idempotent
-   * and acts on what the database says now.
+   * window, close every turn left hop-due past its deadline (add-bridge-fallback D4), and NULL the
+   * digest of a claim closed for a resubmission window. Each is idempotent and acts on what the
+   * database says now.
    */
   private async runBridgeMaintenance(): Promise<void> {
     const now = new Date();
     const steps: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
       ['release', () => this.sweeps.releaseUnadopted(now)],
       ['close', () => this.sweeps.closeExpiredClaims(now)],
+      ['abandon', () => this.sweeps.closeAbandonedHops(now)],
       ['erase', () => this.sweeps.eraseDigests(now)],
     ];
     for (const [name, run] of steps) {
@@ -460,6 +573,28 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     // no upstream cancel is sent for it by any door (add-batch-bridge D10).
     if (row.cancelRequested && status !== 'cancelling' && !row.bridgeEchoUnverified) {
       await this.tryCancel(batch, row.upstreamBatchId);
+      const moved = await this.db.batchJobs.update(
+        principal,
+        row.id,
+        { status: 'cancelling' },
+        { whenStatusIn: ['validating', 'in_progress', 'finalizing'] },
+      );
+      if (moved !== null) this.publish(principal, moved);
+    }
+    // add-bridge-fallback (D8): an attempt past its deadline is cancelled upstream, again on every
+    // poll until it is terminal, because a poll that reports it in progress resets its status. It
+    // is never recorded as a cancel request (on an open claim that flag IS the owner's), never
+    // closes the claim, and is never sent for an id that may be a stranger's (an unverified echo; a
+    // row with no id went to reconciliation above). The turn then waits for the upstream's own
+    // terminal state, however long that takes. The lane's alone: shutdown cancels nothing.
+    if (
+      row.origin === 'bridge' &&
+      !row.cancelRequested &&
+      !row.bridgeEchoUnverified &&
+      deadlineReached(row, new Date())
+    ) {
+      await this.tryCancel(batch, row.upstreamBatchId);
+      await this.countDeadlineCancel(row.id, provider.name);
       const moved = await this.db.batchJobs.update(
         principal,
         row.id,
@@ -717,6 +852,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     batch: BatchAdapter,
     terminal: BatchJobTerminalStatus,
   ): Promise<Advance> {
+    const status = settledStatus(job, terminal);
     let completed = 0;
     let failed = 0;
     let settledCostMicros = 0;
@@ -725,13 +861,38 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     // when settlement read them. The two read differently from "no line carried its custom_id".
     let failedItemKind: ProviderErrorKind | null = null;
     let resultsGone = false;
+    // add-bridge-fallback: the walk's decision for a failed item is taken once, before its row
+    // would be written, and `finish` applies that same decision.
+    let decision: TurnDecision | undefined;
+    let withheld: RequestLogInsertInput | null = null;
     if (job.upstreamBatchId !== null) {
       try {
+        const settledAt = new Date();
         const outcome = await this.settlement.settle(
           job,
           batch.results(job.upstreamBatchId),
-          new Date(),
+          settledAt,
           provider.name,
+          {
+            // Read only for an attempt after the turn's first: its item row is the parent.
+            turnParent: () => turnParentFields(this.db, job, settledAt),
+            walkContinues: async (itemKind) => {
+              const end: AttemptEnd = {
+                status,
+                completed: 0,
+                failed: 1,
+                itemKind,
+                cut: endsCut(job, status, new Date()),
+              };
+              const recorded = bridgedAttemptKind(null, end);
+              decision = await this.decideTurn(
+                principal,
+                job,
+                attemptOutcomeOf(job, end, recorded),
+              );
+              return decision.step === 'hop_due';
+            },
+          },
         );
         if (outcome.echoMismatch) {
           // The upstream batch is not this bridged job's: nothing was settled from it. The job
@@ -744,6 +905,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         failed = outcome.failed;
         settledCostMicros = outcome.settledCostMicros;
         failedItemKind = outcome.failedItemKind;
+        withheld = outcome.withheld;
       } catch (err) {
         if (!(err instanceof BatchUpstreamNotFoundError)) throw err;
         // Results are gone (retention lapsed while we finalized). Nothing ran that
@@ -752,27 +914,38 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         resultsGone = true;
       }
     }
-    const status = terminal === 'cancelled' || job.status === 'cancelling' ? 'cancelled' : terminal;
     return this.finish(
       principal,
       job,
       status,
       null,
       { completed, failed, settledCostMicros },
-      { itemKind: failedItemKind, resultsGone, providerName: provider.name },
+      {
+        itemKind: failedItemKind,
+        resultsGone,
+        providerName: provider.name,
+        ...(decision !== undefined ? { decision } : {}),
+        withheld,
+      },
     );
   }
 
   /**
    * The single place a job becomes terminal and its reservation is released.
    *
-   * For a BRIDGED job (add-batch-bridge) it also decides the job's claim at this transition, in
-   * the same write: a transient outcome closes it at once (`closesAtTransition`), so the next
-   * identical request is new work under the resubmission cap, while every other outcome leaves it
-   * open to close on its fixed window. Its numbers are brought within the row's CHECKs first
+   * For a BRIDGED job (add-batch-bridge) it also decides, in the same write, what the transition
+   * does to the job's claim and its turn. Either the walk continues (add-bridge-fallback D4) and
+   * the row is left hop-due with its claim open, or the turn ends with this attempt and a
+   * transient outcome closes the claim at once (`closesAtTransition`), so the next identical
+   * request is new work under the resubmission cap, while every other outcome leaves it open to
+   * close on its fixed window. Its numbers are brought within the row's CHECKs first
    * (`bridged-writes.ts`). Once the job is terminal and its reservation released, a claim that
    * stays open raises its tier's drain hint past its last possible answer, and the waiters are
-   * woken.
+   * woken. The poller never submits a hop: it holds no body.
+   *
+   * A turn that ends here writes its rows once, before its waiters are woken, is announced if it
+   * ended without a result, and is counted (add-bridge-fallback D10, D12, D15). While the walk
+   * continues nothing is recorded.
    */
   private async finish(
     principal: Principal,
@@ -791,33 +964,65 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       absenceProven?: boolean;
       /** The serving provider's display name: the bridge's turnaround series is labelled by it. */
       providerName?: string;
+      /** The walk's decision when settlement already had to take it. */
+      decision?: TurnDecision;
+      /** The item row settlement withheld because the walk continues. */
+      withheld?: RequestLogInsertInput | null;
     } = {},
   ): Promise<Advance> {
     const bridged = job.origin === 'bridge';
     const items = bridged
       ? clampBridgedCounts({ completed: counts.completed, failed: counts.failed }, job.itemCount)
       : { completed: counts.completed, failed: counts.failed };
-    const kind = bridged ? bridgedErrorKind(errorKind) : errorKind;
+    const terminalAt = new Date();
+    const end: AttemptEnd = {
+      status,
+      completed: items.completed,
+      failed: items.failed,
+      itemKind: facts.itemKind ?? null,
+      cut: endsCut(job, status, terminalAt),
+    };
+    const kind = bridged ? bridgedAttemptKind(errorKind, end) : errorKind;
+    const decision = bridged
+      ? (facts.decision ??
+        (await this.decideTurn(principal, job, attemptOutcomeOf(job, end, kind))))
+      : TURN_ENDS;
+    const noItem = items.completed + items.failed === 0;
+    const absenceProven = facts.absenceProven === true;
+    // An attempt the walk leaves writes no row now, and nothing else records whether the provider
+    // may have run it: its job row says so, as the estimate it is billed or zero (D10).
+    const settledCostMicros =
+      bridged && noItem && decision.step === 'hop_due'
+        ? billedEstimateMicros(
+            job,
+            bridgedOutcomeOf({ status, errorKind: kind, absenceProven }).billed,
+          )
+        : counts.settledCostMicros;
     const settlement = {
       status,
       completedCount: items.completed,
       failedCount: items.failed,
-      settledCostMicros: counts.settledCostMicros,
-      terminalAt: new Date(),
+      settledCostMicros,
+      terminalAt,
       ...(kind !== null ? { errorKind: kind } : {}),
       // The upstream's retention deadline survives the terminal write for a bridged job: its
       // claim's last answer and its tier's drain hint are both capped at it (design D6, D5).
       ...(bridged && job.resultsExpireAt !== null ? { resultsExpireAt: job.resultsExpireAt } : {}),
+      // A walk that continues leaves the head hop-due and closes nothing: the hop does.
+      ...(decision.step === 'hop_due' ? { hopDue: true } : {}),
       ...(bridged &&
+      decision.step === 'end' &&
       closesAtTransition({
         status,
         completed: items.completed,
         failed: items.failed,
-        itemKind: facts.itemKind ?? null,
+        itemKind: end.itemKind,
         resultsGone: facts.resultsGone ?? false,
         // An open claim carrying the owner's recorded cancel is never closed at once; the store
         // re-tests it in the same write, so a cancel that landed after this row was read counts.
         ownerCancel: job.cancelRequested && job.bridgeClosedAt === null,
+        hopDue: false,
+        deadlineCut: end.cut,
       })
         ? { closeClaim: true }
         : {}),
@@ -829,7 +1034,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       principal,
       job.id,
       settlement,
-      items.completed + items.failed > 0 ? {} : { whenStatusIn: NON_TERMINAL },
+      noItem ? { whenStatusIn: NON_TERMINAL } : {},
     );
     if (done === null) return { settled: false, terminal: null };
     if (job.reservedCeilingMicros !== null) {
@@ -851,42 +1056,94 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
           ((done.terminalAt ?? new Date()).getTime() - job.submittedAt.getTime()) / 1000,
         );
       }
-      // A bridged job that ends with NO settled item still owes its caller's request one row
-      // (design D15): settlement wrote none, so the outcome helper writes the job's only one,
-      // after the terminal transition (never before it: a job that finishes with items must
-      // leave its item row, which shares the id) and before the waiters are woken.
-      if (items.completed + items.failed === 0) {
-        await this.recordOutcomeRow(done, status, kind, facts.absenceProven === true);
+      // The ROW says whether the walk goes on: the store refuses the stamp over an owner's cancel
+      // or a released claim recorded since the job was read. While it does, nothing is recorded
+      // (D10); a turn that ends here writes its rows, once, before the waiters are woken.
+      if (done.bridgeHopDueAt === null) {
+        // A cancel the owner recorded while this attempt ran, on a claim still open: a cut the
+        // owner then cancelled is the owner's cancel too.
+        const ownerCancel = done.cancelRequested && done.bridgeClosedAt === null;
+        const withheld = facts.withheld ?? null;
+        const parent: TurnParentSource =
+          withheld !== null
+            ? {
+                source: 'withheld',
+                write: () =>
+                  this.settlement.insertItemRows(
+                    principal,
+                    [withheld],
+                    facts.providerName ?? 'unknown',
+                  ),
+              }
+            : noItem
+              ? {
+                  // A job with no settled item still owes its caller's request one row (BR-4
+                  // D15): settlement wrote none, so the outcome helper writes it, after the
+                  // terminal transition (a job that finishes with items leaves its item row,
+                  // which shares the id).
+                  source: 'outcome',
+                  outcome: bridgedOutcomeOf({
+                    status,
+                    errorKind: done.cancelRequested && kind === 'bridge_deadline' ? null : kind,
+                    absenceProven,
+                  }),
+                }
+              : { source: 'settlement' };
+        const reason = await attemptTurnOutcome(
+          this.db,
+          done,
+          { ...attemptOutcomeOf(job, end, kind), ownerCancel },
+          {
+            minRemainingMs: this.bridgeRt.hopMinRemainingMs,
+            turnDeadline: async () =>
+              turnDeadlineOf(await this.turnStartOf(principal, done), this.bridgeRt.turnTotalMs),
+          },
+        );
+        await concludeTurn(this.turnEnd, { principal, final: done, reason, parent });
       }
-      await this.afterBridgedFinish(principal, done);
+      await this.afterBridgedFinish(
+        principal,
+        done,
+        decision.step === 'hop_due' ? decision.turnStart : null,
+      );
     }
     return { settled: items.completed + items.failed > 0, terminal: status };
   }
 
   /**
-   * Writes the one parent row of a bridged job that ended with no settled item, insert-once under
-   * the id settlement would give its item (so a replay or a second `finish()` inserts nothing).
-   * The job is already terminal and its reservation released, and the poller never revisits a
-   * terminal row, so a failed write is logged by job id and class and does not undo the
-   * transition or keep its waiters waiting.
+   * Whether the walk continues from this attempt (add-bridge-fallback D3, D4): from its outcome,
+   * from whether a reserved entry exists above its position in the owner's CURRENT stored chain,
+   * and from what is left of the turn. Existence only: whether that entry can serve the request is
+   * judged by the waiter that holds it, at the hop. A read that fails leaves the job for the next
+   * occurrence rather than ending the turn on a guess.
    */
-  private async recordOutcomeRow(
-    done: BatchJobRow,
-    status: 'completed' | 'failed' | 'expired' | 'cancelled',
-    errorKind: BatchJobErrorKind | null,
-    absenceProven: boolean,
-  ): Promise<void> {
-    try {
-      await recordBridgedJobOutcome(
-        this.db,
-        done,
-        bridgedOutcomeOf({ status, errorKind, absenceProven }),
-      );
-    } catch (err) {
-      this.logger.error(
-        `batch ${done.id}: could not record the job's outcome row: ${jobFailureReason(err)}`,
-      );
-    }
+  private async decideTurn(
+    principal: Principal,
+    job: BatchJobRow,
+    outcome: AttemptOutcome,
+  ): Promise<TurnDecision> {
+    const position = job.bridgeEntryPosition;
+    // Only an outcome that walks needs the chain read; a row from before the walk has no position
+    // to go above.
+    if (!isWalkTrigger(outcome) || position === null) return TURN_ENDS;
+    const { snapshot } = await loadRoutingSnapshot(this.db, principal);
+    const tier = snapshot.tiers.find((t) => t.key === job.tierAssigned);
+    const entries = tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []);
+    const turnStart = await this.turnStartOf(principal, job);
+    const step = decideTurnStep({
+      outcome,
+      hasNextEntry: nextBatchReservedEntry(entries, position) !== null,
+      remainingMs: turnDeadlineOf(turnStart, this.bridgeRt.turnTotalMs).getTime() - Date.now(),
+      minRemainingMs: this.bridgeRt.hopMinRemainingMs,
+    });
+    return step === 'hop_due' ? { step, turnStart } : { step };
+  }
+
+  /** The turn's start, attempt 1's `submitted_at`: the job's own when it is attempt 1, so a
+   * single-attempt turn reads nothing more. */
+  private async turnStartOf(principal: Principal, job: BatchJobRow): Promise<Date> {
+    if ((job.bridgeAttempt ?? 1) <= 1) return job.submittedAt;
+    return (await this.db.bridge.turnStart(principal, turnOf(job))) ?? job.submittedAt;
   }
 
   /**
@@ -894,22 +1151,33 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
    *
    * A claim that stays open raises its tier's drain hint past the claim's last possible answer:
    * an undelivered result answers until `terminal_at + BRIDGE_CLAIM_TTL_MS`, and a delivery just
-   * before that has its grace after it; either is capped at the upstream's retention. The hint
-   * only ever rises. Without it a retry on a tier since switched to `refuse` would meet
-   * `batch_reserved_tier` instead of the result it paid for. A claim already closed needs none.
+   * before that has its grace after it; either is capped at the upstream's retention. A hop-due
+   * head is a live turn whose claim no fixed window closes, so its tier answers it until at least
+   * the turn's deadline (add-bridge-fallback D4), however short the claim TTL is. The hint only
+   * ever rises. Without it a retry on a tier since switched to `refuse` would meet
+   * `batch_reserved_tier` instead of the turn it paid for. A claim already closed needs none.
    *
-   * Then the job's waiters are woken, a latency hint only: each also re-reads its row every
+   * Then the job's waiters are woken, a latency hint only: each also re-reads its turn every
    * `BRIDGE_WAKE_POLL_MS`, so a lost wake costs one re-read, never a result. Neither step may
    * fail the transition that already committed.
    */
-  private async afterBridgedFinish(principal: Principal, done: BatchJobRow): Promise<void> {
+  private async afterBridgedFinish(
+    principal: Principal,
+    done: BatchJobRow,
+    hopTurnStart: Date | null,
+  ): Promise<void> {
     if (done.bridgeClosedAt === null && done.tierAssigned !== null && done.terminalAt !== null) {
       const lastAnswer =
         done.terminalAt.getTime() + this.bridgeRt.claimTtlMs + this.bridgeRt.redeliveryGraceMs;
-      const until =
+      const answered =
         done.resultsExpireAt !== null
           ? Math.min(lastAnswer, done.resultsExpireAt.getTime())
           : lastAnswer;
+      // The stamp is on the row only where the decision was a hop, which carries the start.
+      const until =
+        done.bridgeHopDueAt === null || hopTurnStart === null
+          ? answered
+          : Math.max(answered, turnDeadlineOf(hopTurnStart, this.bridgeRt.turnTotalMs).getTime());
       try {
         await this.db.bridge.raiseDrainHint(principal, done.tierAssigned, new Date(until));
       } catch (err) {
@@ -933,6 +1201,27 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     if (Date.now() >= deadline) return this.finish(principal, row, 'expired', null);
     // The upstream answered 404 for the job: it provably never ran it (design D15).
     return this.finish(principal, row, 'failed', 'submit_lost', undefined, { absenceProven: true });
+  }
+
+  /**
+   * Counts an attempt's deadline cancel once (add-bridge-fallback D15). The cancel is re-issued on
+   * every poll while the job runs, and an `in_progress` answer resets the row's status, so the row
+   * cannot tell a first cancel from a re-issue: a marker in Redis does, atomic across instances
+   * (invariant 10). Redis that cannot answer counts nothing and never delays the poll.
+   */
+  private async countDeadlineCancel(jobId: string, provider: string): Promise<void> {
+    try {
+      const first = await this.producerConn.set(
+        deadlineCountedKey(jobId),
+        '1',
+        'PX',
+        DEADLINE_COUNTED_TTL_MS,
+        'NX',
+      );
+      if (first === 'OK') this.metrics.recordBridgeAttemptDeadline(provider);
+    } catch (err) {
+      this.logger.warn(`batch ${jobId}: deadline cancel not counted: ${jobFailureReason(err)}`);
+    }
   }
 
   /** Best-effort upstream cancel: a failure here never blocks the sweep — the

@@ -27,7 +27,7 @@ Opt a batch-only tier in, and a request that names it is served as one real prov
 
 **Recipes.** `docs/batch-bridge.md` documents the client settings for Claude Code, the OpenAI and Anthropic SDKs, LangChain and the Vercel AI SDK, and the Agents page shows the same recipes from one shared source. They are marked pending probe verification: the live probes that confirm them have not run yet. Codex cannot use the bridge, because polyrouter does not serve `/v1/responses`.
 
-**Recording and spend.** Each bridged job is recorded once, as one `request_log` row at the batch price snapshot, however many attempts reached it; an attempt a client abandons records nothing, and a bridged request is never body-captured. A bridged turn is pre-authorized through its job's reservation under a `block` budget, and a re-attach neither checks the budget nor reserves again. Only the tier's first reserved entry serves: if it fails, the agent gets the error, and fallback across reserved entries is a later change.
+**Recording and spend.** Each bridged request is recorded once, as one `request_log` row at the batch price snapshot, however many attempts reached it; an attempt a client abandons records nothing, and a bridged request is never body-captured. A bridged turn is pre-authorized through its job's reservation under a `block` budget, and a re-attach neither checks the budget nor reserves again.
 
 **Upgrade notes.**
 

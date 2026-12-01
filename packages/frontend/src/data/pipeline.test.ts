@@ -106,6 +106,8 @@ function input(
       tiers: [
         {
           interactiveMode: 'refuse',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
           id: 't-premium',
           key: 'premium',
           displayName: null,
@@ -114,6 +116,8 @@ function input(
         },
         {
           interactiveMode: 'refuse',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
           id: 't-cheap',
           key: 'cheap',
           displayName: null,
@@ -122,6 +126,8 @@ function input(
         },
         {
           interactiveMode: 'refuse',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
           id: 't-hollow',
           key: 'hollow',
           displayName: null,
@@ -130,6 +136,8 @@ function input(
         },
         {
           interactiveMode: 'refuse',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
           id: 't-batch',
           key: 'batchonly',
           displayName: null,
@@ -138,6 +146,8 @@ function input(
         },
         {
           interactiveMode: 'refuse',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
           id: 't-default',
           key: 'default',
           displayName: null,

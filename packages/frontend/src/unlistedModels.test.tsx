@@ -63,6 +63,8 @@ const PROVIDER: ProviderDto = {
 
 const TIER: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't1',
   key: 'default',
   displayName: null,

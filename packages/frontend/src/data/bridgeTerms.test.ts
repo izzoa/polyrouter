@@ -10,11 +10,16 @@ import {
   bridgeControlState,
   bridgeRatesOf,
   breakEvenShare,
+  formatHours,
+  hoursText,
   isBridgeActive,
+  parseDeadlineHours,
   rateStatus,
   reservationFormula,
   servingEntry,
   textOnlyBatchProvider,
+  walkOrder,
+  worstCaseWait,
   type BridgeRates,
 } from './bridgeTerms';
 
@@ -55,6 +60,8 @@ const tier = (key: string, interactiveMode: TierDto['interactiveMode'] = 'refuse
   description: null,
   createdAt: '2026-01-01T00:00:00.000Z',
   interactiveMode,
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
 });
 
 const entry = (modelId: string, position: number, mode: 'any' | 'batch'): TierEntryDto => ({
@@ -278,5 +285,94 @@ describe('textOnlyBatchProvider', () => {
     expect(textOnlyBatchProvider(null)).toBeNull();
     expect(textOnlyBatchProvider(undefined)).toBeNull();
     expect(textOnlyBatchProvider('not a url')).toBeNull();
+  });
+});
+
+/* ── The walk across the reserved entries (add-bridge-fallback task 12.1) ── */
+
+const H = 3_600_000;
+const TOTAL = 24 * H;
+
+describe('walkOrder is the reserved entries by position', () => {
+  it('skips unreserved entries and never goes by array order', () => {
+    const entries = [
+      entry('c', 2, 'batch'),
+      entry('x', 1, 'any'),
+      entry('a', 0, 'batch'),
+      entry('b', 3, 'batch'),
+    ];
+    expect(walkOrder(entries).map((e) => e.modelId)).toEqual(['a', 'c', 'b']);
+    expect(servingEntry(entries)?.modelId).toBe('a');
+  });
+});
+
+describe('worstCaseWait splits the turn total between the earlier entries and the last', () => {
+  it('gives a one-entry tier the whole total on its one attempt', () => {
+    expect(worstCaseWait(1, 3 * H, TOTAL)).toEqual({
+      totalMs: TOTAL,
+      nonFinalMs: 0,
+      finalMs: TOTAL,
+    });
+  });
+
+  it('counts one deadline per attempt before the last at two, three and five entries', () => {
+    expect(worstCaseWait(2, 3 * H, TOTAL)).toEqual({
+      totalMs: TOTAL,
+      nonFinalMs: 3 * H,
+      finalMs: 21 * H,
+    });
+    expect(worstCaseWait(3, 3 * H, TOTAL)).toEqual({
+      totalMs: TOTAL,
+      nonFinalMs: 6 * H,
+      finalMs: 18 * H,
+    });
+    expect(worstCaseWait(5, 3 * H, TOTAL)).toEqual({
+      totalMs: TOTAL,
+      nonFinalMs: 12 * H,
+      finalMs: 12 * H,
+    });
+  });
+
+  it('caps the earlier share at the total where the deadline is above it', () => {
+    expect(worstCaseWait(3, 20 * H, 12 * H)).toEqual({
+      totalMs: 12 * H,
+      nonFinalMs: 12 * H,
+      finalMs: 0,
+    });
+    expect(worstCaseWait(5, 3 * H, 6 * H)).toEqual({
+      totalMs: 6 * H,
+      nonFinalMs: 6 * H,
+      finalMs: 0,
+    });
+  });
+});
+
+describe('formatHours', () => {
+  it('names minutes under an hour and hours from there', () => {
+    expect(formatHours(600_000)).toBe('10 minutes');
+    expect(formatHours(90 * 60_000)).toBe('1.5 hours');
+    expect(formatHours(3 * H)).toBe('3 hours');
+    expect(formatHours(24 * H)).toBe('24 hours');
+    expect(formatHours(H)).toBe('1 hour');
+  });
+});
+
+describe('the hours field reads back as milliseconds', () => {
+  it('parses a positive number of hours and nothing else', () => {
+    expect(parseDeadlineHours('2', 3 * H)).toBe(7_200_000);
+    expect(parseDeadlineHours(' 1.5 ', 3 * H)).toBe(5_400_000);
+    expect(parseDeadlineHours('.5', 3 * H)).toBe(1_800_000);
+    // The bounds are the server's: an out-of-range number still parses.
+    expect(parseDeadlineHours('48', 3 * H)).toBe(48 * H);
+    for (const bad of ['', ' ', '0', '-1', 'two', '1e3', '1,5', '3h']) {
+      expect(parseDeadlineHours(bad, 3 * H), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it('keeps a stored value that was not edited exactly, whatever its decimals', () => {
+    // 10 minutes shows as 0.1667 hours, which alone would parse to 600 120 ms.
+    expect(hoursText(600_000)).toBe('0.1667');
+    expect(parseDeadlineHours(hoursText(600_000), 600_000)).toBe(600_000);
+    expect(hoursText(3 * H)).toBe('3');
   });
 });

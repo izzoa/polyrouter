@@ -3,17 +3,20 @@
 // the adapter factory. The IR handed to the adapter is the one thing the e2e cannot see (the
 // adapters force `stream: false` on the wire themselves), so it is pinned here.
 import 'reflect-metadata';
+import { Readable } from 'node:stream';
 import {
   CallCancelledError,
   ProviderError,
+  getAdapter,
   type BatchSubmitInput,
   type CallContext,
   type NormalizedRequest,
 } from '@polyrouter/data-plane';
+import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { ProxyError } from '../proxy/proxy-errors';
 import { TEXT_ONLY_RULE } from './batch-ingress';
 import type { BatchConfig, BatchRuntime } from './batch.config';
-import { BatchService, type SubmitOneInput } from './batch.service';
+import { BatchService, type PreflightWalk, type SubmitOneInput } from './batch.service';
 
 const PRINCIPAL = { userId: 'u-1', orgId: null } as never;
 const AGENT = 'agent-1';
@@ -539,5 +542,435 @@ describe('BatchService.awaitCreates (add-batch-bridge task 10.1, design D14)', (
     await jest.advanceTimersByTimeAsync(0);
     await done;
     expect(jest.getTimerCount()).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-bridge-fallback: the walk's side of the service. One reserved tier `night`, one model per
+// provider, and each provider's batch seam, limits, catalog cap and rate chosen per case.
+// ---------------------------------------------------------------------------------------------
+
+interface ProviderFake {
+  readonly seam?: boolean;
+  readonly textOnly?: boolean;
+  /** The catalog's output cap; `undefined` is 1000, `null` is unknown. */
+  readonly cap?: number | null;
+  /** False: no batch rate is known for the model. */
+  readonly rate?: boolean;
+  /** The model is an aggregator's batch-priced twin, which no request may be sent to. */
+  readonly twin?: boolean;
+}
+
+interface WalkRigOptions {
+  readonly providers: Record<string, ProviderFake>;
+  /** The `night` tier's stored chain: [provider, position, mode (default batch)]. */
+  readonly chain: ReadonlyArray<readonly [string, number, ('batch' | 'any')?]>;
+  /** An applicable `block` budget exists. */
+  readonly block?: boolean;
+  /** Budget enforcement cannot be read (fail-closed). */
+  readonly budgetFault?: boolean;
+  /** An owned model whose id is the tier key `night` (a mid-turn collision). */
+  readonly collision?: boolean;
+}
+
+function walkRig(opts: WalkRigOptions) {
+  const log: string[] = [];
+  const claims: Record<string, unknown>[] = [];
+  const submitted: Array<{ provider: string; input: BatchSubmitInput }> = [];
+  const models = Object.entries(opts.providers).map(([p, spec]) =>
+    spec.twin === true
+      ? { ...model(`m-${p}`, `x-${p}:batch`, 'batch'), providerId: p }
+      : { ...model(`m-${p}`, `x-${p}`), providerId: p },
+  );
+  if (opts.collision === true) {
+    models.push({ ...model('m-collide', 'night'), providerId: Object.keys(opts.providers)[0]! });
+  }
+  const specOf = (provider: string): ProviderFake => opts.providers[provider] ?? {};
+  const db = {
+    tiers: { list: () => Promise.resolve([{ id: 't-night', key: 'night' }]) },
+    routingRules: { list: () => Promise.resolve([]) },
+    models: { listForPrincipal: () => Promise.resolve(models) },
+    routingEntries: {
+      listForTier: () =>
+        Promise.resolve(
+          opts.chain.map(([p, position, mode]) => ({
+            modelId: `m-${p}`,
+            position,
+            mode: mode ?? 'batch',
+          })),
+        ),
+    },
+    providers: {
+      findById: (_p: unknown, id: string) =>
+        Promise.resolve({
+          id,
+          kind: 'local',
+          protocol: 'openai_compatible',
+          baseUrl: `http://127.0.0.1:1/${id}`,
+          firstByteTimeoutMs: null,
+          idleTimeoutMs: null,
+        }),
+    },
+    bridge: {
+      claim: (_p: unknown, input: { job: Record<string, unknown> }) => {
+        log.push('claim');
+        claims.push(input as unknown as Record<string, unknown>);
+        return Promise.resolve({ row: { ...input.job, submittedAt: new Date() } });
+      },
+    },
+    batchJobs: {
+      insert: (_p: unknown, values: Record<string, unknown>) => {
+        log.push('insert');
+        return Promise.resolve({ ...values, submittedAt: new Date(), status: 'submitting' });
+      },
+      update: (_p: unknown, id: string, patch: Record<string, unknown>) => {
+        log.push('update');
+        return Promise.resolve({ id, ...patch });
+      },
+    },
+  };
+  const pricing = {
+    resolveBatchPricing: (m: { providerId: string }) => {
+      const spec = specOf(m.providerId);
+      return Promise.resolve({
+        snapshot:
+          spec.rate === false
+            ? null
+            : {
+                priceVersionId: 'pv-1',
+                modelKey: 'k',
+                inputPricePer1m: 2,
+                outputPricePer1m: 8,
+                cacheReadPricePer1m: null,
+                cacheWritePricePer1m: null,
+                cacheWrite1hPricePer1m: null,
+                isFree: false,
+                source: 'catalog',
+              },
+        maxOutputTokens: spec.cap === undefined ? 1000 : spec.cap,
+      });
+    },
+  };
+  const budgets = {
+    reserveForBatch: () => {
+      log.push('reserve');
+      return Promise.resolve({ outcome: 'no_block_budget' });
+    },
+    hasBlockBudget: () =>
+      opts.budgetFault === true
+        ? Promise.reject(new BudgetEnforcementUnavailableError())
+        : Promise.resolve(opts.block === true),
+    releaseForBatch: () => Promise.resolve(),
+  };
+  const factory = (config: { providerId: string }) => {
+    const spec = specOf(config.providerId);
+    return {
+      batch:
+        spec.seam === false
+          ? undefined
+          : {
+              limits: {
+                maxItems: null,
+                maxBytes: null,
+                customIdPattern: null,
+                completionWindowMs: 86_400_000,
+                textOnly: spec.textOnly === true,
+              },
+              submit: (input: BatchSubmitInput) => {
+                log.push('create');
+                submitted.push({ provider: config.providerId, input });
+                return Promise.resolve({
+                  upstreamId: 'up-1',
+                  status: 'validating',
+                  completionWindowMs: 86_400_000,
+                  resultsExpireAt: null,
+                });
+              },
+            },
+    };
+  };
+  const svc = new BatchService(
+    db as never,
+    { enabled: true, maxItems: 50, maxBodyBytes: 1_000_000, windowMarginMs: 3_600_000 } as never,
+    { key: 'k', mode: 'selfhosted' } as unknown as BatchRuntime,
+    factory as never,
+    pricing as never,
+    budgets as never,
+    {} as never,
+  );
+  Object.assign(svc, {
+    builder: {
+      buildConfig: (_p: unknown, provider: { id: string }) =>
+        Promise.resolve({ kind: 'local', providerId: provider.id }),
+    },
+  });
+  return { svc, log, claims, submitted };
+}
+
+const WALK = { attemptDeadlineMs: 10_800_000, turnTotalMs: 86_400_000, hopMinRemainingMs: 900_000 };
+
+const claimFor = (walk: typeof WALK = WALK) => ({
+  bridgeKey: 'a'.repeat(64),
+  bridgeSlot: 0,
+  requestedMaxTokens: 40,
+  walk,
+  limits: {
+    maxOpenPerAgent: 16,
+    maxResubmits: 3,
+    resubmitWindowMs: 3_600_000,
+    identicalSlots: 4,
+    retryAfterS: 10,
+  },
+  drainHintTailMs: 87_300_000,
+  retryAfterS: 10,
+  turnEnd: {
+    record: () => Promise.resolve(),
+    announce: () => undefined,
+    count: () => undefined,
+  },
+  onInserted: () => undefined,
+  onCommitted: () => undefined,
+  onDiscarded: () => undefined,
+});
+
+const bridged = (entryPosition: number) => ({
+  ...input({ modelField: 'night', request: ir({ model: 'night' }) }),
+  entryPosition,
+});
+
+describe("a bridged claim's deadline (add-bridge-fallback D8)", () => {
+  const claimedDeadline = async (
+    entryPosition: number,
+    walk: typeof WALK = WALK,
+  ): Promise<{ afterMs: number; entryPosition: unknown }> => {
+    const r = walkRig({
+      providers: { a: {}, b: {} },
+      chain: [
+        ['a', 0],
+        ['b', 2],
+      ],
+    });
+    const before = Date.now();
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(entryPosition), { claim: claimFor(walk) });
+    const claim = r.claims[0] as { deadlineAt: Date; entryPosition: number };
+    return {
+      afterMs: claim.deadlineAt.getTime() - before,
+      entryPosition: claim.entryPosition,
+    };
+  };
+  const within = (afterMs: number, expected: number): void => {
+    expect(afterMs).toBeGreaterThanOrEqual(expected - 5);
+    expect(afterMs).toBeLessThan(expected + 5_000);
+  };
+
+  it("a non-final attempt gets the tier's per-attempt deadline, capped at the turn's", async () => {
+    const first = await claimedDeadline(0);
+    expect(first.entryPosition).toBe(0);
+    within(first.afterMs, WALK.attemptDeadlineMs);
+    within((await claimedDeadline(0, { ...WALK, turnTotalMs: 3_600_000 })).afterMs, 3_600_000);
+  });
+
+  it("the final entry's attempt runs until the turn's deadline", async () => {
+    const last = await claimedDeadline(2);
+    expect(last.entryPosition).toBe(2);
+    within(last.afterMs, WALK.turnTotalMs);
+  });
+});
+
+describe('an attempt is submitted to the reserved entry asked for (add-bridge-fallback D2)', () => {
+  const two = (): ReturnType<typeof walkRig> =>
+    walkRig({
+      providers: { a: {}, b: {} },
+      chain: [
+        ['a', 0],
+        ['b', 3],
+      ],
+    });
+
+  it('passes the position to the resolver: the job, the create and the claim are that entry', async () => {
+    const r = two();
+    await r.svc.submitOne(PRINCIPAL, AGENT, bridged(3), { claim: claimFor() });
+    expect(r.submitted.map((s) => [s.provider, s.input.model])).toEqual([['b', 'x-b']]);
+    const claim = r.claims[0] as { job: { providerId: string }; entryPosition: number };
+    expect(claim.job.providerId).toBe('b');
+    expect(claim.entryPosition).toBe(3);
+  });
+
+  it('refuses a position the chain no longer holds, and a tier name an owned model has come to answer to, before any row', async () => {
+    const gone = two();
+    const err = await refusal(
+      gone.svc.submitOne(PRINCIPAL, AGENT, bridged(1), { claim: claimFor() }),
+    );
+    expect(err.code).toBe('unresolved_target');
+    const collided = walkRig({ providers: { a: {} }, chain: [['a', 0]], collision: true });
+    const hit = await refusal(
+      collided.svc.submitOne(PRINCIPAL, AGENT, bridged(0), { claim: claimFor() }),
+    );
+    expect(hit.code).toBe('unresolved_target');
+    expect([gone.log, collided.log]).toEqual([[], []]);
+  });
+
+  it('POST /v1/batches never passes a position: it submits the first reserved entry, and never promotes past one without a batch API', async () => {
+    const wire = Buffer.from(
+      JSON.stringify({
+        endpoint: '/v1/chat/completions',
+        model: 'night',
+        requests: [
+          { custom_id: 'c1', body: { messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 } },
+        ],
+      }),
+    );
+    const submit = (r: ReturnType<typeof walkRig>) =>
+      r.svc.submit(PRINCIPAL, AGENT, Readable.from([wire]), { setProtocol: () => undefined });
+    const r = walkRig({
+      providers: { a: {}, b: {} },
+      chain: [
+        ['b', 2],
+        ['a', 1],
+      ],
+    });
+    await submit(r);
+    expect(r.submitted.map((s) => s.provider)).toEqual(['a']);
+    const seamless = walkRig({
+      providers: { a: { seam: false }, b: {} },
+      chain: [
+        ['a', 0],
+        ['b', 1],
+      ],
+    });
+    expect((await refusal(submit(seamless))).code).toBe('batch_not_supported');
+    expect(seamless.log).toEqual([]);
+  });
+});
+
+describe('preflight and preflightEntries (add-bridge-fallback D2)', () => {
+  const IMAGE = getAdapter('openai').requestIn({
+    model: 'night',
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'image_url', image_url: { url: 'https://example.test/a.png' } }],
+      },
+    ],
+  });
+  const NO_CAP = ir({ model: 'night', params: {} });
+  const walk = (over: Partial<PreflightWalk> = {}): PreflightWalk => ({
+    agentId: AGENT,
+    modelField: 'night',
+    request: ir({ model: 'night' }),
+    chars: 400,
+    positions: [0],
+    firstAttempt: true,
+    ...over,
+  });
+  const reasonOf = async (
+    opts: WalkRigOptions,
+    over: Partial<PreflightWalk> = {},
+  ): Promise<{ reason: string | null; position: number | null; log: string[] }> => {
+    const r = walkRig(opts);
+    const out = await r.svc.preflightEntries(PRINCIPAL, walk(over));
+    return 'position' in out
+      ? { reason: null, position: out.position, log: r.log }
+      : { reason: out.refusal?.reason ?? null, position: null, log: r.log };
+  };
+
+  it.each<[string, ProviderFake, boolean, NormalizedRequest | undefined, string]>([
+    ['a provider with no batch seam', { seam: false }, false, undefined, 'no_seam'],
+    ['an image on a text-only batch API', { textOnly: true }, false, IMAGE, 'text_only'],
+    ['max tokens above the catalog cap', { cap: 10 }, false, undefined, 'max_tokens'],
+    ['no batch rate under a block budget', { rate: false }, true, undefined, 'unbounded'],
+    ['no max tokens and no cap under a block budget', { cap: null }, true, NO_CAP, 'unbounded'],
+  ])('reports %s, by reads alone', async (_label, a, block, request, reason) => {
+    const out = await reasonOf(
+      { providers: { a }, chain: [['a', 0]], block },
+      request === undefined ? {} : { request },
+    );
+    expect(out).toEqual({ reason, position: null, log: [] });
+  });
+
+  it('serves an unbounded entry under no block budget, and fails closed when enforcement cannot be read', async () => {
+    expect(
+      (await reasonOf({ providers: { a: { rate: false } }, chain: [['a', 0]] })).position,
+    ).toBe(0);
+    const r = walkRig({ providers: { a: { rate: false } }, chain: [['a', 0]], budgetFault: true });
+    expect((await refusal(r.svc.preflightEntries(PRINCIPAL, walk()))).code).toBe(
+      'budget_enforcement_unavailable',
+    );
+    // A bounded entry never asks.
+    expect(
+      (await reasonOf({ providers: { a: {} }, chain: [['a', 0]], budgetFault: true })).position,
+    ).toBe(0);
+  });
+
+  it('starts on the first serviceable entry in walk order', async () => {
+    const out = await reasonOf(
+      {
+        providers: { a: { seam: false }, b: {} },
+        chain: [
+          ['a', 0],
+          ['b', 2],
+        ],
+      },
+      { positions: [0, 2] },
+    );
+    expect(out).toEqual({ reason: null, position: 2, log: [] });
+  });
+
+  it("answers the FIRST entry's own refusal when none can serve, exactly as a one-entry tier does", async () => {
+    const providers = { a: { textOnly: true }, b: { seam: false } };
+    const both = await reasonOf(
+      {
+        providers,
+        chain: [
+          ['a', 0],
+          ['b', 1],
+        ],
+      },
+      { positions: [0, 1], request: IMAGE },
+    );
+    const alone = await reasonOf({ providers, chain: [['a', 0]] }, { request: IMAGE });
+    expect(both).toEqual(alone);
+    expect(both.reason).toBe('text_only');
+    expect(both.log).toEqual([]);
+  });
+
+  it('throws the route refusal of a batch-priced twin at the FIRST reserved entry of a first attempt, and passes one over anywhere else', async () => {
+    const twinFirst: WalkRigOptions = {
+      providers: { a: { twin: true }, b: {} },
+      chain: [
+        ['a', 0],
+        ['b', 1],
+      ],
+    };
+    const r = walkRig(twinFirst);
+    const err = await refusal(r.svc.preflightEntries(PRINCIPAL, walk({ positions: [0, 1] })));
+    expect(err.code).toBe('batch_only_model');
+    // At a hop every candidate is a later entry of the walk.
+    expect((await reasonOf(twinFirst, { positions: [0, 1], firstAttempt: false })).position).toBe(
+      1,
+    );
+    expect(
+      (
+        await reasonOf(
+          {
+            providers: { a: { seam: false }, b: { twin: true }, c: {} },
+            chain: [
+              ['a', 0],
+              ['b', 1],
+              ['c', 2],
+            ],
+          },
+          { positions: [0, 1, 2] },
+        )
+      ).position,
+    ).toBe(2);
+  });
+
+  it('answers no refusal for no position to try', async () => {
+    expect(await reasonOf({ providers: { a: {} }, chain: [['a', 0]] }, { positions: [] })).toEqual({
+      reason: null,
+      position: null,
+      log: [],
+    });
   });
 });

@@ -7,7 +7,7 @@ import { SpanStatusCode } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import type { BridgeHook } from '../bridge/bridge.types';
 import { isBridgeActive } from '../bridge/bridge.service';
 import { BridgeRequired, ProxyError } from './proxy-errors';
@@ -28,7 +28,13 @@ function makeService(mode: 'bridge' | 'refuse'): ProxyService {
     tiers: {
       list: () =>
         Promise.resolve([
-          { id: 't1', key: 'night', interactiveMode: mode, bridgeDrainUntil: null },
+          {
+            id: 't1',
+            key: 'night',
+            interactiveMode: mode,
+            bridgeDrainUntil: null,
+            bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          },
         ]),
     },
     routingRules: { list: () => Promise.resolve([]) },

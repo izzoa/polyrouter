@@ -453,6 +453,12 @@ export interface TierDto {
    * is no longer wholly reserved still reads `bridge`: it is inert, and the dashboard derives
    * "inactive" from the chain. */
   interactiveMode: TierInteractiveMode;
+  /** After how long, in milliseconds, the bridge cancels a non-final attempt and falls through to
+   * the next reserved entry (add-bridge-fallback). Every tier read carries it. */
+  bridgeAttemptDeadlineMs: number;
+  /** The instance's `BRIDGE_TURN_TOTAL_MS`, the bound on a whole bridged turn. Read-only: it is
+   * configuration, never a tier column, so a PATCH that names it is refused. */
+  bridgeTurnTotalMs: number;
 }
 
 export interface TierEntryModel {
@@ -497,6 +503,9 @@ export interface UpdateTierInput {
    * reserved for batch, the seeded `default`, or one whose first reserved entry has no batch
    * API is refused with a 4xx that names the unmet condition. Opting out is always accepted. */
   interactiveMode?: TierInteractiveMode;
+  /** The per-attempt deadline in milliseconds. The server refuses a value outside its bounds, or
+   * above the instance's turn total, with a 4xx that names the field. */
+  bridgeAttemptDeadlineMs?: number;
 }
 
 /** The tier PATCH answer. A PATCH to `refuse` also says how many of the tier's bridged jobs are
@@ -589,6 +598,7 @@ export const EVENT_TYPES = [
   'request_failures_spike',
   'weekly_spend_summary',
   'batch_stalled',
+  'bridge_failed',
   'test',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];

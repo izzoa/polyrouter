@@ -36,7 +36,9 @@ import {
   runtime,
   sweepAll,
   wire,
+  type RawCall,
 } from './support';
+import { addWalkTier, attemptNo, failItem, heldCall, quickWaiters } from './walk-support';
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -426,4 +428,179 @@ describe('a bridged claim conflict raises no database error (add-batch-bridge ta
     }
     expect(clean).toBe(true);
   }, 300_000);
+});
+
+// add-bridge-fallback task 13.4: the same statement for a request that walks. A hop moves the
+// digest to the next attempt's row and erases it from the one it left; the request the hop
+// submits lives only in the waiter's memory; body capture stays off for it whatever the mode; and
+// a hop that fails in the database says nothing about the digest.
+describe('a walked request stores nothing prompt-shaped (add-bridge-fallback task 13.4)', () => {
+  const PROMPT = `psent-${randomUUID()}`;
+  let h: BatchHarness;
+  let server: App;
+  let logs: ReturnType<typeof captureLogs>;
+  const userIds: string[] = [];
+  const events: string[] = [];
+  const open: RawCall[] = [];
+
+  beforeAll(async () => {
+    logs = captureLogs();
+    h = await createBatchHarness({ withBridge: true, withPoller: true, withBodyCapture: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    quickWaiters(h);
+    const publish = h.events.publishToOwner.bind(h.events);
+    jest.spyOn(h.events, 'publishToOwner').mockImplementation((p, e) => {
+      events.push(JSON.stringify(e));
+      publish(p, e);
+    });
+  }, 90_000);
+
+  afterAll(async () => {
+    for (const c of open.splice(0)) c.abort();
+    jest.restoreAllMocks();
+    await h.close(userIds);
+  });
+
+  /** Each attempt of the tenant's turn, with its digest column and whether its claim is closed. */
+  const rowsOf = async (t: Tenant): Promise<Array<{ key: string | null; closed: boolean }>> =>
+    (
+      await h.pool.query<{ key: string | null; closed: boolean }>(
+        `SELECT bridge_key AS key, bridge_closed_at IS NOT NULL AS closed FROM batch_job
+         WHERE owner_user_id = $1 ORDER BY bridge_attempt`,
+        [t.userId],
+      )
+    ).rows;
+
+  const bodiesOf = async (t: Tenant): Promise<number> => {
+    await h.writer!.flush();
+    return (await h.pool.query('SELECT 1 FROM request_body WHERE owner_user_id = $1', [t.userId]))
+      .rowCount!;
+  };
+
+  /** The digest is in the one head row and the prompt in no table at all. */
+  async function expectOneDigest(digest: string): Promise<void> {
+    const scan = await scanTables(h.pool, { digest, prompt: PROMPT });
+    expect(
+      scan.filter((x) => x.hits['digest']! > 0).map((x) => [x.table, x.hits['digest']]),
+    ).toEqual([['batch_job', 1]]);
+    expect(scan.filter((x) => x.hits['prompt']! > 0)).toEqual([]);
+  }
+
+  it('erases the digest from each attempt it hops from, and keeps the prompt nowhere', async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    const t = await bridgeTenant(h, userIds, 'walk-privacy', { budget: { amount: 100 } });
+    const walk = await addWalkTier(h, t, 'priv', [
+      { shape: 'or' },
+      { shape: 'or' },
+      { shape: 'or' },
+    ]);
+    await request(server)
+      .patch('/api/body-capture')
+      .set('x-test-user', t.userId)
+      .send({ mode: 'all' })
+      .expect(200);
+    // A control: under this mode a synchronous request's bodies are captured.
+    expect((await post(server, t, 'openai', wire('openai', 'auto'))).status).toBe(200);
+    const captured = await bodiesOf(t);
+    expect(captured).toBeGreaterThan(0);
+
+    const call = heldCall(server, t, walk.tier, { content: `please keep ${PROMPT} to yourself` });
+    open.push(call);
+    const a = await attemptNo(h, t, 1);
+    const digest = (await rowsOf(t))[0]!.key!;
+    expect(digest).toMatch(/^[0-9a-f]{16,}$/);
+    await expectOneDigest(digest);
+
+    await failItem(h, t, a.id, 429);
+    const b = await attemptNo(h, t, 2);
+    expect(await rowsOf(t)).toEqual([
+      { key: null, closed: true },
+      { key: digest, closed: false },
+    ]);
+    await expectOneDigest(digest);
+
+    await failItem(h, t, b.id, 429);
+    const c = await attemptNo(h, t, 3);
+    expect(await rowsOf(t)).toEqual([
+      { key: null, closed: true },
+      { key: null, closed: true },
+      { key: digest, closed: false },
+    ]);
+    await expectOneDigest(digest);
+
+    // The last entry fails too: the turn ends, announced, and its final row keeps the digest
+    // until one resubmission window after its claim closed.
+    await failItem(h, t, c.id, 429);
+    expect((await call.done).status).toBeGreaterThanOrEqual(400);
+    await eventually(() => h.bridgeFailures.length > 0, 'the announcement');
+    // The sweep counts every owner's rows, so the row itself says it was not due yet.
+    await h.sweeps!.eraseDigests();
+    expect((await rowsOf(t))[2]).toEqual({ key: digest, closed: true });
+    expect(await bodiesOf(t)).toBe(captured);
+
+    const metrics = (await request(server).get('/metrics')).text;
+    const dump = await redisDump(h);
+    const places: Record<string, string> = {
+      logs: logs.text(),
+      metrics,
+      redis: dump.text,
+      events: events.join('\n'),
+      notifications: JSON.stringify(h.bridgeFailures),
+    };
+    expect(logs.lines.length).toBeGreaterThan(0);
+    expect(metrics).toContain('polyrouter_bridge_hops_total');
+    for (const [where, text] of Object.entries(places)) {
+      expect({ where, prompt: text.includes(PROMPT) }).toEqual({ where, prompt: false });
+      expect({ where, digest: text.includes(digest) }).toEqual({ where, digest: false });
+    }
+
+    await h.pool.query(
+      `UPDATE batch_job SET bridge_closed_at = bridge_closed_at - ($2::double precision * interval '1 millisecond') WHERE id = $1`,
+      [c.id, runtime.resubmitWindowMs + HOUR],
+    );
+    expect(await h.sweeps!.eraseDigests()).toBeGreaterThanOrEqual(1);
+    const after = await scanTables(h.pool, { digest, prompt: PROMPT });
+    expect(after.find((x) => x.table === 'batch_job')!.rows).toBeGreaterThan(0);
+    expect(after.filter((x) => x.hits['digest']! > 0 || x.hits['prompt']! > 0)).toEqual([]);
+  }, 180_000);
+
+  it('puts no digest in the error or the log when the hop fails in the database', async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    const t = await bridgeTenant(h, userIds, 'walk-hopfail');
+    const walk = await addWalkTier(h, t, 'hopfail', [{ shape: 'or' }, { shape: 'or' }]);
+    const call = heldCall(server, t, walk.tier, { content: `keep ${PROMPT}` });
+    open.push(call);
+    const a = await attemptNo(h, t, 1);
+    const digest = (await rowsOf(t))[0]!.key!;
+    // This tenant's hop insert fails in the database, quoting the digest as a constraint's
+    // DETAIL line would.
+    await h.pool.query(`CREATE OR REPLACE FUNCTION bridge_test_fail_hop() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced hop failure for %', NEW.bridge_key
+          USING ERRCODE = '23514', DETAIL = NEW.bridge_key;
+      END $$ LANGUAGE plpgsql`);
+    try {
+      await h.pool.query(
+        `CREATE TRIGGER bridge_test_fail_hop BEFORE INSERT ON batch_job FOR EACH ROW
+         WHEN (NEW.owner_user_id = '${t.userId}' AND NEW.bridge_attempt = 2)
+         EXECUTE FUNCTION bridge_test_fail_hop()`,
+      );
+      const before = logs.lines.length;
+      await failItem(h, t, a.id, 429);
+      const res = await call.done;
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(res.text).not.toContain(digest);
+      expect(res.text).not.toContain('forced hop failure');
+      const written = logs.lines.slice(before).join('\n');
+      expect(written).not.toContain(digest);
+      expect(written).not.toContain(PROMPT);
+      expect(await jobsOf(h, t)).toHaveLength(1);
+      // The move rolled back whole: the turn is still hop-due with its one claim.
+      expect(await rowsOf(t)).toEqual([{ key: digest, closed: false }]);
+    } finally {
+      await h.pool.query('DROP TRIGGER IF EXISTS bridge_test_fail_hop ON batch_job');
+      await h.pool.query('DROP FUNCTION IF EXISTS bridge_test_fail_hop()');
+    }
+  }, 120_000);
 });

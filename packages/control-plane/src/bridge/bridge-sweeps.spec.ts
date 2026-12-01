@@ -4,8 +4,13 @@
 // `test/bridge/bridge-reconcile.e2e-spec.ts`.
 // Task 8.1 adds the other two sweeps: each passes the configured knobs and the caller's clock to
 // its accessor, whose predicates `test/bridge/bridge-windows.e2e-spec.ts` proves.
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import type { PersistenceMaintenance, PersistencePort } from '@polyrouter/shared/server';
+import { buildPersistenceMaintenance } from '../database/maintenance';
+import type { Db } from '../database/database.internal';
 import { BridgeSweeps } from './bridge-sweeps';
+import { turnEndEffects, type EndedTurn, type TurnEndEffects } from './turn-end';
 
 const WINDOW_MS = 600_000;
 const GRACE_MS = 900_000;
@@ -55,6 +60,8 @@ function rig(opts: {
     },
   } as unknown as PersistenceMaintenance;
   const sweeps = new BridgeSweeps({
+    leases: { acquire: () => Promise.resolve(null) },
+    turnEnd: turnEndEffects({ db, producers: undefined, metrics: undefined }),
     db,
     maintenance,
     batch: {
@@ -71,6 +78,7 @@ function rig(opts: {
       redeliveryGraceMs: GRACE_MS,
       claimTtlMs: TTL_MS,
       resubmitWindowMs: RESUBMIT_WINDOW_MS,
+      turnTotalMs: TTL_MS,
     },
   });
   return { sweeps, accessor, closeAccessor, eraseAccessor, updates };
@@ -132,5 +140,136 @@ describe('BridgeSweeps.closeExpiredClaims and eraseDigests (add-batch-bridge tas
     expect(await sweeps.eraseDigests(now)).toBe(2);
     expect(eraseAccessor).toHaveBeenCalledTimes(1);
     expect(eraseAccessor.mock.calls[0]).toEqual([now, RESUBMIT_WINDOW_MS]);
+  });
+});
+
+// add-bridge-fallback D4: a hop-due head is a live turn, so the fixed-window closer must leave it
+// however long past `terminal_at + BRIDGE_CLAIM_TTL_MS` it is. The sweep passes only the windows;
+// the exemption is the accessor's own predicate, read here from the statement it builds (its
+// behaviour against rows is proven in `test/bridge/bridge-hop-store.e2e-spec.ts`).
+describe('the fixed-window closer exempts a hop-due claim (add-bridge-fallback)', () => {
+  it('closes only claims whose head is not hop-due', async () => {
+    let where: SQL | undefined;
+    const db = {
+      update: () => ({
+        set: () => ({
+          where: (condition: SQL) => {
+            where = condition;
+            return { returning: () => Promise.resolve([]) };
+          },
+        }),
+      }),
+    } as unknown as Db;
+    await buildPersistenceMaintenance(db).batchJobs.bridgeCloseExpiredClaims(
+      new Date('2026-11-26T00:00:00Z'),
+      GRACE_MS,
+      TTL_MS,
+    );
+    const { sql } = new PgDialect().sqlToQuery(where!);
+    expect(sql).toContain('"batch_job"."bridge_hop_due_at" is null');
+    expect(sql).toContain('"batch_job"."bridge_closed_at" is null');
+  });
+});
+
+// add-bridge-fallback D4: a turn left hop-due past its deadline, with no client holding the
+// request, is closed by the lane and nothing is submitted for it. The scan's predicate is proven
+// against rows in `test/bridge/bridge-hop-store.e2e-spec.ts`.
+describe('BridgeSweeps.closeAbandonedHops (add-bridge-fallback)', () => {
+  const NOW = new Date('2026-11-27T12:00:00Z');
+  const TOTAL_MS = 86_400_000;
+
+  function abandoned(opts: {
+    heads: string[];
+    leased?: string[];
+    ended?: string[];
+    failing?: string;
+  }) {
+    const log: string[] = [];
+    const turns: EndedTurn[] = [];
+    const scan = jest.fn((_now: Date, _totalMs: number, _limit: number) =>
+      Promise.resolve(opts.heads.map((id) => ({ id, ownerUserId: `owner-of-${id}` }))),
+    );
+    const endHopDue = jest.fn((_p: unknown, id: string, o: { closeClaim: boolean }) => {
+      if (id === opts.failing) return Promise.reject(new Error('db down'));
+      log.push(`end:${id}:${String(o.closeClaim)}`);
+      return Promise.resolve(opts.ended?.includes(id) === true ? null : { id });
+    });
+    const effects = {
+      record: jest.fn((turn: EndedTurn) => {
+        turns.push(turn);
+        return Promise.resolve();
+      }),
+      announce: jest.fn(),
+      count: jest.fn(),
+    } satisfies TurnEndEffects;
+    const sweeps = new BridgeSweeps({
+      db: { bridge: { endHopDue } } as unknown as PersistencePort,
+      maintenance: {
+        batchJobs: { bridgeAbandonedHops: scan },
+      } as unknown as PersistenceMaintenance,
+      batch: { inFlightCreateIds: () => new Set(), batchFor: () => Promise.reject(new Error()) },
+      rt: {
+        submissionUnknownMs: WINDOW_MS,
+        redeliveryGraceMs: GRACE_MS,
+        claimTtlMs: TTL_MS,
+        resubmitWindowMs: RESUBMIT_WINDOW_MS,
+        turnTotalMs: TOTAL_MS,
+      },
+      leases: {
+        acquire: (id: string) => {
+          if (opts.leased?.includes(id) === true) return Promise.resolve(null);
+          log.push(`lease:${id}`);
+          return Promise.resolve({
+            release: () => {
+              log.push(`release:${id}`);
+              return Promise.resolve();
+            },
+          });
+        },
+      },
+      turnEnd: effects,
+    });
+    return { sweeps, scan, endHopDue, effects, turns, log };
+  }
+
+  it("ends each abandoned turn once under its lease, claim closed, as unattended, under the head's own owner", async () => {
+    const r = abandoned({ heads: ['a', 'b'] });
+    await expect(r.sweeps.closeAbandonedHops(NOW)).resolves.toEqual(['a', 'b']);
+    expect(r.scan.mock.calls[0]!.slice(0, 2)).toEqual([NOW, TOTAL_MS]);
+    expect(r.log).toEqual([
+      'lease:a',
+      'end:a:true',
+      'release:a',
+      'lease:b',
+      'end:b:true',
+      'release:b',
+    ]);
+    expect(r.endHopDue.mock.calls[0]![0]).toMatchObject({ userId: 'owner-of-a' });
+    expect(r.turns.map((t) => [t.final.id, t.reason])).toEqual([
+      ['a', 'unattended'],
+      ['b', 'unattended'],
+    ]);
+    expect(r.effects.announce).toHaveBeenCalledTimes(2);
+    expect(r.effects.count).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves a turn another holder has leased, and does nothing for one another ender won', async () => {
+    const r = abandoned({ heads: ['held', 'lost'], leased: ['held'], ended: ['lost'] });
+    await expect(r.sweeps.closeAbandonedHops(NOW)).resolves.toEqual([]);
+    expect(r.log).toEqual(['lease:lost', 'end:lost:true', 'release:lost']);
+    expect(r.turns).toEqual([]);
+    expect(r.effects.count).not.toHaveBeenCalled();
+  });
+
+  it("contains one turn's failure, releasing its lease and going on to the next", async () => {
+    const r = abandoned({ heads: ['bad', 'good'], failing: 'bad' });
+    await expect(r.sweeps.closeAbandonedHops(NOW)).resolves.toEqual(['good']);
+    expect(r.log).toEqual([
+      'lease:bad',
+      'release:bad',
+      'lease:good',
+      'end:good:true',
+      'release:good',
+    ]);
   });
 });

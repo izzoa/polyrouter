@@ -138,6 +138,8 @@ function routingFake(): FakeApiClient {
   const tiers: TierDto[] = [
     {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't1',
       key: 'default',
       displayName: 'Default',
@@ -938,6 +940,76 @@ describe('routing config (real CRUD)', () => {
   });
 });
 
+describe('a tier’s bridge deadline (add-bridge-fallback)', () => {
+  const bridged = (interactiveMode: 'refuse' | 'bridge'): FakeApiClient => {
+    const fake = routingFake();
+    fake.tiers = [
+      {
+        ...fake.tiers[0]!,
+        id: 't1',
+        key: 'nightly',
+        interactiveMode,
+      },
+    ];
+    return fake;
+  };
+  const patches = (fake: FakeApiClient): unknown[] =>
+    fake.callLog.filter((c) => c.method === 'updateTier').map((c) => c.args[1]);
+
+  it('changes a stored bridge’s deadline with that one field, and keeps the server’s value', async () => {
+    const fake = bridged('bridge');
+    const s = createAppStore(fake);
+    await s.loadRouting();
+    const result = await s.setTierBridgeDeadline(s.state.routingTiers[0]!, 7_200_000);
+    expect(result).toEqual({ ok: true, openBridgedJobs: null });
+    expect(patches(fake)).toEqual([{ bridgeAttemptDeadlineMs: 7_200_000 }]);
+    expect(s.state.routingTiers[0]).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+  });
+
+  it('sends the mode with the deadline when it turns the bridge on', async () => {
+    const fake = bridged('refuse');
+    const s = createAppStore(fake);
+    await s.loadRouting();
+    await s.setTierInteractiveMode(s.state.routingTiers[0]!, 'bridge', 7_200_000);
+    expect(patches(fake)).toEqual([
+      { interactiveMode: 'bridge', bridgeAttemptDeadlineMs: 7_200_000 },
+    ]);
+    expect(s.state.routingTiers[0]).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+  });
+
+  it('returns a refusal’s message and leaves the tier as it was', async () => {
+    const fake = bridged('bridge');
+    const s = createAppStore(fake);
+    await s.loadRouting();
+    const tier = s.state.routingTiers[0]!;
+    // Below the floor: the DTO's 400. Above the instance's total: the service's 422.
+    await expect(s.setTierBridgeDeadline(tier, 60_000)).resolves.toEqual({
+      ok: false,
+      message: 'bridgeAttemptDeadlineMs must not be less than 600000',
+      deadlineRefused: true,
+    });
+    fake.tiers = fake.tiers.map((t) => ({ ...t, bridgeTurnTotalMs: 3_600_000 }));
+    await expect(s.setTierBridgeDeadline(tier, 7_200_000)).resolves.toEqual({
+      ok: false,
+      message: 'bridgeAttemptDeadlineMs must be at most BRIDGE_TURN_TOTAL_MS (3600000)',
+      deadlineRefused: true,
+    });
+    expect(s.state.routingTiers[0]?.bridgeAttemptDeadlineMs).toBe(10_800_000);
+    // A refusal that is not about the deadline is not marked as one.
+    fake.updateTierFailure = new ApiError(409, 'Conflict', 'the tier is not wholly reserved');
+    await expect(s.setTierInteractiveMode(tier, 'bridge', 7_200_000)).resolves.toEqual({
+      ok: false,
+      message: 'the tier is not wholly reserved',
+    });
+  });
+});
+
 describe('budgets (real CRUD)', () => {
   it('creates an alert budget with channel wiring', async () => {
     const fake = new FakeApiClient({ session: DEFAULT_SESSION });
@@ -1391,6 +1463,8 @@ describe('E12.4 — the setup guide does not wipe an existing default-tier chain
     const tiers: TierDto[] = [
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 'tier-default',
         key: 'default',
         displayName: 'Default',

@@ -5,7 +5,7 @@ import {
   type NormalizedRequest,
   type RoutingSnapshot,
 } from '@polyrouter/data-plane';
-import type { Principal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, type Principal } from '@polyrouter/shared/server';
 import { DISABLED_LEARNING_GATE, type ClassificationState } from './classification-source';
 import { SemanticClassifierService } from './semantic-classifier.service';
 import { SemanticRouter } from './semantic-router';
@@ -24,8 +24,20 @@ const snapshot = (withTargets: boolean): RoutingSnapshot =>
   ({
     tiers: withTargets
       ? [
-          { id: 't-strong', key: 'strong', interactiveMode: 'refuse', bridgeDrainUntil: null },
-          { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
+          {
+            id: 't-strong',
+            key: 'strong',
+            interactiveMode: 'refuse',
+            bridgeDrainUntil: null,
+            bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          },
+          {
+            id: 't-cheap',
+            key: 'cheap',
+            interactiveMode: 'refuse',
+            bridgeDrainUntil: null,
+            bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+          },
         ]
       : [],
     entriesByTierId: new Map(

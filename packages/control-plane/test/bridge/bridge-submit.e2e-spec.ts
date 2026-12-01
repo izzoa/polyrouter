@@ -505,6 +505,12 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
     const svc = h.app.get(BatchService);
     const events: string[] = [];
     const key = 'a'.repeat(64);
+    // Neither claim ends its turn here.
+    const turnEnd = {
+      record: () => Promise.resolve(),
+      announce: () => undefined,
+      count: () => undefined,
+    };
     const out = await svc.submitOne(
       t.principal,
       t.agentId,
@@ -519,12 +525,18 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
         },
         chars: 120,
         customIdFor: (id) => `pr-${id}`,
+        entryPosition: 0,
       },
       {
         claim: {
           bridgeKey: key,
           bridgeSlot: 0,
           requestedMaxTokens: 8,
+          walk: {
+            attemptDeadlineMs: 10_800_000,
+            turnTotalMs: runtime.turnTotalMs,
+            hopMinRemainingMs: runtime.hopMinRemainingMs,
+          },
           limits: {
             maxOpenPerAgent: runtime.maxOpenPerAgent,
             maxResubmits: runtime.maxResubmits,
@@ -534,6 +546,7 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
           },
           drainHintTailMs: runtime.claimTtlMs + runtime.redeliveryGraceMs,
           retryAfterS: runtime.retryAfterS,
+          turnEnd,
           onInserted: (r) => events.push(`inserted:${r.status}`),
           onCommitted: (r) => events.push(`committed:${r.bridgeKey === key ? 'key' : 'nokey'}`),
           onDiscarded: () => events.push('discarded'),
@@ -564,12 +577,18 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
         },
         chars: 120,
         customIdFor: (id) => `pr-${id}`,
+        entryPosition: 0,
       },
       {
         claim: {
           bridgeKey: key,
           bridgeSlot: 0,
           requestedMaxTokens: 8,
+          walk: {
+            attemptDeadlineMs: 10_800_000,
+            turnTotalMs: runtime.turnTotalMs,
+            hopMinRemainingMs: runtime.hopMinRemainingMs,
+          },
           limits: {
             maxOpenPerAgent: runtime.maxOpenPerAgent,
             maxResubmits: runtime.maxResubmits,
@@ -579,6 +598,7 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
           },
           drainHintTailMs: runtime.claimTtlMs + runtime.redeliveryGraceMs,
           retryAfterS: runtime.retryAfterS,
+          turnEnd,
           onInserted: () => events.push('second-inserted'),
           onCommitted: () => events.push('second-committed'),
           onDiscarded: () => events.push('second-discarded'),

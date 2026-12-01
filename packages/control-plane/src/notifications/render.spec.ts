@@ -23,9 +23,13 @@ const EVENTS: EventType[] = [
   'budget_alert',
   'budget_block',
   'weekly_spend_summary',
+  'bridge_failed',
 ];
 
-const ev = (type: EventType, fields: Record<string, string | number | boolean> = {}): NotificationEvent => ({
+const ev = (
+  type: EventType,
+  fields: Record<string, string | number | boolean> = {},
+): NotificationEvent => ({
   type,
   scope: { ownerUserId: 'u1' },
   fields,
@@ -46,6 +50,14 @@ const richFields: Partial<Record<EventType, Record<string, string | number | boo
   provider_down: { providerName: 'OpenRouter' },
   request_failures_spike: { count: 12 },
   test: { channelName: 'Ops' },
+  bridge_failed: {
+    tier: 'night',
+    attempts: 2,
+    entries: 3,
+    reason: 'exhausted',
+    lastKind: 'rate_limit',
+    turnId: 'job-1',
+  },
 };
 
 describe('normalizeOrigin', () => {
@@ -115,6 +127,37 @@ describe('validateAction', () => {
 
   it('is null when there is no trusted origin to compare against', () => {
     expect(validateAction(`${ORIGIN}/x`, null)).toBeNull();
+  });
+});
+
+describe('bridge_failed (add-bridge-fallback D12)', () => {
+  const failed = ev('bridge_failed', richFields.bridge_failed);
+
+  it('says which tier, how many attempts and why, in words, and that no model output was sent', () => {
+    expect(renderEvent(failed)).toEqual({
+      title: 'polyrouter — a batch-bridged request failed',
+      body: 'A batch-bridged request on tier "night" ended without a result after 2 attempts (reserved entries on the tier: 3): no other reserved entry was left that could serve it. No model output was sent.',
+    });
+  });
+
+  it.each<[string, RegExp]>([
+    ['exhausted', /no other reserved entry/],
+    ['deadline', /ran out of time/],
+    ['terminal', /the request itself was refused/],
+    ['budget', /a spend limit/],
+    ['gated', /no longer allowed to start/],
+    ['unattended', /no client came back/],
+  ])('words the reason %s', (reason, words) => {
+    const { body } = renderEvent(ev('bridge_failed', { tier: 't', attempts: 1, reason }));
+    expect(body).toMatch(words);
+    expect(body).toContain('after 1 attempt:');
+  });
+
+  it('is a warning that links the Requests page, carrying no URL, token or id of its own', () => {
+    expect(severityFor('bridge_failed')).toBe('warning');
+    expect(deepLink('bridge_failed', ORIGIN)).toBe(`${ORIGIN}/#/requests`);
+    const { title, body } = renderEvent(failed);
+    expect(`${title} ${body}`).not.toMatch(/https?:|token|job-1|rate_limit/i);
   });
 });
 
@@ -203,7 +246,10 @@ describe('escaping', () => {
 
   it('escapes the footer instance identity and the subject too', () => {
     const hostileCtx: RenderContext = { origin: ORIGIN, instanceName: hostile };
-    const { html } = renderBrandedEmail({ subject: hostile, body: hostile, action: null }, hostileCtx);
+    const { html } = renderBrandedEmail(
+      { subject: hostile, body: hostile, action: null },
+      hostileCtx,
+    );
     expect(html).not.toContain('<script>');
     expect((html.match(/&lt;script&gt;/g) ?? []).length).toBeGreaterThanOrEqual(3);
   });
@@ -247,7 +293,12 @@ describe('the action is inline, never duplicated', () => {
     expect(evt.html).toContain('notification channel on this instance is subscribed');
     // …but transactional mail is NOT sent because anything is subscribed.
     const { html } = renderBrandedEmail(
-      { subject: 'Invite', body: 'b', action: link, footerNote: 'Sent because an administrator invited you.' },
+      {
+        subject: 'Invite',
+        body: 'b',
+        action: link,
+        footerNote: 'Sent because an administrator invited you.',
+      },
       ctx,
     );
     expect(html).toContain('Sent because an administrator invited you.');
@@ -265,7 +316,11 @@ describe('the action is inline, never duplicated', () => {
 
   it('a body WITHOUT the URL keeps the button — the link IS the point there', () => {
     const { text, html } = renderBrandedEmail(
-      { subject: 'Provider unavailable', body: 'The circuit breaker is open.', action: `${ORIGIN}/#/providers` },
+      {
+        subject: 'Provider unavailable',
+        body: 'The circuit breaker is open.',
+        action: `${ORIGIN}/#/providers`,
+      },
       ctx,
     );
     expect((html.match(/<a\s/gi) ?? []).length).toBe(1);

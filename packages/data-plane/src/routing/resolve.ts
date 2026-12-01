@@ -30,6 +30,11 @@ export interface RouteTier {
    * re-attaching to work already bought until then. REQUIRED-nullable for the same reason as
    * `interactiveMode`. */
   readonly bridgeDrainUntil: Date | null;
+  /** How long a non-final attempt of a bridged turn may run before it is cancelled and the next
+   * reserved entry is tried (add-bridge-fallback D13), so a claim's first attempt reads it with
+   * the tier it already holds. REQUIRED, like `interactiveMode`: a snapshot builder or a
+   * fixture that omitted it would give an attempt no per-attempt deadline at all. */
+  readonly bridgeAttemptDeadlineMs: number;
 }
 export interface RouteEntry {
   readonly modelId: string;
@@ -96,6 +101,11 @@ export interface ParsedRoute {
   readonly headers: Readonly<Record<string, string | undefined>>;
   /** Defaults to `sync`; the batch path sets `batch`. */
   readonly mode?: ResolutionMode;
+  /** Batch mode ONLY (add-bridge-fallback D2): resolve a tier to the batch-reserved entry at
+   * exactly this `position`, the entry a bridged attempt was picked for. Absent means the
+   * first reserved entry, which is all `/v1/batches` ever asks for. A position that is no
+   * longer a reserved entry is `unresolved_target`. A synchronous resolution ignores it. */
+  readonly batchEntryPosition?: number;
 }
 
 export type DecisionLayer =
@@ -237,6 +247,7 @@ function resolveTier(
   layer: DecisionLayer,
   reason: string,
   mode: ResolutionMode = 'sync',
+  batchEntryPosition?: number,
 ): RouteDecision | RouteError {
   // Primary is position 0 exactly (if a cascade removed it, the tier is unusable
   // here rather than silently promoting a fallback). The chain is all resolvable
@@ -296,6 +307,13 @@ function resolveTier(
   // otherwise an unrelated non-routable member elsewhere in the chain would quietly
   // buy a promotion the no-silent-promotion rule exists to forbid.
   const atZero = all.find((e) => e.position === 0);
+  // The bridge walk's exact ask (add-bridge-fallback): THAT reserved entry or nothing. Matched
+  // on `position`, never an array index, and never replaced by a neighbour, so a chain edit
+  // between the pick and the submission cannot move the job onto another entry's price.
+  const asked = mode === 'batch' ? batchEntryPosition : undefined;
+  if (asked !== undefined && !batchReservedEntries(all).some((e) => e.position === asked)) {
+    return { error: 'unresolved_target', detail: tier.key };
+  }
   const primary =
     mode === 'batch'
       ? // ONE candidate, never promoted (add-batch-mode-routing D3): the
@@ -313,7 +331,9 @@ function resolveTier(
         // here would either dispatch the twin's id upstream (a chain can still hold
         // one — classification never rewrites a stored entry) or mislabel a tier
         // that does hold an entry as `empty_tier`.
-        (batchReservedEntries(all)[0] ?? atZero)
+        asked === undefined
+        ? (batchReservedEntries(all)[0] ?? atZero)
+        : batchReservedEntries(all).find((e) => e.position === asked)
       : atZero === undefined
         ? undefined
         : dropped(atZero)
@@ -543,7 +563,14 @@ export function resolveRoute(
     if (selected === null) return { error: 'unknown_model', detail: mf };
     // tier key (a name that is both a model and a tier resolved to the model above)
     if (selected.kind === 'tier') {
-      return resolveTier(snap, selected.tier, 'explicit', `explicit tier ${mf}`, resolutionMode);
+      return resolveTier(
+        snap,
+        selected.tier,
+        'explicit',
+        `explicit tier ${mf}`,
+        resolutionMode,
+        parsed.batchEntryPosition,
+      );
     }
     if (selected.qualified) {
       // The exact row decides — even if a routable model elsewhere shares the
@@ -601,6 +628,7 @@ export function resolveRoute(
         'header',
         `${TIER_HEADER_NAME}: ${builtin}`,
         resolutionMode,
+        parsed.batchEntryPosition,
       );
       if (isRouteError(d)) return d;
       // tier.key, not the client string — the value is the OWNED tier key that
@@ -638,5 +666,6 @@ export function resolveRoute(
     'default',
     mf === AUTO_ALIAS ? 'auto → default tier' : 'default tier',
     resolutionMode,
+    parsed.batchEntryPosition,
   );
 }

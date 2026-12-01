@@ -18,7 +18,12 @@ import {
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const NOW = new Date('2026-12-01T12:00:00.000Z');
-const KNOBS: RetryKnobs = { redeliveryGraceMs: 15 * MIN, claimTtlMs: 24 * HOUR, identicalSlots: 4 };
+const KNOBS: RetryKnobs = {
+  redeliveryGraceMs: 15 * MIN,
+  claimTtlMs: 24 * HOUR,
+  identicalSlots: 4,
+  turnTotalMs: 24 * HOUR,
+};
 const MARKERS: readonly RetryMarker[] = ['none', 'stainless_fresh', 'fresh'];
 
 type Action = MatchDecision['action'];
@@ -42,6 +47,9 @@ const row = (over: Partial<MatchRow> = {}): MatchRow => {
     requestedMaxTokens: 4_096,
     completedCount: 0,
     failedCount: 0,
+    bridgeTurnId: null,
+    bridgeHopDueAt: null,
+    bridgeDeadlineAt: null,
     ...over,
   };
 };
@@ -793,17 +801,190 @@ describe('the slot of new work', () => {
   });
 });
 
+// add-bridge-fallback task 3.5: a hop-due head, the turn's deadline and a deadline cut (design D4,
+// D7, D8).
+describe('a turn that is walking (add-bridge-fallback)', () => {
+  /** A head that ended with a trigger the walk can follow: terminal, stamped, claim open. */
+  const hopDue = (over: TerminalOver & { itemKind?: ProviderErrorKind | null } = {}): MatchRow => {
+    const head = completedFailed({ itemKind: 'rate_limit', ...over });
+    return { ...head, bridgeHopDueAt: head.terminalAt };
+  };
+  /** An attempt the lane cancelled at its deadline, ten minutes ago, ended five minutes ago. */
+  const cut = (over: TerminalOver & { itemKind?: ProviderErrorKind | null } = {}): MatchRow =>
+    terminal('cancelled', { bridgeDeadlineAt: ago(10 * MIN), ...over });
+
+  describe('a hop-due head answers as a live turn', () => {
+    it('is attached to under no marker and a deliberate repeat, never skipped', () => {
+      for (const head of [
+        () => hopDue(),
+        () => hopDue({ requestedMaxTokens: 100 }),
+        () => ({ ...terminal('expired'), bridgeHopDueAt: ago(5 * MIN) }),
+        () => ({ ...terminal('failed'), bridgeHopDueAt: ago(5 * MIN) }),
+        () => ({ ...cut(), bridgeHopDueAt: ago(5 * MIN) }),
+      ]) {
+        expectCell(head, ATTACH_ALL);
+      }
+    });
+
+    it('a Stainless fresh call attaches to one with no live waiter, and starts new work only past a live one', () => {
+      const head = hopDue({ bridgeSlot: 0 });
+      expect(summary(decide([head], { marker: 'stainless_fresh' }))).toEqual({
+        action: 'attach',
+        id: head.id,
+      });
+      // A terminal head holds no slot, so the new work may take it; the hop takes the next one.
+      expect(summary(decide([head], { marker: 'stainless_fresh', waiting: [head.id] }))).toEqual({
+        action: 'newWork',
+        slot: 0,
+      });
+      const running = row({ bridgeSlot: 0 });
+      const other = hopDue({ bridgeSlot: 1 });
+      expect(
+        summary(
+          decide([running, other], {
+            marker: 'stainless_fresh',
+            waiting: [running.id, other.id],
+          }),
+        ),
+      ).toEqual({ action: 'newWork', slot: 1 });
+      // Not every turn has a waiter: attach to the one without.
+      expect(
+        summary(decide([running, other], { marker: 'stainless_fresh', waiting: [running.id] })),
+      ).toEqual({ action: 'attach', id: other.id });
+    });
+
+    it('is ordered with the live turns by age, not behind them for being terminal', () => {
+      const olderRunning = row({ bridgeSlot: 0, submittedAt: ago(3 * HOUR) });
+      const newerHopDue = hopDue({ bridgeSlot: 1, submittedAt: ago(HOUR) });
+      for (const rows of [
+        [olderRunning, newerHopDue],
+        [newerHopDue, olderRunning],
+      ]) {
+        expect(summary(decide(rows, { waiting: [olderRunning.id, newerHopDue.id] }))).toEqual({
+          action: 'attach',
+          id: olderRunning.id,
+        });
+      }
+    });
+
+    it('is closed by no fixed window: not the claim TTL, not the results retention', () => {
+      const knobs = { ...KNOBS, claimTtlMs: HOUR, turnTotalMs: 72 * HOUR };
+      const head = (): MatchRow =>
+        hopDue({
+          submittedAt: ago(30 * HOUR),
+          terminalAgoMs: 25 * HOUR,
+          resultsExpireAt: ago(HOUR),
+        });
+      expectCell(head, ATTACH_ALL, { knobs });
+      // The same row with no stamp is long past its window.
+      expectCell(() => ({ ...head(), bridgeHopDueAt: null }), NEW_WORK_ALL, { knobs });
+    });
+
+    it("is closed at the turn's deadline, so a lookup before the sweep never hops a dead turn", () => {
+      expectCell(() => hopDue({ submittedAt: ago(24 * HOUR - 1) }), ATTACH_ALL);
+      expectCell(() => hopDue({ submittedAt: ago(24 * HOUR) }), NEW_WORK_ALL);
+      expectCell(() => hopDue({ submittedAt: ago(30 * HOUR) }), NEW_WORK_ALL);
+      expect(summary(decide([hopDue({ submittedAt: ago(30 * HOUR), bridgeSlot: 0 })]))).toEqual({
+        action: 'newWork',
+        slot: 0,
+      });
+    });
+
+    it("counts the deadline from the turn's start when the lookup supplies one", () => {
+      const later = (turnStart: Date | null): MatchRow => ({
+        ...hopDue({ submittedAt: ago(HOUR), bridgeTurnId: 'turn-1' }),
+        turnStart,
+      });
+      expectCell(() => later(ago(25 * HOUR)), NEW_WORK_ALL);
+      expectCell(() => later(ago(23 * HOUR)), ATTACH_ALL);
+      expectCell(() => later(null), ATTACH_ALL);
+    });
+
+    it("never attaches past the owner's cancel", () => {
+      expectCell(() => hopDue({ cancelRequested: true }), CANCELLED);
+    });
+
+    it('never answers once its claim is closed', () => {
+      expectCell(() => hopDue({ bridgeClosedAt: ago(MIN) }), NEW_WORK_ALL);
+    });
+
+    it.each(['permission', 'unknown_model'] as const)(
+      'a %s item failure is redelivered only when no hop is possible',
+      (itemKind) => {
+        expectCell(() => hopDue({ itemKind }), ATTACH_ALL);
+        const final = completedFailed({ itemKind });
+        const decision = decide([final]);
+        expect(decision.action).toBe('redeliver');
+        expect(whyOf(decision)).toBe('deterministic_failure');
+      },
+    );
+  });
+
+  describe('a deadline cut is never the owner’s cancel', () => {
+    it('a row still cancelling at its deadline is pending: attached, never batch_failed', () => {
+      expectCell(() => row({ status: 'cancelling', bridgeDeadlineAt: ago(MIN) }), ATTACH_ALL);
+    });
+
+    it('with a settled result it is delivered, then redelivered within the grace', () => {
+      expectCell(() => cut({ completedCount: 1 }), {
+        none: 'deliver',
+        stainless_fresh: 'deliver',
+        fresh: 'newWork',
+      });
+      const delivered = decide([cut({ completedCount: 1, deliveredAgoMs: MIN })]);
+      expect(delivered.action).toBe('redeliver');
+      expect(whyOf(delivered)).toBe('result');
+    });
+
+    it('with no item it is transient: new work', () => {
+      expectCell(() => cut(), NEW_WORK_ALL);
+    });
+
+    it('with a failed item it follows the item’s kind', () => {
+      expectCell(() => cut({ failedCount: 1, itemKind: 'rate_limit' }), NEW_WORK_ALL);
+      expect(whyOf(decide([cut({ failedCount: 1, itemKind: 'bad_request' })]))).toBe(
+        'deterministic_failure',
+      );
+    });
+
+    it('with a cancel recorded it is the owner’s, whatever its deadline says', () => {
+      expectCell(() => cut({ cancelRequested: true }), CANCELLED);
+      expectCell(() => cut({ cancelRequested: true, completedCount: 1 }), CANCELLED);
+      expect(whyOf(decide([cut({ cancelRequested: true })]))).toBe('owner_cancelled');
+    });
+
+    it('a cancelled row that ended before its deadline still reads as the owner’s', () => {
+      expectCell(() => cut({ bridgeDeadlineAt: fromNow(HOUR) }), CANCELLED);
+    });
+  });
+
+  describe('a live waiter is looked up by turn', () => {
+    it.each([
+      ['hop due', () => hopDue({ bridgeTurnId: 'turn-1' })],
+      ['running', () => row({ bridgeTurnId: 'turn-1' })],
+    ])('a %s head of a later attempt', (_name, build) => {
+      const head = build();
+      const stainless = (waiting: string[]): Action =>
+        decide([head], { marker: 'stainless_fresh', waiting }).action;
+      expect(stainless(['turn-1'])).toBe('newWork');
+      // The head's own job id is not what a waiter is bound to.
+      expect(stainless([head.id])).toBe('attach');
+    });
+  });
+});
+
 describe('the retry rule is pure', () => {
   const source = readFileSync(join(__dirname, 'retry-rule.ts'), 'utf8');
   const specifiers = [
     ...source.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+['"]([^'"]+)['"]/gms),
   ].map((m) => m[1] as string);
 
-  it('imports only types, the status vocabulary, the deterministic-kind list and the header readers', () => {
+  it('imports only types, the status vocabulary, the deterministic-kind list, the header readers and the deadline rule', () => {
     expect(specifiers.sort()).toEqual(
       [
         '../proxy/proxy-errors',
         './client-signals',
+        './deadline-rule',
         '@polyrouter/data-plane',
         '@polyrouter/shared',
         '@polyrouter/shared/server',

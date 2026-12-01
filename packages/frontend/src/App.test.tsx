@@ -81,6 +81,8 @@ function mkEntry(modelId: string, position: number, mode: 'any' | 'batch' = 'any
 }
 const DEFAULT_TIER: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't1',
   key: 'default',
   displayName: 'Default',
@@ -908,6 +910,8 @@ describe('dashboard shell (auth-gated)', () => {
     });
     const premium: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -999,6 +1003,8 @@ describe('dashboard shell (auth-gated)', () => {
     });
     const premium: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1180,6 +1186,8 @@ describe('dashboard shell (auth-gated)', () => {
   it('Workload targets: reserved rows go LIVE when the semantic workload source is effective; the missing half is named otherwise (add-semantic-workloads)', async () => {
     const premium: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1316,6 +1324,8 @@ describe('dashboard shell (auth-gated)', () => {
     });
     const premium: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't-premium',
       key: 'premium',
       displayName: null,
@@ -1324,6 +1334,8 @@ describe('dashboard shell (auth-gated)', () => {
     };
     const empty: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 't-empty',
       key: 'empty',
       displayName: null,

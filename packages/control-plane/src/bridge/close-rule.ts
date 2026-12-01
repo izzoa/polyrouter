@@ -14,6 +14,10 @@ import { DETERMINISTIC_ITEM_KINDS } from '../proxy/proxy-errors';
 
 const DETERMINISTIC: ReadonlySet<ProviderErrorKind> = new Set(DETERMINISTIC_ITEM_KINDS);
 
+/** A failed item closes the claim unless a retry would get the same answer. */
+const closesForItem = (itemKind: ProviderErrorKind | null): boolean =>
+  itemKind === null || !DETERMINISTIC.has(itemKind);
+
 /** How a bridged job ended, as the close rule needs it. */
 export interface TerminalFacts {
   /** The terminal status the job is about to take. */
@@ -29,6 +33,12 @@ export interface TerminalFacts {
   readonly resultsGone: boolean;
   /** The row carries its owner's recorded cancel on a claim that is still open. */
   readonly ownerCancel: boolean;
+  /** The walk continues from this attempt (add-bridge-fallback, `decideTurnStep`): the head is
+   * left hop-due, and the hop is what closes its claim. */
+  readonly hopDue: boolean;
+  /** The row ends `cancelled` by the bridge's own deadline cancel (`isDeadlineCut`), not by its
+   * owner. */
+  readonly deadlineCut: boolean;
 }
 
 /**
@@ -37,8 +47,15 @@ export interface TerminalFacts {
  * - **Never when the owner cancelled** (`ownerCancel`), whatever the outcome (U5 A2): the claim
  *   answers `502 batch_failed` with `x-should-retry: false` until the fixed windows close it, so
  *   a retry cannot buy new paid work against the owner's decision.
+ * - **Never while the walk continues** (`hopDue`, add-bridge-fallback D4): the claim stays open
+ *   for the hop, which closes it as it inserts the next attempt. Every rule below is about the
+ *   turn's FINAL attempt.
  * - **A cancel keeps its claim.** A job the owner cancelled is the case above; a bridge-initiated
  *   cancel (design D10) closed its claim when it set the flag, so there is nothing left to close.
+ * - **A deadline cut is not a cancel of that kind** (`deadlineCut`, add-bridge-fallback D8). With
+ *   a result it keeps its claim: the item beat the cancel and is owed to the retry. With a failed
+ *   item it follows the item's kind, as a completed job does. With no item it closes at once,
+ *   like an expiry.
  * - **`failed` and `expired` always close.** That covers a rejected create, `submit_lost`,
  *   `submit_unresolved`, `provider_missing`, an upstream-reported `failed` with no settled item
  *   and an expiry.
@@ -53,16 +70,17 @@ export interface TerminalFacts {
  *   job's `custom_id`.
  */
 export function closesAtTransition(facts: TerminalFacts): boolean {
-  if (facts.ownerCancel) return false;
+  if (facts.ownerCancel || facts.hopDue) return false;
   switch (facts.status) {
     case 'cancelled':
-      return false;
+      if (!facts.deadlineCut || facts.completed > 0) return false;
+      return facts.failed === 0 || closesForItem(facts.itemKind);
     case 'failed':
     case 'expired':
       return true;
     case 'completed':
       if (facts.completed > 0) return false;
-      if (facts.failed > 0) return facts.itemKind === null || !DETERMINISTIC.has(facts.itemKind);
+      if (facts.failed > 0) return closesForItem(facts.itemKind);
       return !facts.resultsGone;
   }
 }

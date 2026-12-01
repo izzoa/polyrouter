@@ -67,6 +67,8 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
     tiers: [
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-coding',
         key: 'coding',
         displayName: null,
@@ -75,6 +77,8 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-empty',
         key: 'empty',
         displayName: null,
@@ -83,6 +87,8 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-batch',
         key: 'batchonly',
         displayName: null,
@@ -91,6 +97,8 @@ function input(over: Partial<WorkloadTargetsInput> = {}): WorkloadTargetsInput {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-default',
         key: 'default',
         displayName: null,

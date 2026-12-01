@@ -8,7 +8,7 @@ import {
   type NormalizedResponse,
   type ProviderErrorKind,
 } from '@polyrouter/data-plane';
-import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
+import type { BatchJobTurnRow, PersistencePort, Principal } from '@polyrouter/shared/server';
 import type { BatchService } from '../batch/batch.service';
 import { bridgedCustomId } from '../batch/bridged-outcome';
 import {
@@ -20,6 +20,7 @@ import {
   internalError,
   type ClientProtocol,
 } from '../proxy/proxy-errors';
+import { isDeadlineCut } from './deadline-rule';
 
 // Delivery of a bridged job's outcome (add-batch-bridge, design D13, D16, tasks 9.1 and 9.2).
 //
@@ -50,9 +51,10 @@ export type RowAnswer =
 const PROVIDER_KINDS: ReadonlySet<string> = new Set(PROVIDER_ERROR_KINDS);
 
 /** The provider-error kind a job's stored error kind names, or null for the batch-only kinds
- * (`submit_lost`, `submit_unresolved`, `upstream_status_unknown`, `provider_missing`). A rejected
- * create stores the provider kind through `BATCH_KIND_OF`, which maps each to a kind in both. */
-function providerKindOf(errorKind: string | null): ProviderErrorKind | null {
+ * (`submit_lost`, `submit_unresolved`, `upstream_status_unknown`, `provider_missing`,
+ * `bridge_deadline`). A rejected create, and a bridged job's failed item, store the provider kind
+ * through `BATCH_KIND_OF`, which maps each to a kind in both. */
+export function providerKindOf(errorKind: string | null): ProviderErrorKind | null {
   return errorKind !== null && PROVIDER_KINDS.has(errorKind)
     ? (errorKind as ProviderErrorKind)
     : null;
@@ -64,6 +66,7 @@ function providerKindOf(errorKind: string | null): ProviderErrorKind | null {
  * everything here and depend on the claim.
  *
  * - An item settled (completed or failed): read it from the upstream.
+ * - A deadline cut with no item (add-bridge-fallback D9): `batch_expired`, like an expiry.
  * - `expired`: `batch_expired`, retryable (a retry is new, capped work).
  * - `completed` with nothing settled and its claim still open: the upstream ended it but its
  *   results were gone when settlement read them, so `410 batch_results_expired` (a retry would be
@@ -74,8 +77,9 @@ function providerKindOf(errorKind: string | null): ProviderErrorKind | null {
  *   `provider_missing`, an upstream-reported `failed` with no item) is `batch_failed`, retryable.
  * - Anything else a terminal row cannot be: `batch_failed`, retryable.
  */
-export function answerFor(job: BatchJobRow, retryAfterS: number): RowAnswer {
+export function answerFor(job: BatchJobTurnRow, retryAfterS: number): RowAnswer {
   if (job.completedCount + job.failedCount > 0) return { kind: 'read' };
+  if (isDeadlineCut(job)) return { kind: 'error', error: batchExpired(retryAfterS) };
   const retryable = (): RowAnswer => ({
     kind: 'error',
     error: batchFailed({ retry: true, retryAfterS }),
@@ -107,8 +111,8 @@ export interface DeliveryDeps {
 
 export interface DeliveryInput {
   readonly principal: Principal;
-  /** The terminal row the attempt is bound to. */
-  readonly job: BatchJobRow;
+  /** The terminal row that answers: the head of the attempt's turn, its final attempt. */
+  readonly job: BatchJobTurnRow;
   /** THIS attempt's client protocol: a retry's rendering follows its own request. */
   readonly protocol: ClientProtocol;
   /** The attempt streams: the result is built as frames, in full, before the first is written. */

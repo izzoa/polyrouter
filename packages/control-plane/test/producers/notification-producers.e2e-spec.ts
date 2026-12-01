@@ -154,7 +154,8 @@ describe('notification producers — real infra (#15b)', () => {
 
     const weekly = await reader.weeklySpendByOwner(start, end);
     const weeklyTotal = new Map(weekly.map((r) => [r.ownerUserId, r.total])).get(owner);
-    const budgetMicros = (await budgetReader.spendMicrosFor(owner, null, start, end, 'notional')).micros;
+    const budgetMicros = (await budgetReader.spendMicrosFor(owner, null, start, end, 'notional'))
+      .micros;
 
     // The weekly reader now aggregates in µ$ exactly like the budget reader — so their
     // figures are identical, not merely close. A float `sum(cost)` would give 0.00000195.
@@ -184,6 +185,44 @@ describe('notification producers — real infra (#15b)', () => {
     // owner B's failures are counted separately (no cross-owner leakage)
     await producers.onRequestFailed(pb);
     expect(events.filter((e) => e.scope.ownerUserId === b)).toHaveLength(0);
+  });
+
+  it('bridge_failed carries metadata only, owner-scoped, and a channel path that fails never throws into the walk', async () => {
+    const owner = await makeUser('bridge');
+    const { svc, events } = captureNotifications();
+    const failure = {
+      ownerUserId: owner,
+      agentId: 'agent-1',
+      tier: 'night',
+      attempts: 2,
+      entries: 3,
+      reason: 'budget' as const,
+      lastKind: 'unavailable',
+      turnId: 'turn-1',
+    };
+    new NotificationProducers(svc, redis, baseCfg()).bridgeFailed(failure);
+    expect(events).toEqual([
+      {
+        type: 'bridge_failed',
+        scope: { ownerUserId: owner, agentId: 'agent-1', lifecycleId: 'night' },
+        fields: {
+          tier: 'night',
+          attempts: 2,
+          entries: 3,
+          reason: 'budget',
+          lastKind: 'unavailable',
+          turnId: 'turn-1',
+        },
+      },
+    ]);
+    const down = {
+      emit: () => {
+        throw new Error('queue down');
+      },
+    } as unknown as NotificationService;
+    expect(() =>
+      new NotificationProducers(down, redis, baseCfg()).bridgeFailed(failure),
+    ).not.toThrow();
   });
 
   it('SystemMailer sends via the SSRF-guarded SMTP path to a loopback relay (self-host)', async () => {

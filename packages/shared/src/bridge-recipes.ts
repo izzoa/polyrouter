@@ -279,7 +279,8 @@ export const BRIDGE_CODEX_NOTE =
  * dialog follows. Today OpenRouter is the only such provider. */
 export interface BridgeTextOnlyProvider {
   label: string;
-  /** What a request carrying an image gets. */
+  /** What a request carrying an image gets: it is not sent to this provider's entry, and starts
+   * on the next entry that takes images where the tier has one (add-bridge-fallback). */
   imageText: string;
   /** What the probe has established about tool calls through this provider's batch API. */
   toolCalls: 'unverified' | 'verified' | 'broken';
@@ -298,7 +299,7 @@ export const BRIDGE_TEXT_ONLY_PROVIDERS: Readonly<Record<'openrouter', BridgeTex
   openrouter: {
     label: 'OpenRouter',
     imageText:
-      'OpenRouter’s batch API takes text only, so a request that carries an image is refused.',
+      'OpenRouter’s batch API takes text only, so a request that carries an image isn’t sent to it. It starts on the next entry that takes images, or is refused if none does.',
     toolCalls: 'unverified',
     toolCallsText:
       'Tool calls through OpenRouter’s batch API aren’t verified yet. Try one with your agent before you rely on it.',

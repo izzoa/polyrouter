@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import type { BreakerState } from '@polyrouter/data-plane';
+import type { HopTrigger, TurnOutcome } from '../bridge/walk-rule';
 
 /** Upstream call outcome (#21). `canceled` = the CLIENT went away (never a
  * provider fault — kept out of error rates); a first-byte timeout or an
@@ -29,6 +30,15 @@ const LLM_DURATION_BUCKETS = [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 6
  */
 const BATCH_TURNAROUND_BUCKETS = [
   60, 300, 900, 1_800, 3_600, 7_200, 14_400, 28_800, 43_200, 86_400, 172_800,
+];
+
+/**
+ * Hop-wait buckets (add-bridge-fallback, design D15): one second to forty-eight hours, in seconds.
+ * An attached waiter hops within one re-read of the row; an unattended turn waits hours for its
+ * client to come back.
+ */
+const HOP_WAIT_BUCKETS = [
+  1, 2, 5, 10, 30, 60, 120, 300, 900, 1_800, 3_600, 7_200, 14_400, 28_800, 43_200, 86_400, 172_800,
 ];
 
 /** What one bridge event is (add-batch-bridge, design D19): the ONLY label of
@@ -183,6 +193,33 @@ export class ProxyMetrics {
     labelNames: ['provider'] as const,
     registers: [this.registry],
   });
+  /** The walk (add-bridge-fallback D15). Each series is labelled only by a fixed vocabulary, the
+   * deadline counter by the provider's display name: never a job, turn, agent, tier, model or
+   * digest. */
+  private readonly bridgeHops = new Counter({
+    name: 'polyrouter_bridge_hops_total',
+    help: 'Hops of a bridged turn by what ended the attempt left: rejected, failed, expired, item_error, deadline, missing, lost',
+    labelNames: ['trigger'] as const,
+    registers: [this.registry],
+  });
+  private readonly bridgeAttemptDeadlines = new Counter({
+    name: 'polyrouter_bridge_attempt_deadlines_total',
+    help: 'Bridged attempts cancelled at their deadline, once per attempt',
+    labelNames: ['provider'] as const,
+    registers: [this.registry],
+  });
+  private readonly bridgeTurns = new Counter({
+    name: 'polyrouter_bridge_turns_total',
+    help: 'Ended bridged turns: delivered, exhausted, deadline, terminal, budget, gated, unattended, cancelled',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
+  private readonly bridgeHopWait = new Histogram({
+    name: 'polyrouter_bridge_hop_wait_seconds',
+    help: 'Seconds from a bridged turn becoming due for a hop to the committed hop',
+    buckets: HOP_WAIT_BUCKETS,
+    registers: [this.registry],
+  });
   private readonly batchPollLag = new Histogram({
     name: 'polyrouter_batch_poll_lag_seconds',
     help: 'Seconds between a batch job becoming pollable and the sweep reaching it',
@@ -313,6 +350,26 @@ export class ProxyMetrics {
   /** A bridged job's claim closed with a successful item nobody received, once per claim. */
   recordBridgeUndelivered(provider: string): void {
     this.safe(() => this.bridgeUndelivered.inc({ provider }));
+  }
+
+  /** One hop of a bridged turn, once it is committed and nothing can refuse it. */
+  recordBridgeHop(trigger: HopTrigger): void {
+    this.safe(() => this.bridgeHops.inc({ trigger }));
+  }
+
+  /** How long a turn was due for the hop that has just committed. */
+  observeBridgeHopWait(seconds: number): void {
+    this.safe(() => this.bridgeHopWait.observe(Math.max(0, seconds)));
+  }
+
+  /** The first deadline cancel sent for an attempt; a re-issue is not counted. */
+  recordBridgeAttemptDeadline(provider: string): void {
+    this.safe(() => this.bridgeAttemptDeadlines.inc({ provider }));
+  }
+
+  /** One ended bridged turn, counted by the single caller that ended it. */
+  recordBridgeTurn(outcome: TurnOutcome): void {
+    this.safe(() => this.bridgeTurns.inc({ outcome }));
   }
 
   /** The live job count and the observed lag of one poller sweep. */

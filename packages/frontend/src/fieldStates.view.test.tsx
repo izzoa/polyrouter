@@ -109,6 +109,8 @@ function baseOptions(): FakeOptions {
     tiers: [
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 'tier-default',
         key: 'default',
         displayName: null,
@@ -117,6 +119,8 @@ function baseOptions(): FakeOptions {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 'tier-heavy',
         key: 'heavy',
         displayName: null,

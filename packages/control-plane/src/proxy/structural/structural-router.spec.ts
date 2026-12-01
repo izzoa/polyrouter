@@ -1,4 +1,4 @@
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import {
   DEFAULT_STRUCTURAL_WEIGHTS,
   DEFAULT_WORKLOAD_THRESHOLDS,
@@ -55,8 +55,20 @@ function rule(
 function snapshot(rules: RouteRule[]): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-prem', key: 'premium', interactiveMode: 'refuse', bridgeDrainUntil: null },
-      { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      {
+        id: 't-prem',
+        key: 'premium',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
+      {
+        id: 't-cheap',
+        key: 'cheap',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
     ],
     entriesByTierId: new Map([
       ['t-prem', [{ modelId: 'm-prem', position: 0, mode: 'any' as const }]],
@@ -564,8 +576,20 @@ describe('StructuralRouter — class-scoped band resolution (add-workload-scoped
       ...base,
       tiers: [
         ...base.tiers,
-        { id: 't-code', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        {
+          id: 't-code',
+          key: 'strong-code',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
+        {
+          id: 't-empty',
+          key: 'empty',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
       ],
       entriesByTierId: new Map([
         ...base.entriesByTierId,

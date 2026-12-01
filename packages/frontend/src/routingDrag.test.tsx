@@ -66,6 +66,8 @@ function mkEntry(
 }
 const TIER: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't1',
   key: 'default',
   displayName: 'Default',
@@ -74,6 +76,8 @@ const TIER: TierDto = {
 };
 const TIER2: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't2',
   key: 'heavy',
   displayName: 'Heavy',

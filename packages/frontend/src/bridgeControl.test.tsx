@@ -5,7 +5,8 @@
  * are named before opt-in", "The break-even share is computed from the entry's own rates", "A
  * text-only serving entry is disclosed", "Turning the bridge off says what is still running",
  * "A stored bridge on a tier that is no longer wholly reserved reads inactive", "An active bridge
- * changes what the batch-only card says").
+ * changes what the batch-only card says"), and the walk and per-attempt deadline the dialog and
+ * card carry since add-bridge-fallback (tasks 12.2 and 12.3).
  *
  * The request body is read through `callLog`: the fake's `calls` records names only, so a body
  * assertion through it would pass on any argument.
@@ -85,6 +86,8 @@ const tierRow = (key: string, interactiveMode: TierDto['interactiveMode'] = 'ref
   description: null,
   createdAt: '2026-01-01T00:00:00.000Z',
   interactiveMode,
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
 });
 
 /** A chain from `[modelId, mode]` pairs, in position order. */
@@ -308,16 +311,14 @@ describe('turning the bridge on discloses its terms before anything is saved', (
     expect(document.getElementById(described!)?.textContent).toContain('never body-captured');
 
     expect(term(h.host, 'wait')).toBe(
-      'Each turn takes minutes to hours, and up to 24 hours. A task of N turns can wait N times that.',
+      'Each turn takes minutes to hours, at most 24 hours across all its attempts. Each job also has to finish within its provider’s completion window of 24 hours. A task of N turns can wait N times that.',
     );
     expect(term(h.host, 'retries')).toContain(
       'A retry, re-send or reconnect attaches to the same paid job instead of buying another.',
     );
     expect(term(h.host, 'retries')).toContain('marked bridge-ready');
     expect(term(h.host, 'retries')).toContain('refused at once');
-    expect(term(h.host, 'serving')).toBe(
-      'Only claude-sonnet-5.5 serves. If it fails, the agent gets the error. polyrouter doesn’t try the next reserved entry.',
-    );
+    expect(term(h.host, 'walk')).toContain('claude-sonnet-5.5 serves first.');
     expect(term(h.host, 'rates')).toContain('claude-sonnet-5.5: complete');
     expect(term(h.host, 'break-even')).toContain('Break-even cache-read share: 89%.');
     expect(term(h.host, 'break-even')).toContain('wholly from cache on a live call');
@@ -339,7 +340,12 @@ describe('turning the bridge on discloses its terms before anything is saved', (
     await flush();
     commit(h.host).click();
     await flush();
-    expect(updates(fake)).toEqual([{ id: 't-nightly', patch: { interactiveMode: 'bridge' } }]);
+    expect(updates(fake)).toEqual([
+      {
+        id: 't-nightly',
+        patch: { interactiveMode: 'bridge', bridgeAttemptDeadlineMs: 10_800_000 },
+      },
+    ]);
     expect(dialogOf(h.host)).toBeNull();
     expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('true');
     expect(h.store.state.routingTiers.find((t) => t.key === 'nightly')?.interactiveMode).toBe(
@@ -492,7 +498,9 @@ describe('incomplete batch rates are named before opt-in', () => {
     await flush();
     const rates = term(h.host, 'rates');
     expect(rates).toContain('serve: no cache-read rate. Cached reads record an unknown cost.');
-    expect(rates).toContain('bare: unknown. A block budget refuses the request.');
+    expect(rates).toContain(
+      'bare: unknown. A block budget passes this entry over, and refuses a request only when no entry can serve it.',
+    );
     expect(term(h.host, 'break-even')).toBe(
       'Break-even cache-read share: unknown. A rate it needs isn’t known.',
     );
@@ -564,7 +572,9 @@ describe('incomplete batch rates are named before opt-in', () => {
     bridgeSwitch(h.host, 'nightly').click();
     await flush();
     expect(term(h.host, 'reservation')).toContain('This entry’s rates are unknown');
-    expect(term(h.host, 'reservation')).toContain('a block budget refuses the request');
+    expect(term(h.host, 'reservation')).toContain(
+      'a block budget passes it over, and refuses a request only when no entry can serve it',
+    );
   });
 });
 
@@ -614,12 +624,12 @@ describe('a text-only serving entry is disclosed', () => {
     baseUrl,
   });
 
-  it('says a request with an image is refused and the tool-call status the recipes record', async () => {
+  it('says an image request goes past the entry, and the tool-call status the recipes record', async () => {
     const h = await mount(makeFake(setup(OPENROUTER)));
     bridgeSwitch(h.host, 'nightly').click();
     await flush();
     expect(term(h.host, 'text-only')).toBe(
-      'OpenRouter’s batch API takes text only, so a request that carries an image is refused. Tool calls through OpenRouter’s batch API aren’t verified yet. Try one with your agent before you rely on it.',
+      'OpenRouter’s batch API takes text only, so a request that carries an image isn’t sent to it. It starts on the next entry that takes images, or is refused if none does. Tool calls through OpenRouter’s batch API aren’t verified yet. Try one with your agent before you rely on it.',
     );
   });
 
@@ -777,7 +787,7 @@ describe('an active bridge changes what the batch-only card says', () => {
       card(h.host, 'nightly').querySelector('[data-testid="tier-batch-statement"]')?.textContent,
     );
     expect(statement).toBe(
-      'Interactive requests that name this tier in the model field are served through the batch bridge by b1, for agents marked bridge-ready. A request that reaches it by an x-polyrouter-tier value, a rule or the default fall-through is still refused. Batches sent to POST /v1/batches use b1 only.',
+      'Interactive requests that name this tier in the model field are served through the batch bridge by its reserved entries in position order, one job at a time, starting with b1, for agents marked bridge-ready. A request that reaches it by an x-polyrouter-tier value, a rule or the default fall-through is still refused. Batches sent to POST /v1/batches use b1 only.',
     );
     // The chip stays: the tier is still batch only.
     expect(
@@ -827,10 +837,372 @@ describe('an active bridge changes what the batch-only card says', () => {
     await flush();
     commit(h.host).click();
     await flush();
-    expect(statement()).toContain('served through the batch bridge by b1');
+    expect(statement()).toContain(
+      'served through the batch bridge by its reserved entries in position order, one job at a time, starting with b1',
+    );
     bridgeSwitch(h.host, 'nightly').click();
     await flush();
     expect(statement()).toContain('are refused — every entry is reserved for batch');
     expect(statement()).not.toContain('served through the batch bridge');
+  });
+});
+
+/* ── The walk and the per-attempt deadline in the dialog (add-bridge-fallback task 12.2) ── */
+
+const walkTier = (modelIds: readonly string[], over: Partial<Setup> = {}): Setup => ({
+  tiers: [tierRow('default'), tierRow('nightly')],
+  chains: {
+    default: chain('default', [['a1', 'any']]),
+    nightly: chain(
+      'nightly',
+      modelIds.map((m) => [m, 'batch'] as const),
+    ),
+  },
+  models: [...modelIds.map((m) => priced(m)), priced('a1')],
+  ...over,
+});
+
+async function openTerms(fake: FakeApiClient): Promise<Harness> {
+  const h = await mount(fake);
+  bridgeSwitch(h.host, 'nightly').click();
+  await flush();
+  return h;
+}
+
+const deadlineField = (host: HTMLElement): HTMLInputElement => {
+  const el = dialogOf(host)?.querySelector<HTMLInputElement>(
+    '[data-testid="bridge-deadline"] input',
+  );
+  if (!el) throw new Error('no deadline field in the dialog');
+  return el;
+};
+const type = async (field: HTMLInputElement, value: string): Promise<void> => {
+  field.value = value;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await flush();
+};
+/** The note the field names, help or message. */
+const fieldNote = (field: HTMLElement): string =>
+  squash(document.getElementById(field.getAttribute('aria-describedby') ?? '')?.textContent);
+
+describe('the dialog states the walk instead of the first entry alone', () => {
+  it('names the order, one job at a time, each hop’s price and cold cache, and the worst case', async () => {
+    const h = await openTerms(makeFake(walkTier(['model-a', 'model-b', 'model-c'])));
+    const walk = term(h.host, 'walk');
+    expect(walk).toBe(
+      'model-a serves first. If an attempt fails or gets stuck, polyrouter falls through to the next reserved entry in position order, one job at a time: model-b, then model-c. Each hop is a full-price new job at that entry’s batch rate, with a cold cache. An attempt is cancelled after 3 hours, and the whole request after 24 hours. Worst case: up to 24 hours in all, up to 6 hours across the earlier entries and the rest on the last.',
+    );
+    expect(dialogOf(h.host)!.querySelector('[data-term="serving"]')).toBeNull();
+    expect(dialogText(h.host)).not.toContain('Only model-a serves');
+    expect(dialogText(h.host)).not.toContain('doesn’t try the next reserved entry');
+    // Every reserved entry keeps its own rate line.
+    expect(dialogOf(h.host)!.querySelectorAll('[data-testid="bridge-rate"]')).toHaveLength(3);
+  });
+
+  it('follows the field: the hours typed are the hours the walk states', async () => {
+    const h = await openTerms(makeFake(walkTier(['model-a', 'model-b', 'model-c'])));
+    await type(deadlineField(h.host), '20');
+    // Two earlier attempts at 20 hours would be 40: the turn total caps them.
+    expect(term(h.host, 'walk')).toContain('cancelled after 20 hours');
+    expect(term(h.host, 'walk')).toContain(
+      'Worst case: up to 24 hours in all, and the earlier entries can use all of it.',
+    );
+    expect(term(h.host, 'walk')).not.toContain('the rest on the last');
+    await type(deadlineField(h.host), 'soon');
+    expect(term(h.host, 'walk')).toContain('cancelled after the time you set below');
+  });
+
+  it('says a one-entry tier has no fallback and runs until the turn’s total', async () => {
+    const h = await openTerms(makeFake(walkTier(['model-a'])));
+    expect(term(h.host, 'walk')).toBe(
+      'model-a serves. It is the only reserved entry, so there is nothing to fall through to: if it fails, the agent gets the error. Its one attempt runs until the turn’s total of 24 hours.',
+    );
+    expect(fieldNote(deadlineField(h.host))).toBe(
+      'From 10 minutes to 24 hours. Applies once a second entry is reserved.',
+    );
+  });
+});
+
+describe('the deadline field edits the tier and states a refusal in place', () => {
+  it('carries a label, a unit and its bounds, shows the stored value and is reachable by keyboard', async () => {
+    const h = await openTerms(makeFake(walkTier(['model-a', 'model-b'])));
+    const field = deadlineField(h.host);
+    expect(squash(dialogOf(h.host)!.querySelector(`label[for="${field.id}"]`)?.textContent)).toBe(
+      'Cancel an attempt after (hours)',
+    );
+    expect(field.value).toBe('3');
+    expect(field.getAttribute('inputmode')).toBe('decimal');
+    expect(fieldNote(field)).toBe('From 10 minutes to 24 hours.');
+    expect(field.getAttribute('aria-invalid')).toBeNull();
+    // In the tab order, before the buttons, and outside the dialog's description.
+    expect(field.disabled).toBe(false);
+    expect(field.tabIndex).toBe(0);
+    expect(field.compareDocumentPosition(commit(h.host)) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    const described = dialogOf(h.host)!.getAttribute('aria-describedby')!;
+    expect(document.getElementById(described)!.contains(field)).toBe(false);
+    field.focus();
+    expect(document.activeElement).toBe(field);
+  });
+
+  it('sends the typed hours as milliseconds with the interactive mode', async () => {
+    const fake = makeFake(walkTier(['model-a', 'model-b']));
+    const h = await openTerms(fake);
+    await type(deadlineField(h.host), '2');
+    commit(h.host).click();
+    await flush();
+    expect(updates(fake)).toEqual([
+      { id: 't-nightly', patch: { interactiveMode: 'bridge', bridgeAttemptDeadlineMs: 7_200_000 } },
+    ]);
+    expect(dialogOf(h.host)).toBeNull();
+    expect(h.store.state.routingTiers.find((t) => t.key === 'nightly')).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+  });
+
+  it('states the server’s refusal at the field and leaves the switch off', async () => {
+    const fake = makeFake(walkTier(['model-a', 'model-b']));
+    const h = await openTerms(fake);
+    await type(deadlineField(h.host), '0.1');
+    commit(h.host).click();
+    await flush();
+    await flush();
+    const field = deadlineField(h.host);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect(fieldNote(field)).toBe(
+      'Couldn’t turn the bridge on. bridgeAttemptDeadlineMs must not be less than 600000',
+    );
+    expect(document.activeElement).toBe(field);
+    // Nothing else changed: the switch is off, the stored value is as it was and the card has
+    // no alert of its own.
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('false');
+    expect(h.store.state.routingTiers.find((t) => t.key === 'nightly')).toMatchObject({
+      interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+    });
+    expect(card(h.host, 'nightly').querySelector('[role="alert"]')).toBeNull();
+    // An edit clears it, and the next commit goes through.
+    await type(field, '4');
+    expect(field.getAttribute('aria-invalid')).toBeNull();
+    commit(h.host).click();
+    await flush();
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('refuses a value above the instance’s turn total with the server’s reason', async () => {
+    const fake = makeFake(
+      walkTier(['model-a', 'model-b'], {
+        tiers: [tierRow('default'), { ...tierRow('nightly'), bridgeTurnTotalMs: 43_200_000 }],
+      }),
+    );
+    const h = await openTerms(fake);
+    expect(fieldNote(deadlineField(h.host))).toBe('From 10 minutes to 12 hours.');
+    expect(term(h.host, 'wait')).toContain('at most 12 hours across all its attempts');
+    await type(deadlineField(h.host), '13');
+    commit(h.host).click();
+    await flush();
+    await flush();
+    expect(fieldNote(deadlineField(h.host))).toBe(
+      'Couldn’t turn the bridge on. bridgeAttemptDeadlineMs must be at most BRIDGE_TURN_TOTAL_MS (43200000)',
+    );
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('sends nothing for text that is not a number of hours', async () => {
+    const fake = makeFake(walkTier(['model-a', 'model-b']));
+    const h = await openTerms(fake);
+    await type(deadlineField(h.host), '');
+    commit(h.host).click();
+    await flush();
+    expect(updates(fake)).toEqual([]);
+    expect(deadlineField(h.host).getAttribute('aria-invalid')).toBe('true');
+    expect(fieldNote(deadlineField(h.host))).toBe('Enter a number of hours, such as 3 or 1.5.');
+    expect(document.activeElement).toBe(deadlineField(h.host));
+  });
+});
+
+/* ── The stored deadline on the card of a bridged tier (add-bridge-fallback task 12.3) ── */
+
+const section = (host: HTMLElement, key: string): HTMLElement | null =>
+  card(host, key).querySelector<HTMLElement>('[data-testid="tier-bridge-deadline"]');
+const cardField = (host: HTMLElement, key: string): HTMLInputElement => {
+  const el = section(host, key)?.querySelector('input');
+  if (!el) throw new Error(`no deadline field on ${key}`);
+  return el;
+};
+const saveButton = (host: HTMLElement, key: string): HTMLButtonElement => {
+  const el = section(host, key)?.querySelector('button');
+  if (!el) throw new Error(`no Save on ${key}`);
+  return el;
+};
+
+describe('a stored bridge shows the deadline and edits it in place', () => {
+  const stored = (spec: readonly (readonly [string, 'any' | 'batch'])[]): Setup => ({
+    tiers: [
+      tierRow('default'),
+      { ...tierRow('nightly', 'bridge'), bridgeAttemptDeadlineMs: 5_400_000 },
+      tierRow('other'),
+    ],
+    chains: {
+      default: chain('default', [['a1', 'any']]),
+      nightly: chain('nightly', spec),
+      other: chain('other', [['b1', 'batch']]),
+    },
+  });
+  // Built per test: the store writes into the very tier objects it is handed.
+  const wholly = (): Setup =>
+    stored([
+      ['b1', 'batch'],
+      ['b2', 'batch'],
+    ]);
+
+  it('shows the stored value, labelled and named for its tier, only where the bridge is stored', async () => {
+    const h = await mount(makeFake(wholly()));
+    const field = cardField(h.host, 'nightly');
+    expect(field.value).toBe('1.5');
+    expect(squash(section(h.host, 'nightly')!.querySelector('label')?.textContent)).toBe(
+      'Cancel an attempt after (hours)',
+    );
+    expect(field.getAttribute('aria-label')).toBe('Cancel an attempt after (hours), tier nightly');
+    expect(fieldNote(field)).toBe('From 10 minutes to 24 hours.');
+    expect(saveButton(h.host, 'nightly').getAttribute('aria-label')).toBe(
+      'Save the deadline for nightly',
+    );
+    // The page keeps its one Primary.
+    expect(section(h.host, 'nightly')!.querySelector('.btn-primary')).toBeNull();
+    expect(section(h.host, 'other')).toBeNull();
+    expect(section(h.host, 'default')).toBeNull();
+  });
+
+  it('saves only that field, keeps the bridge on and shows the stored value', async () => {
+    const fake = makeFake(wholly());
+    const h = await mount(fake);
+    await type(cardField(h.host, 'nightly'), '2');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    expect(updates(fake)).toEqual([
+      { id: 't-nightly', patch: { bridgeAttemptDeadlineMs: 7_200_000 } },
+    ]);
+    expect(cardField(h.host, 'nightly').value).toBe('2');
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('true');
+    expect(h.store.state.routingTiers.find((t) => t.key === 'nightly')).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+  });
+
+  it('saves on Enter in the field', async () => {
+    const fake = makeFake(wholly());
+    const h = await mount(fake);
+    const field = cardField(h.host, 'nightly');
+    await type(field, '4');
+    field.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    await flush();
+    expect(updates(fake)).toEqual([
+      { id: 't-nightly', patch: { bridgeAttemptDeadlineMs: 14_400_000 } },
+    ]);
+  });
+
+  it('states a refusal at the field and changes nothing', async () => {
+    const fake = makeFake(wholly());
+    const h = await mount(fake);
+    await type(cardField(h.host, 'nightly'), '0.1');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    await flush();
+    const field = cardField(h.host, 'nightly');
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect(fieldNote(field)).toBe(
+      'Couldn’t save the deadline. bridgeAttemptDeadlineMs must not be less than 600000',
+    );
+    expect(document.activeElement).toBe(field);
+    expect(h.store.state.routingTiers.find((t) => t.key === 'nightly')).toMatchObject({
+      interactiveMode: 'bridge',
+      bridgeAttemptDeadlineMs: 5_400_000,
+    });
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-checked')).toBe('true');
+    // Editing takes the refusal away and brings the bounds back.
+    await type(field, '3');
+    expect(field.getAttribute('aria-invalid')).toBeNull();
+    expect(fieldNote(field)).toBe('From 10 minutes to 24 hours.');
+  });
+
+  it('states any other failure at the field too, and sends nothing for a non-number', async () => {
+    const fake = makeFake(wholly());
+    fake.updateTierFailure = new ApiError(503, 'Unavailable', 'the server is busy');
+    const h = await mount(fake);
+    await type(cardField(h.host, 'nightly'), 'soon');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    expect(updates(fake)).toEqual([]);
+    expect(fieldNote(cardField(h.host, 'nightly'))).toBe(
+      'Enter a number of hours, such as 3 or 1.5.',
+    );
+    await type(cardField(h.host, 'nightly'), '2');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    await flush();
+    expect(fieldNote(cardField(h.host, 'nightly'))).toBe(
+      'Couldn’t save the deadline. the server is busy',
+    );
+  });
+
+  it('locks the switch while the save is in flight', async () => {
+    const fake = makeFake(wholly());
+    const real = fake.updateTier.bind(fake);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.updateTier = (id, patch) => held.then(() => real(id, patch));
+    const h = await mount(fake);
+    await type(cardField(h.host, 'nightly'), '2');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    expect(saveButton(h.host, 'nightly').disabled).toBe(true);
+    expect(cardField(h.host, 'nightly').readOnly).toBe(true);
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-disabled')).toBe('true');
+    release();
+    await flush();
+    await flush();
+    expect(saveButton(h.host, 'nightly').disabled).toBe(false);
+    expect(bridgeSwitch(h.host, 'nightly').getAttribute('aria-disabled')).toBeNull();
+  });
+
+  it('still shows and edits it beside "inactive" on a tier no longer wholly reserved', async () => {
+    const fake = makeFake(
+      stored([
+        ['b1', 'batch'],
+        ['b2', 'any'],
+      ]),
+    );
+    const h = await mount(fake);
+    expect(
+      squash(
+        control(h.host, 'nightly')!.querySelector('[data-testid="tier-bridge-state"]')!.textContent,
+      ),
+    ).toBe('inactive');
+    expect(cardField(h.host, 'nightly').value).toBe('1.5');
+    // One reserved entry: the value is stored, and says it does not apply yet.
+    expect(fieldNote(cardField(h.host, 'nightly'))).toBe(
+      'From 10 minutes to 24 hours. Applies once a second entry is reserved.',
+    );
+    await type(cardField(h.host, 'nightly'), '5');
+    saveButton(h.host, 'nightly').click();
+    await flush();
+    expect(updates(fake)).toEqual([
+      { id: 't-nightly', patch: { bridgeAttemptDeadlineMs: 18_000_000 } },
+    ]);
+  });
+
+  it('goes with the bridge when it is turned off', async () => {
+    const h = await mount(makeFake(wholly()));
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    expect(section(h.host, 'nightly')).toBeNull();
   });
 });

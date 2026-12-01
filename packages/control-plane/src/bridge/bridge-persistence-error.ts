@@ -6,8 +6,9 @@
 // query that binds the digest (`bridge_key`) therefore puts the digest in an Error message on
 // ANY failure: a `lock_timeout`, a dropped connection, a CHECK violation. The codebase already
 // flattens error messages into log lines, so a raw error from those paths would write the
-// digest to the log. Every accessor that takes `bridge_key` catches whatever its queries throw
-// and rethrows this instead.
+// digest to the log. Every accessor that takes or moves `bridge_key` catches whatever its queries
+// throw and rethrows this instead: `lookupOpen`, `claim` and `hop` (add-bridge-fallback, whose
+// transaction reads the digest from the previous attempt's row and writes it to the next).
 //
 // It carries ONLY the SQLSTATE: no query text, parameters, driver message, `cause` or stack of
 // the original. Nothing about the original error survives except that five-character code.

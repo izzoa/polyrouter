@@ -6,6 +6,7 @@ import type {
 } from '@polyrouter/shared/server';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { BatchSettlement, itemRowId, snapshotOf } from './batch-settlement';
+import { bridgedCustomId } from './bridged-outcome';
 
 // zero-cost-unbilled-errors: every batch item row is written with an EXPLICIT `billed`
 // marker — a new row is never NULL. add-batch-cache-pricing (design D7): a failed item
@@ -501,6 +502,7 @@ describe('BatchSettlement echo verification for a bridged job (add-batch-bridge 
       failedItemKind: null,
       inserted: 0,
       echoMismatch: true,
+      withheld: null,
     });
     expect(rows).toEqual([]);
     expect(jobUpdates).toEqual([]);
@@ -584,5 +586,126 @@ describe('BatchSettlement rows of a bridged job (add-batch-bridge task 11.1, des
     const j = bridgedJob({ protocol: 'anthropic_compatible' } as Partial<BatchJobRow>);
     await settlement.settle(j, stream([success('pr-job-br', usage)]), SETTLED_AT, 'p');
     expect(rowOf(rows, j, 'pr-job-br')).toMatchObject({ billed: true, cost: null });
+  });
+});
+
+// add-bridge-fallback D10: a bridged attempt is one member of its turn. A failed item the walk
+// goes on past writes no row yet; the job row is what records it until the turn ends.
+describe('BatchSettlement inside a walked turn (add-bridge-fallback)', () => {
+  const attempt = (n: number): BatchJobRow =>
+    ({
+      ...job,
+      origin: 'bridge',
+      tierAssigned: 'night',
+      itemCount: 1,
+      estimatedInputTokens: 1000,
+      bridgeEchoUnverified: false,
+      bridgeTurnId: 'job-first',
+      bridgeAttempt: n,
+    }) as unknown as BatchJobRow;
+  const own = bridgedCustomId(job.id);
+
+  it('withholds the row of a failed item the walk goes on past, and still answers its counts, kind and cost', async () => {
+    const { settlement, rows, recordCost, recordBatchItem } = make();
+    const walkContinues = jest.fn(() => Promise.resolve(true));
+    const out = await settlement.settle(
+      attempt(1),
+      // A failed item whose result does not report the failure: billed at the estimate.
+      stream([failure(own, 200, 'upstream_rejected', false)]),
+      SETTLED_AT,
+      'p',
+      { walkContinues },
+    );
+    expect(walkContinues).toHaveBeenCalledTimes(1);
+    expect(walkContinues).toHaveBeenCalledWith('upstream_rejected');
+    expect(rows).toEqual([]);
+    expect(recordCost).not.toHaveBeenCalled();
+    expect(recordBatchItem).not.toHaveBeenCalled();
+    expect(out).toMatchObject({
+      completed: 0,
+      failed: 1,
+      failedItemKind: 'upstream_rejected',
+      settledCostMicros: 1000,
+      inserted: 0,
+    });
+    expect(out.withheld).toMatchObject({ id: itemRowId(job.id, own), status: 'error' });
+
+    // A reported failure is not billed: the job row's cost says so.
+    const reported = await make().settlement.settle(
+      attempt(1),
+      stream([failure(own, 429, 'rate_limit', true)]),
+      SETTLED_AT,
+      'p',
+      { walkContinues },
+    );
+    expect(reported.settledCostMicros).toBe(0);
+    expect(reported.withheld).toMatchObject({ billed: false, cost: 0 });
+  });
+
+  it('inserts the batch-bridge row of a failed item the walk does not go on past', async () => {
+    const { settlement, rows } = make();
+    const out = await settlement.settle(
+      attempt(1),
+      stream([failure(own, 400, 'bad_request', true)]),
+      SETTLED_AT,
+      'p',
+      { walkContinues: () => Promise.resolve(false) },
+    );
+    expect(out.withheld).toBeNull();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      status: 'error',
+      errorKind: 'bad_request',
+      routingReason: 'explicit tier night batch bridge',
+    });
+  });
+
+  it('always inserts a successful item, without asking about the walk', async () => {
+    const { settlement, rows } = make();
+    const walkContinues = jest.fn(() => Promise.resolve(true));
+    const out = await settlement.settle(attempt(1), stream([success(own)]), SETTLED_AT, 'p', {
+      walkContinues,
+    });
+    expect(walkContinues).not.toHaveBeenCalled();
+    expect(out.withheld).toBeNull();
+    expect(rows.map((r) => r.status)).toEqual(['success']);
+  });
+
+  it("records a later attempt's success as fallback with the turn's fields, and a first attempt's without them", async () => {
+    const fields = {
+      attemptFailures: [
+        {
+          index: 0,
+          providerId: 'p0',
+          model: 'm0',
+          kind: 'rate_limit' as const,
+          dispatched: true,
+        },
+      ],
+      routingReason: 'explicit tier night batch bridge; fell back after: rate_limit@m0',
+      durationMs: 7_200_000,
+    };
+    const turnParent = jest.fn(() => Promise.resolve(fields));
+    const { settlement, rows } = make();
+    await settlement.settle(attempt(2), stream([success(own)]), SETTLED_AT, 'p', { turnParent });
+    expect(rows[0]).toMatchObject({ status: 'fallback', ...fields });
+
+    const first = make();
+    await first.settlement.settle(attempt(1), stream([success(own)]), SETTLED_AT, 'p', {
+      turnParent,
+    });
+    expect(first.rows[0]).toMatchObject({ status: 'success' });
+    expect(first.rows[0]!.attemptFailures).toBeUndefined();
+    expect(turnParent).toHaveBeenCalledTimes(1);
+  });
+
+  it('never asks about the walk for a /v1/batches job', async () => {
+    const { settlement, rows } = make();
+    const walkContinues = jest.fn(() => Promise.resolve(true));
+    await settlement.settle(job, stream([failure('a', 429, 'rate_limit', true)]), SETTLED_AT, 'p', {
+      walkContinues,
+    });
+    expect(walkContinues).not.toHaveBeenCalled();
+    expect(rows).toHaveLength(1);
   });
 });

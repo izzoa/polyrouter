@@ -23,7 +23,8 @@ function runFixture(env: NodeJS.ProcessEnv): Promise<SpawnResult> {
   });
 }
 
-/** One out-of-bound value per bridge knob (add-batch-bridge, design D21): each must stop boot
+/** One out-of-bound value per bridge knob (add-batch-bridge, design D21; add-bridge-fallback,
+ * design D13): each must stop boot
  * before the port binds, naming the variable and never the value. The values are distinct from
  * every bound, so a leak cannot hide behind a bound's digits. */
 const BRIDGE_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
@@ -41,6 +42,10 @@ const BRIDGE_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
   ['BRIDGE_MAX_HELD', '-424242'],
   ['BRIDGE_IDENTICAL_SLOTS', '424242'],
   ['BATCH_BRIDGE_POLL_INTERVAL_MS', '424'],
+  // add-bridge-fallback (design D13): the walk's two knobs.
+  ['BRIDGE_TURN_TOTAL_MS', '424242'], // below 1 h
+  ['BRIDGE_HOP_MIN_REMAINING_MS', '4242'], // below 1 minute
+  ['BRIDGE_HOP_MIN_REMAINING_MS', '98765432'], // above the default 24 h turn total
 ];
 
 describe('fail-fast boot (app-config)', () => {

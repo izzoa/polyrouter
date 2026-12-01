@@ -138,6 +138,100 @@ describe('ProxyMetrics (#21)', () => {
     expect(await b.metricsText()).not.toContain('provider="only-a"');
   });
 
+  // add-bridge-fallback design D15: the walk's series, each on a fixed vocabulary.
+  describe("the walk's series (add-bridge-fallback, design D15)", () => {
+    const TRIGGERS = [
+      'rejected',
+      'failed',
+      'expired',
+      'item_error',
+      'deadline',
+      'missing',
+      'lost',
+    ] as const;
+    const OUTCOMES = [
+      'delivered',
+      'exhausted',
+      'deadline',
+      'terminal',
+      'budget',
+      'gated',
+      'unattended',
+      'cancelled',
+    ] as const;
+    const linesOf = (text: string, name: string): string[] =>
+      text.split('\n').filter((l) => l.startsWith(`${name}{`));
+
+    it('counts hops by trigger and turns by outcome, each under its one label', async () => {
+      const m = new ProxyMetrics();
+      for (const trigger of TRIGGERS) m.recordBridgeHop(trigger);
+      for (const outcome of OUTCOMES) m.recordBridgeTurn(outcome);
+      const text = await m.metricsText();
+      expect(linesOf(text, 'polyrouter_bridge_hops_total')).toEqual(
+        TRIGGERS.map((t) => `polyrouter_bridge_hops_total{trigger="${t}"} 1`),
+      );
+      expect(linesOf(text, 'polyrouter_bridge_turns_total')).toEqual(
+        OUTCOMES.map((o) => `polyrouter_bridge_turns_total{outcome="${o}"} 1`),
+      );
+    });
+
+    it('counts a deadline cancel under the provider name alone', async () => {
+      const m = new ProxyMetrics();
+      m.recordBridgeAttemptDeadline('openai-prod');
+      expect(linesOf(await m.metricsText(), 'polyrouter_bridge_attempt_deadlines_total')).toEqual([
+        'polyrouter_bridge_attempt_deadlines_total{provider="openai-prod"} 1',
+      ]);
+    });
+
+    it('measures the hop wait from one second to forty-eight hours, so 4 s and 6 h are finite', async () => {
+      const m = new ProxyMetrics();
+      m.observeBridgeHopWait(4);
+      m.observeBridgeHopWait(21_600);
+      const text = await m.metricsText();
+      const buckets = new Map(
+        [...text.matchAll(/polyrouter_bridge_hop_wait_seconds_bucket\{le="([^"]+)"\} (\d+)/g)].map(
+          (x) => [x[1]!, Number(x[2])],
+        ),
+      );
+      expect([...buckets.keys()]).toEqual([
+        '1',
+        '2',
+        '5',
+        '10',
+        '30',
+        '60',
+        '120',
+        '300',
+        '900',
+        '1800',
+        '3600',
+        '7200',
+        '14400',
+        '28800',
+        '43200',
+        '86400',
+        '172800',
+        '+Inf',
+      ]);
+      expect([buckets.get('5'), buckets.get('14400'), buckets.get('28800')]).toEqual([1, 1, 2]);
+      expect(text).toContain('polyrouter_bridge_hop_wait_seconds_sum 21604');
+    });
+
+    it('swallows a metric that throws instead of throwing into a hop', () => {
+      const m = new ProxyMetrics();
+      expect(() => m.observeBridgeHopWait(Number.NaN)).not.toThrow();
+      expect(() => m.recordBridgeHop(undefined as never)).not.toThrow();
+      for (const field of ['bridgeHops', 'bridgeTurns', 'bridgeAttemptDeadlines'] as const) {
+        jest.spyOn(m[field], 'inc').mockImplementation(() => {
+          throw new Error('registry broken');
+        });
+      }
+      expect(() => m.recordBridgeHop('failed')).not.toThrow();
+      expect(() => m.recordBridgeTurn('gated')).not.toThrow();
+      expect(() => m.recordBridgeAttemptDeadline('p')).not.toThrow();
+    });
+  });
+
   // add-batch-bridge design D19: the bridge series, on a closed label set and batch-scale buckets.
   describe('the bridge series (add-batch-bridge, design D19)', () => {
     const OUTCOMES = [

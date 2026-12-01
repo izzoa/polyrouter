@@ -1,5 +1,5 @@
 import type { ProviderErrorKind } from '@polyrouter/data-plane';
-import { BATCH_JOB_TERMINAL_STATUSES } from '@polyrouter/shared';
+import { BATCH_JOB_TERMINAL_STATUSES, turnOf } from '@polyrouter/shared';
 import type { BatchJobRow } from '@polyrouter/shared/server';
 import { DETERMINISTIC_ITEM_KINDS } from '../proxy/proxy-errors';
 import {
@@ -8,6 +8,7 @@ import {
   stainlessRetryCount,
   type RequestHeaders,
 } from './client-signals';
+import { isDeadlineCut, turnDeadlineOf } from './deadline-rule';
 
 // What a lookup hit means (add-batch-bridge, design D6): a retry attaches to a job still
 // running, is handed a result or failure it was owed, or starts new work. PURE: the matched rows
@@ -51,7 +52,17 @@ export type MatchRow = Pick<
   | 'requestedMaxTokens'
   | 'completedCount'
   | 'failedCount'
+  | 'bridgeTurnId'
+  | 'bridgeHopDueAt'
+  | 'bridgeDeadlineAt'
 > & {
+  /**
+   * The turn's start, attempt 1's `submitted_at` (add-bridge-fallback), which the lookup supplies
+   * for a later attempt: a hop-due claim answers until the turn's deadline, counted from here.
+   * Absent or null means this row IS its turn's first attempt, so its own `submittedAt` is the
+   * start.
+   */
+  readonly turnStart?: Date | null;
   /**
    * The provider kind of a failed item, when the caller knows it. The job row records only that
    * its one item failed, because a transient failure closes its claim at settlement and so never
@@ -70,6 +81,8 @@ export interface RetryKnobs {
   readonly claimTtlMs: number;
   /** `BRIDGE_IDENTICAL_SLOTS`: the slots one fingerprint's concurrent claims may occupy. */
   readonly identicalSlots: number;
+  /** `BRIDGE_TURN_TOTAL_MS`: how long after its start a turn may still be walked. */
+  readonly turnTotalMs: number;
 }
 
 export interface MatchInput<R extends MatchRow = MatchRow> {
@@ -78,8 +91,10 @@ export interface MatchInput<R extends MatchRow = MatchRow> {
    * whose claim is closed. */
   readonly rows: readonly R[];
   readonly marker: RetryMarker;
-  /** Whether a live waiter is attached to this job in this process (design D6, *Live waiter*). */
-  readonly liveWaiter: (jobId: string) => boolean;
+  /** Whether a live waiter is attached to this TURN in this process (design D6, *Live waiter*;
+   * add-bridge-fallback: a waiter is bound to its turn, which is the job for a turn of one
+   * attempt). */
+  readonly liveWaiter: (turnId: string) => boolean;
   /** The output budget this request asks for; null when it sent none. */
   readonly requestedMaxTokens: number | null;
   readonly now: Date;
@@ -121,14 +136,17 @@ const isTerminal = (status: string): boolean =>
  *
  * - `closed`: it answers nothing: its claim is closed, or its window has run out, or its
  *   outcome closes the claim at its transition (a transient failure, an expiry, an upstream
- *   `failed`). Such a row never reaches the rule in practice (the lookup reads open claims
- *   only), and is new work here.
+ *   `failed`, a deadline cut with no result). Such a row never reaches the rule in practice (the
+ *   lookup reads open claims only), and is new work here.
  * - `cancelled`: its owner cancelled it. This is read before every other state of the row, so it
  *   outranks a pending job, a result, an item failure and every closed outcome while the claim
- *   is open (U5 A2).
- * - `pending`: not terminal.
- * - `ok`, `deterministic`, `gone`: a completed job whose item succeeded, whose item failed in a
- *   way a retry cannot change, or whose results were gone at settlement.
+ *   is open (U5 A2). A `cancelled` row that is the bridge's own deadline cut is NOT this.
+ * - `pending`: not terminal, or hop due: the turn is still live (add-bridge-fallback D4). A
+ *   hop-due row is closed by no fixed window, only by the turn's deadline, so a lookup landing
+ *   just before the lane's sweep never starts a hop on a dead turn.
+ * - `ok`, `deterministic`, `gone`: a completed job (or a deadline cut that still settled an
+ *   item) whose item succeeded, whose item failed in a way a retry cannot change, or a completed
+ *   job whose results were gone at settlement.
  */
 type RowClass = 'closed' | 'cancelled' | 'pending' | 'ok' | 'deterministic' | 'gone';
 
@@ -148,6 +166,15 @@ function answersUntil(row: MatchRow, knobs: RetryKnobs): number | null {
 
 function classify(row: MatchRow, now: Date, knobs: RetryKnobs): RowClass {
   if (row.bridgeClosedAt !== null) return 'closed';
+  // `cancel_requested` on an OPEN claim is always the owner's: the bridge's own cancel closes
+  // its claim as it sets the flag, and its deadline cancel never sets it. A closed claim never
+  // gets here. A `cancelled` row the deadline did not make reads as the owner's too.
+  const cut = isDeadlineCut(row);
+  const ownerCancel = row.cancelRequested || (row.status === 'cancelled' && !cut);
+  if (row.bridgeHopDueAt !== null && !ownerCancel) {
+    const deadline = turnDeadlineOf(row.turnStart ?? row.submittedAt, knobs.turnTotalMs);
+    return now.getTime() >= deadline.getTime() ? 'closed' : 'pending';
+  }
   const terminal = isTerminal(row.status);
   if (terminal) {
     // The sweep closes a terminal claim at this instant, so a lookup that lands just before the
@@ -155,27 +182,28 @@ function classify(row: MatchRow, now: Date, knobs: RetryKnobs): RowClass {
     const until = answersUntil(row, knobs);
     if (until !== null && now.getTime() >= until) return 'closed';
   }
-  // `cancel_requested` on an OPEN claim is always the owner's: the bridge's own cancel closes
-  // its claim as it sets the flag. A closed claim never gets here.
-  if (row.status === 'cancelled' || row.cancelRequested) return 'cancelled';
+  if (ownerCancel) return 'cancelled';
   if (!terminal) return 'pending';
   // An upstream `failed`, an `expired`: transient outcomes whose claim closes at once.
-  if (row.status !== 'completed') return 'closed';
+  if (row.status !== 'completed' && !cut) return 'closed';
   if (row.completedCount > 0) return 'ok';
   if (row.failedCount > 0) {
     const kind = row.itemKind ?? null;
     return kind === null || DETERMINISTIC.has(kind) ? 'deterministic' : 'closed';
   }
-  // Completed, nothing settled, claim still open: the results were gone at settlement (the
-  // other no-item outcomes close at once).
-  return 'gone';
+  // Nothing settled: a deadline cut is transient, like an expiry. A completed job whose claim is
+  // still open had its results gone at settlement (the other no-item outcomes close at once).
+  return cut ? 'closed' : 'gone';
 }
 
-/** Non-terminal rows first, then newest first; `id` makes the order total. */
+/** A row whose work is over: terminal, and not a hop-due head, which is a live turn. */
+const isOver = (row: MatchRow): boolean => isTerminal(row.status) && row.bridgeHopDueAt === null;
+
+/** Live rows first, then newest first; `id` makes the order total. */
 function ordered<R extends MatchRow>(rows: readonly R[]): R[] {
   return [...rows].sort(
     (a, b) =>
-      Number(isTerminal(a.status)) - Number(isTerminal(b.status)) ||
+      Number(isOver(a)) - Number(isOver(b)) ||
       b.submittedAt.getTime() - a.submittedAt.getTime() ||
       (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
   );
@@ -197,12 +225,12 @@ function nextFreeSlot(rows: readonly MatchRow[], knobs: RetryKnobs): number {
 /**
  * Decides what the lookup hit means (design D6).
  *
- * The rows are read newest first with non-terminal rows first, and the first live row governs:
+ * The rows are read newest first with live rows first, and the first live row governs:
  *
- * - A non-terminal row is attached to and never skipped. With no marker or
- *   `x-polyrouter-bridge-fresh` the attach prefers a row with no live waiter, else the oldest.
- *   A Stainless fresh call attaches to a row with no live waiter, and starts new work only when
- *   every running row has one.
+ * - A pending row, non-terminal or hop due, is attached to and never skipped (the waiter that
+ *   reads a hop-due head performs the hop). With no marker or `x-polyrouter-bridge-fresh` the
+ *   attach prefers a turn with no live waiter, else the oldest. A Stainless fresh call attaches
+ *   to a turn with no live waiter, and starts new work only when every pending turn has one.
  * - A completed row with a successful item is delivered when nobody received it, and
  *   redelivered within the grace after a delivery, to no marker; a Stainless fresh call is
  *   delivered an undelivered result and starts new work after a delivery; a deliberate repeat
@@ -231,7 +259,7 @@ export function decideOnMatch<R extends MatchRow>(input: MatchInput<R>): MatchDe
   const live = answering.filter((c) => c.cls !== 'cancelled');
   const pending = live.filter((c) => c.cls === 'pending').map((c) => c.row);
   if (pending.length > 0) {
-    const waiterless = pending.filter((row) => !liveWaiter(row.id));
+    const waiterless = pending.filter((row) => !liveWaiter(turnOf(row)));
     if (marker === 'stainless_fresh' && waiterless.length === 0) return newWork();
     // Oldest first among the candidates: the job most likely to finish first.
     const candidates = waiterless.length > 0 ? waiterless : pending;

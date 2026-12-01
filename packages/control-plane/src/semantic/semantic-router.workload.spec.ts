@@ -6,7 +6,7 @@ import {
   type NormalizedRequest,
   type RoutingSnapshot,
 } from '@polyrouter/data-plane';
-import type { Principal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, type Principal } from '@polyrouter/shared/server';
 import { DISABLED_LEARNING_GATE } from './classification-source';
 import { SemanticClassifierService } from './semantic-classifier.service';
 import { SemanticRouter } from './semantic-router';
@@ -153,8 +153,20 @@ describe('SemanticRouter.classifyBand — class scope (add-workload-scoped-bands
   const scopedSnapshot = (): RoutingSnapshot =>
     ({
       tiers: [
-        { id: 't-strong', key: 'strong', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't-code', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        {
+          id: 't-strong',
+          key: 'strong',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
+        {
+          id: 't-code',
+          key: 'strong-code',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
       ],
       entriesByTierId: new Map([
         ['t-strong', [{ modelId: 'm1', position: 0 }]],

@@ -6,6 +6,7 @@ import {
   DEFAULT_WORKLOAD_THRESHOLDS,
   workloadRevision,
 } from '@polyrouter/data-plane';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS } from '@polyrouter/shared/server';
 import type { RoutingConfig } from '../routing.config';
 import { CascadeRouter } from './cascade-router';
 
@@ -42,8 +43,20 @@ function rule(id: string, matchType: string, target: string): RouteRule {
 function snapshot(rules: RouteRule[]): RoutingSnapshot {
   return {
     tiers: [
-      { id: 't-prem', key: 'premium', interactiveMode: 'refuse', bridgeDrainUntil: null },
-      { id: 't-cheap', key: 'cheap', interactiveMode: 'refuse', bridgeDrainUntil: null },
+      {
+        id: 't-prem',
+        key: 'premium',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
+      {
+        id: 't-cheap',
+        key: 'cheap',
+        interactiveMode: 'refuse',
+        bridgeDrainUntil: null,
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      },
     ],
     entriesByTierId: new Map([
       ['t-prem', [{ modelId: 'm-prem', position: 0, mode: 'any' as const }]],
@@ -143,9 +156,27 @@ describe('CascadeRouter.plan — class scope + per-leg provenance (add-workload-
       ...base,
       tiers: [
         ...base.tiers,
-        { id: 't-cc', key: 'cheap-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't-sc', key: 'strong-code', interactiveMode: 'refuse', bridgeDrainUntil: null },
-        { id: 't-empty', key: 'empty', interactiveMode: 'refuse', bridgeDrainUntil: null },
+        {
+          id: 't-cc',
+          key: 'cheap-code',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
+        {
+          id: 't-sc',
+          key: 'strong-code',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
+        {
+          id: 't-empty',
+          key: 'empty',
+          interactiveMode: 'refuse',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        },
       ],
       entriesByTierId: new Map([
         ...base.entriesByTierId,

@@ -9,9 +9,9 @@ import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import type { NormalizedRequest, RouteTier } from '@polyrouter/data-plane';
 import { getAdapter } from '@polyrouter/data-plane';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
-import type { BatchPreflight, BatchService, BridgeSubmission } from '../batch/batch.service';
+import type { BatchService, BridgeSubmission } from '../batch/batch.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { BridgeRequired, ProxyError } from '../proxy/proxy-errors';
 import type { StreamDrainRegistry } from '../proxy/stream-drain.registry';
@@ -32,6 +32,7 @@ const TIER: RouteTier = {
   key: 'night',
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
+  bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
 };
 const TEXT: NormalizedRequest = getAdapter('openai').requestIn({
   model: 'night',
@@ -44,6 +45,9 @@ const open = (id: string, over: Partial<BatchJobRow> = {}): BatchJobRow =>
     status: 'in_progress',
     cancelRequested: false,
     bridgeClosedAt: null,
+    bridgeTurnId: null,
+    bridgeHopDueAt: null,
+    bridgeDeadlineAt: null,
     bridgeSlot: 0,
     bridgeDeliveredAt: null,
     ...over,
@@ -71,8 +75,11 @@ function rig(opts: { maxHeld?: number; drain?: boolean } = {}) {
   const registry = new BridgeWaiterRegistry(rt);
   const rows = new Map<string, BatchJobRow>();
   const db = {
-    batchJobs: { findById: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null) },
-    bridge: { lookupOpen: () => Promise.resolve([]) },
+    bridge: {
+      lookupOpen: () => Promise.resolve([]),
+      // Every row here is its own single-attempt turn.
+      turnHead: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null),
+    },
   } as unknown as PersistencePort;
   const submitOne = jest.fn<
     Promise<unknown>,
@@ -80,11 +87,8 @@ function rig(opts: { maxHeld?: number; drain?: boolean } = {}) {
   >();
   const batch = {
     enabled: true,
-    preflight: () =>
-      Promise.resolve<BatchPreflight>({
-        limits: { textOnly: false },
-        maxOutputTokens: null,
-      } as unknown as BatchPreflight),
+    // Every request passes pre-flight on its tier's first reserved entry.
+    preflightEntries: () => Promise.resolve({ position: 0 }),
     submitOne,
   };
   const drain =
@@ -318,10 +322,10 @@ describe('BridgeService events and span (add-batch-bridge task 13.1, design D19)
     const rows = new Map<string, BatchJobRow>([['job-1', open('job-1')]]);
     const svc = new BridgeService(
       {
-        batchJobs: {
-          findById: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null),
+        bridge: {
+          lookupOpen: () => Promise.resolve([]),
+          turnHead: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null),
         },
-        bridge: { lookupOpen: () => Promise.resolve([]) },
       } as unknown as PersistencePort,
       rt,
       { enabled: true } as unknown as BatchService,

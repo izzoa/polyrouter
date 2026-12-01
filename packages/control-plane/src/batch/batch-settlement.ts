@@ -10,6 +10,7 @@ import {
   PERSISTENCE_PORT,
   userPrincipal,
   type BatchJobRow,
+  type BatchJobTurnRow,
   type PersistencePort,
   type PriceSnapshot,
   type Principal,
@@ -35,7 +36,7 @@ export function itemRowId(jobId: string, customId: string): string {
 
 /** The job's stored snapshot, read back as a `PriceSnapshot` for the cost math.
  * Copied VERBATIM onto every item row, never re-resolved (D7). */
-export function snapshotOf(job: BatchJobRow): PriceSnapshot | null {
+export function snapshotOf(job: BatchJobTurnRow): PriceSnapshot | null {
   if (job.inputPriceSnapshot === null || job.outputPriceSnapshot === null) return null;
   return {
     priceVersionId: job.priceVersionId,
@@ -70,6 +71,27 @@ export interface SettlementOutcome {
    * from it was settled, recorded or kept (everything read was discarded in memory) and the
    * caller must fail the row `submit_unresolved`. */
   readonly echoMismatch: boolean;
+  /** A bridged attempt's item row that was NOT inserted because the walk continues past its
+   * failure (add-bridge-fallback D10): the caller inserts it after all only when the walk turns
+   * out not to continue. Null otherwise. */
+  readonly withheld: RequestLogInsertInput | null;
+}
+
+/** What the row of a turn served or ended by a LATER attempt records about the turn: its trail of
+ * earlier attempts, its reason and its wall time (add-bridge-fallback D10). */
+export type TurnParentFields = Pick<
+  RequestLogInsertInput,
+  'attemptFailures' | 'routingReason' | 'durationMs'
+>;
+
+/** What a bridged job's settlement is asked about its turn. A `/v1/batches` job is never a turn,
+ * so none of it is read for one. */
+export interface SettleOptions {
+  /** Whether the walk continues past a bridged job's failed item of this kind: asked once, before
+   * the item's row would be inserted. True withholds the row. */
+  readonly walkContinues?: (kind: ProviderErrorKind) => Promise<boolean>;
+  /** The turn's fields for the row of an attempt after the first; read only for one. */
+  readonly turnParent?: () => Promise<TurnParentFields>;
 }
 
 /**
@@ -95,12 +117,17 @@ export class BatchSettlement {
    * STREAM (not from the insert), so a replay that lands no new rows still
    * reports the job's true totals; `settledAt` fixes the wall-time `duration_ms`
    * every item of one job shares.
+   *
+   * A bridged attempt is one member of its TURN (add-bridge-fallback D10): a failed item the walk
+   * goes on past writes no row yet, and an item row written for a later attempt carries the turn's
+   * fields, with `status = fallback` when it succeeded.
    */
   async settle(
     job: BatchJobRow,
     results: AsyncIterable<BatchItemOutcome>,
     settledAt: Date,
     providerName: string,
+    options: SettleOptions = {},
   ): Promise<SettlementOutcome> {
     const principal: Principal = userPrincipal(job.ownerUserId);
     const snapshot = snapshotOf(job);
@@ -117,6 +144,8 @@ export class BatchSettlement {
     // A bridged job holds ONE item, so its rows are inserted once, at the end of the stream,
     // after the echo is verified: nothing of an unverified batch is ever written.
     const chunkSize = bridged ? Number.POSITIVE_INFINITY : CHUNK_SIZE;
+    // An attempt after the turn's first: its success was served by a fallback.
+    const later = bridged && (job.bridgeAttempt ?? 1) > 1;
 
     const seen = new Set<string>();
     let completed = 0;
@@ -130,15 +159,7 @@ export class BatchSettlement {
       if (pending.length === 0) return;
       const chunk = pending;
       pending = [];
-      const { insertedIds } = await this.db.requestLogs.insertManyReturning(principal, chunk);
-      inserted += insertedIds.length;
-      // Cost metrics ride the LANDED rows only, so a replay cannot double-count.
-      const landed = new Set(insertedIds);
-      for (const row of chunk) {
-        if (!landed.has(row.id)) continue;
-        this.metrics.recordBatchItem(providerName, row.status);
-        this.metrics.recordCost(providerName, 'batch', row.cost ?? null);
-      }
+      inserted += await this.insertItemRows(principal, chunk, providerName);
     };
 
     for await (const outcome of results) {
@@ -155,6 +176,7 @@ export class BatchSettlement {
           failedItemKind: null,
           inserted: 0,
           echoMismatch: true,
+          withheld: null,
         };
       }
       // An upstream that yields a `custom_id` twice must neither double-count nor
@@ -216,11 +238,28 @@ export class BatchSettlement {
         // The time the CALLER actually waited: the job's wall time. Latency
         // aggregates exclude batch rows precisely because of this (D10).
         durationMs,
-        status: outcome.ok ? 'success' : 'error',
+        status: outcome.ok ? (later ? 'fallback' : 'success') : 'error',
         ...(outcome.ok ? {} : { errorKind: outcome.kind, errorStatus: outcome.statusCode ?? null }),
         escalated: false,
       });
       if (pending.length >= chunkSize) await flush();
+    }
+    // A bridged job's one row is decided here, after its whole stream: what it records of its
+    // turn, and whether the walk goes on past it.
+    let withheld: RequestLogInsertInput | null = null;
+    if (later && pending.length > 0 && options.turnParent !== undefined) {
+      const turn = await options.turnParent();
+      pending = pending.map((row) => ({ ...row, ...turn }));
+    }
+    if (
+      bridged &&
+      completed === 0 &&
+      failedItemKind !== null &&
+      options.walkContinues !== undefined &&
+      (await options.walkContinues(failedItemKind))
+    ) {
+      withheld = pending[0] ?? null;
+      pending = [];
     }
     await flush();
     // The echo verified (a bridged job saw its own item): the match adoption's mark is cleared
@@ -239,14 +278,34 @@ export class BatchSettlement {
       failedItemKind,
       inserted,
       echoMismatch: false,
+      withheld,
     };
+  }
+
+  /**
+   * Inserts item rows owner-scoped, insert-once, and counts each row that LANDED in the cost
+   * metrics, so a replay cannot double-count. Resolves how many landed.
+   */
+  async insertItemRows(
+    principal: Principal,
+    rows: RequestLogInsertInput[],
+    providerName: string,
+  ): Promise<number> {
+    const { insertedIds } = await this.db.requestLogs.insertManyReturning(principal, rows);
+    const landed = new Set(insertedIds);
+    for (const row of rows) {
+      if (!landed.has(row.id)) continue;
+      this.metrics.recordBatchItem(providerName, row.status);
+      this.metrics.recordCost(providerName, 'batch', row.cost ?? null);
+    }
+    return insertedIds.length;
   }
 }
 
 /** The recorded decision, with the fixed ` batch` fragment appended; a bridged job's carries the
  * fixed ` batch bridge` fragment (add-batch-bridge D15). Shared with the outcome writer so a
  * bridged job's one row reads the same whichever path writes it. */
-export function reasonFor(job: BatchJobRow): string {
+export function reasonFor(job: BatchJobTurnRow): string {
   const base = job.tierAssigned === null ? 'explicit model' : `explicit tier ${job.tierAssigned}`;
   return job.origin === 'bridge' ? `${base} batch bridge` : `${base} batch`;
 }

@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { REDIS_CLIENT, type Principal } from '@polyrouter/shared/server';
 import { Redis } from 'ioredis';
+import type { TurnEndReason } from '../bridge/walk-rule';
 import { NotificationService } from '../notifications/notification.service';
 import { PRODUCERS_CONFIG, type ProducersConfig } from './producers.config';
 
@@ -147,6 +148,49 @@ export class NotificationProducers {
       });
     } catch (err) {
       this.logger.warn(`batch_stalled emit skipped: ${String((err as Error).message)}`);
+    }
+  }
+
+  /**
+   * A batch-bridged turn ended without a result, and not by its owner's cancel
+   * (add-bridge-fallback D12). Deduped per owner, agent and tier within the type's one-hour window,
+   * so an unattended agent re-issuing a failing request cannot flood the channels. Fire-and-forget:
+   * settlement, the poller, a hop and budget enforcement never wait on a channel (invariant 11).
+   */
+  bridgeFailed(a: {
+    readonly ownerUserId: string;
+    readonly agentId: string | null;
+    /** The tier's key. */
+    readonly tier: string;
+    /** How many attempts the turn made. */
+    readonly attempts: number;
+    /** How many entries the tier reserves; 0 once it cannot be read. */
+    readonly entries: number;
+    readonly reason: TurnEndReason;
+    /** The last attempt's recorded kind, from the fixed vocabulary. */
+    readonly lastKind: string;
+    /** The turn's first job's id, opaque. */
+    readonly turnId: string;
+  }): void {
+    try {
+      void this.notifications.emit({
+        type: 'bridge_failed',
+        scope: {
+          ownerUserId: a.ownerUserId,
+          ...(a.agentId !== null ? { agentId: a.agentId } : {}),
+          lifecycleId: a.tier,
+        },
+        fields: {
+          tier: a.tier,
+          attempts: a.attempts,
+          entries: a.entries,
+          reason: a.reason,
+          lastKind: a.lastKind,
+          turnId: a.turnId,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`bridge_failed emit skipped: ${String((err as Error).message)}`);
     }
   }
 

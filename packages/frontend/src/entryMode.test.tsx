@@ -29,6 +29,8 @@ const flush = async (): Promise<void> => {
 
 const TIER: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't1',
   key: 'default',
   displayName: null,
@@ -377,6 +379,8 @@ const FLAT_TIME = '2026-01-01T00:00:00.000Z';
 
 const tierRow = (id: string, key: string): TierDto => ({
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id,
   key,
   displayName: null,
@@ -775,6 +779,83 @@ describe('the row note on a reserved row that nothing uses (task 6.2)', () => {
     try {
       expect(chip(h.host, 'default')).toBeNull();
       expect(rowNote(h.host, 'default', 'd3')).not.toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+/* ── An active bridge's later rows (add-bridge-fallback task 12.3) ──
+ *
+ * While a tier's bridge is active the bridge walks its reserved entries, so "not used" would be
+ * false for them: each later row reads as a fallback instead. Off or inactive, the note is the
+ * one above, unchanged. */
+describe('the later reserved rows of an active bridge read as fallbacks', () => {
+  /** `nightly` stored as `bridge`, with the modes given, beside an ordinary default tier. */
+  const bridged = (modes: string): FakeApiClient => {
+    const fake = makeTiersFake({ default: 'a', nightly: modes });
+    fake.tiers = fake.tiers.map((t) =>
+      t.key === 'nightly' ? { ...t, interactiveMode: 'bridge' as const } : t,
+    );
+    return fake;
+  };
+  const fallbackNote = (host: HTMLElement, modelId: string): HTMLElement | null =>
+    card(host, 'nightly').querySelector<HTMLElement>(
+      `[data-model-id="${modelId}"] [data-mode-fallback="${modelId}"]`,
+    );
+  const text = (modelId: string): string =>
+    `Bridge fallback: tried in position order, after the entries before it fail or run past their deadline, at its own batch rate. A /v1/batches submission still goes only to ${modelId}.`;
+
+  it('B and C carry the fallback note in words on their own line, and A none', async () => {
+    const h = await mount(bridged('BBB'));
+    try {
+      expect(fallbackNote(h.host, 'n1')).toBeNull();
+      for (const id of ['n2', 'n3']) {
+        const note = fallbackNote(h.host, id);
+        expect(squash(note?.textContent), id).toBe(text('n1'));
+        // The row's annotation line, which spans the tracks and is its last child, so no column
+        // of the row moves; neutral ink, so the words carry it and no status colour does.
+        const row = card(h.host, 'nightly').querySelector(`.chain-row[data-model-id="${id}"]`)!;
+        expect(note?.parentElement?.classList.contains('chain-notes'), id).toBe(true);
+        expect(note?.parentElement, id).toBe(row.lastElementChild);
+        expect(note?.classList.contains('chain-note-neutral'), id).toBe(true);
+      }
+      expect(card(h.host, 'nightly').querySelector('[data-mode-unused]')).toBeNull();
+      expect(card(h.host, 'nightly').querySelector('[data-model-id="n1"] .chain-notes')).toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('keeps the not-used note while the bridge is off', async () => {
+    const h = await mount(makeTiersFake({ default: 'a', nightly: 'BBB' }));
+    try {
+      for (const id of ['n2', 'n3']) {
+        expect(squash(rowNote(h.host, 'nightly', id)?.textContent), id).toBe(
+          'Not used: interactive requests skip it, and a batch goes only to n1.',
+        );
+        expect(fallbackNote(h.host, id), id).toBeNull();
+      }
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('keeps the not-used note while a stored bridge is inactive, and switches when it is active', async () => {
+    const h = await mount(bridged('BBBa'));
+    try {
+      for (const id of ['n2', 'n3']) {
+        expect(squash(rowNote(h.host, 'nightly', id)?.textContent), id).toBe(
+          'Not used: interactive requests skip it, and a batch goes only to n1.',
+        );
+        expect(fallbackNote(h.host, id), id).toBeNull();
+      }
+      toggleIn(h.host, 'nightly', 'n4').click();
+      await flush();
+      for (const id of ['n2', 'n3', 'n4']) {
+        expect(squash(fallbackNote(h.host, id)?.textContent), id).toBe(text('n1'));
+        expect(rowNote(h.host, 'nightly', id), id).toBeNull();
+      }
     } finally {
       h.dispose();
     }

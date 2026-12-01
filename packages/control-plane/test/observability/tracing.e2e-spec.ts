@@ -67,6 +67,14 @@ import type { ProxyRuntime as ProxyRt } from '../../src/proxy/proxy.config';
 import { completeStubBatch } from '../proxy/stub-upstream';
 import { liveJob, untilTerminal } from '../bridge/delivery-support';
 import {
+  addWalkTier,
+  attemptNo,
+  failItem,
+  heldCall,
+  quickWaiters,
+  succeed,
+} from '../bridge/walk-support';
+import {
   SUBMISSION_HOLD,
   bridgeTenant,
   eventually,
@@ -461,4 +469,43 @@ describe('bridged tracing e2e (add-batch-bridge task 13.1)', () => {
     await eventually(() => named('bridge.hold').length >= 1, 'the redelivery span');
     expect(named('bridge.hold')[0]!.attributes['polyrouter.bridge.outcome']).toBe('redelivered');
   });
+
+  // add-bridge-fallback task 11.1: a hop's own span.
+  it('records one bridge.hop span with its trigger and outcome and no name, and a failing exporter changes nothing', async () => {
+    quickWaiters(h);
+    const walkOnce = async (label: string) => {
+      const t = await bridgeTenant(h, userIds, label);
+      const walk = await addWalkTier(h, t, label, [{ shape: 'or' }, { shape: 'or' }]);
+      const call = heldCall(bridgeServer, t, walk.tier, { content: label });
+      const first = await attemptNo(h, t, 1);
+      await failItem(h, t, first.id, 429);
+      const second = await attemptNo(h, t, 2);
+      await succeed(h, t, second.id);
+      expect((await call.done).status).toBe(200);
+      return { t, walk, first, second };
+    };
+    const { t, walk, first, second } = await walkOnce('trace-hop');
+    await eventually(() => named('bridge.hop').length >= 1, 'the hop span');
+    const hops = named('bridge.hop');
+    expect(hops).toHaveLength(1);
+    expect(hops[0]!.attributes).toEqual({
+      'polyrouter.bridge.hop_trigger': 'item_error',
+      'polyrouter.bridge.hop_outcome': 'committed',
+    });
+    const dump = JSON.stringify([hops[0]!.attributes, hops[0]!.events, hops[0]!.name]);
+    for (const secret of [walk.tier, walk.entries[1]!.model, first.id, second.id, t.agentId]) {
+      expect(dump).not.toContain(secret);
+    }
+
+    // An exporter that fails every export changes neither the hop nor its answer.
+    const failing = jest.spyOn(bridgeExporter, 'export').mockImplementation(() => {
+      throw new Error('collector down');
+    });
+    try {
+      await walkOnce('trace-hop-down');
+      expect(failing).toHaveBeenCalled();
+    } finally {
+      failing.mockRestore();
+    }
+  }, 120_000);
 });

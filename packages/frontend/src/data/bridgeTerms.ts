@@ -35,10 +35,64 @@ export type BridgeControlState =
   | { kind: 'inactive' }
   | { kind: 'not_offered'; reason: string };
 
-/** The entry a bridged request is served by: the lowest-position reserved entry. Until the
- * bridge walks a chain (BR-5) it is the only one that serves. */
+/** The entries a bridged request walks, in the order it tries them (add-bridge-fallback): every
+ * reserved entry, by position. The one shared rule the proxy walks too. */
+export const walkOrder = (entries: readonly TierEntryDto[]): TierEntryDto[] =>
+  batchReservedEntries(entries);
+
+/** The entry the walk starts on: the lowest-position reserved entry. A request that entry cannot
+ * serve starts on the next one that can, which only the proxy can tell. */
 export const servingEntry = (entries: readonly TierEntryDto[]): TierEntryDto | null =>
-  batchReservedEntries(entries)[0] ?? null;
+  walkOrder(entries)[0] ?? null;
+
+/** The longest a bridged turn can take, split between the earlier entries and the last one.
+ *
+ * The final attempt's deadline is the turn's own (design D8), so the whole turn is bounded by the
+ * total: every attempt before the last is cut at the per-attempt deadline, and the last runs for
+ * whatever is left. The earlier attempts together can never take more than the total. */
+export interface WorstCaseWait {
+  totalMs: number;
+  /** At most this long across the attempts before the last one. */
+  nonFinalMs: number;
+  /** The rest, which the last attempt may use. */
+  finalMs: number;
+}
+
+export function worstCaseWait(
+  entryCount: number,
+  attemptDeadlineMs: number,
+  totalMs: number,
+): WorstCaseWait {
+  const nonFinalMs = Math.min(Math.max(0, entryCount - 1) * attemptDeadlineMs, totalMs);
+  return { totalMs, nonFinalMs, finalMs: totalMs - nonFinalMs };
+}
+
+const HOUR_MS = 3_600_000;
+
+/** A duration in the words the dialog uses: whole minutes under an hour, otherwise hours with at
+ * most two decimals. */
+export function formatHours(ms: number): string {
+  if (ms < HOUR_MS) {
+    const minutes = Math.round(ms / 60_000);
+    return `${String(minutes)} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  }
+  const hours = Number((ms / HOUR_MS).toFixed(2));
+  return `${String(hours)} ${hours === 1 ? 'hour' : 'hours'}`;
+}
+
+/** A stored deadline as the hours field shows it. */
+export const hoursText = (ms: number): string => String(Number((ms / HOUR_MS).toFixed(4)));
+
+/** The hours field's text as milliseconds, or null where it is not a positive number. The text a
+ * stored value was shown as reads back as that stored value exactly, so a value the user did not
+ * touch is never rounded into a different one. The BOUNDS are the server's to judge. */
+export function parseDeadlineHours(text: string, storedMs: number): number | null {
+  const t = text.trim();
+  if (t === hoursText(storedMs)) return storedMs;
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(t)) return null;
+  const ms = Math.round(Number(t) * HOUR_MS);
+  return ms > 0 ? ms : null;
+}
 
 const labelOf = (e: TierEntryDto, models: readonly ModelDto[]): string =>
   e.model?.externalModelId ?? models.find((m) => m.id === e.modelId)?.externalModelId ?? e.modelId;

@@ -46,6 +46,13 @@ export const BATCH_JOB_NON_TERMINAL_STATUSES = BATCH_JOB_STATUSES.filter(
 export const BATCH_JOB_ORIGINS = ['api', 'bridge'] as const;
 export type BatchJobOrigin = (typeof BATCH_JOB_ORIGINS)[number];
 
+/** The turn a bridged row belongs to (add-bridge-fallback): its first attempt's job id. A row
+ * written before the walk (or by an older image) carries no turn id and reads as its own
+ * single-attempt turn. */
+export function turnOf(row: { readonly id: string; readonly bridgeTurnId: string | null }): string {
+  return row.bridgeTurnId ?? row.id;
+}
+
 /** The shape of every item in a batch — the caller's protocol. */
 export const BATCH_ENDPOINTS = ['/v1/chat/completions', '/v1/messages'] as const;
 export type BatchEndpoint = (typeof BATCH_ENDPOINTS)[number];
@@ -82,6 +89,9 @@ export const BATCH_JOB_ERROR_KINDS = [
   'submit_unresolved', // reconciliation window elapsed with no answer either way
   'upstream_status_unknown', // an unmapped upstream status; NOT terminal on its own
   'provider_missing', // the provider row was deleted while the job was in flight
+  // add-bridge-fallback (design D8): written ONLY by the bridge's deadline cancel, for a
+  // cancelled attempt that settled no item. A fallback trigger: the walk tries the next entry.
+  'bridge_deadline',
 ] as const;
 export type BatchJobErrorKind = (typeof BATCH_JOB_ERROR_KINDS)[number];
 

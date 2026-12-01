@@ -1,7 +1,9 @@
 import { decryptSecret, type PersistencePort, type Principal } from '@polyrouter/shared/server';
 import { ChannelsService } from './channels.service';
 import type { NotifyRuntime } from './notify.config';
-import type { CreateChannelDto } from './channels.dto';
+import { CreateChannelDto, UpdateChannelDto } from './channels.dto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 
 const SECRET = 'a'.repeat(64);
 const PRINCIPAL: Principal = { kind: 'user', userId: 'u1' };
@@ -56,6 +58,27 @@ const smtpDto = (host: string): CreateChannelDto => ({
     from: 'a@b.c',
     to: ['x@y.z'],
   },
+});
+
+describe('the channel subscription list (add-bridge-fallback D12)', () => {
+  const failing = async (dto: object): Promise<string[]> =>
+    (await validate(dto)).map((e) => e.property);
+
+  it('accepts a subscription naming bridge_failed and still refuses an unknown event', async () => {
+    const body = (events: string[]) => ({
+      name: 'ops',
+      kind: 'apprise',
+      eventsSubscribed: events,
+      config: {},
+    });
+    expect(await failing(plainToInstance(CreateChannelDto, body(['bridge_failed'])))).toEqual([]);
+    expect(
+      await failing(plainToInstance(UpdateChannelDto, { eventsSubscribed: ['bridge_failed'] })),
+    ).toEqual([]);
+    expect(
+      await failing(plainToInstance(CreateChannelDto, body(['bridge_failed', 'bridge_lost']))),
+    ).toEqual(['eventsSubscribed']);
+  });
 });
 
 describe('ChannelsService', () => {

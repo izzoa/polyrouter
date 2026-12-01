@@ -66,6 +66,7 @@ import {
   type CreateBudgetInput,
   type CreateProviderInput,
   type UpdateProviderInput,
+  type UpdateTierInput,
   type ModelPricingInput,
   type KeyPresetDto,
   type OauthPresetDto,
@@ -203,9 +204,12 @@ export interface DestructiveSecondary {
 
 /** How a tier's bridge write ended (add-batch-bridge). `openBridgedJobs` is the count the server
  * reports when a tier is turned off: bridged jobs still open, still delivered to their agents. A
- * refusal carries the server's reason, which names the unmet condition. */
+ * refusal carries the server's reason, which names the unmet condition; `deadlineRefused` says the
+ * condition was the per-attempt deadline's, so the field that holds it states it
+ * (add-bridge-fallback). */
 export type TierBridgeResult =
-  { ok: true; openBridgedJobs: number | null } | { ok: false; message: string };
+  | { ok: true; openBridgedJobs: number | null }
+  | { ok: false; message: string; deadlineRefused?: boolean };
 
 /** One request to the shared destructive confirmation (`components/ConfirmDialog.tsx`,
  * adopt-red-destructive-actions D6), opened with `app.confirmDestructive`. */
@@ -1526,7 +1530,16 @@ export interface AppStore {
    * (add-batch-bridge). It never throws: the answer says whether the server accepted it and,
    * for `refuse`, how many bridged jobs are still open. The tier shows the state the server
    * returned, and a refused opt-in leaves it as it was. */
-  setTierInteractiveMode: (tier: TierDto, mode: TierInteractiveMode) => Promise<TierBridgeResult>;
+  setTierInteractiveMode: (
+    tier: TierDto,
+    mode: TierInteractiveMode,
+    /** Turning on only: the per-attempt deadline, stored with the same PATCH
+     * (add-bridge-fallback). */
+    attemptDeadlineMs?: number,
+  ) => Promise<TierBridgeResult>;
+  /** Change a stored bridge's per-attempt deadline without touching its mode: the PATCH carries
+   * that one field (add-bridge-fallback). Never throws, like the mode write. */
+  setTierBridgeDeadline: (tier: TierDto, attemptDeadlineMs: number) => Promise<TierBridgeResult>;
   removeTierModel: (tierId: string, modelId: string) => void;
   setPrimaryTierModel: (tierId: string, modelId: string) => void;
   createTier: () => Promise<void>;
@@ -2221,6 +2234,39 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       if (routingSeq === seq) setState('routingError', err(e));
     } finally {
       setState('routingLoading', false);
+    }
+  };
+
+  /** The one write behind the bridge switch and its deadline field (add-batch-bridge,
+   * add-bridge-fallback): it never throws, and what the card then shows is what the server
+   * returned, so a refused write leaves the tier as it was. */
+  const writeTierBridge = async (
+    tierId: string,
+    patch: UpdateTierInput,
+  ): Promise<TierBridgeResult> => {
+    const gen = identityGen;
+    try {
+      const updated = await client.updateTier(tierId, patch);
+      // Completed under a previous principal: inert, and nothing of it is this session's.
+      if (gen !== identityGen) return { ok: false, message: '' };
+      // A routing load that began before this write would put the old values back.
+      bumpRouting();
+      // The server's state, not the requested one.
+      setState('routingTiers', (t) => t.id === tierId, {
+        interactiveMode: updated.interactiveMode,
+        bridgeAttemptDeadlineMs: updated.bridgeAttemptDeadlineMs,
+        bridgeTurnTotalMs: updated.bridgeTurnTotalMs,
+      });
+      return { ok: true, openBridgedJobs: updated.openBridgedJobs ?? null };
+    } catch (e) {
+      if (gen !== identityGen) return { ok: false, message: '' };
+      // A bounds refusal is a 400 (the DTO) or a 422 (above the instance's total) that names
+      // the field.
+      const deadlineRefused =
+        isApiError(e) &&
+        (e.status === 400 || e.status === 422) &&
+        e.message.includes('bridgeAttemptDeadlineMs');
+      return { ok: false, message: err(e), ...(deadlineRefused ? { deadlineRefused } : {}) };
     }
   };
 
@@ -4800,27 +4846,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         entries.map((e) => (e.modelId === modelId ? { modelId, mode } : e)),
       );
     },
-    setTierInteractiveMode: async (tier, mode) => {
-      const gen = identityGen;
-      try {
-        const updated = await client.updateTier(tier.id, { interactiveMode: mode });
-        // Completed under a previous principal: inert, and nothing of it is this session's.
-        if (gen !== identityGen) return { ok: false, message: '' };
-        // A routing load that began before this write would put the old mode back.
-        bumpRouting();
-        // The server's state, not the requested one.
-        setState(
-          'routingTiers',
-          (t) => t.id === tier.id,
-          'interactiveMode',
-          updated.interactiveMode,
-        );
-        return { ok: true, openBridgedJobs: updated.openBridgedJobs ?? null };
-      } catch (e) {
-        if (gen !== identityGen) return { ok: false, message: '' };
-        return { ok: false, message: err(e) };
-      }
-    },
+    setTierInteractiveMode: (tier, mode, attemptDeadlineMs) =>
+      writeTierBridge(tier.id, {
+        interactiveMode: mode,
+        ...(attemptDeadlineMs !== undefined ? { bridgeAttemptDeadlineMs: attemptDeadlineMs } : {}),
+      }),
+    setTierBridgeDeadline: (tier, attemptDeadlineMs) =>
+      writeTierBridge(tier.id, { bridgeAttemptDeadlineMs: attemptDeadlineMs }),
     removeTierModel: (tierId, modelId) => {
       applyTierOrder(
         tierId,

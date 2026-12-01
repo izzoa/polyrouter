@@ -1,5 +1,10 @@
 import { ApiError } from '../data/api';
-import type { BudgetProgressResponse } from '@polyrouter/shared';
+import {
+  TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+  type BudgetProgressResponse,
+} from '@polyrouter/shared';
 import { fakeBudgetProgress } from './budgetProgressFixture';
 import type {
   ActionResult,
@@ -78,6 +83,32 @@ export const DEFAULT_LOGIN_CONFIG: LoginConfig = {
 };
 
 const NOW = '2026-07-15T00:00:00.000Z';
+
+/** The instance's default `BRIDGE_TURN_TOTAL_MS` (24 h), which every tier read carries. */
+const BRIDGE_TURN_TOTAL_MS = 86_400_000;
+
+/** The server's refusal of a per-attempt deadline, in its words and statuses: the DTO's bounds
+ * are a 400, and a value above the instance's turn total is the service's 422. Null where the
+ * value is not sent or is accepted. */
+function deadlineRefusal(value: number | undefined, turnTotalMs: number): ApiError | null {
+  if (value === undefined) return null;
+  const field = 'bridgeAttemptDeadlineMs';
+  const bad = (message: string): ApiError => new ApiError(400, 'Bad Request', message);
+  if (!Number.isInteger(value)) return bad(`${field} must be an integer number`);
+  if (value < TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS) {
+    return bad(`${field} must not be less than ${String(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS)}`);
+  }
+  if (value > TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS) {
+    return bad(`${field} must not be greater than ${String(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS)}`);
+  }
+  return value > turnTotalMs
+    ? new ApiError(
+        422,
+        'Unprocessable Entity',
+        `${field} must be at most BRIDGE_TURN_TOTAL_MS (${String(turnTotalMs)})`,
+      )
+    : null;
+}
 
 /** A provider with no recorded health (add-provider-health-signals) — spread into
  * `ProviderDto` fixtures. */
@@ -853,6 +884,8 @@ export class FakeApiClient implements ApiClient {
         description: null,
         createdAt: NOW,
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+        bridgeTurnTotalMs: BRIDGE_TURN_TOTAL_MS,
       },
     ];
     this.tierEntries = opts.tierEntries ?? {};
@@ -1574,8 +1607,11 @@ export class FakeApiClient implements ApiClient {
       displayName: input.displayName ?? null,
       description: input.description ?? null,
       createdAt: NOW,
-      // A tier is always created `refuse`; opting in needs a chain, so it is a PATCH.
+      // A tier is always created `refuse`; opting in needs a chain, so it is a PATCH. It takes
+      // the default per-attempt deadline, as the database gives it.
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      bridgeTurnTotalMs: BRIDGE_TURN_TOTAL_MS,
     };
     this.tiers = [...this.tiers, tier];
     this.tierEntries[tier.id] = [];
@@ -1593,11 +1629,16 @@ export class FakeApiClient implements ApiClient {
     if (this.updateTierFailure) return Promise.reject(this.updateTierFailure);
     const existing = this.tiers.find((t) => t.id === id);
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'tier not found'));
+    const refusal = deadlineRefusal(patch.bridgeAttemptDeadlineMs, existing.bridgeTurnTotalMs);
+    if (refusal !== null) return Promise.reject(refusal);
     const updated: TierDto = {
       ...existing,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
       ...(patch.description !== undefined ? { description: patch.description } : {}),
       ...(patch.interactiveMode !== undefined ? { interactiveMode: patch.interactiveMode } : {}),
+      ...(patch.bridgeAttemptDeadlineMs !== undefined
+        ? { bridgeAttemptDeadlineMs: patch.bridgeAttemptDeadlineMs }
+        : {}),
     };
     this.tiers = this.tiers.map((t) => (t.id === id ? updated : t));
     return Promise.resolve(

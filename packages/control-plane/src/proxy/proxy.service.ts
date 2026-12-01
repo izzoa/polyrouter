@@ -1498,6 +1498,9 @@ export class ProxyService {
         tier,
         job: found.decision.row,
         decision: found.decision,
+        // The parsed request, so this waiter can hop the turn (add-bridge-fallback D5).
+        request: ir,
+        chars: requestChars,
       });
     }
     if (tier.interactiveMode === 'bridge' && isWhollyBatchReserved(entries)) {

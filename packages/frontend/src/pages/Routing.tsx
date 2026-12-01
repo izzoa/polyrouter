@@ -19,6 +19,11 @@ import { Segmented } from '../components/Segmented';
 import { Toggle } from '../components/Toggle';
 import { BatchModeHelp } from '../components/BatchModeHelp';
 import { BridgeTermsDialog } from '../components/BridgeTermsDialog';
+import {
+  BridgeDeadlineField,
+  createDeadlineEntry,
+  DEADLINE_LABEL,
+} from '../components/BridgeDeadlineField';
 import type { RuleDto, TierDto, TierEntryDto } from '../data/api';
 import {
   layerSwitchState,
@@ -46,7 +51,12 @@ import {
   type StatusTone,
 } from '../data/pipeline';
 import type { BandTargetState } from '../data/bandTargets';
-import { bridgeControlState, isBridgeActive, type BridgeControlState } from '../data/bridgeTerms';
+import {
+  bridgeControlState,
+  isBridgeActive,
+  walkOrder,
+  type BridgeControlState,
+} from '../data/bridgeTerms';
 import {
   toTargetsMatrixVm,
   type TargetCellVm,
@@ -2796,11 +2806,13 @@ function TierBatchNotes(props: {
             }
           >
             {/* Active bridge: still batch only, so the chip stays. The sentence names the
-                bridge, the entry that serves and the bridge-ready requirement, and says every
-                other way to reach the tier is refused (no header or rule ever bridges). */}
+                bridge, the walk and the entry it starts on, and the bridge-ready requirement,
+                and says every other way to reach the tier is refused (no header or rule ever
+                bridges). */}
             Interactive requests that name this tier in the <span class="mono">model</span> field
-            are served through the batch bridge by <span class="mono">{first()}</span>, for agents
-            marked bridge-ready. A request that reaches it by an{' '}
+            are served through the batch bridge by its reserved entries in position order, one job
+            at a time, starting with <span class="mono">{first()}</span>, for agents marked
+            bridge-ready. A request that reaches it by an{' '}
             <span class="mono">x-polyrouter-tier</span> value, a rule or the default fall-through is
             still refused.
           </Show>{' '}
@@ -2911,6 +2923,75 @@ function TierBridgeNotes(props: {
   );
 }
 
+/** The per-attempt deadline on the card of a tier stored as `bridge` (add-bridge-fallback, design
+ * D13): shown and editable in place whether the bridge is active or inactive, and saved with that
+ * one field, never touching the mode. Save sends what the field shows. */
+function TierBridgeDeadline(props: {
+  tier: TierDto;
+  /** How many entries the bridge walks: with fewer than two the deadline does not apply yet. */
+  entryCount: number;
+  /** A write of this tier is in flight: the switch's or this field's. */
+  locked: boolean;
+  saving: boolean;
+  /** The server's refusal of the last save, until the field is edited. */
+  refusal: string | null;
+  onEdit: () => void;
+  /** Resolves true once the server has stored the value. */
+  onSave: (attemptDeadlineMs: number) => Promise<boolean>;
+}) {
+  const entry = createDeadlineEntry(() => props.tier.bridgeAttemptDeadlineMs);
+  let field: HTMLInputElement | undefined;
+  const saveAttemptDeadline = async (): Promise<void> => {
+    if (props.locked) return;
+    const ms = entry.ms();
+    if (ms === null) {
+      entry.check();
+      field?.focus();
+      return;
+    }
+    // A refused value takes focus, so its message is read with the field it concerns.
+    if (await props.onSave(ms)) entry.reset();
+    else field?.focus();
+  };
+  const save = (): void => void saveAttemptDeadline();
+  return (
+    <div class="chain-bridge-deadline" data-testid="tier-bridge-deadline">
+      <BridgeDeadlineField
+        id={`bridge-deadline-${props.tier.id}`}
+        accessibleName={`${DEADLINE_LABEL}, tier ${props.tier.key}`}
+        entry={entry}
+        turnTotalMs={props.tier.bridgeTurnTotalMs}
+        {...(props.entryCount > 1 ? {} : { note: 'Applies once a second entry is reserved.' })}
+        refusal={props.refusal === null ? null : `Couldn’t save the deadline. ${props.refusal}`}
+        onEdit={props.onEdit}
+        readOnly={props.saving}
+        onEnter={save}
+        ref={(el) => {
+          field = el;
+        }}
+        action={
+          // A 32px secondary on the field's line (adopt-design-tokens-v2 D4), never a Primary:
+          // the page keeps its one.
+          <button
+            type="button"
+            class="btn-cancel"
+            disabled={props.locked}
+            aria-busy={props.saving ? true : undefined}
+            aria-label={
+              props.saving
+                ? `Saving the deadline for ${props.tier.key}…`
+                : `Save the deadline for ${props.tier.key}`
+            }
+            onClick={save}
+          >
+            <StackedLabel alt={props.saving} rest="Save" altLabel="Saving…" />
+          </button>
+        }
+      />
+    </div>
+  );
+}
+
 /**
  * The tier chains (redesign-auto-routing-pipeline D4): every chain card with its
  * drag, keyboard and tap reorder, batch reservation and add-model picker.
@@ -2949,6 +3030,17 @@ function TierChains() {
   // write did lives here, with the cards, so it goes when the tab is left.
   const bridging = createBusyMap();
   const [bridgeConfirm, setBridgeConfirm] = createSignal<string | null>(null);
+  // The server's refusal of the deadline the open dialog sent (add-bridge-fallback). One dialog
+  // at a time, so one value.
+  const [deadlineRefusal, setDeadlineRefusal] = createSignal<string | null>(null);
+  // The card's own deadline field: which tier is saving, and why a tier's last save was refused.
+  const savingDeadline = createBusyMap();
+  const [deadlineFailures, setDeadlineFailures] = createSignal<Record<string, string | undefined>>(
+    {},
+  );
+  const setDeadlineFailure = (tierId: string, message: string | undefined): void => {
+    setDeadlineFailures((prev) => ({ ...prev, [tierId]: message }));
+  };
   const [bridgeNotes, setBridgeNotes] = createSignal<Record<string, TierBridgeNote | undefined>>(
     {},
   );
@@ -2963,11 +3055,21 @@ function TierChains() {
     );
   /** Both directions go through here, so one tier never has two writes in flight. A refusal
    * leaves the switch where it was and says why in the card; the server's state is what shows
-   * either way. The dialog closes when its write settles. */
-  const changeBridge = (t: TierDto, mode: 'bridge' | 'refuse'): Promise<void> =>
+   * either way. The dialog closes when its write settles, unless the server refused its
+   * deadline: then it stays open with the reason at the field (add-bridge-fallback). */
+  const changeBridge = (
+    t: TierDto,
+    mode: 'bridge' | 'refuse',
+    attemptDeadlineMs?: number,
+  ): Promise<void> =>
     bridging.run(t.id, async () => {
       setBridgeNote(t.id, undefined);
-      const result = await app.setTierInteractiveMode(t, mode);
+      setDeadlineRefusal(null);
+      const result = await app.setTierInteractiveMode(t, mode, attemptDeadlineMs);
+      if (!result.ok && result.deadlineRefused === true && mode === 'bridge') {
+        setDeadlineRefusal(result.message);
+        return;
+      }
       if (mode === 'bridge') setBridgeConfirm(null);
       if (result.ok) {
         if (mode === 'refuse')
@@ -2980,6 +3082,21 @@ function TierChains() {
         });
       }
     });
+
+  /** Save a stored bridge's deadline from its card. It shares the switch's one-write-at-a-time
+   * map, so the switch is locked while it runs. Resolves true once the server stored it. */
+  const saveDeadline = async (t: TierDto, attemptDeadlineMs: number): Promise<boolean> => {
+    let saved = false;
+    await savingDeadline.run(t.id, () =>
+      bridging.run(t.id, async () => {
+        setDeadlineFailure(t.id, undefined);
+        const result = await app.setTierBridgeDeadline(t, attemptDeadlineMs);
+        saved = result.ok;
+        if (!result.ok && result.message !== '') setDeadlineFailure(t.id, result.message);
+      }),
+    );
+    return saved;
+  };
 
   // A drag that never completes (chains torn down mid-drag) must not leave the store
   // holding this tier's reconciliation for the rest of the session. `revert`, not a bare
@@ -3167,8 +3284,10 @@ function TierChains() {
                         }
                         onToggle={() => {
                           const kind = bridgeStateOf(t).kind;
-                          if (kind === 'off') setBridgeConfirm(t.id);
-                          else if (kind === 'on' || kind === 'inactive')
+                          if (kind === 'off') {
+                            setDeadlineRefusal(null);
+                            setBridgeConfirm(t.id);
+                          } else if (kind === 'on' || kind === 'inactive')
                             void changeBridge(t, 'refuse');
                         }}
                       />
@@ -3235,6 +3354,17 @@ function TierChains() {
                 reasonId={`bridge-note-${t.id}`}
                 onOpenBatches={() => app.go('batches')}
               />
+              <Show when={t.interactiveMode === 'bridge'}>
+                <TierBridgeDeadline
+                  tier={t}
+                  entryCount={walkOrder(entries(t.id)).length}
+                  locked={bridging.busy(t.id)}
+                  saving={savingDeadline.busy(t.id)}
+                  refusal={deadlineFailures()[t.id] ?? null}
+                  onEdit={() => setDeadlineFailure(t.id, undefined)}
+                  onSave={(ms) => saveDeadline(t, ms)}
+                />
+              </Show>
               {/* The terms the bridge is turned on under. Rendered only while the switch is off
                   and eligible, so a tier that stopped being eligible under an open dialog takes
                   it away rather than offering a commit the server would refuse. */}
@@ -3247,7 +3377,9 @@ function TierChains() {
                   busy={bridging.busy(t.id)}
                   restoreTo={() => bridgeSwitchOf(t.id)}
                   onCancel={() => setBridgeConfirm(null)}
-                  onConfirm={() => void changeBridge(t, 'bridge')}
+                  onConfirm={(ms) => void changeBridge(t, 'bridge', ms)}
+                  deadlineRefusal={deadlineRefusal()}
+                  onDeadlineEdit={() => setDeadlineRefusal(null)}
                   onOpenRecipes={() => {
                     setBridgeConfirm(null);
                     app.go('agents');
@@ -3266,11 +3398,15 @@ function TierChains() {
                       const d = drag();
                       return d !== null && d.tierId === t.id && d.modelId === entry.modelId;
                     };
-                    /** A reserved row after the lowest-position reserved one: a batch uses
-                     * only that first entry and interactive requests skip every reserved
-                     * one, so this row serves neither mode. */
-                    const notUsed = (): boolean =>
+                    /** A reserved row after the lowest-position reserved one. A batch uses only
+                     * that first entry. While the tier's bridge is active the row is a fallback
+                     * of the bridge's walk (add-bridge-fallback); otherwise interactive requests
+                     * skip every reserved entry, so this row serves neither mode. */
+                    const laterReserved = (): boolean =>
                       reservationOf(t).laterReserved.includes(entry.modelId);
+                    const bridgeFallback = (): boolean =>
+                      laterReserved() && isBridgeActive(t, entries(t.id));
+                    const notUsed = (): boolean => laterReserved() && !bridgeFallback();
                     const firstReservedLabel = (): string => {
                       const f = reservationOf(t).firstReserved;
                       return f === null ? '' : entryLabel(f);
@@ -3479,7 +3615,7 @@ function TierChains() {
                           when={
                             (entry.mode === 'batch' &&
                               !(modelById(entry.modelId)?.batchCapable ?? false)) ||
-                            notUsed() ||
+                            laterReserved() ||
                             nonRoutableNote(modelById(entry.modelId)) !== null ||
                             unlistedNote(modelById(entry.modelId), undefined) !== null
                           }
@@ -3504,6 +3640,15 @@ function TierChains() {
                             <Show when={notUsed()}>
                               <span data-mode-unused={entry.modelId}>
                                 Not used: interactive requests skip it, and a batch goes only to{' '}
+                                <span class="mono">{firstReservedLabel()}</span>.
+                              </span>
+                            </Show>
+                            {/* A statement, not a warning: neutral ink, in words. */}
+                            <Show when={bridgeFallback()}>
+                              <span class="chain-note-neutral" data-mode-fallback={entry.modelId}>
+                                Bridge fallback: tried in position order, after the entries before
+                                it fail or run past their deadline, at its own batch rate. A{' '}
+                                <span class="mono">/v1/batches</span> submission still goes only to{' '}
                                 <span class="mono">{firstReservedLabel()}</span>.
                               </span>
                             </Show>

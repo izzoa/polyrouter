@@ -4,7 +4,12 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Test } from '@nestjs/testing';
-import { BATCH_JOB_STATUSES, isBatchJobTerminal, loadConfig } from '@polyrouter/shared';
+import {
+  BATCH_JOB_ERROR_KINDS,
+  BATCH_JOB_STATUSES,
+  isBatchJobTerminal,
+  loadConfig,
+} from '@polyrouter/shared';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
@@ -45,6 +50,20 @@ function getFreePort(): Promise<number> {
  * pins an exact column set or exact rows must set them aside, because they postdate
  * the migration that describe is about — one constant, so a rename is one edit. */
 const CACHE_1H_COLUMNS = ['cache_write_1h_tokens', 'cache_write_1h_price_snapshot'];
+
+/** The columns add-bridge-fallback adds, per table. Set aside, like `CACHE_1H_COLUMNS`, by
+ * every describe below that migrates the whole folder and pins an earlier migration's column
+ * set or rows; that migration's own describe pins them. */
+const BRIDGE_FALLBACK_COLUMNS: Readonly<Record<'batch_job' | 'tier', readonly string[]>> = {
+  batch_job: [
+    'bridge_turn_id',
+    'bridge_attempt',
+    'bridge_entry_position',
+    'bridge_deadline_at',
+    'bridge_hop_due_at',
+  ],
+  tier: ['bridge_attempt_deadline_ms'],
+};
 
 /** A row without the columns `CACHE_1H_COLUMNS` names, for "this migration touched no
  * other value" comparisons against a snapshot taken before they existed. */
@@ -1388,7 +1407,7 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
   /** Columns a LATER migration adds to these tables (the folder is migrated in full).
    * A change that adds a `request_log`/`request_attempt`/`batch_job` column after this one
    * lists it here, so this describe keeps judging only its own migration. Today: the batch
-   * bridge's `batch_job` columns (add-batch-bridge). */
+   * bridge's `batch_job` columns (add-batch-bridge) and its walk's (add-bridge-fallback). */
   const LATER: string[] = [
     'origin',
     'bridge_key',
@@ -1397,6 +1416,7 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
     'bridge_delivered_at',
     'bridge_closed_at',
     'bridge_echo_unverified',
+    ...BRIDGE_FALLBACK_COLUMNS.batch_job,
   ];
 
   /** The migrations folder truncated just before this change's migration (journal + SQL
@@ -1847,6 +1867,10 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
   /** Tables the migration must leave exactly as they were. */
   const UNTOUCHED = ['request_log', 'request_attempt'];
   const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+  /** Columns a LATER migration adds to these tables (the folder is migrated in full), so this
+   * describe keeps judging only its own migration. Today: the walk's (add-bridge-fallback). */
+  const laterColumns = (table: string): readonly string[] =>
+    table === 'batch_job' || table === 'tier' ? BRIDGE_FALLBACK_COLUMNS[table] : [];
 
   /** The migrations folder truncated just before this change's migration. */
   function partialFolder(): string {
@@ -1883,10 +1907,14 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
   const appliedCount = async (): Promise<number> =>
     (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
       .rows[0]!.n;
-  /** A row with this migration's columns set aside, for "no other value changed". */
+  /** A row with this migration's columns (and any later ones) set aside, for "no other value
+   * changed". */
   const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
     Object.fromEntries(
-      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+      Object.entries(row).filter(
+        ([column]) =>
+          !addedColumns(table).includes(column) && !laterColumns(table).includes(column),
+      ),
     );
 
   beforeAll(async () => {
@@ -2010,8 +2038,9 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
             column_default: ADDED[table]![column_name]!.dflt,
           })),
       );
-      // The table holds exactly its old columns plus these.
-      expect(await columnsOf(table)).toEqual(
+      // The table holds exactly its old columns plus these (a later migration's own columns
+      // are not this one's to judge).
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
         [...colsBefore[table]!, ...addedColumns(table)].sort(),
       );
       // No other value on any row changed.
@@ -2177,5 +2206,456 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
       expect(await columnsOf(table)).toEqual(cols[table]);
       expect(await rowsOf(table)).toEqual(rows[table]);
     }
+  }, 60_000);
+});
+
+describe('bridge fallback columns migration (database-schema, add-bridge-fallback)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_walk_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  const OWNER = 'u-mig-walk';
+  const MARKER = 'ADD COLUMN "bridge_hop_due_at"';
+
+  /** Exactly the columns this migration adds, with the type, nullability and default each
+   * must carry. */
+  const ADDED: Record<
+    string,
+    Record<string, { type: string; nullable: boolean; dflt: string | null }>
+  > = {
+    batch_job: {
+      bridge_turn_id: { type: 'text', nullable: true, dflt: null },
+      bridge_attempt: { type: 'smallint', nullable: true, dflt: null },
+      bridge_entry_position: { type: 'smallint', nullable: true, dflt: null },
+      bridge_deadline_at: { type: 'timestamp with time zone', nullable: true, dflt: null },
+      bridge_hop_due_at: { type: 'timestamp with time zone', nullable: true, dflt: null },
+    },
+    tier: { bridge_attempt_deadline_ms: { type: 'integer', nullable: false, dflt: '10800000' } },
+  };
+  const TABLES = Object.keys(ADDED);
+  /** Tables the migration must leave exactly as they were. */
+  const UNTOUCHED = ['agent', 'request_log', 'request_attempt'];
+  const addedColumns = (table: string): string[] => Object.keys(ADDED[table]!);
+  const digest = (seed: string): string => seed.padEnd(64, '0').slice(0, 64);
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('bridge fallback migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-walk-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  /** The hand-added backfill, read from the migration file itself so a re-run here is the
+   * statement that shipped. */
+  function backfillStatement(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    for (const e of journal.entries) {
+      const sqlText = readFileSync(join(full, `${e.tag}.sql`), 'utf8');
+      if (!sqlText.includes(MARKER)) continue;
+      const statement = sqlText.split('\n').find((line) => line.startsWith('UPDATE "batch_job"'));
+      if (statement !== undefined) return statement;
+    }
+    throw new Error('bridge fallback backfill not found');
+  }
+
+  const columnsOf = async (table: string): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 ORDER BY column_name`,
+        [table],
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  /** `xmin` moves whenever a row is rewritten, even to the same values. */
+  const versionsOf = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT id, xmin::text AS version FROM batch_job ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+  const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(
+      Object.entries(row).filter(([column]) => !addedColumns(table).includes(column)),
+    );
+  const indexesOf = async (): Promise<Map<string, string>> =>
+    new Map(
+      (
+        await pool.query<{ indexname: string; indexdef: string }>(
+          `SELECT indexname, indexdef FROM pg_indexes
+           WHERE schemaname = 'public' AND tablename = 'batch_job'`,
+        )
+      ).rows.map((r) => [r.indexname, r.indexdef]),
+    );
+
+  /** A batch job as the PREVIOUS release writes it: no column of this migration. */
+  interface JobSeed {
+    readonly id: string;
+    readonly origin: 'api' | 'bridge';
+    readonly status?: (typeof BATCH_JOB_STATUSES)[number];
+    readonly owner?: string;
+    readonly key?: string;
+    readonly closedAt?: Date | null;
+  }
+  const insertJob = (job: JobSeed): Promise<unknown> => {
+    const status = job.status ?? 'in_progress';
+    return pool.query(
+      `INSERT INTO batch_job
+         (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+          item_count, estimated_input_tokens, price_mode, input_price_snapshot,
+          output_price_snapshot, price_version_id, price_source, completion_window_ms,
+          terminal_at, origin, bridge_key, bridge_slot, bridge_closed_at)
+       VALUES ($1, $2, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible', $3,
+               1, 400, 'batch', 1, 5, 'MP-1', 'bundled', 86400000, $4, $5, $6, $7, $8)`,
+      [
+        job.id,
+        job.owner ?? OWNER,
+        status,
+        isBatchJobTerminal(status) ? new Date() : null,
+        job.origin,
+        job.key ?? null,
+        job.key === undefined ? null : 0,
+        job.closedAt ?? null,
+      ],
+    );
+  };
+
+  /** Insert a bridged attempt of `turn`, doing nothing on any conflict (as the hop does).
+   * Resolves to the number of rows written. */
+  const insertAttempt = async (a: {
+    id: string;
+    turn: string;
+    attempt: number;
+    closed: boolean;
+    owner?: string;
+  }): Promise<number> => {
+    const result = await pool.query(
+      `INSERT INTO batch_job
+         (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+          item_count, estimated_input_tokens, price_mode, completion_window_ms, origin,
+          bridge_closed_at, bridge_turn_id, bridge_attempt)
+       VALUES ($1, $2, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible',
+               'in_progress', 1, 10, 'batch', 86400000, 'bridge', $3, $4, $5)
+       ON CONFLICT DO NOTHING`,
+      [a.id, a.owner ?? OWNER, a.closed ? new Date() : null, a.turn, a.attempt],
+    );
+    return result.rowCount ?? 0;
+  };
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    // `DROP DATABASE … WITH (FORCE)` in afterAll terminates any connection still closing; the
+    // resulting `57P01` on an idle client must not surface as an uncaught exception.
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('adds the columns, backfills each bridged row as its own turn and changes nothing else', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    for (const table of TABLES) {
+      for (const column of addedColumns(table)) {
+        expect(await columnsOf(table)).not.toContain(column); // the "before" world
+      }
+    }
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email)
+       VALUES ($1, 'mig', 'mig-walk@example.test'), ('u-other', 'two', 'mig-walk-2@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key, interactive_mode, bridge_drain_until)
+       VALUES ('T-default', $1, 'default', 'refuse', NULL),
+              ('T-fast', $1, 'fast', 'refuse', NULL),
+              ('T-night', $1, 'overnight', 'bridge', now())`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-1', $1, 'one', 'h1', 'poly_aaaa1111', 'claude_code')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-api', $1, 'P-api', 'api_key', 'anthropic_compatible')`,
+      [OWNER],
+    );
+    // `/v1/batches` jobs and bridged jobs of every status: live bridged rows hold a digest and
+    // an open claim, terminal ones a closed claim.
+    for (const status of BATCH_JOB_STATUSES) {
+      await insertJob({ id: `J-api-${status}`, origin: 'api', status });
+      await insertJob({
+        id: `J-bridge-${status}`,
+        origin: 'bridge',
+        status,
+        key: digest(status),
+        closedAt: isBatchJobTerminal(status) ? new Date() : null,
+      });
+    }
+
+    const colsBefore: Record<string, string[]> = {};
+    const rowsBefore: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      colsBefore[table] = await columnsOf(table);
+      rowsBefore[table] = await rowsOf(table);
+    }
+    expect(rowsBefore['batch_job']).toHaveLength(2 * BATCH_JOB_STATUSES.length);
+    expect(rowsBefore['tier']).toHaveLength(3);
+
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+
+    for (const table of TABLES) {
+      const cols = await pool.query<{
+        column_name: string;
+        data_type: string;
+        is_nullable: string;
+        column_default: string | null;
+      }>(
+        `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)
+         ORDER BY column_name`,
+        [table, addedColumns(table)],
+      );
+      expect(cols.rows).toEqual(
+        addedColumns(table)
+          .sort()
+          .map((column_name) => ({
+            column_name,
+            data_type: ADDED[table]![column_name]!.type,
+            is_nullable: ADDED[table]![column_name]!.nullable ? 'YES' : 'NO',
+            column_default: ADDED[table]![column_name]!.dflt,
+          })),
+      );
+      expect(await columnsOf(table)).toEqual(
+        [...colsBefore[table]!, ...addedColumns(table)].sort(),
+      );
+      const after = await rowsOf(table);
+      expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
+    }
+    for (const table of UNTOUCHED) {
+      expect(await columnsOf(table)).toEqual(colsBefore[table]);
+      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+    }
+
+    // The backfill: a bridged row is its own first attempt; an api row carries nothing.
+    for (const row of await rowsOf('batch_job')) {
+      expect(row).toMatchObject(
+        row['origin'] === 'bridge'
+          ? { bridge_turn_id: row['id'], bridge_attempt: 1 }
+          : { bridge_turn_id: null, bridge_attempt: null },
+      );
+      expect(row).toMatchObject({
+        bridge_entry_position: null,
+        bridge_deadline_at: null,
+        bridge_hop_due_at: null,
+      });
+    }
+    for (const row of await rowsOf('tier')) {
+      expect(row['bridge_attempt_deadline_ms']).toBe(10_800_000);
+    }
+
+    // A second run of the shipped statement rewrites no row.
+    const versions = await versionsOf();
+    expect((await pool.query(backfillStatement())).rowCount).toBe(0);
+    expect(await versionsOf()).toEqual(versions);
+  }, 120_000);
+
+  it('bounds the tier deadline, widens both CHECKs and puts no CHECK on bridge_attempt', async () => {
+    const reject = (p: Promise<unknown>, constraint: string) =>
+      expect(p).rejects.toMatchObject({ code: '23514', constraint });
+    const setDeadline = (ms: number): Promise<unknown> =>
+      pool.query(`UPDATE tier SET bridge_attempt_deadline_ms = $1 WHERE id = 'T-fast'`, [ms]);
+
+    await reject(setDeadline(599_999), 'tier_bridge_attempt_deadline_range');
+    await reject(setDeadline(86_400_001), 'tier_bridge_attempt_deadline_range');
+    await setDeadline(600_000);
+    await setDeadline(86_400_000);
+    await setDeadline(10_800_000);
+
+    // Every kind of the shared list, `bridge_deadline` included; nothing outside it.
+    expect(BATCH_JOB_ERROR_KINDS).toContain('bridge_deadline');
+    for (const kind of BATCH_JOB_ERROR_KINDS) {
+      await pool.query(`UPDATE batch_job SET error_kind = $1 WHERE id = 'J-bridge-failed'`, [kind]);
+    }
+    await reject(
+      pool.query(`UPDATE batch_job SET error_kind = 'nonsense' WHERE id = 'J-bridge-failed'`),
+      'batch_job_error_kind_valid',
+    );
+
+    // A `/v1/batches` row can carry none of the five.
+    const values: Record<string, unknown> = {
+      bridge_turn_id: 'J-api-completed',
+      bridge_attempt: 1,
+      bridge_entry_position: 0,
+      bridge_deadline_at: new Date(),
+      bridge_hop_due_at: new Date(),
+    };
+    for (const column of addedColumns('batch_job')) {
+      await reject(
+        pool.query(`UPDATE batch_job SET ${column} = $1 WHERE id = 'J-api-completed'`, [
+          values[column],
+        ]),
+        'batch_job_api_has_no_bridge_state',
+      );
+    }
+
+    // `bridge_attempt` is bounded by the inserter, never by a CHECK (a violation would print
+    // the digest-bearing row to the server log): the only CHECK naming it is the api-state one.
+    const naming = await pool.query<{ name: string }>(
+      `SELECT c.conname AS name FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+       WHERE t.relname = 'batch_job' AND c.contype = 'c'
+         AND pg_get_constraintdef(c.oid) ~ '\\mbridge_attempt\\M'`,
+    );
+    expect(naming.rows).toEqual([{ name: 'batch_job_api_has_no_bridge_state' }]);
+    await pool.query(`UPDATE batch_job SET bridge_attempt = 99 WHERE id = 'J-bridge-completed'`);
+    await pool.query(`UPDATE batch_job SET bridge_attempt = 1 WHERE id = 'J-bridge-completed'`);
+  }, 60_000);
+
+  it('indexes one row per attempt and one open claim per turn, each losing quietly', async () => {
+    const indexes = await indexesOf();
+    const TERMINAL = "'completed'::text, 'failed'::text, 'expired'::text, 'cancelled'::text";
+    const attempt = indexes.get('batch_job_turn_attempt_unique') ?? '';
+    expect(attempt).toContain('CREATE UNIQUE INDEX');
+    expect(attempt).toContain('(bridge_turn_id, bridge_attempt)');
+    expect(attempt).toContain('WHERE (bridge_turn_id IS NOT NULL)');
+    const open = indexes.get('batch_job_turn_open_claim_unique') ?? '';
+    expect(open).toContain('CREATE UNIQUE INDEX');
+    expect(open).toContain('(owner_user_id, bridge_turn_id)');
+    expect(open).toContain('bridge_turn_id IS NOT NULL');
+    expect(open).toContain('bridge_closed_at IS NULL');
+    const deadline = indexes.get('batch_job_bridge_deadline_idx') ?? '';
+    expect(deadline).toContain('(bridge_deadline_at)');
+    expect(deadline).toContain("origin = 'bridge'::text");
+    expect(deadline).toContain('bridge_deadline_at IS NOT NULL');
+    expect(deadline).toContain(TERMINAL);
+    const hopDue = indexes.get('batch_job_bridge_hop_due_idx') ?? '';
+    expect(hopDue).toContain('(bridge_hop_due_at)');
+    expect(hopDue).toContain('bridge_hop_due_at IS NOT NULL');
+    expect(hopDue).toContain('bridge_closed_at IS NULL');
+
+    // One open claim per turn: a second one writes nothing and raises nothing.
+    expect(await insertAttempt({ id: 'H-1', turn: 'H-1', attempt: 1, closed: false })).toBe(1);
+    expect(await insertAttempt({ id: 'H-2', turn: 'H-1', attempt: 2, closed: false })).toBe(0);
+    // Without the conflict clause the same write is refused by name.
+    await expect(
+      pool.query(
+        `INSERT INTO batch_job
+           (id, owner_user_id, agent_id, provider_id, model_id, endpoint, protocol, status,
+            item_count, estimated_input_tokens, price_mode, completion_window_ms, origin,
+            bridge_turn_id, bridge_attempt)
+         VALUES ('H-2', $1, 'A-1', 'P-api', 'M-1', '/v1/messages', 'anthropic_compatible',
+                 'in_progress', 1, 10, 'batch', 86400000, 'bridge', 'H-1', 2)`,
+        [OWNER],
+      ),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'batch_job_turn_open_claim_unique' });
+    // Another owner's turn of the same id never conflicts (a fresh attempt number).
+    expect(
+      await insertAttempt({
+        id: 'H-other',
+        turn: 'H-1',
+        attempt: 5,
+        closed: false,
+        owner: 'u-other',
+      }),
+    ).toBe(1);
+    // Once the previous claim is closed the next attempt is written (the hop's order).
+    await pool.query(`UPDATE batch_job SET bridge_closed_at = now() WHERE id = 'H-1'`);
+    expect(await insertAttempt({ id: 'H-2', turn: 'H-1', attempt: 2, closed: false })).toBe(1);
+
+    // One row per (turn, attempt), closed claims included.
+    expect(await insertAttempt({ id: 'H-dup', turn: 'H-1', attempt: 1, closed: true })).toBe(0);
+    await expect(
+      pool.query(`UPDATE batch_job SET bridge_attempt = 1 WHERE id = 'H-2'`),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'batch_job_turn_attempt_unique' });
+    expect(
+      (await pool.query(`SELECT id FROM batch_job WHERE id IN ('H-1', 'H-2', 'H-dup') ORDER BY id`))
+        .rows,
+    ).toEqual([{ id: 'H-1' }, { id: 'H-2' }]);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols: Record<string, string[]> = {};
+    const rows: Record<string, Record<string, unknown>[]> = {};
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      cols[table] = await columnsOf(table);
+      rows[table] = await rowsOf(table);
+    }
+    const indexes = await indexesOf();
+    const versions = await versionsOf();
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    for (const table of [...TABLES, ...UNTOUCHED]) {
+      expect(await columnsOf(table)).toEqual(cols[table]);
+      expect(await rowsOf(table)).toEqual(rows[table]);
+    }
+    expect(await indexesOf()).toEqual(indexes);
+    expect(await versionsOf()).toEqual(versions);
+  }, 60_000);
+
+  it('an older image that never names the new columns still writes, updates and closes rows', async () => {
+    await insertJob({ id: 'J-old', origin: 'bridge', status: 'submitting', key: digest('old') });
+    await pool.query(
+      `UPDATE batch_job SET status = 'completed', terminal_at = now(), completed_count = 1,
+                            bridge_closed_at = now(), bridge_delivered_at = now()
+       WHERE id = 'J-old'`,
+    );
+    expect(
+      (
+        await pool.query(
+          `SELECT status, bridge_turn_id, bridge_attempt, bridge_entry_position,
+                  bridge_deadline_at, bridge_hop_due_at FROM batch_job WHERE id = 'J-old'`,
+        )
+      ).rows,
+    ).toEqual([
+      {
+        status: 'completed',
+        bridge_turn_id: null,
+        bridge_attempt: null,
+        bridge_entry_position: null,
+        bridge_deadline_at: null,
+        bridge_hop_due_at: null,
+      },
+    ]);
+    await pool.query(
+      `INSERT INTO tier (id, owner_user_id, key) VALUES ('T-old', $1, 'legacy-written')`,
+      [OWNER],
+    );
+    expect(
+      (await pool.query(`SELECT bridge_attempt_deadline_ms FROM tier WHERE id = 'T-old'`)).rows,
+    ).toEqual([{ bridge_attempt_deadline_ms: 10_800_000 }]);
   }, 60_000);
 });

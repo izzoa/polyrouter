@@ -6,27 +6,35 @@ import {
   type BeforeApplicationShutdown,
 } from '@nestjs/common';
 import { trace } from '@opentelemetry/api';
-import {
-  participatingAsk,
-  violatesBatchLimits,
-  type RouteEntry,
-  type RouteTier,
-} from '@polyrouter/data-plane';
-import { isBatchJobTerminal, type BatchJobStatus } from '@polyrouter/shared';
+import { type RouteEntry, type RouteTier } from '@polyrouter/data-plane';
+import { isBatchJobTerminal, turnOf, type BatchJobStatus } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
+  batchReservedEntries,
   isWhollyBatchReserved,
+  nextBatchReservedEntry,
   type BatchJobRow,
+  type BatchJobTurnRow,
   type BridgeClaimResult,
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
 import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
+import { attemptOutcomeOfRow } from '../batch/bridged-turn';
 import { ProxyMetrics, type BridgeOutcome } from '../observability/proxy-metrics';
 import { TRACER_NAME } from '../observability/tracing';
+import { NotificationProducers } from '../producers/notification-producers';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from '../batch/bridge-wake.bus';
 import { bridgedCustomId } from '../batch/bridged-outcome';
-import { BatchService, type BridgeSubmission } from '../batch/batch.service';
+import {
+  BatchService,
+  type BridgeHopSubmission,
+  type BridgeSubmission,
+  type BridgeWalkKnobs,
+  type BridgedItemInput,
+  type EntryRefusal,
+} from '../batch/batch.service';
+import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import {
   BridgeRequired,
   ProxyError,
@@ -36,15 +44,26 @@ import {
   bridgeError,
   bridgePending,
   internalError,
+  routeError,
+  type ClientProtocol,
 } from '../proxy/proxy-errors';
 import { StreamDrainRegistry } from '../proxy/stream-drain.registry';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from './bridge.config';
-import { BridgeAttempt, type SubOutcome } from './bridge-attempt';
+import { BridgeAttempt, type HeldRequest, type SubOutcome } from './bridge-attempt';
 import { deliverTerminal, type DeliveryDeps } from './bridge-delivery';
+import { isDeadlineCut, turnDeadlineOf } from './deadline-rule';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
 import { bridgeKeys, canonicalWireBody } from './fingerprint';
 import { chooseHold, type HoldDecision, type HoldKind } from './hold-rule';
 import { decideOnMatch, markerOf } from './retry-rule';
+import {
+  closesOnTurnEnd,
+  concludeTurn,
+  endHopDueTurn,
+  turnEndEffects,
+  type TurnEndEffects,
+} from './turn-end';
+import { hopTriggerLabel, type HopTrigger, type TurnEndReason } from './walk-rule';
 import type {
   BridgeHandoff,
   BridgeHook,
@@ -89,6 +108,25 @@ function wantsUsage(wireBody: unknown): boolean {
   );
 }
 
+/** What one hop step tells its waiter (add-bridge-fallback D5). */
+type HopStep =
+  /** A hop was started, or the waiter is leaving: keep waiting. */
+  | { readonly kind: 'wait' }
+  /** A gate failed: no hop is taken, and the turn ends with the head as its final attempt (D4). */
+  | { readonly kind: 'end'; readonly reason: Extract<TurnEndReason, 'gated' | 'exhausted'> };
+
+/** How one hop went, as its `bridge.hop` span reports it: taken, refused at its reservation, lost
+ * to another hopper, refused for a free slot, passed over for an entry that stopped serving, or
+ * failed before it could be taken. */
+type HopOutcome = 'committed' | 'refused' | 'lost' | 'capacity' | 'skipped' | 'error';
+
+/** What a hop's passed gates hand its submission. */
+interface HopPlan {
+  readonly tier: RouteTier;
+  readonly position: number;
+  readonly turnStart: Date;
+}
+
 /** The longest shutdown waits for a create that is already on the wire (design D14). */
 export const SHUTDOWN_CREATES_WAIT_MS = 5_000;
 
@@ -112,8 +150,10 @@ const ownerOf = (principal: Principal): string =>
  * Every attempt then WAITS (design D11), bounded per client by the fixed hold rule. The wait
  * races the attempt's own claim and create (which run detached and never extend it), its job's
  * wake, a re-read of the row every `BRIDGE_WAKE_POLL_MS`, its bound, the client's abort and a
- * drain release. An attempt is bound to AT MOST ONE job, ever (U6 Q11): when its claim is
- * released or its row vanishes it ends in `batch_pending` and never runs claim-or-attach again.
+ * drain release. An attempt is bound to AT MOST ONE turn, ever (U6 Q11; add-bridge-fallback D7):
+ * it watches the turn's newest job, a same-turn hop adding one changes neither its binding nor
+ * its response, and when the turn's claim is released or its newest row vanishes it ends in
+ * `batch_pending` and never runs claim-or-attach again.
  */
 @Injectable()
 export class BridgeService implements BeforeApplicationShutdown {
@@ -125,6 +165,8 @@ export class BridgeService implements BeforeApplicationShutdown {
   private readonly deliveryDeps: DeliveryDeps;
   /** The shutdown wait on in-flight creates, started once (design D14). */
   private createsWait: Promise<boolean> | undefined;
+  /** What the one winner of a turn's end does (add-bridge-fallback D4, D10). */
+  private readonly turnEnd: TurnEndEffects;
 
   constructor(
     @Inject(PERSISTENCE_PORT) private readonly db: PersistencePort,
@@ -138,7 +180,11 @@ export class BridgeService implements BeforeApplicationShutdown {
     // The bridge series (design D19). Optional, so a bridge assembled without metrics (a unit
     // rig) still serves; every emission is exception-safe and never reaches a request.
     @Optional() private readonly metrics?: ProxyMetrics,
+    // `bridge_failed` for a turn a waiter ends (add-bridge-fallback D12). Optional likewise; an
+    // emission is fire-and-forget and never reaches a request.
+    @Optional() producers?: NotificationProducers,
   ) {
+    this.turnEnd = turnEndEffects({ db, producers, metrics });
     // The fingerprint's HMAC is keyed from the agent-key secret (design D4), resolved exactly as
     // the agent-key guard resolves it.
     const { auth, base } = loadAuthConfig();
@@ -210,19 +256,38 @@ export class BridgeService implements BeforeApplicationShutdown {
     );
     if (rows.length === 0) return { kind: 'none' };
     const decision = decideOnMatch({
-      rows,
+      rows: await this.withTurnStarts(input.principal, rows),
       marker: markerOf(input.headers),
-      liveWaiter: (jobId) => this.registry.hasLiveWaiter(jobId),
+      liveWaiter: (turnId) => this.registry.hasLiveWaiter(turnId),
       requestedMaxTokens: canonicalWireBody(input.wireBody).requestedMaxTokens,
       now,
       knobs: {
         redeliveryGraceMs: this.rt.redeliveryGraceMs,
         claimTtlMs: this.rt.claimTtlMs,
         identicalSlots: this.rt.identicalSlots,
+        turnTotalMs: this.rt.turnTotalMs,
       },
     });
     if (decision.action === 'newWork') return { kind: 'miss', slot: decision.slot };
     return { kind: 'attach', decision };
+  }
+
+  /**
+   * A hop-due claim answers until its turn's deadline, counted from attempt 1's `submitted_at`
+   * (add-bridge-fallback D4), which a later attempt's row does not carry: it is read for each such
+   * row, owner-scoped, so the rule never counts the deadline from the later attempt.
+   */
+  private withTurnStarts(
+    principal: Principal,
+    rows: readonly BatchJobRow[],
+  ): Promise<Array<BatchJobRow & { readonly turnStart?: Date | null }>> {
+    return Promise.all(
+      rows.map(async (row) =>
+        row.bridgeHopDueAt !== null && (row.bridgeAttempt ?? 1) > 1
+          ? { ...row, turnStart: await this.db.bridge.turnStart(principal, turnOf(row)) }
+          : row,
+      ),
+    );
   }
 
   /** A buffered attempt: the wire body a delivery gives, or a thrown, mapped error. Anything
@@ -308,10 +373,11 @@ export class BridgeService implements BeforeApplicationShutdown {
 
   /**
    * A request an open claim answers (design D7, D11). It registers as a waiter bound to the
-   * matched row, over `BRIDGE_MAX_HELD` like every waiter, but an over-cap re-attach asks for no
-   * new work, so it is answered `batch_pending` at once, never `bridge_capacity`. The binding
-   * decides the `x-polyrouter-batch-id` header (D13): the row is committed from the start, so
-   * every answer this attempt gives carries it until the binding ends.
+   * matched row's turn, over `BRIDGE_MAX_HELD` like every waiter, but an over-cap re-attach asks
+   * for no new work, so it is answered `batch_pending` at once, never `bridge_capacity`. The
+   * binding decides the `x-polyrouter-batch-id` header (D13; add-bridge-fallback D7): the turn is
+   * committed from the start, so every answer this attempt gives names its first job until the
+   * binding ends.
    */
   private async attach(
     handoff: Extract<BridgeHandoff, { kind: 'attach' }>,
@@ -329,7 +395,15 @@ export class BridgeService implements BeforeApplicationShutdown {
         wakePollMs: this.rt.wakePollMs,
         boundAt: decision.boundAt,
       });
-      this.bindCommitted(attempt, handoff.job.id);
+      // The request, when the proxy had parsed it, is what lets this waiter hop.
+      if (handoff.request !== undefined && handoff.chars !== undefined) {
+        attempt.held = {
+          tierKey: handoff.tier.key,
+          request: handoff.request,
+          chars: handoff.chars,
+        };
+      }
+      this.bindCommitted(attempt, handoff.job);
       this.count('attached');
       return await this.waitOn(attempt, ctx, decision, { hold, stream }, tr);
     } finally {
@@ -347,9 +421,11 @@ export class BridgeService implements BeforeApplicationShutdown {
    *    `x-polyrouter-bridge-hold` never satisfies it, because the gate is the operator's
    *    acknowledgement, not the client's;
    * 4. waiter registration under `BRIDGE_MAX_HELD`: `bridge_capacity`;
-   * 5. pre-flight of the candidate: no batch seam, a text-only batch API asked for an image, or
-   *    a `max_tokens` above the model's catalog output cap, so a doomed request fails in
-   *    milliseconds instead of after hours.
+   * 5. pre-flight of the tier's reserved entries in position order (add-bridge-fallback D2): no
+   *    batch seam, a text-only batch API asked for an image, a `max_tokens` above the model's
+   *    catalog output cap, or an unbounded ceiling under a `block` budget. The attempt starts at
+   *    the first serviceable entry, so a doomed request fails in milliseconds instead of after
+   *    hours.
    *
    * Then the claim, the reservation and the create (design D5, D9) run DETACHED, on a signal no
    * client can abort, while this attempt waits on them under its hold (design D11): a pending
@@ -384,15 +460,20 @@ export class BridgeService implements BeforeApplicationShutdown {
         wakePollMs: this.rt.wakePollMs,
         boundAt: decision.boundAt,
       });
+      let position: number;
       try {
-        await this.preflight(handoff, ctx.principal);
+        position = await this.preflight(handoff, ctx);
       } catch (refusal) {
         // A doomed request is refused before any job, row or reservation exists.
         this.exit(tr, 'refused');
         throw refusal;
       }
-      attempt.claiming = true;
-      void this.driveClaim(handoff, ctx, attempt).then((outcome) => attempt.settle(outcome));
+      // The claimer holds its request, so it can hop (add-bridge-fallback D5).
+      attempt.held = { tierKey: handoff.tier.key, request: handoff.request, chars: handoff.chars };
+      attempt.beginSubmission();
+      void this.driveClaim(handoff, ctx, attempt, position).then((outcome) =>
+        attempt.settle(outcome),
+      );
       return await this.waitOn(attempt, ctx, decision, { hold, stream }, tr);
     } finally {
       this.end(attempt);
@@ -441,21 +522,30 @@ export class BridgeService implements BeforeApplicationShutdown {
     return decision;
   }
 
-  /** Binds the attempt to a row it found committed (a re-attach, or a lost claim's attach) and
-   * sets the caller's job id on the response. Refused for a waiter that was ever bound. */
-  private bindCommitted(attempt: BridgeAttempt, jobId: string): void {
-    if (this.registry.bind(attempt.waiter, jobId)) attempt.header(jobId);
+  /**
+   * Binds the attempt to the TURN of a row it found committed (a re-attach, or a lost claim's
+   * attach), starting its watch from that row, and names the turn's first job on the response
+   * (add-bridge-fallback D7). The header is set once here and never moves while the turn walks.
+   * Refused for a waiter that was ever bound.
+   */
+  private bindCommitted(
+    attempt: BridgeAttempt,
+    job: Pick<BatchJobRow, 'id' | 'bridgeTurnId' | 'bridgeAttempt'>,
+  ): void {
+    const turnId = turnOf(job);
+    if (!this.registry.bind(attempt.waiter, turnId)) return;
+    attempt.seeHead(job);
+    attempt.header(turnId);
   }
 
   /**
    * The wait (design D11), shared by every attempt. Each pass tests, in this order: the client's
-   * abort (nothing is written), a drain release, the claimer's own submission, the bound row
-   * (re-read owner-scoped, no digest), and the hold bound. The row decides; the wake and the
-   * poll only say when to look.
+   * abort (nothing is written), a drain release, this attempt's own submission, the newest job of
+   * its turn (re-read owner-scoped, no digest), and the hold bound. The row decides; the wake and
+   * the poll only say when to look.
    *
-   * Once the attempt is bound to a committed row, the row is read in this order (design D6, D11):
-   * a vanished row, or a non-terminal row whose claim is closed, ends the attempt; then the
-   * owner's cancel on an OPEN claim; then the row's own outcome (delivery, task 9).
+   * A hop changes nothing here (add-bridge-fallback D7): the binding, the header, the hold bound
+   * and the response all stay, and the watch moves to the new job.
    */
   private async waitOn(
     attempt: BridgeAttempt,
@@ -476,35 +566,39 @@ export class BridgeService implements BeforeApplicationShutdown {
       }
 
       const sub = attempt.sub;
-      // A claimer whose own submission is refused receives that refusal itself, pre-header or,
-      // once its preamble is out, as one in-stream frame: never `batch_pending`, never a re-bind.
+      // A submitter whose own submission is refused (a claim, or a hop) receives that refusal
+      // itself, pre-header or, once its preamble is out, as one in-stream frame: never
+      // `batch_pending`, never a re-bind.
       if (sub?.kind === 'failed') {
         this.failedSubmission(attempt, sub.error, tr);
         throw sub.error;
       }
       if (sub?.kind === 'ended') throw this.endUnbound(attempt, tr);
+      // A hop with no slot free left the turn hop-due: the client's retry hops it.
+      if (sub?.kind === 'pending') throw this.pending(tr);
 
-      const jobId = this.registry.jobOf(attempt.waiter);
-      // A claimer reads its row only once its submission has settled: until then its own
+      const turnId = this.registry.jobOf(attempt.waiter);
+      // A submitter reads its turn only once its submission has settled: until then its own
       // submission owns the outcome (a refusal discards the row; a rejected create fails it).
       const settled = !attempt.claiming || sub !== undefined;
-      if (settled && jobId !== null && !this.registry.isProvisional(attempt.waiter)) {
-        attempt.watch(jobId);
-        const row = await this.db.batchJobs.findById(ctx.principal, jobId);
+      if (settled && turnId !== null && !this.registry.isProvisional(attempt.waiter)) {
+        // Subscribed before the read, so a finish in between still wakes this waiter.
+        attempt.watch(attempt.head?.id ?? turnId);
+        const head = await this.db.bridge.turnHead(ctx.principal, turnId);
         // A read that lands after the attempt ended, or after its binding changed, decides
         // nothing: the loop re-tests from the top.
         if (attempt.done || attempt.aborted || attempt.released) continue;
-        if (this.registry.jobOf(attempt.waiter) !== jobId) continue;
-        const delivery = await this.onRow(attempt, row, ctx, call, tr);
+        if (this.registry.jobOf(attempt.waiter) !== turnId) continue;
+        const delivery = await this.onRow(attempt, head, ctx, call, tr);
         if (delivery !== null) return delivery;
       }
 
       // The hold bound. A declared 0 means pure polling: the answer comes at once after the
-      // claim or attach. A claimer's poll waits only until its claim has committed AND its
+      // claim or attach. A submitter's poll waits only until its row has committed AND its
       // reservation is decided (milliseconds: the create, which can take hours, is not waited
       // for), so it names its job, and a budget refusal still reaches it instead of a
       // `batch_pending` its client would retry forever. Every other bound answers when it
-      // passes, whatever the claim has done.
+      // passes, whatever the submission has done.
       const claimPending = attempt.claiming && sub === undefined && !attempt.reserved;
       if (attempt.boundReached && !(decision.kind === 'poll' && claimPending)) {
         throw this.pending(tr);
@@ -514,43 +608,77 @@ export class BridgeService implements BeforeApplicationShutdown {
   }
 
   /**
-   * What the bound row says (design D6, D11, D13). Returns null while the job is still being
-   * waited on; otherwise its delivery, or it throws the attempt's answer. The tests are ordered:
+   * What the turn's newest job says (design D6, D11, D13; add-bridge-fallback D4, D5, D8). Returns
+   * null while the turn is still waited on; otherwise its delivery, or it throws the attempt's
+   * answer. The tests are ordered:
    *
-   * 1. a vanished row, or a non-terminal row whose claim is closed, ends the attempt;
-   * 2. the owner's cancel on an OPEN claim answers `502 batch_failed`, `x-should-retry: false`,
-   *    whatever the row's status or later outcome (U5 A2): a retry must not undo the decision;
-   * 3. a TERMINAL row whose claim is closed and that carries a cancel is the bridge's own
-   *    (design D10): nothing from such a job is ever delivered, so the attempt ends and its
-   *    client's next attempt is new work;
-   * 4. a terminal row is delivered.
+   * 1. the owner's cancel on an OPEN claim answers `502 batch_failed`, `x-should-retry: false`,
+   *    whatever the row's status or later outcome (U5 A2): a retry must not undo the decision, and
+   *    no hop follows it. A row the bridge's own deadline cut is not one;
+   * 2. a vanished head (none, or one older than a head already seen: a refused hop discarded it),
+   *    or a running row whose claim was released, ends the attempt;
+   * 3. a hop-due head is hopped past, by this waiter or another, before anything else is done with
+   *    its terminal state;
+   * 4. a running row is waited on, one cancelling at its deadline included;
+   * 5. a terminal row is the turn's final attempt and is delivered, except one whose claim is
+   *    closed and that carries a cancel, which is the bridge's own (design D10): nothing from such
+   *    a job is ever delivered, so the attempt ends and its client's next attempt is new work.
    *
    * A released claim outranks a recorded cancel, because the bridge's own cancel closes its claim
    * as it sets the flag, and only an OPEN claim carries its owner's cancel (U5 A2, U6 Q1).
    */
   private async onRow(
     attempt: BridgeAttempt,
-    row: BatchJobRow | null,
+    head: BatchJobTurnRow | null,
     ctx: BridgeRequestContext,
     call: BridgeCall,
     tr: HoldTrace,
   ): Promise<BridgeDelivery | null> {
-    if (row === null) throw this.endUnbound(attempt, tr);
-    const terminal = isBatchJobTerminal(row.status as BatchJobStatus);
-    if (!terminal && row.bridgeClosedAt !== null) throw this.endUnbound(attempt, tr);
-    const cancelled = row.cancelRequested || row.status === 'cancelled';
-    if (cancelled && row.bridgeClosedAt === null) {
+    if (head === null || !attempt.seeHead(head)) throw this.endUnbound(attempt, tr);
+    attempt.watch(head.id);
+    const terminal = isBatchJobTerminal(head.status as BatchJobStatus);
+    const cancelled = head.cancelRequested || (head.status === 'cancelled' && !isDeadlineCut(head));
+    if (cancelled && head.bridgeClosedAt === null) {
       // The job's own answer, written to a client: the first time or a later one.
-      this.exit(tr, row.bridgeDeliveredAt === null ? 'delivered' : 'redelivered');
+      this.exit(tr, head.bridgeDeliveredAt === null ? 'delivered' : 'redelivered');
       // Only a TERMINAL row's answer is a delivery: stamping one given while the job still runs
       // would start the redelivery grace before the terminal transition and close the claim the
       // owner's cancel is meant to keep open.
-      if (terminal) this.stampOnFinish(call.hold, ctx.principal, row.id);
+      if (terminal) this.stampOnFinish(call.hold, ctx.principal, head.id);
       throw batchFailed({ retry: false });
+    }
+    if (!terminal && head.bridgeClosedAt !== null) throw this.endUnbound(attempt, tr);
+    if (head.bridgeHopDueAt !== null && head.bridgeClosedAt === null) {
+      return this.hopOrEnd(attempt, head, ctx, call, tr);
     }
     if (!terminal) return null;
     if (cancelled) throw this.endUnbound(attempt, tr);
-    return this.deliver(attempt, row, ctx, call, tr);
+    return this.deliver(attempt, head, ctx, call, tr);
+  }
+
+  /**
+   * A hop-due head (add-bridge-fallback D4, D5). With every gate passing the hop is started and the
+   * waiter goes on waiting. A failed gate ends the turn with this head as its final attempt, by
+   * the single-winner step every ender takes, and the waiter then answers from the head as it is
+   * now: the final attempt's own rendering, or, when another waiter hopped first, the new job.
+   */
+  private async hopOrEnd(
+    attempt: BridgeAttempt,
+    head: BatchJobTurnRow,
+    ctx: BridgeRequestContext,
+    call: BridgeCall,
+    tr: HoldTrace,
+  ): Promise<BridgeDelivery | null> {
+    const step = await this.hop(attempt, head, ctx, tr);
+    if (step.kind === 'wait') return null;
+    await endHopDueTurn(this.db, this.turnEnd, ctx.principal, head, {
+      reason: step.reason,
+      closeClaim: closesOnTurnEnd(head),
+    });
+    // Read again at once, not at the next wake: a short hold must still get the turn's answer.
+    const after = await this.db.bridge.turnHead(ctx.principal, turnOf(head));
+    if (attempt.aborted || attempt.released) return null;
+    return this.onRow(attempt, after, ctx, call, tr);
   }
 
   /**
@@ -569,7 +697,7 @@ export class BridgeService implements BeforeApplicationShutdown {
    */
   private async deliver(
     attempt: BridgeAttempt,
-    row: BatchJobRow,
+    row: BatchJobTurnRow,
     ctx: BridgeRequestContext,
     call: BridgeCall,
     tr: HoldTrace,
@@ -623,9 +751,9 @@ export class BridgeService implements BeforeApplicationShutdown {
   }
 
   /**
-   * The attempt's job is gone, or its claim was released: the attempt ENDS (U6 Q11). It is bound
-   * to no job any more, so its answer names none (the header is removed while the headers are
-   * unsent), and it never runs claim-or-attach again and never attaches to another job, an
+   * The turn's newest job is gone, or its claim was released: the attempt ENDS (U6 Q11). It is
+   * bound to no turn any more, so its answer names none (the header is removed while the headers
+   * are unsent), and it never runs claim-or-attach again and never attaches to another turn, an
    * identical request's open slot included. A stream whose headers are sent ends with the same
    * error as one retryable in-stream frame. The client's next attempt runs the lookup afresh.
    */
@@ -688,6 +816,7 @@ export class BridgeService implements BeforeApplicationShutdown {
     handoff: Extract<BridgeHandoff, { kind: 'claim' }>,
     ctx: BridgeRequestContext,
     attempt: BridgeAttempt,
+    position: number,
   ): Promise<SubOutcome> {
     const lookupInput: BridgeLookupInput = {
       principal: ctx.principal,
@@ -700,7 +829,7 @@ export class BridgeService implements BeforeApplicationShutdown {
     try {
       let slot = handoff.slot;
       for (let claims = 0; claims <= this.rt.identicalSlots; claims += 1) {
-        const outcome = await this.claimAndSubmit(handoff, ctx, attempt, slot);
+        const outcome = await this.claimAndSubmit(handoff, ctx, attempt, slot, position);
         if ('row' in outcome) return { kind: 'committed' };
         if ('refused' in outcome) {
           this.count('capacity');
@@ -710,7 +839,7 @@ export class BridgeService implements BeforeApplicationShutdown {
         const again = await this.reread(lookupInput);
         if (again.kind === 'none') return { kind: 'ended' };
         if (again.kind === 'attach') {
-          this.bindCommitted(attempt, again.decision.row.id);
+          this.bindCommitted(attempt, again.decision.row);
           this.count('attached');
           return { kind: 'attach' };
         }
@@ -722,26 +851,245 @@ export class BridgeService implements BeforeApplicationShutdown {
       // A typed refusal raised before the reservation was decided (a budget refusal, the
       // unbounded ceiling, enforcement unavailable) refused new work before any job existed.
       if (!attempt.reserved && error instanceof ProxyError) this.count('refused');
-      // After the attempt answered there is nobody to tell; say what failed, by class only: the
-      // error may be the sanitized persistence error, which carries no digest, or a provider's.
-      if (attempt.done) {
-        this.logger.warn(
-          `a detached bridged submission failed after its attempt ended (${
-            error instanceof Error ? error.constructor.name : typeof error
-          })`,
-        );
-      }
+      this.logUnheard(attempt, error);
       return { kind: 'failed', error };
     }
   }
 
-  /** One `submitOne` with the bridge's claim. Raises the bridge's mapped error for anything the
-   * submission refuses, and returns the claim's value for a lost race or a cap. */
+  /** A detached submission that failed after its attempt answered has nobody to tell: say what
+   * failed, by class only, because the error may be the sanitized persistence error, which
+   * carries no digest, or a provider's. */
+  private logUnheard(attempt: BridgeAttempt, error: unknown): void {
+    if (!attempt.done) return;
+    this.logger.warn(
+      `a detached bridged submission failed after its attempt ended (${
+        error instanceof Error ? error.constructor.name : typeof error
+      })`,
+    );
+  }
+
+  /**
+   * The hop (add-bridge-fallback D5, D6): the waiter that reads its turn's head hop-due submits
+   * the next attempt itself, from the request it holds. The gates are read first, in order. When
+   * they pass, the submission runs DETACHED, like a claim's, on a signal no client can abort,
+   * while the waiter keeps its hold, and its outcome reaches the waiter the way a claim's does. A
+   * waiter that holds no request cannot hop: it is answered `batch_pending`, and the client's
+   * next attempt carries the request.
+   */
+  private async hop(
+    attempt: BridgeAttempt,
+    head: BatchJobTurnRow,
+    ctx: BridgeRequestContext,
+    tr: HoldTrace,
+  ): Promise<HopStep> {
+    const held = attempt.held;
+    if (held === undefined) throw this.pending(tr);
+    const gate = await this.hopGate(held, head, ctx, attempt.passedOver);
+    if ('reason' in gate) return { kind: 'end', reason: gate.reason };
+    // A waiter that is leaving (its client gone, or released by a drain) starts no paid work.
+    if (attempt.aborted || attempt.released) return { kind: 'wait' };
+    attempt.beginSubmission();
+    void this.driveHop(held, head, ctx, attempt, gate).then((outcome) => attempt.settle(outcome));
+    return { kind: 'wait' };
+  }
+
+  /**
+   * A hop is new paid work, admitted like a claim (add-bridge-fallback D5, Q4), in order: batches
+   * on; the agent `bridge_ready`, read again rather than from the request's copy; the tier STORED
+   * `bridge` and still wholly reserved (not merely a live drain hint); enough of the turn's total
+   * left; and a serviceable reserved entry above the head's position in the CURRENT stored chain,
+   * so a chain edit made since the pick counts. Each is a fixed test over what is read here; a
+   * failed one is `gated`, or `exhausted` when no entry is left that can serve. An entry this
+   * waiter's own submission already found no longer serving (`passedOver`) is not picked again.
+   */
+  private async hopGate(
+    held: HeldRequest,
+    head: BatchJobTurnRow,
+    ctx: BridgeRequestContext,
+    passedOver: ReadonlySet<number>,
+  ): Promise<HopPlan | { readonly reason: 'gated' | 'exhausted' }> {
+    if (!this.batch.enabled) return { reason: 'gated' };
+    const agent = await this.db.agents.findById(ctx.principal, ctx.agentId);
+    if (agent?.bridgeReady !== true) return { reason: 'gated' };
+    const { snapshot } = await loadRoutingSnapshot(this.db, ctx.principal);
+    const tier = snapshot.tiers.find((t) => t.key === held.tierKey);
+    const entries = tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []);
+    if (tier?.interactiveMode !== 'bridge' || !isWhollyBatchReserved(entries)) {
+      return { reason: 'gated' };
+    }
+    const turnStart = await this.turnStartOf(ctx.principal, head);
+    const remainingMs = turnDeadlineOf(turnStart, this.rt.turnTotalMs).getTime() - Date.now();
+    if (remainingMs < this.rt.hopMinRemainingMs) return { reason: 'gated' };
+    const after = head.bridgeEntryPosition;
+    // A head with no position (a row from before the walk) has nothing above it to go to.
+    if (after === null || nextBatchReservedEntry(entries, after) === null) {
+      return { reason: 'exhausted' };
+    }
+    const walk = await this.batch.preflightEntries(ctx.principal, {
+      agentId: ctx.agentId,
+      modelField: held.tierKey,
+      request: held.request,
+      chars: held.chars,
+      positions: batchReservedEntries(entries)
+        .map((e) => e.position)
+        .filter((position) => position > after && !passedOver.has(position)),
+      firstAttempt: false,
+    });
+    return 'position' in walk
+      ? { tier, position: walk.position, turnStart }
+      : { reason: 'exhausted' };
+  }
+
+  /** The turn's start, attempt 1's `submitted_at`: the head's own when it is attempt 1. */
+  private async turnStartOf(principal: Principal, head: BatchJobTurnRow): Promise<Date> {
+    if ((head.bridgeAttempt ?? 1) <= 1) return head.submittedAt;
+    return (await this.db.bridge.turnStart(principal, turnOf(head))) ?? head.submittedAt;
+  }
+
+  /**
+   * The hop's claim move, reservation and create (add-bridge-fallback D6), detached from the HTTP
+   * attempt like `driveClaim`: it never rejects (its outcome is a value), and runs on past an
+   * attempt that has already answered.
+   *
+   * A refusal after the move discards the new row, so the submitter is bound to no job and
+   * receives that refusal itself, with no job id; the turn ends with the attempt it hopped from.
+   * A refusal before anything is written, of the entry the gates had just picked (a chain edit
+   * made in between), is no answer for the client: the entry is passed over and the gates are
+   * walked again.
+   */
+  private async driveHop(
+    held: HeldRequest,
+    head: BatchJobTurnRow,
+    ctx: BridgeRequestContext,
+    attempt: BridgeAttempt,
+    plan: HopPlan,
+  ): Promise<SubOutcome> {
+    let committed = false;
+    let discarded = false;
+    let committedAt = 0;
+    // What ended the attempt left, and how this hop went (design D15): one span, naming no tier,
+    // model, job or digest.
+    const trigger = hopTriggerLabel(attemptOutcomeOfRow(head));
+    let outcome: HopOutcome = 'error';
+    const span = trace.getTracer(TRACER_NAME).startSpan('bridge.hop');
+    const hop: BridgeHopSubmission = {
+      previousJobId: head.id,
+      turnId: turnOf(head),
+      turnStart: plan.turnStart,
+      identicalSlots: this.rt.identicalSlots,
+      walk: this.walkKnobs(plan.tier),
+      drainHintTailMs: this.rt.claimTtlMs + this.rt.redeliveryGraceMs,
+      retryAfterS: this.rt.retryAfterS,
+      turnEnd: this.turnEnd,
+      onCommitted: () => {
+        committed = true;
+        committedAt = Date.now();
+        attempt.notify();
+      },
+      onDiscarded: () => {
+        discarded = true;
+        attempt.header(null);
+        this.registry.unbind(attempt.waiter);
+        attempt.notify();
+      },
+      onReserved: () => {
+        attempt.reserved = true;
+        // Nothing can refuse this hop from here on: it is counted now, once.
+        outcome = 'committed';
+        this.countHop(trigger, head, committedAt);
+        attempt.notify();
+      },
+    };
+    try {
+      const result = await this.batch.submitOne(
+        ctx.principal,
+        ctx.agentId,
+        this.itemFor(held, ctx.protocol, plan.position),
+        { hop },
+      );
+      if ('row' in result) return { kind: 'committed' };
+      outcome = 'refused' in result ? 'capacity' : 'lost';
+      return 'refused' in result ? { kind: 'pending' } : { kind: 'lost' };
+    } catch (err) {
+      if (discarded) {
+        // The move had closed the previous claim and cleared its hop-due stamp, and only this hop
+        // made the move: no other ender can reach the turn, so this one ends it.
+        outcome = 'refused';
+        await concludeTurn(this.turnEnd, {
+          principal: ctx.principal,
+          final: await this.refusedHopFinal(ctx.principal, head),
+          reason: 'budget',
+        });
+      } else if (!committed && refusesTheEntry(err)) {
+        outcome = 'skipped';
+        attempt.passedOver.add(plan.position);
+        return { kind: 'lost' };
+      }
+      const error = this.rendered(err);
+      this.logUnheard(attempt, error);
+      return { kind: 'failed', error };
+    } finally {
+      span.setAttribute('polyrouter.bridge.hop_trigger', trigger);
+      span.setAttribute('polyrouter.bridge.hop_outcome', outcome);
+      span.end();
+    }
+  }
+
+  /** Counts a committed hop and how long its turn had been due for it (add-bridge-fallback D15).
+   * Every recorder is exception-safe, so a metric never changes a hop or its answer. */
+  private countHop(trigger: HopTrigger, head: BatchJobTurnRow, committedAt: number): void {
+    this.metrics?.recordBridgeHop(trigger);
+    if (head.bridgeHopDueAt !== null) {
+      this.metrics?.observeBridgeHopWait((committedAt - head.bridgeHopDueAt.getTime()) / 1000);
+    }
+  }
+
+  /** The turn's final attempt once a hop's refusal has discarded the new row: the one it hopped
+   * from, READ again, because the move changed it after `head` was read. A read that fails keeps
+   * `head`: what a record reads of it did not change. */
+  private async refusedHopFinal(
+    principal: Principal,
+    head: BatchJobTurnRow,
+  ): Promise<BatchJobTurnRow> {
+    try {
+      const row = await this.db.bridge.turnHead(principal, turnOf(head));
+      return row !== null && row.id === head.id ? row : head;
+    } catch (err) {
+      this.logger.warn(
+        `batch ${head.id}: could not re-read the turn after a refused hop (${
+          err instanceof Error ? err.constructor.name : typeof err
+        })`,
+      );
+      return head;
+    }
+  }
+
+  /** The one item an attempt submits, a claim's or a hop's: the held request on one reserved
+   * entry, its item id derived from the new job's own. */
+  private itemFor(
+    held: HeldRequest,
+    protocol: ClientProtocol,
+    entryPosition: number,
+  ): BridgedItemInput {
+    return {
+      endpoint: protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions',
+      modelField: held.tierKey,
+      request: held.request,
+      chars: held.chars,
+      customIdFor: bridgedCustomId,
+      entryPosition,
+    };
+  }
+
+  /** One `submitOne` with the bridge's claim, on the entry pre-flight picked. Raises the bridge's
+   * mapped error for anything the submission refuses, and returns the claim's value for a lost
+   * race or a cap. */
   private async claimAndSubmit(
     handoff: Extract<BridgeHandoff, { kind: 'claim' }>,
     ctx: BridgeRequestContext,
     attempt: BridgeAttempt,
     slot: number,
+    position: number,
   ): Promise<BridgeClaimResult> {
     const key = bridgeKeys({
       secret: this.hmacSecret,
@@ -759,6 +1107,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       bridgeKey: key,
       bridgeSlot: slot,
       requestedMaxTokens: canonicalWireBody(handoff.wireBody).requestedMaxTokens,
+      walk: this.walkKnobs(handoff.tier),
       limits: {
         maxOpenPerAgent: this.rt.maxOpenPerAgent,
         maxResubmits: this.rt.maxResubmits,
@@ -768,6 +1117,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       },
       drainHintTailMs: this.rt.claimTtlMs + this.rt.redeliveryGraceMs,
       retryAfterS: this.rt.retryAfterS,
+      turnEnd: this.turnEnd,
       // Inside the claim's transaction, before the commit: a concurrent identical call that
       // loses the race and looks up again always finds the winner already waited on.
       onInserted: (row) => {
@@ -794,13 +1144,11 @@ export class BridgeService implements BeforeApplicationShutdown {
       return await this.batch.submitOne(
         ctx.principal,
         ctx.agentId,
-        {
-          endpoint: handoff.protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions',
-          modelField: handoff.tier.key,
-          request: handoff.request,
-          chars: handoff.chars,
-          customIdFor: bridgedCustomId,
-        },
+        this.itemFor(
+          { tierKey: handoff.tier.key, request: handoff.request, chars: handoff.chars },
+          handoff.protocol,
+          position,
+        ),
         { claim },
       );
     } catch (err) {
@@ -809,6 +1157,16 @@ export class BridgeService implements BeforeApplicationShutdown {
       if (this.registry.isProvisional(waiter)) this.registry.unbind(waiter);
       throw this.rendered(err);
     }
+  }
+
+  /** The walk's knobs a bridged attempt is submitted with (add-bridge-fallback D13): the tier's
+   * per-attempt deadline, as read with the tier, and the instance's turn bounds. */
+  private walkKnobs(tier: Pick<RouteTier, 'bridgeAttemptDeadlineMs'>): BridgeWalkKnobs {
+    return {
+      attemptDeadlineMs: tier.bridgeAttemptDeadlineMs,
+      turnTotalMs: this.rt.turnTotalMs,
+      hopMinRemainingMs: this.rt.hopMinRemainingMs,
+    };
   }
 
   /** A refusal `submitOne` raises after pre-flight (the tier or its provider changed in
@@ -831,23 +1189,54 @@ export class BridgeService implements BeforeApplicationShutdown {
     }
   }
 
-  /** Pre-flight on the candidate: the lowest-position reserved entry of the tier, resolved as a
-   * `/v1/batches` submission naming the tier would. It reads, and writes nothing. */
+  /**
+   * Pre-flight of the tier's reserved entries (add-bridge-fallback D2), in position order over
+   * the STORED chain the hand-off carries, each resolved as the submission would. The attempt
+   * starts at the first serviceable entry; when none is, the request is refused with the first
+   * reserved entry's own refusal, so a one-entry tier behaves as it did without the walk. It
+   * reads, and writes nothing.
+   */
   private async preflight(
     handoff: Extract<BridgeHandoff, { kind: 'claim' }>,
-    principal: Principal,
-  ): Promise<void> {
-    const candidate = await this.batch.preflight(principal, handoff.tier.key);
-    if (candidate.limits === null) throw bridgeError('batch_not_supported_no_seam');
-    if (violatesBatchLimits(candidate.limits, handoff.request)) {
-      throw bridgeError('batch_item_invalid_text_only');
-    }
-    // The output budget the client asked for, as the translate module read it. An unknown cap
-    // or an absent ask never refuses: only a known cap the ask exceeds does.
-    const asked = participatingAsk(handoff.request.params.maxOutputTokens);
-    if (asked !== null && candidate.maxOutputTokens !== null && asked > candidate.maxOutputTokens) {
-      throw bridgeError('batch_item_invalid_max_tokens');
-    }
+    ctx: BridgeRequestContext,
+  ): Promise<number> {
+    const walk = await this.batch.preflightEntries(ctx.principal, {
+      agentId: ctx.agentId,
+      modelField: handoff.tier.key,
+      request: handoff.request,
+      chars: handoff.chars,
+      positions: batchReservedEntries(handoff.entries).map((e) => e.position),
+      firstAttempt: true,
+    });
+    if ('position' in walk) return walk.position;
+    throw preflightRefusal(walk.refusal);
+  }
+}
+
+/** Whether a submission that wrote nothing refused the ENTRY it was given (no seam, a text-only
+ * API asked for an image, a route that no longer resolves): a client-class refusal. A server fault
+ * is not one: it stays the submitter's error and the turn stays hop-due. */
+function refusesTheEntry(err: unknown): boolean {
+  return err instanceof ProxyError && err.status >= 400 && err.status < 500;
+}
+
+/** The bridge's fixed answer for the first reserved entry's refusal (design D16): no message
+ * names an item id or a `custom_id`. */
+function preflightRefusal(refusal: EntryRefusal | null): ProxyError {
+  switch (refusal?.reason) {
+    case 'no_seam':
+      return bridgeError('batch_not_supported_no_seam');
+    case 'text_only':
+      return bridgeError('batch_item_invalid_text_only');
+    case 'max_tokens':
+      return bridgeError('batch_item_invalid_max_tokens');
+    case 'unbounded':
+      return bridgeError('batch_unbounded');
+    case 'unroutable':
+      return refusal.error;
+    default:
+      // No reserved entry to try: the chain changed under the hand-off.
+      return routeError({ error: 'unresolved_target' });
   }
 }
 

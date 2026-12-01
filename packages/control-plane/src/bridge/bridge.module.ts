@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { BatchModule } from '../batch/batch.module';
 import { DatabaseModule } from '../database/database.module';
 import { ObservabilityModule } from '../observability/observability.module';
+import { ProducersModule } from '../producers/producers.module';
 import { StreamDrainModule } from '../proxy/stream-drain.module';
 import { BridgeRuntimeModule } from './bridge-runtime.module';
 import { BridgeService } from './bridge.service';
@@ -21,13 +22,15 @@ import { BridgeWaiterRegistry } from './bridge-waiter.registry';
  * It declares no controller: the bridge answers requests the proxy's own controllers hand it.
  */
 @Module({
-  // `ObservabilityModule` supplies the bridge series' registry (design D19).
+  // `ObservabilityModule` supplies the bridge series' registry (design D19), `ProducersModule`
+  // the `bridge_failed` producer (add-bridge-fallback D12).
   imports: [
     DatabaseModule,
     BatchModule,
     StreamDrainModule,
     BridgeRuntimeModule,
     ObservabilityModule,
+    ProducersModule,
   ],
   providers: [BridgeWaiterRegistry, BridgeService],
   // The runtime module is re-exported, so a consumer of the bridge still reads `BRIDGE_RUNTIME`

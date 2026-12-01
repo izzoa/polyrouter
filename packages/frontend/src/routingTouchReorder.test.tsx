@@ -23,6 +23,8 @@ const flush = async (): Promise<void> => {
 const NOW = '2026-07-15T00:00:00.000Z';
 const TIER: TierDto = {
   interactiveMode: 'refuse',
+  bridgeAttemptDeadlineMs: 10_800_000,
+  bridgeTurnTotalMs: 86_400_000,
   id: 't1',
   key: 'default',
   displayName: 'Default',

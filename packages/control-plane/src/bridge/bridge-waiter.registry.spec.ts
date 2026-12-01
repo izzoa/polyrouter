@@ -1,5 +1,10 @@
+import { turnOf } from '@polyrouter/shared';
+import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
 import type { StreamDrainRegistry } from '../proxy/stream-drain.registry';
+import { BridgeAttempt } from './bridge-attempt';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
+import type { HoldControl } from './bridge.types';
+import { decideOnMatch, type MatchRow } from './retry-rule';
 
 /** The registry reads only `maxHeld` from the runtime. */
 const registry = (maxHeld: number): BridgeWaiterRegistry => new BridgeWaiterRegistry({ maxHeld });
@@ -138,6 +143,76 @@ describe('BridgeWaiterRegistry (add-batch-bridge D8, D11)', () => {
         r.unbind(42);
         r.confirm(42);
       }).not.toThrow();
+    });
+  });
+
+  describe('a waiter is bound to its turn (add-bridge-fallback D7)', () => {
+    const HOLD: HoldControl = {
+      headersSent: () => false,
+      cancelEarlyCommit: () => false,
+      setBatchIdHeader: () => true,
+      onFinish: () => undefined,
+    };
+    /** The head of turn `job-1` after a hop: its second job, running. */
+    const head: MatchRow = {
+      id: 'job-2',
+      status: 'in_progress',
+      submittedAt: new Date(),
+      terminalAt: null,
+      resultsExpireAt: null,
+      cancelRequested: false,
+      bridgeSlot: 0,
+      bridgeClosedAt: null,
+      bridgeDeliveredAt: null,
+      requestedMaxTokens: null,
+      completedCount: 0,
+      failedCount: 0,
+      bridgeTurnId: 'job-1',
+      bridgeHopDueAt: null,
+      bridgeDeadlineAt: null,
+    };
+
+    it("is live for its turn whichever of the turn's jobs it watches, so a fresh call meets a waiter across a hop", () => {
+      const r = registry(4);
+      const bus = new InProcessBridgeWakeBus();
+      const attempt = new BridgeAttempt(bus, HOLD);
+      attempt.adopt(r.register()!);
+      expect(r.bind(attempt.waiter, 'job-1')).toBe(true);
+      attempt.watch('job-1');
+      // The turn hops: the waiter moves its watch to the new job and its binding stays.
+      attempt.watch('job-2');
+      expect(r.jobOf(attempt.waiter)).toBe('job-1');
+      expect(r.hasLiveWaiter(turnOf(head))).toBe(true);
+      // The retry rule asks by turn: a Stainless fresh call finds every pending turn waited on.
+      expect(
+        decideOnMatch({
+          rows: [head],
+          marker: 'stainless_fresh',
+          liveWaiter: (turnId) => r.hasLiveWaiter(turnId),
+          requestedMaxTokens: null,
+          now: new Date(),
+          knobs: {
+            redeliveryGraceMs: 900_000,
+            claimTtlMs: 86_400_000,
+            identicalSlots: 4,
+            turnTotalMs: 86_400_000,
+          },
+        }),
+      ).toEqual({ action: 'newWork', slot: 1 });
+      attempt.dispose();
+      r.deregister(attempt.waiter);
+      expect(r.hasLiveWaiter('job-1')).toBe(false);
+    });
+
+    it('never binds a second time, to the same turn or another, and a binding to one turn leaves another without a waiter', () => {
+      const r = registry(4);
+      const w = r.register()!;
+      expect(r.bind(w, 'turn-t')).toBe(true);
+      expect(r.bind(w, 'turn-t')).toBe(false);
+      expect(r.bind(w, 'turn-u')).toBe(false);
+      expect(r.jobOf(w)).toBe('turn-t');
+      expect(r.hasLiveWaiter('turn-t')).toBe(true);
+      expect(r.hasLiveWaiter('turn-u')).toBe(false);
     });
   });
 

@@ -62,6 +62,22 @@ export const bridgeConfigSchema = z
     BRIDGE_IDENTICAL_SLOTS: z.coerce.number().int().min(1).max(16).default(4),
     // The bridged poll lane's interval (D12), separate from `BATCH_POLL_INTERVAL_MS`.
     BATCH_BRIDGE_POLL_INTERVAL_MS: z.coerce.number().int().min(1_000).max(MAX_INT).default(10_000),
+    // The whole turn's bound, from its first attempt's submission: every attempt of the fallback
+    // walk, the final one included, is cut at it (add-bridge-fallback D8, D13). 24 h by default,
+    // the providers' completion window. At least 1 h, so a turn has room for one slow batch (the
+    // usual turnaround is 5 to 60 minutes); at most 72 h, so a turn nobody is waiting for cannot
+    // stay open for ever.
+    BRIDGE_TURN_TOTAL_MS: z.coerce
+      .number()
+      .int()
+      .min(3_600_000)
+      .max(259_200_000)
+      .default(86_400_000),
+    // The least of the total that must remain for a hop to be taken (add-bridge-fallback D8).
+    // A batch's best case is about 2 minutes and its usual turnaround 5 to 60, so a hop with
+    // less than this cannot plausibly finish and would only be paid for. At least 1 minute; at
+    // most the turn's total (cross-field, below).
+    BRIDGE_HOP_MIN_REMAINING_MS: z.coerce.number().int().min(60_000).default(900_000),
   })
   .superRefine((cfg, ctx) => {
     // The claim must outlive the redelivery grace, or a result delivered just before the
@@ -72,6 +88,14 @@ export const bridgeConfigSchema = z
         code: 'custom',
         path: ['BRIDGE_CLAIM_TTL_MS'],
         message: 'must be at least BRIDGE_REDELIVERY_GRACE_MS',
+      });
+    }
+    // A floor above the total would refuse every hop.
+    if (cfg.BRIDGE_HOP_MIN_REMAINING_MS > cfg.BRIDGE_TURN_TOTAL_MS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['BRIDGE_HOP_MIN_REMAINING_MS'],
+        message: 'must be at most BRIDGE_TURN_TOTAL_MS',
       });
     }
   });
@@ -110,6 +134,10 @@ export interface BridgeRuntime {
   readonly identicalSlots: number;
   /** The bridged poll lane's interval (`BATCH_BRIDGE_POLL_INTERVAL_MS`). */
   readonly pollIntervalMs: number;
+  /** The whole turn's bound from its first submission (`BRIDGE_TURN_TOTAL_MS`). */
+  readonly turnTotalMs: number;
+  /** What must remain of it for a hop (`BRIDGE_HOP_MIN_REMAINING_MS`). */
+  readonly hopMinRemainingMs: number;
 }
 
 /** Pure mapping from the validated environment to the runtime, so it is unit-testable
@@ -128,6 +156,8 @@ export function resolveBridgeRuntime(raw: BridgeRawConfig): BridgeRuntime {
     maxHeld: raw.BRIDGE_MAX_HELD,
     identicalSlots: raw.BRIDGE_IDENTICAL_SLOTS,
     pollIntervalMs: raw.BATCH_BRIDGE_POLL_INTERVAL_MS,
+    turnTotalMs: raw.BRIDGE_TURN_TOTAL_MS,
+    hopMinRemainingMs: raw.BRIDGE_HOP_MIN_REMAINING_MS,
   };
 }
 

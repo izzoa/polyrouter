@@ -101,6 +101,15 @@ describe('loadRoutingSnapshot', () => {
       ]);
     });
 
+    it("carries each tier's own per-attempt deadline from the same row (add-bridge-fallback)", async () => {
+      const { port } = build('any', [
+        { id: 't1', key: 'default', bridgeAttemptDeadlineMs: 10_800_000 },
+        { id: 't2', key: 'overnight', bridgeAttemptDeadlineMs: 600_000 },
+      ]);
+      const { snapshot } = await loadRoutingSnapshot(port, principal);
+      expect(snapshot.tiers.map((t) => t.bridgeAttemptDeadlineMs)).toEqual([10_800_000, 600_000]);
+    });
+
     it('reads a row without the columns, or with an unknown mode, as refusing with no hint', async () => {
       // The columns are NOT NULL / nullable with defaults, so this is only reachable from a
       // stale read; both fields are REQUIRED on RouteTier, and an undefined mode must never

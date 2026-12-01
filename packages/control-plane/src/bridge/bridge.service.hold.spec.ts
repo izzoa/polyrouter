@@ -5,9 +5,9 @@
 import type { NormalizedRequest, RouteTier } from '@polyrouter/data-plane';
 import { getAdapter } from '@polyrouter/data-plane';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
-import type { BatchPreflight, BatchService, BridgeSubmission } from '../batch/batch.service';
+import type { BatchService, BridgeSubmission } from '../batch/batch.service';
 import { BridgeRequired, ProxyError, bridgePending } from '../proxy/proxy-errors';
 import type { StreamDrainRegistry } from '../proxy/stream-drain.registry';
 import { BridgePersistenceError } from './bridge-persistence-error';
@@ -23,6 +23,7 @@ const TIER: RouteTier = {
   key: 'night',
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
+  bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
 };
 const TEXT: NormalizedRequest = getAdapter('openai').requestIn({
   model: 'night',
@@ -38,6 +39,9 @@ const open = (id: string, over: Partial<BatchJobRow> = {}): BatchJobRow =>
     status: 'in_progress',
     cancelRequested: false,
     bridgeClosedAt: null,
+    bridgeTurnId: null,
+    bridgeHopDueAt: null,
+    bridgeDeadlineAt: null,
     bridgeSlot: 0,
     ...over,
   }) as unknown as BatchJobRow;
@@ -66,7 +70,7 @@ interface Rig {
   readonly rt: BridgeRuntime;
   /** The rows the bound job's re-read answers: a missing key is a vanished row. */
   readonly rows: Map<string, BatchJobRow>;
-  readonly findById: jest.Mock<Promise<BatchJobRow | null>, [Principal, string]>;
+  readonly turnHead: jest.Mock<Promise<BatchJobRow | null>, [Principal, string]>;
   readonly lookupOpen: jest.Mock;
   readonly submitOne: jest.Mock<
     Promise<unknown>,
@@ -82,20 +86,24 @@ function rig(opts: { drain?: boolean; maxHeld?: number } = {}): Rig {
   const registry = new BridgeWaiterRegistry(rt);
   const bus = new InProcessBridgeWakeBus();
   const rows = new Map<string, BatchJobRow>();
-  const findById = jest.fn((_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null));
+  // The turn's newest row, as the store reads it for a waiter.
+  const turnHead = jest.fn((_p: Principal, turnId: string) =>
+    Promise.resolve(
+      [...rows.values()]
+        .filter((row) => (row.bridgeTurnId ?? row.id) === turnId)
+        .sort((a, b) => (b.bridgeAttempt ?? 1) - (a.bridgeAttempt ?? 1))[0] ?? null,
+    ),
+  );
   const lookupOpen = jest.fn(() => Promise.resolve([]));
-  const db = { batchJobs: { findById }, bridge: { lookupOpen } } as unknown as PersistencePort;
+  const db = { bridge: { lookupOpen, turnHead } } as unknown as PersistencePort;
   const submitOne = jest.fn<
     Promise<unknown>,
     [Principal, string | null, unknown, { claim: BridgeSubmission }]
   >();
   const batch = {
     enabled: true,
-    preflight: () =>
-      Promise.resolve<BatchPreflight>({
-        limits: { textOnly: false },
-        maxOutputTokens: null,
-      } as unknown as BatchPreflight),
+    // Every request passes pre-flight on its tier's first reserved entry.
+    preflightEntries: () => Promise.resolve({ position: 0 }),
     submitOne,
   };
   const drain =
@@ -110,7 +118,7 @@ function rig(opts: { drain?: boolean; maxHeld?: number } = {}): Rig {
         } as unknown as StreamDrainRegistry)
       : undefined;
   const svc = new BridgeService(db, rt, batch as unknown as BatchService, registry, bus, drain);
-  return { svc, registry, bus, rt, rows, findById, lookupOpen, submitOne };
+  return { svc, registry, bus, rt, rows, turnHead, lookupOpen, submitOne };
 }
 
 interface Hold {
@@ -487,7 +495,7 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       expect(run.settled()).toBeNull();
       expect(h.cancels.count).toBe(0);
       // It re-reads its row at every poll, so a missed wake costs one interval.
-      expect(r.findById.mock.calls.length).toBeGreaterThan(10);
+      expect(r.turnHead.mock.calls.length).toBeGreaterThan(10);
       abort.abort();
       await tick();
       expect(run.settled()).not.toBeNull();
@@ -620,13 +628,13 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       const h = hold();
       const run = start(r, attachHandoff(), h, ctx());
       await tick(100);
-      const reads = r.findById.mock.calls.length;
+      const reads = r.turnHead.mock.calls.length;
       // An expired job has no item to read, so its delivery is the fixed `batch_expired` answer:
       // the wake alone ended the hold, and the attempt is still bound, so it names its job.
       r.rows.set('job-1', open('job-1', { status: 'expired', terminalAt: new Date() }));
       r.bus.publish({ jobId: 'job-1', kind: 'finished' });
       await tick();
-      expect(r.findById.mock.calls.length).toBe(reads + 1);
+      expect(r.turnHead.mock.calls.length).toBe(reads + 1);
       expect(errorOf(run.settled()).code).toBe('batch_expired');
       expect(h.set).toEqual(['job-1']);
     });
@@ -636,10 +644,50 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       r.rows.set('job-1', open('job-1'));
       start(r, attachHandoff(), hold(), ctx());
       await tick(100);
-      const reads = r.findById.mock.calls.length;
+      const reads = r.turnHead.mock.calls.length;
       r.bus.publish({ jobId: 'job-2', kind: 'finished' });
       await tick();
-      expect(r.findById.mock.calls.length).toBe(reads);
+      expect(r.turnHead.mock.calls.length).toBe(reads);
+    });
+  });
+
+  describe('a held request across a hop (add-bridge-fallback D7, D9)', () => {
+    const turnRow = (n: number, over: Partial<BatchJobRow> = {}): BatchJobRow =>
+      open(`job-${String(n)}`, { bridgeTurnId: 'job-1', bridgeAttempt: n, ...over });
+    const ended = { status: 'expired', terminalAt: new Date() } as const;
+
+    it('keeps its pending clock from arrival: the hop neither restarts nor extends the hold', async () => {
+      const r = rig();
+      r.rows.set('job-1', turnRow(1));
+      const h = hold();
+      const run = start(r, attachHandoff(), h, ctx());
+      await tick(r.rt.nonstreamHoldMs - 1_000);
+      r.rows.set('job-1', turnRow(1, { ...ended, bridgeClosedAt: new Date() }));
+      r.rows.set('job-2', turnRow(2));
+      r.bus.publish({ jobId: 'job-1', kind: 'finished' });
+      await tick(999);
+      expect(run.settled()).toBeNull();
+      await tick(1);
+      expect(errorOf(run.settled()).code).toBe('batch_pending');
+      // One header for the whole hold: the turn's first job, never the head's own.
+      expect(h.set).toEqual(['job-1']);
+    });
+
+    it('a stream whose preamble went out ends in one error when the turn ends without a result', async () => {
+      const r = rig();
+      r.rows.set('job-1', turnRow(1));
+      const h = hold(true);
+      const run = start(r, attachHandoff(), h, ctx(), 'stream');
+      await tick(100);
+      r.rows.set('job-1', turnRow(1, { ...ended, bridgeClosedAt: new Date() }));
+      r.rows.set('job-2', turnRow(2, { ...ended, bridgeClosedAt: new Date() }));
+      r.bus.publish({ jobId: 'job-1', kind: 'finished' });
+      await tick();
+      // The final attempt's own answer, thrown once (the HTTP layer writes it as one frame); no
+      // frames were ever produced, so no model was committed to and none is swapped.
+      expect(errorOf(run.settled()).code).toBe('batch_expired');
+      expect(r.submitOne).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 
@@ -701,7 +749,7 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       );
       const run = start(r, claimHandoff(), hold(), ctx());
       await tick(r.rt.wakePollMs * 3);
-      expect(r.findById).not.toHaveBeenCalled(); // no row read while its own submission runs
+      expect(r.turnHead).not.toHaveBeenCalled(); // no row read while its own submission runs
       refuse();
       await tick();
       expect(errorOf(run.settled())).toBe(refusal);
@@ -776,7 +824,7 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       const run = start(r, attachHandoff(), hold(), ctx({ signal: abort.signal }));
       await tick();
       expect(run.settled()).not.toBeNull();
-      expect(r.findById).not.toHaveBeenCalled();
+      expect(r.turnHead).not.toHaveBeenCalled();
     });
 
     it('a client abort leaves the claim running: the create is never aborted by the attempt', async () => {
@@ -831,7 +879,7 @@ describe('BridgeService bounded wait (add-batch-bridge task 7.1, design D11)', (
       await tick();
       expect(errorOf(run.settled()).code).toBe('batch_pending');
       expect(h.set).toEqual([]);
-      expect(r.findById).not.toHaveBeenCalled();
+      expect(r.turnHead).not.toHaveBeenCalled();
     });
 
     it('a rejected waiter registers nothing and leaves no timer behind', async () => {

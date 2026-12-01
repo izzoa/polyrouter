@@ -5,7 +5,7 @@
 // and the golden suite; this is the wiring around it.
 import { getAdapter, type BatchItemOutcome, type RouteTier } from '@polyrouter/data-plane';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
 import { bridgedCustomId } from '../batch/bridged-outcome';
 import type { BatchService } from '../batch/batch.service';
@@ -23,6 +23,7 @@ const TIER: RouteTier = {
   key: 'night',
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
+  bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
 };
 const JOB = 'job-1';
 const TOKEN = bridgedCustomId(JOB);
@@ -38,6 +39,9 @@ const terminal = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
     failedCount: 0,
     cancelRequested: false,
     bridgeClosedAt: null,
+    bridgeTurnId: null,
+    bridgeHopDueAt: null,
+    bridgeDeadlineAt: null,
     bridgeEchoUnverified: false,
     bridgeSlot: 0,
     resultsExpireAt: null,
@@ -75,6 +79,9 @@ interface Rig {
   readonly stamp: jest.Mock<Promise<boolean>, [Principal, string]>;
   readonly awaitCreates: jest.Mock<Promise<boolean>, [number]>;
   readonly drainListeners: Array<() => void>;
+  readonly bus: InProcessBridgeWakeBus;
+  /** The conditional end of a hop-due turn: the owner's cancel must never reach it. */
+  readonly endHopDue: jest.Mock;
 }
 
 function rig(
@@ -105,10 +112,20 @@ function rig(
   const stamp = jest.fn<Promise<boolean>, [Principal, string]>(() =>
     opts.stampFails === true ? Promise.reject(new Error('db down')) : Promise.resolve(true),
   );
+  const endHopDue = jest.fn(() => Promise.resolve(null));
   const db = {
-    batchJobs: { findById: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null) },
     providers: { findById: () => Promise.resolve({ id: 'prov-1' }) },
-    bridge: { lookupOpen: () => Promise.resolve([]), stampDelivered: stamp },
+    bridge: {
+      lookupOpen: () => Promise.resolve([]),
+      stampDelivered: stamp,
+      endHopDue,
+      turnHead: (_p: Principal, turnId: string) =>
+        Promise.resolve(
+          [...rows.values()]
+            .filter((row) => (row.bridgeTurnId ?? row.id) === turnId)
+            .sort((a, b) => (b.bridgeAttempt ?? 1) - (a.bridgeAttempt ?? 1))[0] ?? null,
+        ),
+    },
   } as unknown as PersistencePort;
   const awaitCreates = jest.fn<Promise<boolean>, [number]>(() => Promise.resolve(true));
   const batch = {
@@ -127,8 +144,21 @@ function rig(
         },
       }),
   } as unknown as BatchService;
-  const svc = new BridgeService(db, rt, batch, registry, new InProcessBridgeWakeBus(), drain);
-  return { svc, registry, rt, rows, heldAtRead, reads, stamp, awaitCreates, drainListeners };
+  const bus = new InProcessBridgeWakeBus();
+  const svc = new BridgeService(db, rt, batch, registry, bus, drain);
+  return {
+    svc,
+    registry,
+    rt,
+    rows,
+    heldAtRead,
+    reads,
+    stamp,
+    awaitCreates,
+    drainListeners,
+    bus,
+    endHopDue,
+  };
 }
 
 interface Hold {
@@ -359,6 +389,230 @@ describe('BridgeService delivery wiring (tasks 9.1, 9.2, 10.1)', () => {
       expect(r.reads.count).toBe(0);
       expect(h.finish).toHaveLength(0);
       expect(h.set).toEqual([JOB, null]);
+    });
+  });
+
+  describe('a turn of several attempts (add-bridge-fallback D7, D9)', () => {
+    /** Attempt `n` of the turn whose first job is `job-1`. */
+    const attemptRow = (n: number, over: Partial<BatchJobRow> = {}): BatchJobRow =>
+      terminal({ id: `job-${String(n)}`, bridgeTurnId: JOB, bridgeAttempt: n, ...over });
+    const superseded = (n: number): BatchJobRow =>
+      attemptRow(n, { status: 'expired', completedCount: 0, bridgeClosedAt: new Date() });
+    /** Two superseded attempts and a third, the head, as `over` says it ended or runs. */
+    const threeAttempts = (r: Rig, over: Partial<BatchJobRow>): BatchJobRow => {
+      const head = attemptRow(3, over);
+      for (const row of [superseded(1), superseded(2), head]) r.rows.set(row.id, row);
+      return head;
+    };
+    const THIRD = bridgedCustomId('job-3');
+    const noItem = { completedCount: 0, failedCount: 0 } as const;
+    const running = { ...noItem, status: 'in_progress', terminalAt: null } as const;
+    const pollOnce = ctx({ headers: { 'x-polyrouter-bridge-hold': '0' } });
+
+    it.each<[string, Partial<BatchJobRow>, BatchItemOutcome[], number | 'result', string]>([
+      ['a result', {}, [item({ customId: THIRD })], 'result', ''],
+      [
+        'an item failure',
+        { completedCount: 0, failedCount: 1, bridgeClosedAt: new Date() },
+        [
+          {
+            customId: THIRD,
+            ok: false,
+            statusCode: 429,
+            kind: 'rate_limit',
+            reportedFailed: true,
+          },
+        ],
+        429,
+        'rate_limited',
+      ],
+      [
+        'a rejected create',
+        { ...noItem, status: 'failed', errorKind: 'unavailable', bridgeClosedAt: new Date() },
+        [],
+        503,
+        'upstream_unavailable',
+      ],
+      ['batch_pending', running, [], 429, 'batch_pending'],
+      ['batch_failed', { ...running, cancelRequested: true }, [], 502, 'batch_failed'],
+      [
+        'batch_expired',
+        { ...noItem, status: 'expired', bridgeClosedAt: new Date() },
+        [],
+        504,
+        'batch_expired',
+      ],
+      ['410 batch_results_expired', noItem, [], 410, 'batch_results_expired'],
+    ])(
+      "names the turn's first job on %s, the same on every answer and redelivery",
+      async (_label, over, lines, status, code) => {
+        const r = rig({ lines });
+        const head = threeAttempts(r, over);
+        const seen: Array<Array<string | null>> = [];
+        for (const delivered of [null, new Date()]) {
+          r.rows.set(head.id, { ...head, bridgeDeliveredAt: delivered });
+          const h = hold();
+          const served = r.svc.serve(attachTo(head), pollOnce, h.control);
+          if (status === 'result') {
+            await expect(served).resolves.toBeDefined();
+          } else {
+            const err = await failure(served);
+            expect(err.status).toBe(status);
+            expect(err.code).toBe(code);
+          }
+          seen.push(h.set);
+        }
+        expect(seen).toEqual([[JOB], [JOB]]);
+      },
+    );
+
+    it("names the turn's first job on a stream's headers and on the draining 503", async () => {
+      const r = rig({ lines: [item({ customId: THIRD })] });
+      const head = threeAttempts(r, {});
+      const streamed = hold();
+      await expect(
+        r.svc.serveStream(attachTo(head), ctx(), streamed.control),
+      ).resolves.toBeDefined();
+      expect(streamed.set).toEqual([JOB]);
+
+      r.rows.set(head.id, attemptRow(3, running));
+      const drained = hold();
+      const run = failure(r.svc.serve(attachTo(head), ctx(), drained.control));
+      await flush();
+      for (const listener of r.drainListeners) listener();
+      expect((await run).status).toBe(503);
+      expect(drained.set).toEqual([JOB]);
+    });
+
+    it("a stream held across a hop writes nothing at the hop, and its first model byte is the final attempt's", async () => {
+      const second = bridgedCustomId('job-2');
+      const response = getAdapter('openai').responseIn({
+        id: 'chatcmpl-2',
+        object: 'chat.completion',
+        created: 1,
+        model: 'm-b',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: 'from b' }, finish_reason: 'stop' },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+      const r = rig({ lines: [item({ customId: second, response })] });
+      const first = attemptRow(1, running);
+      r.rows.set(first.id, first);
+      const h = hold();
+      let frames: AsyncGenerator<string> | undefined;
+      const run = r.svc.serveStream(attachTo(first), ctx(), h.control).then((f) => {
+        frames = f;
+      });
+      await flush();
+
+      // The hop: attempt 1 ends, its claim moves to attempt 2.
+      r.rows.set(first.id, superseded(1));
+      r.rows.set('job-2', attemptRow(2, running));
+      r.bus.publish({ jobId: first.id, kind: 'finished' });
+      await flush();
+      await flush();
+      // Nothing happened for the client: no frames, no error, the same header, still one waiter.
+      expect(frames).toBeUndefined();
+      expect(h.set).toEqual([JOB]);
+      expect(r.registry.hasLiveWaiter(JOB)).toBe(true);
+      expect(r.reads.count).toBe(0);
+
+      // The waiter moved its watch: only attempt 2's own wake reaches it now.
+      r.rows.set('job-2', attemptRow(2));
+      r.bus.publish({ jobId: 'job-2', kind: 'finished' });
+      await run;
+      const written: string[] = [];
+      for await (const frame of frames!) written.push(frame);
+      expect(written.join('')).toContain('from b');
+      expect(written.join('')).not.toContain('delivered');
+      expect(written[0]).toContain('chatcmpl-2');
+      expect(h.set).toEqual([JOB]);
+    });
+
+    it("answers the owner's cancel of the head before any hop", async () => {
+      const r = rig();
+      const head = attemptRow(1, {
+        ...noItem,
+        status: 'expired',
+        cancelRequested: true,
+        bridgeHopDueAt: new Date(),
+      });
+      r.rows.set(head.id, head);
+      const handoff = new BridgeRequired<BridgeHandoff>({
+        kind: 'attach',
+        tier: TIER,
+        job: head,
+        decision: { action: 'attach', row: head },
+        request: getAdapter('openai').requestIn({
+          model: 'night',
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+        chars: 20,
+      });
+      const err = await failure(r.svc.serve(handoff, ctx(), hold().control));
+      expect([err.status, err.code, err.headers['x-should-retry']]).toEqual([
+        502,
+        'batch_failed',
+        'false',
+      ]);
+      expect(err.headers['retry-after']).toBeUndefined();
+      // No gate was read and nothing was ended: the cancel came first.
+      expect(r.endHopDue).not.toHaveBeenCalled();
+    });
+
+    it('a head cancelling at its deadline with no owner cancel is waited on, never answered batch_failed', async () => {
+      const r = rig();
+      const head = attemptRow(1, {
+        ...running,
+        status: 'cancelling',
+        bridgeDeadlineAt: new Date(Date.now() - 60_000),
+      });
+      r.rows.set(head.id, head);
+      const err = await failure(r.svc.serve(attachTo(head), pollOnce, hold().control));
+      expect(err.code).toBe('batch_pending');
+    });
+
+    it.each<[string, Partial<BatchJobRow>]>([
+      ['with no item reads as an expiry', { ...noItem, bridgeClosedAt: new Date() }],
+      ['that still settled an item delivers it', {}],
+    ])("a cancelled head the deadline cut %s, not the owner's cancel", async (_label, over) => {
+      const r = rig();
+      const head = attemptRow(1, {
+        status: 'cancelled',
+        bridgeDeadlineAt: new Date(Date.now() - 60_000),
+        ...over,
+      });
+      r.rows.set(head.id, head);
+      const served = r.svc.serve(attachTo(head), ctx(), hold().control);
+      if (head.completedCount > 0) {
+        await expect(served).resolves.toBeDefined();
+        return;
+      }
+      const err = await failure(served);
+      expect([err.status, err.code, err.headers['x-should-retry']]).toEqual([
+        504,
+        'batch_expired',
+        'true',
+      ]);
+      expect(err.headers['retry-after']).toBe(String(r.rt.retryAfterS));
+    });
+
+    it('a head older than one already seen is a discarded attempt: batch_pending naming no job', async () => {
+      const r = rig();
+      const head = attemptRow(2, running);
+      r.rows.set(JOB, superseded(1));
+      r.rows.set(head.id, head);
+      const h = hold();
+      const run = failure(r.svc.serve(attachTo(head), ctx(), h.control));
+      await flush();
+      // Another attempt's refused hop discarded the row: the turn's head falls back to attempt 1.
+      r.rows.delete(head.id);
+      r.bus.publish({ jobId: head.id, kind: 'discarded' });
+      const err = await run;
+      expect(err.code).toBe('batch_pending');
+      expect(h.set).toEqual([JOB, null]);
+      expect(r.reads.count).toBe(0);
     });
   });
 

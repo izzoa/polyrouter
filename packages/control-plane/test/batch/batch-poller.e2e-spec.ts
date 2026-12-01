@@ -840,6 +840,8 @@ describe('cached and failed batch items — add-batch-cache-pricing', () => {
     const settled = await jobOf(t, id);
     expect(settled.status).toBe('completed');
     expect(settled).toMatchObject({ completedCount: 2, failedCount: 2 });
+    // Only a BRIDGED job records its failed item's kind: a completed `/v1/batches` job none.
+    expect(settled.errorKind).toBeNull();
     const [a, b, c, d] = await Promise.all(['A', 'B', 'C', 'D'].map((k) => rowFor(t, id, k)));
 
     // A: the snapshot math over all three components, non-null.
@@ -1436,5 +1438,372 @@ describe('the bridged poll lane — add-batch-bridge task 8.2', () => {
       [old.job.id],
     );
     expect(digest.rows[0]!.held).toBe(false);
+  }, 120_000);
+});
+
+// add-bridge-fallback tasks 7.1 to 7.3: what the lane does to a bridged attempt's turn at its
+// terminal transition, and the cancel at an attempt's deadline. No request is held: each one has
+// answered `batch_pending` before the job is settled, so any hop would have to be the poller's,
+// and it holds no body to make one.
+describe('the walk at the lane (add-bridge-fallback)', () => {
+  let h: BatchHarness;
+  let server: App;
+  let poller: BatchPoller;
+  let laneQueue: Queue;
+  let laneConnection: ReturnType<BatchHarness['redis']['duplicate']>;
+  const userIds: string[] = [];
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withPoller: true, withBridge: true, bridgePollMs: 1_000 });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    poller = h.poller!;
+    laneConnection = h.redis.duplicate({ maxRetriesPerRequest: null });
+    laneConnection.on('error', () => {});
+    laneQueue = new Queue(BRIDGE_QUEUE_NAME, { connection: laneConnection });
+    // Only the tests drive the lane: its scheduler is removed and any running occurrence ends.
+    await eventually(async () => {
+      await laneQueue.removeJobScheduler(BRIDGE_SCHEDULER_ID);
+      const c = await laneQueue.getJobCounts('active', 'waiting', 'delayed');
+      return (c['active'] ?? 0) + (c['waiting'] ?? 0) + (c['delayed'] ?? 0) === 0;
+    }, 'the lane to go idle');
+  }, 90_000);
+
+  afterAll(async () => {
+    await laneQueue.close();
+    laneConnection.disconnect();
+    await h.close(userIds);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  /**
+   * A bridged request on a tier of `entries` reserved entries (positions 0, 1, ...), whose first
+   * attempt exists upstream and whose caller has already been answered.
+   */
+  async function attemptOn(
+    label: string,
+    entries: number,
+    shape: 'or' | 'oai' = 'or',
+    model = `${label}-a`,
+  ) {
+    const t = await bridgeTenant(h, userIds, label, { budget: { amount: 100 } });
+    const tier = await addTier(h, t, { tier: `t-${label}`, shape, model });
+    const chain = [tier.modelId];
+    for (let n = 1; n < entries; n += 1) {
+      const next = await addTier(h, t, {
+        tier: `t-${label}-${String(n)}`,
+        shape,
+        model: `${label}-${String(n)}`,
+      });
+      chain.push(next.modelId);
+    }
+    const tierRow = (await h.port.tiers.list(t.principal)).find((x) => x.key === tier.tier)!;
+    await h.port.routingEntries.replaceForTier(
+      t.principal,
+      tierRow.id,
+      chain.map((modelId) => ({ modelId, mode: 'batch' as const })),
+    );
+    await bridgePost(server, t, 'openai', wire('openai', tier.tier), SUBMISSION_HOLD);
+    const job = await eventually(async () => {
+      const [made] = await bridgeJobsOf(h, t);
+      return made !== undefined && (made.upstreamBatchId !== null || model.includes('createlost'))
+        ? made
+        : null;
+    }, 'the claim and create');
+    return { t, tier, tierId: tierRow.id, job };
+  }
+
+  const reread = (t: Tenant, id: string): Promise<BatchJobRow> => bridgeJobOf(h, t, id);
+  const rowsOf = async (t: Tenant, jobId: string) =>
+    (await h.port.requestLogs.list(t.principal)).filter((r) => r.batchId === jobId);
+
+  /** The upstream completes the job's one item as a failure with this status. */
+  async function failItem(t: Tenant, jobId: string, code: number): Promise<void> {
+    const upstream = await stubOf(h, t, jobId);
+    completeStubBatch(upstream, {
+      results: [
+        {
+          custom_id: upstream.requests[0]!.custom_id,
+          response: null,
+          error: { code, message: 'stub item failure' },
+        },
+      ],
+    });
+  }
+
+  const dueNow = (jobId: string) =>
+    h.pool.query(
+      `UPDATE batch_job SET bridge_deadline_at = now() - interval '1 second' WHERE id = $1`,
+      [jobId],
+    );
+
+  /** Counts the upstream cancels the lane sends. */
+  function countCancels(): { calls: () => number } {
+    let calls = 0;
+    const svc = h.app.get(BatchService);
+    const real = svc.batchFor.bind(svc);
+    jest.spyOn(svc, 'batchFor').mockImplementation(async (principal, provider) => {
+      const inner = await real(principal, provider);
+      return {
+        ...inner,
+        cancel: (id, ctx) => {
+          calls += 1;
+          return inner.cancel(id, ctx);
+        },
+      };
+    });
+    return { calls: () => calls };
+  }
+
+  it('leaves a walking failure hop-due: claim open, nothing recorded, the reservation released, the tier covered to the turn deadline', async () => {
+    const { t, tierId, job } = await attemptOn('walk-due', 2);
+    const spendKey = h.counter.key(
+      t.userId,
+      'global',
+      'global',
+      'month',
+      periodInfo('month', new Date()).periodId,
+      'notional',
+    );
+    const pending = async () => (await h.counter.readWithPending([spendKey]))[0]!.pending;
+    expect(await pending()).toBeGreaterThan(0);
+    await failItem(t, job.id, 429);
+    // A claim TTL below the turn total, and a hint that has run down: only the turn's deadline
+    // can raise it this far.
+    const rt = h.app.get(BRIDGE_RUNTIME) as { claimTtlMs: number };
+    const ttl = rt.claimTtlMs;
+    rt.claimTtlMs = 60_000;
+    await h.pool.query(`UPDATE batch_job SET completion_window_ms = 1000 WHERE id = $1`, [job.id]);
+    await h.pool.query(`UPDATE tier SET bridge_drain_until = NULL WHERE id = $1`, [tierId]);
+    try {
+      await poller.sweepBridged();
+    } finally {
+      rt.claimTtlMs = ttl;
+    }
+    const done = await reread(t, job.id);
+    expect(done).toMatchObject({
+      status: 'completed',
+      failedCount: 1,
+      errorKind: 'rate_limit',
+      bridgeClosedAt: null,
+    });
+    expect(done.bridgeHopDueAt?.getTime()).toBe(done.terminalAt!.getTime());
+    expect(await rowsOf(t, job.id)).toEqual([]);
+    expect(await pending()).toBe(0);
+    const hint = (await h.port.tiers.list(t.principal)).find((x) => x.id === tierId)!;
+    expect(hint.bridgeDrainUntil!.getTime()).toBeGreaterThanOrEqual(
+      done.submittedAt.getTime() + bridgeDefaults.turnTotalMs,
+    );
+    // The poller submits no hop: the turn still has its one job.
+    await poller.sweepBridged();
+    expect(await bridgeJobsOf(h, t)).toHaveLength(1);
+  }, 120_000);
+
+  it('reads the next entry by position: an owner who deleted the middle entry still leaves one to walk to', async () => {
+    const { t, tierId, job } = await attemptOn('walk-deleted', 3);
+    await h.pool.query(`DELETE FROM routing_entry WHERE tier_id = $1 AND position = 1`, [tierId]);
+    await failItem(t, job.id, 429);
+    await poller.sweepBridged();
+    expect((await reread(t, job.id)).bridgeHopDueAt).not.toBeNull();
+  }, 120_000);
+
+  it('closes the claim at once when the same failure is on the last entry, and records it', async () => {
+    const { t, job } = await attemptOn('walk-last', 2);
+    await h.pool.query(`UPDATE batch_job SET bridge_entry_position = 1 WHERE id = $1`, [job.id]);
+    await failItem(t, job.id, 429);
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done).toMatchObject({ errorKind: 'rate_limit', bridgeHopDueAt: null });
+    expect(done.bridgeClosedAt).not.toBeNull();
+    expect((await rowsOf(t, job.id)).map((r) => r.status)).toEqual(['error']);
+  }, 120_000);
+
+  it('never stamps a request-class failure or a result', async () => {
+    const bad = await attemptOn('walk-bad', 2);
+    await failItem(bad.t, bad.job.id, 400);
+    const ok = await attemptOn('walk-ok', 2);
+    completeStubBatch(await stubOf(h, ok.t, ok.job.id));
+    await poller.sweepBridged();
+    const badRow = await reread(bad.t, bad.job.id);
+    // Deterministic: redelivered, so its claim stays on the fixed windows.
+    expect(badRow).toMatchObject({
+      errorKind: 'bad_request',
+      bridgeHopDueAt: null,
+      bridgeClosedAt: null,
+    });
+    expect((await rowsOf(bad.t, bad.job.id)).map((r) => r.status)).toEqual(['error']);
+    const okRow = await reread(ok.t, ok.job.id);
+    expect(okRow).toMatchObject({
+      status: 'completed',
+      completedCount: 1,
+      errorKind: null,
+      bridgeHopDueAt: null,
+      bridgeClosedAt: null,
+    });
+    expect((await rowsOf(ok.t, ok.job.id)).map((r) => r.status)).toEqual(['success']);
+  }, 120_000);
+
+  it('never walks an attempt the owner cancelled, whatever it then completes', async () => {
+    const { t, job } = await attemptOn('walk-cancel', 2);
+    const res = await request(server)
+      .post(`/v1/batches/${job.id}/cancel`)
+      .set('Authorization', `Bearer ${t.key}`);
+    expect(res.status).toBe(202);
+    await failItem(t, job.id, 429);
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done).toMatchObject({
+      status: 'cancelled',
+      cancelRequested: true,
+      errorKind: null,
+      bridgeHopDueAt: null,
+      bridgeClosedAt: null,
+    });
+    expect(await rowsOf(t, job.id)).toHaveLength(1);
+  }, 120_000);
+
+  it('ends the turn when less than the hop floor is left of it', async () => {
+    const { t, job } = await attemptOn('walk-floor', 2);
+    await backdate(h, job.id, bridgeDefaults.turnTotalMs - bridgeDefaults.hopMinRemainingMs / 2);
+    await failItem(t, job.id, 429);
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done.bridgeHopDueAt).toBeNull();
+    expect(done.bridgeClosedAt).not.toBeNull();
+    expect(await rowsOf(t, job.id)).toHaveLength(1);
+  }, 120_000);
+
+  it('closes a turn nobody came back for, at its deadline, submitting nothing', async () => {
+    const { t, job } = await attemptOn('walk-abandoned', 2);
+    await failItem(t, job.id, 429);
+    await poller.sweepBridged();
+    expect((await reread(t, job.id)).bridgeHopDueAt).not.toBeNull();
+    await backdate(h, job.id, bridgeDefaults.turnTotalMs);
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done.bridgeHopDueAt).toBeNull();
+    expect(done.bridgeClosedAt).not.toBeNull();
+    expect(await bridgeJobsOf(h, t)).toHaveLength(1);
+  }, 120_000);
+
+  it('never makes an ambiguous create hop-due once its claim was released', async () => {
+    const { t, job } = await attemptOn('walk-lost', 2, 'oai', 'walk-lost-createlost');
+    expect(job.upstreamBatchId).toBeNull();
+    await backdate(h, job.id, bridgeDefaults.submissionUnknownMs + 60_000);
+    await poller.sweepBridged();
+    await poller.sweepBridged();
+    expect((await reread(t, job.id)).bridgeClosedAt).not.toBeNull();
+    // Past the reconciliation window the poller ends it.
+    await backdate(h, job.id, 7 * 3_600_000);
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done.status).toBe('failed');
+    expect(done.bridgeHopDueAt).toBeNull();
+  }, 120_000);
+
+  it('cancels a due attempt upstream, again after an in-progress poll, without recording an owner cancel or closing its claim', async () => {
+    const due = await attemptOn('cut-due', 2);
+    const early = await attemptOn('cut-early', 2);
+    const cancels = countCancels();
+    await dueNow(due.job.id);
+    await poller.sweepBridged();
+    const cut = await reread(due.t, due.job.id);
+    expect(cut).toMatchObject({
+      status: 'cancelling',
+      cancelRequested: false,
+      bridgeClosedAt: null,
+      bridgeHopDueAt: null,
+    });
+    expect((await stubOf(h, due.t, due.job.id)).cancel_initiated).toBe(true);
+    expect((await stubOf(h, early.t, early.job.id)).cancel_initiated).toBe(false);
+    expect(cancels.calls()).toBe(1);
+
+    // An upstream that answers `in_progress` resets the row's status; the cancel goes again.
+    (await stubOf(h, due.t, due.job.id)).status = 'in_progress';
+    await h.pool.query(`UPDATE batch_job SET status = 'in_progress' WHERE id = $1`, [due.job.id]);
+    await poller.sweepBridged();
+    expect(cancels.calls()).toBe(2);
+    expect((await reread(due.t, due.job.id)).status).toBe('cancelling');
+    // The turn waits on the provider's own terminal state: still one job.
+    expect(await bridgeJobsOf(h, due.t)).toHaveLength(1);
+
+    // The cancel confirms with no item: the bridge's own kind, hop-due, nothing recorded.
+    (await stubOf(h, due.t, due.job.id)).status = 'cancelled';
+    await poller.sweepBridged();
+    const done = await reread(due.t, due.job.id);
+    expect(done).toMatchObject({
+      status: 'cancelled',
+      cancelRequested: false,
+      errorKind: 'bridge_deadline',
+      bridgeClosedAt: null,
+    });
+    expect(done.bridgeHopDueAt).not.toBeNull();
+    expect(await rowsOf(due.t, due.job.id)).toEqual([]);
+  }, 120_000);
+
+  it('ends a final attempt cut at its deadline as an unbilled error with its claim closed, and keeps a natural expiry natural', async () => {
+    const last = await attemptOn('cut-last', 1);
+    const expired = await attemptOn('cut-expired', 1);
+    await dueNow(last.job.id);
+    await dueNow(expired.job.id);
+    await poller.sweepBridged();
+    (await stubOf(h, last.t, last.job.id)).status = 'cancelled';
+    (await stubOf(h, expired.t, expired.job.id)).status = 'expired';
+    await poller.sweepBridged();
+    const done = await reread(last.t, last.job.id);
+    expect(done).toMatchObject({ status: 'cancelled', errorKind: 'bridge_deadline' });
+    expect(done.bridgeClosedAt).not.toBeNull();
+    const [row] = await rowsOf(last.t, last.job.id);
+    expect(row).toMatchObject({
+      status: 'error',
+      errorKind: 'bridge_deadline',
+      billed: false,
+      cost: 0,
+    });
+    expect(await reread(expired.t, expired.job.id)).toMatchObject({
+      status: 'expired',
+      errorKind: null,
+    });
+  }, 120_000);
+
+  it("records an owner's cancel of an attempt already cancelling at its deadline, which then never walks", async () => {
+    const { t, job } = await attemptOn('cut-owner', 2);
+    await dueNow(job.id);
+    await poller.sweepBridged();
+    expect((await reread(t, job.id)).status).toBe('cancelling');
+    const res = await request(server)
+      .post(`/v1/batches/${job.id}/cancel`)
+      .set('Authorization', `Bearer ${t.key}`);
+    expect(res.status).toBe(202);
+    expect((await reread(t, job.id)).cancelRequested).toBe(true);
+    (await stubOf(h, t, job.id)).status = 'cancelled';
+    await poller.sweepBridged();
+    const done = await reread(t, job.id);
+    expect(done).toMatchObject({
+      status: 'cancelled',
+      errorKind: null,
+      bridgeHopDueAt: null,
+      bridgeClosedAt: null,
+    });
+    expect((await rowsOf(t, job.id)).map((r) => r.status)).toEqual(['cancelled']);
+  }, 120_000);
+
+  it('sends no cancel for an id it may not own, or for a job that has none', async () => {
+    const unverified = await attemptOn('cut-echo', 2);
+    const noId = await attemptOn('cut-noid', 2, 'oai', 'cut-noid-createlost');
+    await h.pool.query(`UPDATE batch_job SET bridge_echo_unverified = true WHERE id = $1`, [
+      unverified.job.id,
+    ]);
+    const cancels = countCancels();
+    await dueNow(unverified.job.id);
+    await dueNow(noId.job.id);
+    await poller.sweepBridged();
+    expect(cancels.calls()).toBe(0);
+    expect((await stubOf(h, unverified.t, unverified.job.id)).cancel_initiated).toBe(false);
+    expect((await reread(unverified.t, unverified.job.id)).status).not.toBe('cancelling');
+    expect((await reread(noId.t, noId.job.id)).status).not.toBe('cancelling');
   }, 120_000);
 });

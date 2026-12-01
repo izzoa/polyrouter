@@ -46,6 +46,8 @@ export async function loadRoutingSnapshot(
       // value fails closed to today's refusal rather than opting a tier in.
       interactiveMode: t.interactiveMode === 'bridge' ? 'bridge' : 'refuse',
       bridgeDrainUntil: t.bridgeDrainUntil ?? null,
+      // add-bridge-fallback: NOT NULL with a default in the database, and on the same read.
+      bridgeAttemptDeadlineMs: t.bridgeAttemptDeadlineMs,
     })),
     entriesByTierId,
     rules: rules.map((r) => ({

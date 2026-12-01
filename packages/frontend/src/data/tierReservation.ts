@@ -43,8 +43,10 @@ export interface TierReservation {
    * one too. */
   firstReserved: TierEntryDto | null;
   /** The model ids of every reserved entry AFTER `firstReserved`, in position
-   * order: a batch never walks to them and interactive requests skip them, so each
-   * row carries a "Not used" note. Empty when fewer than two entries are reserved. */
+   * order: a batch never walks to them, and interactive requests skip them too, so each
+   * row carries a "Not used" note. While the tier's batch bridge is active the bridge does
+   * walk to them (add-bridge-fallback), and the card words each such row as a fallback
+   * instead. Empty when fewer than two entries are reserved. */
   laterReserved: string[];
   /** The implicit Layer-0 paths that reach this tier and are therefore REFUSED. Empty
    * unless `batchOnly` (a tier that serves is never a caution), and empty for a tier

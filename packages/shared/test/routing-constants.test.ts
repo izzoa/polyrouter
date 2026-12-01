@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { batchReservedEntries, isWhollyBatchReserved } from '../src/routing-constants';
+import { turnOf } from '../src/batch-jobs';
+import {
+  batchReservedEntries,
+  isWhollyBatchReserved,
+  nextBatchReservedEntry,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
+} from '../src/routing-constants';
 import * as root from '../src';
 import * as server from '../src/server';
 
@@ -134,5 +142,110 @@ describe('batchReservedEntries (prepare-bridge-seams)', () => {
   it('is exported from the root and the server entrypoints as the same function', () => {
     expect(root.batchReservedEntries).toBe(batchReservedEntries);
     expect(server.batchReservedEntries).toBe(batchReservedEntries);
+  });
+});
+
+/** add-bridge-fallback task 2.1 — the walk's candidate rule: the next reserved entry above a
+ * POSITION, over the chain as stored now. */
+describe('nextBatchReservedEntry (add-bridge-fallback)', () => {
+  type Entry = { mode: 'any' | 'batch'; position: number; id: string };
+  const e = (mode: 'any' | 'batch', position: number): Entry => ({
+    mode,
+    position,
+    id: `${mode}@${position}`,
+  });
+  const any0 = e('any', 0);
+  const b2 = e('batch', 2);
+  const b3 = e('batch', 3);
+  const any4 = e('any', 4);
+  const orders: readonly (readonly Entry[])[] = [
+    [any0, b2, b3, any4],
+    [b3, any4, b2, any0],
+    [any4, b3, any0, b2],
+    [b2, any0, any4, b3],
+  ];
+  const answer = (list: readonly Entry[], after: number | null) =>
+    nextBatchReservedEntry(list, after)?.id ?? null;
+  const answers = (list: readonly Entry[]) => [null, 2, 3, 1].map((after) => answer(list, after));
+
+  it('answers by position, not by index, in whatever order storage returned the chain', () => {
+    for (const order of orders) {
+      expect(answers(order)).toEqual(['batch@2', 'batch@3', null, 'batch@2']);
+    }
+  });
+
+  it('starts at the first reserved entry, which may sit at position 0', () => {
+    expect(answer([e('batch', 1), e('batch', 0)], null)).toBe('batch@0');
+    expect(answer([e('batch', 1), e('batch', 0)], 0)).toBe('batch@1');
+  });
+
+  it('answers null for a chain with no reserved entry, and for an empty chain', () => {
+    expect(answer([e('any', 0), e('any', 1)], null)).toBeNull();
+    expect(answer([e('any', 0), e('any', 1)], 0)).toBeNull();
+    expect(answer([], null)).toBeNull();
+  });
+
+  it('a deleted entry changes only the answers whose position it occupied', () => {
+    expect(answers([any0, b3, any4])).toEqual(['batch@3', 'batch@3', null, 'batch@3']);
+    // Past a deleted position with a LOWER entry still stored: the walk goes up, never back.
+    expect(answer([e('batch', 0), b3], 2)).toBe('batch@3');
+  });
+
+  it('an inserted entry changes only the answers whose position it occupies', () => {
+    const inserted = [any0, e('batch', 1), b2, b3, any4];
+    expect(answers(inserted)).toEqual(['batch@1', 'batch@3', null, 'batch@2']);
+  });
+
+  it('returns the caller entry itself and leaves the input untouched', () => {
+    const input = [any4, b3, any0, b2];
+    const before = input.map((x) => ({ ...x }));
+    expect(nextBatchReservedEntry(input, 2)).toBe(b3);
+    expect(input).toEqual(before);
+    expect(nextBatchReservedEntry(Object.freeze([b3, b2]), null)).toBe(b2);
+  });
+
+  it('is exported from the root and the server entrypoints as the same function', () => {
+    expect(root.nextBatchReservedEntry).toBe(nextBatchReservedEntry);
+    expect(server.nextBatchReservedEntry).toBe(nextBatchReservedEntry);
+  });
+});
+
+/** add-bridge-fallback task 2.1 — a pre-walk row reads as its own single-attempt turn. */
+describe('turnOf (add-bridge-fallback)', () => {
+  it('is the row turn id when it has one, else the row own id', () => {
+    expect(turnOf({ id: 'job-2', bridgeTurnId: 'job-1' })).toBe('job-1');
+    expect(turnOf({ id: 'job-1', bridgeTurnId: 'job-1' })).toBe('job-1');
+    expect(turnOf({ id: 'job-9', bridgeTurnId: null })).toBe('job-9');
+  });
+
+  it('is exported from the root and the server entrypoints as the same function', () => {
+    expect(root.turnOf).toBe(turnOf);
+    expect(server.turnOf).toBe(turnOf);
+  });
+});
+
+/** add-bridge-fallback task 2.2 — the tier's per-attempt deadline bounds, one source for the
+ * database CHECK, the DTO and the dashboard. */
+describe('tier bridge attempt deadline constants (add-bridge-fallback)', () => {
+  it('pins ten minutes, 24 hours and a 3 hour default inside them', () => {
+    expect(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS).toBe(600_000);
+    expect(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS).toBe(86_400_000);
+    expect(TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS).toBe(10_800_000);
+    expect(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS).toBeLessThan(
+      TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+    );
+    expect(TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS).toBeLessThanOrEqual(
+      TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+    );
+  });
+
+  it('is exported from the root and the server entrypoints', () => {
+    for (const entry of [root, server]) {
+      expect(entry.TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS).toBe(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS);
+      expect(entry.TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS).toBe(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS);
+      expect(entry.TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS).toBe(
+        TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+      );
+    }
   });
 });

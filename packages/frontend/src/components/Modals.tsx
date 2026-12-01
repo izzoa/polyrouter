@@ -29,6 +29,7 @@ const EVENT_LABELS: Record<EventType, string> = {
   request_failures_spike: 'Request failure spike',
   weekly_spend_summary: 'Weekly spend summary',
   batch_stalled: 'Batch job stalled',
+  bridge_failed: 'Batch-bridged request failed',
   test: 'Test',
 };
 

@@ -423,6 +423,12 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the bridge confirm dialog’s commit (add-batch-bridge): the dialog carries the wait, reading Turning on… with both of its buttons disabled until the PATCH settles; bridgeControl.test.tsx walks it',
   },
   {
+    key: 'pages/Routing.tsx saveAttemptDeadline',
+    cls: 'busy',
+    busyLabel: 'Saving…',
+    why: 'a bridged tier card’s deadline Save (add-bridge-fallback); Enter in its field starts the same write',
+  },
+  {
     key: 'pages/Routing.tsx app.deleteTier',
     cls: 'busy',
     busyLabel: 'Deleting…',

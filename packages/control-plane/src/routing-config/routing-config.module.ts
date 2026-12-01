@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { BridgeRuntimeModule } from '../bridge/bridge-runtime.module';
 import { DatabaseModule } from '../database/database.module';
 import { SemanticModule } from '../semantic/semantic.module';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../proxy/routing.config';
@@ -21,7 +22,9 @@ import { TiersController } from './tiers.controller';
  * preference (#20), which the proxy reads at request time; `ROUTING_CONFIG`
  * supplies the boot capability the preference is masked against. */
 @Module({
-  imports: [DatabaseModule, SemanticModule],
+  // `BridgeRuntimeModule`: the turn total a tier's per-attempt deadline is read and bounded with
+  // (add-bridge-fallback).
+  imports: [DatabaseModule, SemanticModule, BridgeRuntimeModule],
   controllers: [TiersController, RulesController, AutoLayersController, CalibrationController],
   providers: [
     RoutingConfigService,

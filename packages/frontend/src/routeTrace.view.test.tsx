@@ -383,6 +383,8 @@ describe('the inspector draws the recorded route as a trace (task 4.1)', () => {
     // chain was [A, B, C]; A was rate-limited, B skipped, and C served.
     const tier: TierDto = {
       interactiveMode: 'refuse',
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: 86_400_000,
       id: 'tier-heavy',
       key: 'heavy',
       displayName: 'Heavy',

@@ -40,15 +40,23 @@ const D21 = {
   BATCH_BRIDGE_POLL_INTERVAL_MS: 10_000,
 } as const;
 
+/** add-bridge-fallback design D13: the walk's two knobs. */
+const WALK = {
+  BRIDGE_TURN_TOTAL_MS: 86_400_000,
+  BRIDGE_HOP_MIN_REMAINING_MS: 900_000,
+} as const;
+
+const DEFAULTS = { ...D21, ...WALK };
+
 describe('bridgeConfigSchema', () => {
-  it("applies D21's defaults when nothing is set", () => {
-    expect(bridgeConfigSchema.parse({})).toEqual(D21);
+  it("applies D21's defaults, and the walk's, when nothing is set", () => {
+    expect(bridgeConfigSchema.parse({})).toEqual(DEFAULTS);
   });
 
   it('coerces string env values', () => {
-    const env = Object.fromEntries(Object.entries(D21).map(([k, v]) => [k, String(v + 1)]));
+    const env = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, String(v + 1)]));
     expect(bridgeConfigSchema.parse(env)).toEqual(
-      Object.fromEntries(Object.entries(D21).map(([k, v]) => [k, v + 1])),
+      Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, v + 1])),
     );
   });
 
@@ -78,6 +86,9 @@ describe('bridgeConfigSchema', () => {
       ['BRIDGE_MAX_HELD', 1, 0, 256, null],
       ['BRIDGE_IDENTICAL_SLOTS', 1, 0, 16, 17],
       ['BATCH_BRIDGE_POLL_INTERVAL_MS', 1_000, 999, 10_000, null],
+      ['BRIDGE_TURN_TOTAL_MS', 3_600_000, 3_599_999, 259_200_000, 259_200_001],
+      // Its ceiling is the turn total, here the default one.
+      ['BRIDGE_HOP_MIN_REMAINING_MS', 60_000, 59_999, 86_400_000, 86_400_001],
     ];
 
     it.each(edges)(
@@ -95,7 +106,7 @@ describe('bridgeConfigSchema', () => {
     });
 
     it('refuses a fractional or non-numeric value, naming the variable', () => {
-      for (const key of Object.keys(D21)) {
+      for (const key of Object.keys(DEFAULTS)) {
         expect(problemsOf({ [key]: '1.5' }).map((p) => p.variable)).toContain(key);
         expect(problemsOf({ [key]: 'lots' }).map((p) => p.variable)).toContain(key);
       }
@@ -148,6 +159,34 @@ describe('bridgeConfigSchema', () => {
     });
   });
 
+  describe("the walk's knobs (add-bridge-fallback)", () => {
+    it('the hop floor may equal the turn total and never exceed it', () => {
+      const env = (floor: number, total: number): Record<string, string> => ({
+        BRIDGE_HOP_MIN_REMAINING_MS: String(floor),
+        BRIDGE_TURN_TOTAL_MS: String(total),
+      });
+      expect(problemsOf(env(7_200_000, 7_200_000))).toEqual([]);
+      expect(problemsOf(env(7_200_001, 7_200_000))).toEqual([
+        {
+          variable: 'BRIDGE_HOP_MIN_REMAINING_MS',
+          reason: 'must be at most BRIDGE_TURN_TOTAL_MS',
+        },
+      ]);
+    });
+
+    it('a lowered total is accepted, whatever a tier stores: deadlines are clamped, not refused', () => {
+      expect(problemsOf({ BRIDGE_TURN_TOTAL_MS: '43200000' })).toEqual([]);
+    });
+
+    it('the default claim TTL and turn total coexist, and neither bounds the other', () => {
+      const defaults = bridgeConfigSchema.parse({});
+      expect(defaults.BRIDGE_CLAIM_TTL_MS).toBe(86_400_000);
+      expect(defaults.BRIDGE_TURN_TOTAL_MS).toBe(86_400_000);
+      expect(problemsOf({ BRIDGE_CLAIM_TTL_MS: '900000' })).toEqual([]);
+      expect(problemsOf({ BRIDGE_TURN_TOTAL_MS: '259200000' })).toEqual([]);
+    });
+  });
+
   describe('errors name the variable and never the value', () => {
     // A value distinct from every bound, so a leak cannot hide behind a bound's digits.
     const cases: Array<[string, string]> = [
@@ -166,6 +205,10 @@ describe('bridgeConfigSchema', () => {
       ['BRIDGE_IDENTICAL_SLOTS', '424242'],
       ['BATCH_BRIDGE_POLL_INTERVAL_MS', '424'],
       ['BRIDGE_MAX_HELD', 'secret-looking-value-424'],
+      ['BRIDGE_TURN_TOTAL_MS', '424242'],
+      ['BRIDGE_TURN_TOTAL_MS', '999999999'],
+      ['BRIDGE_HOP_MIN_REMAINING_MS', '4242'],
+      ['BRIDGE_HOP_MIN_REMAINING_MS', '98765432'],
     ];
 
     it.each(cases)('boot fails fast on %s=%s', (key, value) => {
@@ -206,6 +249,8 @@ describe('resolveBridgeRuntime', () => {
       maxHeld: 256,
       identicalSlots: 4,
       pollIntervalMs: 10_000,
+      turnTotalMs: 86_400_000,
+      hopMinRemainingMs: 900_000,
     });
   });
 
@@ -216,5 +261,16 @@ describe('resolveBridgeRuntime', () => {
     expect(runtime.maxHeld).toBe(7);
     expect(runtime.pollIntervalMs).toBe(2_500);
     expect(runtime.maxOpenPerAgent).toBe(16);
+  });
+
+  it("carries each of the walk's overrides to its own field", () => {
+    const runtime = resolveBridgeRuntime(
+      bridgeConfigSchema.parse({
+        BRIDGE_TURN_TOTAL_MS: '43200000',
+        BRIDGE_HOP_MIN_REMAINING_MS: '120000',
+      }),
+    );
+    expect(runtime.turnTotalMs).toBe(43_200_000);
+    expect(runtime.hopMinRemainingMs).toBe(120_000);
   });
 });

@@ -10,10 +10,23 @@ import {
   type RouteTier,
 } from '@polyrouter/data-plane';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
-import type { BatchPreflight, BatchService, BridgeSubmission } from '../batch/batch.service';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
+import {
+  BatchService,
+  entryRefusalOf,
+  type BridgeSubmission,
+  type EntryRefusal,
+  type PreflightItem,
+} from '../batch/batch.service';
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
-import { BridgeRequired, ProxyError } from '../proxy/proxy-errors';
+import {
+  BridgeRequired,
+  ProxyError,
+  bridgeError,
+  renderProxyError,
+  type BridgeFixedKind,
+  type ClientProtocol,
+} from '../proxy/proxy-errors';
 import { BridgePersistenceError } from './bridge-persistence-error';
 import { bridgeConfigSchema, resolveBridgeRuntime, type BridgeRuntime } from './bridge.config';
 import { BridgeService, isBridgeActive } from './bridge.service';
@@ -28,6 +41,7 @@ const TIER: RouteTier = {
   key: 'night',
   interactiveMode: 'bridge',
   bridgeDrainUntil: null,
+  bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
 };
 
 const TEXT_ONLY: BatchLimits = {
@@ -76,7 +90,11 @@ interface Rig {
   readonly svc: BridgeService;
   readonly registry: BridgeWaiterRegistry;
   readonly rt: BridgeRuntime;
-  readonly preflight: jest.Mock<Promise<BatchPreflight>, [Principal, string]>;
+  /** The judgment of ONE entry; the walk over the entries is the service's own. */
+  readonly preflight: jest.Mock<
+    Promise<EntryRefusal | null>,
+    [Principal, string, PreflightItem & { entryPosition?: number }]
+  >;
   /** The submission (task 6.1): by default it behaves as a claim that committed. */
   readonly submitOne: jest.Mock<
     Promise<unknown>,
@@ -84,15 +102,27 @@ interface Rig {
   >;
   /** The claim lookup a lost insert re-reads through. */
   readonly lookupOpen: jest.Mock<Promise<unknown[]>, unknown[]>;
-  /** The owner-scoped re-read of the row a waiter is bound to. */
-  readonly findById: jest.Mock<Promise<BatchJobRow>, [Principal, string]>;
+  /** The owner-scoped re-read of the newest row of the turn a waiter is bound to. */
+  readonly turnHead: jest.Mock<Promise<BatchJobRow>, [Principal, string]>;
   /** Every method the fake port exposes was spied: none may run on a refusal. */
   readonly portCalls: string[];
   readonly batch: { enabled: boolean };
 }
 
+/** What one reserved entry offers: its batch limits (null: no seam), its catalog cap, and whether
+ * its ceiling is unbounded under a `block` budget. */
+interface EntrySpec {
+  readonly limits?: BatchLimits | null;
+  readonly cap?: number | null;
+  readonly unbounded?: boolean;
+}
+
 function rig(
-  opts: { maxHeld?: number; limits?: BatchLimits | null; cap?: number | null } = {},
+  opts: EntrySpec & {
+    maxHeld?: number;
+    /** Per entry position; a position not listed uses the rig's own facts. */
+    entries?: Record<number, EntrySpec>;
+  } = {},
 ): Rig {
   // A short hold and poll, so a waiter whose job never finishes ends in tens of milliseconds
   // instead of the 50 s default (these are plain objects: the schema's floors do not apply).
@@ -108,12 +138,15 @@ function rig(
   // A Proxy that records ANY access: the admission gates must not touch the port at all. The
   // one accessor a lost claim insert re-reads through is real.
   // The bound row's re-read is the waiter's own: it answers an open, running job.
-  const findById = jest.fn((_p: Principal, id: string) =>
+  const turnHead = jest.fn((_p: Principal, id: string) =>
     Promise.resolve({
       id,
       status: 'in_progress',
       cancelRequested: false,
       bridgeClosedAt: null,
+      bridgeTurnId: null,
+      bridgeHopDueAt: null,
+      bridgeDeadlineAt: null,
     } as unknown as BatchJobRow),
   );
   const db = new Proxy(
@@ -121,17 +154,25 @@ function rig(
     {
       get: (_t, name) => {
         portCalls.push(String(name));
-        if (name === 'bridge') return { lookupOpen };
-        if (name === 'batchJobs') return { findById };
+        if (name === 'bridge') return { lookupOpen, turnHead };
         return undefined;
       },
     },
   ) as unknown as PersistencePort;
-  const preflight = jest.fn((_p: Principal, _field: string) =>
-    Promise.resolve<BatchPreflight>({
-      limits: opts.limits === undefined ? MULTIMODAL : opts.limits,
-      maxOutputTokens: opts.cap === undefined ? null : opts.cap,
-    }),
+  // One entry's judgment by the service's own pure rule, over the facts the case gives it.
+  const preflight = jest.fn(
+    (_p: Principal, _field: string, item: PreflightItem & { entryPosition?: number }) => {
+      const spec: EntrySpec = opts.entries?.[item.entryPosition ?? 0] ?? opts;
+      const reason = entryRefusalOf({
+        limits: spec.limits === undefined ? MULTIMODAL : spec.limits,
+        request: item.request,
+        maxOutputTokens: spec.cap === undefined ? null : spec.cap,
+      });
+      if (reason !== null) return Promise.resolve<EntryRefusal | null>({ reason });
+      return Promise.resolve<EntryRefusal | null>(
+        spec.unbounded === true ? { reason: 'unbounded' } : null,
+      );
+    },
   );
   const submitOne = jest.fn<
     Promise<unknown>,
@@ -142,7 +183,16 @@ function rig(
     opts.claim.onCommitted(JOB);
     return Promise.resolve({ row: JOB });
   });
-  const batch = { enabled: true, preflight, submitOne };
+  // The real walk over the entries, asking the faked per-entry judgment.
+  const batch = {
+    enabled: true,
+    preflight,
+    preflightEntries: (
+      ...args: Parameters<BatchService['preflightEntries']>
+    ): ReturnType<BatchService['preflightEntries']> =>
+      BatchService.prototype.preflightEntries.apply(batch as unknown as BatchService, args),
+    submitOne,
+  };
   const svc = new BridgeService(
     db,
     rt,
@@ -150,7 +200,7 @@ function rig(
     registry,
     new InProcessBridgeWakeBus(),
   );
-  return { svc, registry, rt, preflight, submitOne, lookupOpen, findById, portCalls, batch };
+  return { svc, registry, rt, preflight, submitOne, lookupOpen, turnHead, portCalls, batch };
 }
 
 function ctx(over: Partial<BridgeRequestContext> = {}): BridgeRequestContext {
@@ -286,11 +336,18 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
   });
 
   describe('pre-flight on the candidate', () => {
-    it('resolves the candidate by the tier key, for the principal', async () => {
+    it('judges the first reserved entry by the tier key, for the principal and its agent', async () => {
       const r = rig();
       const err = await rejection(newWork(r).run());
       expect(codeOf(err)).toBe('batch_pending'); // passed: submitted, answered at once
-      expect(r.preflight).toHaveBeenCalledWith(P, 'night');
+      expect(r.preflight).toHaveBeenCalledTimes(1);
+      expect(r.preflight).toHaveBeenCalledWith(P, 'night', {
+        agentId: 'agent-1',
+        request: TEXT,
+        chars: 20,
+        entryPosition: 0,
+      });
+      expect(r.submitOne.mock.calls[0]![2]).toMatchObject({ entryPosition: 0 });
     });
 
     it('a candidate with no batch seam is batch_not_supported with the no-seam message', async () => {
@@ -364,6 +421,67 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
     });
   });
 
+  // add-bridge-fallback D2: pre-flight walks the tier's reserved entries in position order.
+  describe('pre-flight walks the reserved entries', () => {
+    const chain = [
+      { modelId: 'm2', position: 2, mode: 'batch' as const },
+      { modelId: 'm1', position: 0, mode: 'batch' as const },
+    ];
+    const walked = (r: Rig, request: NormalizedRequest = TEXT) => {
+      const h = holdControl();
+      const err = new BridgeRequired<BridgeHandoff>({ ...claim(request), entries: chain });
+      return { h, run: () => r.svc.serve(err, ctx(), h.control) };
+    };
+
+    it('starts on the first serviceable entry: the skipped one leaves nothing but the gap', async () => {
+      const r = rig({ entries: { 0: { limits: TEXT_ONLY }, 2: { limits: MULTIMODAL } } });
+      const err = await rejection(walked(r, IMAGE).run());
+      expect(codeOf(err)).toBe('batch_pending');
+      expect(r.preflight.mock.calls.map((c) => c[2].entryPosition)).toEqual([0, 2]);
+      expect(r.submitOne).toHaveBeenCalledTimes(1);
+      expect(r.submitOne.mock.calls[0]![2]).toMatchObject({ entryPosition: 2 });
+      expect(r.submitOne.mock.calls[0]![3].claim.walk).toEqual({
+        attemptDeadlineMs: TIER.bridgeAttemptDeadlineMs,
+        turnTotalMs: r.rt.turnTotalMs,
+        hopMinRemainingMs: r.rt.hopMinRemainingMs,
+      });
+    });
+
+    it.each<[string, EntrySpec, NormalizedRequest, BridgeFixedKind]>([
+      ['no batch API', { limits: null }, TEXT, 'batch_not_supported_no_seam'],
+      ['text only', { limits: TEXT_ONLY }, IMAGE, 'batch_item_invalid_text_only'],
+      [
+        'above the cap',
+        { cap: 10 },
+        ir('hello', { max_tokens: 11 }),
+        'batch_item_invalid_max_tokens',
+      ],
+      ['unbounded under a block budget', { unbounded: true }, TEXT, 'batch_unbounded'],
+    ])(
+      "no entry serves (%s): the first entry's own refusal in both envelopes, before any claim, row or call",
+      async (_label, first, request, kind) => {
+        // The second entry fails too, for another reason: the first one's is the answer.
+        const r = rig({ entries: { 0: first, 2: { limits: null } } });
+        const { run, h } = walked(r, request);
+        const err = (await rejection(run())) as ProxyError;
+        // One-entry tier, same facts: the same answer, byte for byte.
+        const single = rig(first);
+        const alone = (await rejection(newWork(single, {}, request).run())) as ProxyError;
+        for (const protocol of ['openai', 'anthropic'] as ClientProtocol[]) {
+          const rendered = renderProxyError(err, protocol);
+          expect(rendered).toEqual(renderProxyError(bridgeError(kind), protocol));
+          expect(rendered).toEqual(renderProxyError(alone, protocol));
+        }
+        expect(err.headers).toEqual(bridgeError(kind).headers);
+        expect(r.preflight.mock.calls.map((c) => c[2].entryPosition)).toEqual([0, 2]);
+        expect(r.submitOne).not.toHaveBeenCalled();
+        expect(r.portCalls).toEqual([]);
+        expect(h.set).toEqual([]);
+        expect(r.registry.held).toBe(0);
+      },
+    );
+  });
+
   describe('the claim, the reservation and the create (design D5, D9; task 6.1)', () => {
     const openRow = (over: Record<string, unknown> = {}): BatchJobRow =>
       ({
@@ -375,6 +493,9 @@ describe('BridgeService admission (add-batch-bridge task 5.4)', () => {
         cancelRequested: false,
         bridgeSlot: 0,
         bridgeClosedAt: null,
+        bridgeTurnId: null,
+        bridgeHopDueAt: null,
+        bridgeDeadlineAt: null,
         bridgeDeliveredAt: null,
         requestedMaxTokens: null,
         completedCount: 0,

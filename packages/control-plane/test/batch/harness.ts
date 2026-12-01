@@ -54,6 +54,8 @@ import {
 import { BRIDGE_RUNTIME, loadBridgeRuntime } from '../../src/bridge/bridge.config';
 import { BridgeService } from '../../src/bridge/bridge.service';
 import { BridgeSweeps } from '../../src/bridge/bridge-sweeps';
+import { turnEndEffects } from '../../src/bridge/turn-end';
+import { JobLeases } from '../../src/batch/job-lease';
 import { BridgeWaiterRegistry } from '../../src/bridge/bridge-waiter.registry';
 import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from '../../src/batch/bridge-wake.bus';
 import { InflightRegistry } from '../../src/inflight/inflight-registry';
@@ -140,6 +142,9 @@ export interface Tenant {
   agentId: string;
   models: Record<string, string>;
 }
+
+/** One `bridge_failed` the bridge's enders handed the (stubbed) producers. */
+export type BridgeFailedRecord = Parameters<NotificationProducers['bridgeFailed']>[0];
 
 export interface StallRecord {
   ownerUserId: string;
@@ -349,6 +354,11 @@ export interface BatchHarness {
   /** Present only when `withBodyCapture` was requested: the real log writer, to flush. */
   writer?: LogWriter;
   stalls: StallRecord[];
+  /** The stubbed producers every ender and the poller are wired with, so a suite can make one of
+   * them fail. */
+  producers: NotificationProducers;
+  /** Every `bridge_failed` they were handed, in order. */
+  bridgeFailures: BridgeFailedRecord[];
   close(userIds: string[]): Promise<void>;
 }
 
@@ -439,6 +449,7 @@ export async function createBatchHarness(
   }
 
   const stalls: StallRecord[] = [];
+  const bridgeFailures: BridgeFailedRecord[] = [];
   const producers = {
     providerDown: () => undefined,
     onRequestFailed: () => Promise.resolve(),
@@ -446,6 +457,9 @@ export async function createBatchHarness(
     budgetBlock: () => undefined,
     batchStalled: (a: StallRecord) => {
       stalls.push(a);
+    },
+    bridgeFailed: (a: BridgeFailedRecord) => {
+      bridgeFailures.push(a);
     },
   } as unknown as NotificationProducers;
 
@@ -588,12 +602,20 @@ export async function createBatchHarness(
             batch: app.get(BatchService),
             rt: app.get(BRIDGE_RUNTIME),
             metrics: app.get(ProxyMetrics),
+            leases: new JobLeases(app.get<Redis>(REDIS_CLIENT)),
+            turnEnd: turnEndEffects({
+              db: app.get<PersistencePort>(PERSISTENCE_PORT),
+              producers,
+              metrics: app.get(ProxyMetrics),
+            }),
           }),
           waiters: app.get(BridgeWaiterRegistry),
           inflight: app.get(InflightRegistry),
         }
       : {}),
     stalls,
+    producers,
+    bridgeFailures,
     async close(userIds: string[]) {
       if (userIds.length > 0) {
         await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [userIds]);

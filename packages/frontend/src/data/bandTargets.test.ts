@@ -66,6 +66,8 @@ function input(over: Partial<BandTargetsInput> = {}): BandTargetsInput {
     tiers: [
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-premium',
         key: 'premium',
         displayName: null,
@@ -74,6 +76,8 @@ function input(over: Partial<BandTargetsInput> = {}): BandTargetsInput {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-cheap',
         key: 'cheap',
         displayName: null,
@@ -82,6 +86,8 @@ function input(over: Partial<BandTargetsInput> = {}): BandTargetsInput {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 't-default',
         key: 'default',
         displayName: null,

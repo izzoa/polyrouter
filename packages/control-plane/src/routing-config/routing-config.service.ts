@@ -36,6 +36,7 @@ import {
   type ReplaceEntryInput,
 } from '@polyrouter/shared/server';
 import { ruleOrder } from '@polyrouter/data-plane';
+import { BRIDGE_RUNTIME, type BridgeRuntime } from '../bridge/bridge.config';
 import type {
   CreateRuleDto,
   CreateTierDto,
@@ -55,6 +56,12 @@ export interface SafeTier {
    * `bridge` on a tier whose chain is no longer wholly reserved reads `bridge` still: it is
    * inert, not changed (the dashboard derives that state from the chain). */
   interactiveMode: TierInteractiveMode;
+  /** After how long, in milliseconds, the bridge cancels a non-final attempt and tries the next
+   * reserved entry (add-bridge-fallback). Returned on every tier read. */
+  bridgeAttemptDeadlineMs: number;
+  /** The instance's `BRIDGE_TURN_TOTAL_MS`, the bound on a whole turn: read-only, derived from
+   * configuration and never a tier column (add-bridge-fallback Q8). */
+  bridgeTurnTotalMs: number;
 }
 
 /** The PATCH answer. A PATCH to `refuse` also states how many of the tier's bridged jobs are
@@ -107,7 +114,7 @@ function pgErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
-function toSafeTier(t: TierRow): SafeTier {
+function toSafeTier(t: TierRow, bridgeTurnTotalMs: number): SafeTier {
   return {
     id: t.id,
     key: t.key,
@@ -117,6 +124,8 @@ function toSafeTier(t: TierRow): SafeTier {
     // Anything but an explicit `bridge` reads as `refuse`: the CHECK admits nothing else, and
     // a stale or unknown value must fail closed to today's refusal, never opt a tier in.
     interactiveMode: t.interactiveMode === 'bridge' ? 'bridge' : 'refuse',
+    bridgeAttemptDeadlineMs: t.bridgeAttemptDeadlineMs,
+    bridgeTurnTotalMs,
   };
 }
 
@@ -206,7 +215,10 @@ function providerCanBatch(p: { kind: string; protocol: string; baseUrl: string |
 
 @Injectable()
 export class RoutingConfigService {
-  constructor(@Inject(PERSISTENCE_PORT) private readonly db: PersistencePort) {}
+  constructor(
+    @Inject(PERSISTENCE_PORT) private readonly db: PersistencePort,
+    @Inject(BRIDGE_RUNTIME) private readonly bridge: Pick<BridgeRuntime, 'turnTotalMs'>,
+  ) {}
 
   // --- tiers ---
 
@@ -214,13 +226,17 @@ export class RoutingConfigService {
     const rows = await this.db.tiers.list(principal);
     // Oldest first — the seeded `default` tier leads.
     rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-    return rows.map(toSafeTier);
+    return rows.map((row) => this.safeTier(row));
   }
 
   async getTier(principal: Principal, id: string): Promise<SafeTier> {
     const row = await this.db.tiers.findById(principal, id);
     if (!row) throw new NotFoundException();
-    return toSafeTier(row);
+    return this.safeTier(row);
+  }
+
+  private safeTier(row: TierRow): SafeTier {
+    return toSafeTier(row, this.bridge.turnTotalMs);
   }
 
   async createTier(principal: Principal, dto: CreateTierDto): Promise<SafeTier> {
@@ -233,7 +249,7 @@ export class RoutingConfigService {
       ...(dto.description !== undefined ? { description: dto.description } : {}),
     };
     try {
-      return toSafeTier(await this.db.tiers.insert(principal, values));
+      return this.safeTier(await this.db.tiers.insert(principal, values));
     } catch (err) {
       if (pgErrorCode(err) === '23505') {
         throw new ConflictException(`tier key "${dto.key}" already exists`);
@@ -248,18 +264,41 @@ export class RoutingConfigService {
     // changes nothing (not even a display name sent in the same body). Opting OUT is always
     // accepted: switching the bridge off must never be blocked (add-batch-bridge D7).
     if (dto.interactiveMode === 'bridge') await this.assertBridgeable(principal, id);
+    if (dto.bridgeAttemptDeadlineMs !== undefined) {
+      await this.assertWithinTurnTotal(principal, id, dto.bridgeAttemptDeadlineMs);
+    }
     const patch: TierPatch = {
       ...(dto.displayName !== undefined ? { displayName: dto.displayName } : {}),
       ...(dto.description !== undefined ? { description: dto.description } : {}),
       ...(dto.interactiveMode !== undefined ? { interactiveMode: dto.interactiveMode } : {}),
+      // Governs attempts submitted afterwards only: a stored attempt deadline is never rewritten.
+      ...(dto.bridgeAttemptDeadlineMs !== undefined
+        ? { bridgeAttemptDeadlineMs: dto.bridgeAttemptDeadlineMs }
+        : {}),
     };
     const row = await this.db.tiers.update(principal, id, patch);
     if (!row) throw new NotFoundException();
-    const safe = toSafeTier(row);
+    const safe = this.safeTier(row);
     if (dto.interactiveMode !== 'refuse') return safe;
     // The jobs a switch-off leaves open keep being delivered (the tier's drain hint keeps the
     // lookup running), so the owner is told how many there are, owner-scoped like every read.
     return { ...safe, openBridgedJobs: await this.db.bridge.openCountForTier(principal, row.key) };
+  }
+
+  /** A per-attempt deadline may not outlast the turn it is part of (add-bridge-fallback D13). The
+   * DTO holds it to the database's bounds; the instance's total is known only here. Ownership is
+   * settled first (invariant 5), so another tenant's tier is a plain 404. */
+  private async assertWithinTurnTotal(
+    principal: Principal,
+    id: string,
+    deadlineMs: number,
+  ): Promise<void> {
+    if ((await this.db.tiers.findById(principal, id)) === null) throw new NotFoundException();
+    if (deadlineMs > this.bridge.turnTotalMs) {
+      throw new UnprocessableEntityException(
+        `bridgeAttemptDeadlineMs must be at most BRIDGE_TURN_TOTAL_MS (${String(this.bridge.turnTotalMs)})`,
+      );
+    }
   }
 
   /** The conditions for a tier to opt into the batch bridge (add-batch-bridge D1(b)): not the

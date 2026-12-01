@@ -27,6 +27,10 @@ export function ConsentConfirm(props: {
   title: string;
   /** The consequence, one or two sentences: the dialog's accessible description. */
   body: JSX.Element;
+  /** Entry fields the commit takes with it, between the description and the buttons. Outside
+   * the description, so a field's label and value are not read out as part of the warning
+   * (add-bridge-fallback). */
+  fields?: JSX.Element;
   /** The commit, labelled with the verb. */
   commitLabel: string;
   /** The commit's progressive label while `busy`. */
@@ -94,6 +98,9 @@ export function ConsentConfirm(props: {
         <div id={bodyId} class="t-dense" style="color:var(--text2);margin-bottom:12px">
           {props.body}
         </div>
+        <Show when={props.fields}>
+          <div style="margin-bottom:16px">{props.fields}</div>
+        </Show>
         <Show when={props.failure}>
           {(reason) => (
             <Notice tone="failure" title={`${props.commitLabel} failed`} style="margin-bottom:12px">

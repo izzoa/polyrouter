@@ -1,8 +1,23 @@
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  inArray,
+  isNotNull,
+  isNull,
+  notInArray,
+  or,
+  sql,
+  TransactionRollbackError,
+  type SQL,
+} from 'drizzle-orm';
 import {
   BATCH_ENDPOINTS,
   BATCH_JOB_NON_TERMINAL_STATUSES,
   BATCH_JOB_TERMINAL_STATUSES,
+  MAX_MODELS_PER_TIER,
 } from '@polyrouter/shared';
 import {
   assertUserPrincipal,
@@ -10,11 +25,14 @@ import {
   ownershipPredicate,
   tiers,
   type BatchJobAccessor,
+  type BatchJobInsertInput,
   type BatchJobRow,
   type BatchJobSystemPatch,
   type BridgeClaimAccessor,
   type BridgeClaimInput,
   type BridgeClaimResult,
+  type BridgeHopInput,
+  type BridgeHopResult,
   type Principal,
 } from '@polyrouter/shared/server';
 import { BridgeInputError, sanitized } from '../bridge/bridge-persistence-error';
@@ -58,6 +76,15 @@ function pickPatch(patch: BatchJobSystemPatch): Partial<typeof batchJobs.$inferI
   }
   return out;
 }
+
+/** The `bridge_hop_due_at` a terminal write stamps when the walk continues (add-bridge-fallback
+ * D4): the terminal instant, only on a bridged row whose claim is open and carries no owner's
+ * cancel, so a cancel recorded since the caller read the row is never walked past. */
+const hopDueStamp = (terminalAt: Date): SQL => sql`CASE
+  WHEN ${batchJobs.origin} = 'bridge' AND ${batchJobs.bridgeClosedAt} IS NULL
+    AND NOT ${batchJobs.cancelRequested}
+  THEN ${terminalAt.toISOString()}::timestamptz
+END`;
 
 /** Owner-scoped batch jobs (add-batch-inference; invariant 5). Every read and
  * write carries the ownership predicate; status transitions are compare-and-set. */
@@ -185,6 +212,10 @@ export function createBatchJobAccessor(db: Db): BatchJobAccessor {
                 END`,
               }
             : {}),
+          // add-bridge-fallback: the walk continues, so the head is left hop-due.
+          ...(settlement.hopDue === true
+            ? { bridgeHopDueAt: hopDueStamp(settlement.terminalAt) }
+            : {}),
         })
         .where(
           and(
@@ -227,16 +258,20 @@ export function createBatchJobAccessor(db: Db): BatchJobAccessor {
         .returning({ id: batchJobs.id });
       return rows.length > 0;
     },
-    async fail(principal, id, errorKind) {
+    async fail(principal, id, errorKind, opts = {}) {
+      const terminalAt = new Date();
       const rows = await db
         .update(batchJobs)
         .set({
           status: 'failed',
           errorKind,
           settledCostMicros: 0,
-          terminalAt: new Date(),
+          terminalAt,
           stalledSince: null,
-          updatedAt: new Date(),
+          updatedAt: terminalAt,
+          // add-bridge-fallback: left hop-due in the same write, never over an owner's recorded
+          // cancel or a released claim, and never on a `/v1/batches` row.
+          ...(opts.hopDue === true ? { bridgeHopDueAt: hopDueStamp(terminalAt) } : {}),
         })
         .where(
           and(
@@ -300,44 +335,29 @@ const isInt = (v: unknown, min: number, max: number): v is number =>
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 const isText = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const isRate = (v: unknown): boolean => v === null || (typeof v === 'number' && Number.isFinite(v));
+const reject = (field: string): never => {
+  throw new BridgeInputError(field);
+};
 
 /**
- * Brings every value a claim will write within the column constraints BEFORE the statement
- * (design D5): a CHECK or NOT NULL violation would print the failing row, digest included, to
- * the database's server log, so such a violation is a defect, never an operating mode. Throws
- * `BridgeInputError` naming the field, never its value.
+ * Every value of a bridged attempt's own row against the CHECK or NOT NULL that guards it,
+ * BEFORE the statement (design D5): a CHECK or NOT NULL violation would print the failing row,
+ * digest included, to the database's server log, so such a violation is a defect, never an
+ * operating mode. A claim and a hop insert such a row, so both check it here.
  */
-function validateClaim(input: BridgeClaimInput): void {
-  const fail = (field: string): never => {
-    throw new BridgeInputError(field);
-  };
-  const { job, limits } = input;
-  if (typeof input.bridgeKey !== 'string' || !FINGERPRINT.test(input.bridgeKey)) fail('bridgeKey');
-  if (!isInt(input.bridgeSlot, 0, MAX_SMALLINT)) fail('bridgeSlot');
-  if (input.requestedMaxTokens !== null && !isInt(input.requestedMaxTokens, 1, MAX_INT32)) {
-    fail('requestedMaxTokens');
-  }
-  if (!isInt(limits.maxOpenPerAgent, 1, MAX_INT32)) fail('limits.maxOpenPerAgent');
-  if (!isInt(limits.maxResubmits, 1, MAX_INT32)) fail('limits.maxResubmits');
-  if (!isInt(limits.resubmitWindowMs, 1, MAX_INT32)) fail('limits.resubmitWindowMs');
-  if (!isInt(limits.identicalSlots, 1, MAX_SMALLINT + 1)) fail('limits.identicalSlots');
-  if (!isInt(limits.retryAfterS, 1, 60)) fail('limits.retryAfterS');
-  if (!Number.isFinite(limits.drainHorizonMs) || limits.drainHorizonMs < 0) {
-    fail('limits.drainHorizonMs');
-  }
-  // The job's own columns, each against the CHECK or NOT NULL that guards it.
-  if (!isText(job.id)) fail('job.id');
-  if (!isText(job.agentId)) fail('job.agentId');
-  if (!isText(job.providerId)) fail('job.providerId');
-  if (!isText(job.modelId)) fail('job.modelId');
+function validateJob(job: BatchJobInsertInput): void {
+  if (!isText(job.id)) reject('job.id');
+  if (!isText(job.agentId)) reject('job.agentId');
+  if (!isText(job.providerId)) reject('job.providerId');
+  if (!isText(job.modelId)) reject('job.modelId');
   // The claim raises its tier's drain hint by the tier KEY, so a bridged job always has one.
-  if (!isText(job.tierAssigned)) fail('job.tierAssigned');
-  if (!(BATCH_ENDPOINTS as readonly string[]).includes(job.endpoint)) fail('job.endpoint');
-  if (!CLAIM_PROTOCOLS.includes(job.protocol)) fail('job.protocol');
-  if (!CLAIM_PROVIDER_KINDS.includes(job.providerKind)) fail('job.providerKind');
-  if (!isInt(job.itemCount, 1, MAX_INT32)) fail('job.itemCount');
-  if (!isInt(job.estimatedInputTokens, 0, MAX_INT32)) fail('job.estimatedInputTokens');
-  if (!CLAIM_PRICE_MODES.includes(job.priceMode)) fail('job.priceMode');
+  if (!isText(job.tierAssigned)) reject('job.tierAssigned');
+  if (!(BATCH_ENDPOINTS as readonly string[]).includes(job.endpoint)) reject('job.endpoint');
+  if (!CLAIM_PROTOCOLS.includes(job.protocol)) reject('job.protocol');
+  if (!CLAIM_PROVIDER_KINDS.includes(job.providerKind)) reject('job.providerKind');
+  if (!isInt(job.itemCount, 1, MAX_INT32)) reject('job.itemCount');
+  if (!isInt(job.estimatedInputTokens, 0, MAX_INT32)) reject('job.estimatedInputTokens');
+  if (!CLAIM_PRICE_MODES.includes(job.priceMode)) reject('job.priceMode');
   if (
     !isRate(job.inputPriceSnapshot) ||
     !isRate(job.outputPriceSnapshot) ||
@@ -345,7 +365,7 @@ function validateClaim(input: BridgeClaimInput): void {
     !isRate(job.cacheWritePriceSnapshot) ||
     !isRate(job.cacheWrite1hPriceSnapshot)
   ) {
-    fail('job.priceSnapshot');
+    reject('job.priceSnapshot');
   }
   // `batch_job_price_pair`: the rate pair and its provenance are present together or absent
   // together.
@@ -353,18 +373,67 @@ function validateClaim(input: BridgeClaimInput): void {
     (job.inputPriceSnapshot === null) !== (job.outputPriceSnapshot === null) ||
     (job.inputPriceSnapshot === null) !== (job.priceSource === null)
   ) {
-    fail('job.pricePair');
+    reject('job.pricePair');
   }
   if (job.priceSource !== null && !CLAIM_PRICE_SOURCES.includes(job.priceSource)) {
-    fail('job.priceSource');
+    reject('job.priceSource');
   }
   if (
     job.reservedCeilingMicros !== null &&
     !(Number.isSafeInteger(job.reservedCeilingMicros) && job.reservedCeilingMicros >= 0)
   ) {
-    fail('job.reservedCeilingMicros');
+    reject('job.reservedCeilingMicros');
   }
-  if (!isInt(job.completionWindowMs, 1, MAX_INT32)) fail('job.completionWindowMs');
+  if (!isInt(job.completionWindowMs, 1, MAX_INT32)) reject('job.completionWindowMs');
+}
+
+/** The walk's own fields (add-bridge-fallback D1): a `routing_entry.position` (0 to one below
+ * `MAX_MODELS_PER_TIER`) and a real instant. */
+function validateAttemptPlace(entryPosition: number, deadlineAt: Date): void {
+  if (!isInt(entryPosition, 0, MAX_MODELS_PER_TIER - 1)) reject('entryPosition');
+  if (!(deadlineAt instanceof Date) || Number.isNaN(deadlineAt.getTime())) reject('deadlineAt');
+}
+
+/** A turn has at most one attempt per reserved entry of a chain. Checked here, never by a CHECK,
+ * which would print the failing row, digest included. */
+const isAttemptNumber = (attempt: number): boolean => isInt(attempt, 1, MAX_MODELS_PER_TIER);
+
+/**
+ * Brings every value a claim will write within the column constraints BEFORE the statement
+ * (design D5). Throws `BridgeInputError` naming the field, never its value.
+ */
+function validateClaim(input: BridgeClaimInput): void {
+  const { job, limits } = input;
+  if (typeof input.bridgeKey !== 'string' || !FINGERPRINT.test(input.bridgeKey)) {
+    reject('bridgeKey');
+  }
+  if (!isInt(input.bridgeSlot, 0, MAX_SMALLINT)) reject('bridgeSlot');
+  if (input.requestedMaxTokens !== null && !isInt(input.requestedMaxTokens, 1, MAX_INT32)) {
+    reject('requestedMaxTokens');
+  }
+  if (!isInt(limits.maxOpenPerAgent, 1, MAX_INT32)) reject('limits.maxOpenPerAgent');
+  if (!isInt(limits.maxResubmits, 1, MAX_INT32)) reject('limits.maxResubmits');
+  if (!isInt(limits.resubmitWindowMs, 1, MAX_INT32)) reject('limits.resubmitWindowMs');
+  if (!isInt(limits.identicalSlots, 1, MAX_SMALLINT + 1)) reject('limits.identicalSlots');
+  if (!isInt(limits.retryAfterS, 1, 60)) reject('limits.retryAfterS');
+  if (!Number.isFinite(limits.drainHorizonMs) || limits.drainHorizonMs < 0) {
+    reject('limits.drainHorizonMs');
+  }
+  validateJob(job);
+  validateAttemptPlace(input.entryPosition, input.deadlineAt);
+}
+
+/** A hop's values, before any statement; its attempt number is only known once the previous row
+ * is read, so the transaction checks it. */
+function validateHop(input: BridgeHopInput): void {
+  if (!isText(input.previousJobId)) reject('previousJobId');
+  if (!isText(input.turnId)) reject('turnId');
+  validateJob(input.job);
+  validateAttemptPlace(input.entryPosition, input.deadlineAt);
+  if (!isInt(input.identicalSlots, 1, MAX_SMALLINT + 1)) reject('identicalSlots');
+  if (!Number.isFinite(input.drainHorizonMs) || input.drainHorizonMs < 0) {
+    reject('drainHorizonMs');
+  }
 }
 
 function validateLookup(agentId: string, keys: readonly string[], limit: number): void {
@@ -391,11 +460,94 @@ export function retryAfterFromRemaining(remainingS: number | null): number {
 const ownTier = (principal: Principal, tierKey: string): SQL =>
   and(ownershipPredicate(tiers, principal), eq(tiers.key, tierKey)) as SQL;
 
+/** The rows of one turn (add-bridge-fallback D1): those carrying its id, and a bridged row from
+ * before the walk (no turn id), which is its own single-attempt turn. */
+const ofTurn = (turnId: string): SQL =>
+  and(
+    eq(batchJobs.origin, 'bridge'),
+    or(
+      eq(batchJobs.bridgeTurnId, turnId),
+      and(eq(batchJobs.id, turnId), isNull(batchJobs.bridgeTurnId)),
+    ),
+  ) as SQL;
+
+/** Every column of a row but the digest: what a turn read selects and an ender returns
+ * (add-bridge-fallback D4, D14). */
+const { bridgeKey: _digest, ...TURN_COLUMNS } = getTableColumns(batchJobs);
+
+/** A bridged attempt's row as it is inserted, the same for a claim and a hop: it starts
+ * `submitting` with no upstream id, an open claim and nothing settled (design D6). */
+function bridgedRow(
+  userId: string,
+  job: BatchJobInsertInput,
+  claim: {
+    readonly bridgeKey: string;
+    readonly bridgeSlot: number;
+    readonly requestedMaxTokens: number | null;
+  },
+  walk: {
+    readonly turnId: string;
+    readonly attempt: number;
+    readonly entryPosition: number;
+    readonly deadlineAt: Date;
+  },
+): typeof batchJobs.$inferInsert {
+  return {
+    ...job,
+    ownerUserId: userId,
+    orgId: null,
+    // Forced, not caller-assignable: the D6 order starts every job here.
+    status: 'submitting',
+    upstreamBatchId: null,
+    completedCount: 0,
+    failedCount: 0,
+    cancelRequested: false,
+    settledCostMicros: null,
+    terminalAt: null,
+    errorKind: null,
+    origin: 'bridge',
+    bridgeKey: claim.bridgeKey,
+    bridgeSlot: claim.bridgeSlot,
+    requestedMaxTokens: claim.requestedMaxTokens,
+    bridgeDeliveredAt: null,
+    bridgeClosedAt: null,
+    bridgeEchoUnverified: false,
+    bridgeTurnId: walk.turnId,
+    bridgeAttempt: walk.attempt,
+    bridgeEntryPosition: walk.entryPosition,
+    bridgeDeadlineAt: walk.deadlineAt,
+    bridgeHopDueAt: null,
+  };
+}
+
+/** The transaction handle a claim and a hop write through. */
+type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
+
+/** The tier's drain hint outlives every claim it covers (D5/D7): raised in the same transaction
+ * as the claim's insert, so a claim can never commit without it, and never lowered. */
+async function raiseHintBy(
+  tx: Tx,
+  principal: Principal,
+  tierKey: string,
+  horizonMs: number,
+): Promise<void> {
+  await tx
+    .update(tiers)
+    .set({ bridgeDrainUntil: sql`GREATEST(${tiers.bridgeDrainUntil}, ${msFromNow(horizonMs)})` })
+    .where(ownTier(principal, tierKey));
+}
+
+/** The lowest slot below `slots` no open claim holds, or null when every one is held. */
+function lowestFreeSlot(taken: ReadonlySet<number | null>, slots: number): number | null {
+  for (let slot = 0; slot < slots; slot += 1) if (!taken.has(slot)) return slot;
+  return null;
+}
+
 /**
- * The bridge's claim store (add-batch-bridge, D5/D6; invariant 5). `claim` and `lookupOpen`
- * take the fingerprint digest, so every failure of either, the claim's transaction included, is
- * rethrown as a `BridgePersistenceError` that carries only a SQLSTATE (task 4.3): drizzle's own
- * error embeds every bound parameter in its message.
+ * The bridge's claim store (add-batch-bridge, D5/D6; invariant 5). `claim`, `hop` and
+ * `lookupOpen` take or move the fingerprint digest, so every failure of any of them, their
+ * transactions included, is rethrown as a `BridgePersistenceError` that carries only a SQLSTATE
+ * (task 4.3): drizzle's own error embeds every bound parameter in its message.
  */
 export function createBridgeClaimAccessor(db: Db): BridgeClaimAccessor {
   return {
@@ -506,27 +658,24 @@ export function createBridgeClaimAccessor(db: Db): BridgeClaimAccessor {
           // raises nothing, so Postgres writes no `DETAIL: Key (...)=(<digest>)` line.
           const inserted = await tx
             .insert(batchJobs)
-            .values({
-              ...job,
-              ownerUserId: principal.userId,
-              orgId: null,
-              // Forced, not caller-assignable: the D6 order starts every job here.
-              status: 'submitting',
-              upstreamBatchId: null,
-              completedCount: 0,
-              failedCount: 0,
-              cancelRequested: false,
-              settledCostMicros: null,
-              terminalAt: null,
-              errorKind: null,
-              origin: 'bridge',
-              bridgeKey: key,
-              bridgeSlot: slot,
-              requestedMaxTokens: input.requestedMaxTokens,
-              bridgeDeliveredAt: null,
-              bridgeClosedAt: null,
-              bridgeEchoUnverified: false,
-            })
+            .values(
+              bridgedRow(
+                principal.userId,
+                job,
+                {
+                  bridgeKey: key,
+                  bridgeSlot: slot,
+                  requestedMaxTokens: input.requestedMaxTokens,
+                },
+                // A claim's attempt is its turn's first: the turn is named by its own id.
+                {
+                  turnId: job.id,
+                  attempt: 1,
+                  entryPosition: input.entryPosition,
+                  deadlineAt: input.deadlineAt,
+                },
+              ),
+            )
             .onConflictDoNothing({
               target: [
                 batchJobs.ownerUserId,
@@ -540,14 +689,7 @@ export function createBridgeClaimAccessor(db: Db): BridgeClaimAccessor {
           const row = inserted[0];
           if (row === undefined) return { lost: true };
 
-          // The tier's drain hint outlives every claim it covers (D5/D7): raised in the same
-          // transaction, so a claim can never commit without it, and never lowered.
-          await tx
-            .update(tiers)
-            .set({
-              bridgeDrainUntil: sql`GREATEST(${tiers.bridgeDrainUntil}, ${msFromNow(limits.drainHorizonMs)})`,
-            })
-            .where(ownTier(principal, tierKey));
+          await raiseHintBy(tx, principal, tierKey, limits.drainHorizonMs);
 
           // LAST, so a throw here rolls back the row AND the hint. The caller binds the
           // claimer's waiter here, before the commit.
@@ -555,6 +697,194 @@ export function createBridgeClaimAccessor(db: Db): BridgeClaimAccessor {
           return { row };
         }),
       );
+    },
+
+    async hop(principal, input, onInserted): Promise<BridgeHopResult> {
+      assertUserPrincipal(principal);
+      validateHop(input);
+      const { job } = input;
+      const tierKey = job.tierAssigned as string; // validated non-empty above
+      const outcome = await sanitized(async () => {
+        try {
+          return await db.transaction(
+            async (tx): Promise<BridgeHopResult | { readonly invalid: 'attempt' }> => {
+              // The claim's own lock: a hop and a claim of this owner and agent never overlap.
+              const [lockNamespace, lockKey] = bridgeClaimLockKeys(principal.userId, job.agentId);
+              await tx.execute(
+                sql`SELECT pg_advisory_xact_lock(${lockNamespace}::int, ${lockKey}::int)`,
+              );
+              const ownerAgent = and(
+                ownershipPredicate(batchJobs, principal),
+                eq(batchJobs.agentId, job.agentId),
+              ) as SQL;
+
+              // The previous row, locked: an ender (`endHopDue`) takes no advisory lock, so the
+              // row lock is what keeps it and this hop apart. The digest is read here and
+              // nowhere else.
+              const found = await tx
+                .select({
+                  bridgeKey: batchJobs.bridgeKey,
+                  slot: batchJobs.bridgeSlot,
+                  requestedMaxTokens: batchJobs.requestedMaxTokens,
+                  attempt: batchJobs.bridgeAttempt,
+                })
+                .from(batchJobs)
+                .where(
+                  and(
+                    ownerAgent,
+                    eq(batchJobs.id, input.previousJobId),
+                    ofTurn(input.turnId),
+                    isTerminal(),
+                    isNotNull(batchJobs.bridgeHopDueAt),
+                    isNull(batchJobs.bridgeClosedAt),
+                  ),
+                )
+                .for('update');
+              const prev = found[0];
+              if (prev === undefined || prev.bridgeKey === null || prev.slot === null) {
+                return { lost: true };
+              }
+              const attempt = (prev.attempt ?? 1) + 1;
+              const successor = await tx
+                .select({ id: batchJobs.id })
+                .from(batchJobs)
+                .where(
+                  and(
+                    ownershipPredicate(batchJobs, principal),
+                    eq(batchJobs.bridgeTurnId, input.turnId),
+                    eq(batchJobs.bridgeAttempt, attempt),
+                  ),
+                )
+                .limit(1);
+              if (successor.length > 0) return { lost: true };
+              if (!isAttemptNumber(attempt)) return { invalid: 'attempt' };
+
+              // The previous attempt's slot, unless an unrelated identical turn took it while this
+              // one was hop-due; then the lowest free one.
+              const held = await tx
+                .select({ slot: batchJobs.bridgeSlot })
+                .from(batchJobs)
+                .where(
+                  and(
+                    ownerAgent,
+                    eq(batchJobs.bridgeKey, prev.bridgeKey),
+                    isNull(batchJobs.bridgeClosedAt),
+                    openStatus(),
+                  ),
+                );
+              const taken = new Set(held.map((r) => r.slot));
+              const slot = taken.has(prev.slot)
+                ? lowestFreeSlot(taken, input.identicalSlots)
+                : prev.slot;
+              if (slot === null) return { refused: 'bridge_capacity' };
+
+              // The claim moves: the previous row is closed and gives up the digest BEFORE the
+              // next one is inserted, so the turn never has two open claims.
+              await tx
+                .update(batchJobs)
+                .set({
+                  bridgeClosedAt: sql`now()`,
+                  bridgeKey: null,
+                  bridgeHopDueAt: null,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    ownershipPredicate(batchJobs, principal),
+                    eq(batchJobs.id, input.previousJobId),
+                  ),
+                );
+              // No conflict target: whichever unique index loses is a value, never a `23505`.
+              const inserted = await tx
+                .insert(batchJobs)
+                .values(
+                  bridgedRow(
+                    principal.userId,
+                    job,
+                    {
+                      bridgeKey: prev.bridgeKey,
+                      bridgeSlot: slot,
+                      requestedMaxTokens: prev.requestedMaxTokens,
+                    },
+                    {
+                      turnId: input.turnId,
+                      attempt,
+                      entryPosition: input.entryPosition,
+                      deadlineAt: input.deadlineAt,
+                    },
+                  ),
+                )
+                .onConflictDoNothing()
+                .returning();
+              const row = inserted[0];
+              // ROLLED BACK, never returned as a value: returning one here would commit the close
+              // above and leave the turn with no claim at all.
+              if (row === undefined) return tx.rollback();
+              await raiseHintBy(tx, principal, tierKey, input.drainHorizonMs);
+              onInserted(row);
+              return { row };
+            },
+          );
+        } catch (err) {
+          if (err instanceof TransactionRollbackError) return { lost: true as const };
+          throw err;
+        }
+      });
+      if ('invalid' in outcome) throw new BridgeInputError(outcome.invalid);
+      return outcome;
+    },
+
+    async listTurn(principal, turnId) {
+      return db
+        .select(TURN_COLUMNS)
+        .from(batchJobs)
+        .where(and(ownershipPredicate(batchJobs, principal), ofTurn(turnId)))
+        .orderBy(asc(batchJobs.bridgeAttempt));
+    },
+
+    async turnHead(principal, turnId) {
+      const rows = await db
+        .select(TURN_COLUMNS)
+        .from(batchJobs)
+        .where(and(ownershipPredicate(batchJobs, principal), ofTurn(turnId)))
+        .orderBy(sql`${batchJobs.bridgeAttempt} DESC NULLS LAST`)
+        .limit(1);
+      return rows[0] ?? null;
+    },
+
+    async turnStart(principal, turnId) {
+      const rows = await db
+        .select({ submittedAt: batchJobs.submittedAt })
+        .from(batchJobs)
+        .where(
+          and(
+            ownershipPredicate(batchJobs, principal),
+            eq(batchJobs.origin, 'bridge'),
+            eq(batchJobs.id, turnId),
+          ),
+        )
+        .limit(1);
+      return rows[0]?.submittedAt ?? null;
+    },
+
+    async endHopDue(principal, headId, opts) {
+      const rows = await db
+        .update(batchJobs)
+        .set({
+          bridgeHopDueAt: null,
+          ...(opts.closeClaim ? { bridgeClosedAt: sql`now()` } : {}),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(batchJobs.id, headId),
+            ownershipPredicate(batchJobs, principal),
+            // The single-winner test: a head whose stamp was cleared is never hop-due again.
+            isNotNull(batchJobs.bridgeHopDueAt),
+          ),
+        )
+        .returning(TURN_COLUMNS);
+      return rows[0] ?? null;
     },
 
     async stampDelivered(principal, jobId) {

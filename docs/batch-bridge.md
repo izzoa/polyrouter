@@ -1,11 +1,12 @@
 # Batch bridge
 
 The batch bridge lets an interactive agent use a provider's **batch API**, the discounted,
-asynchronous one, for its turns. A request that names an opted-in, batch-only tier is sent as one
-single-item batch job. The agent waits for the result and gets a normal answer in its own
-protocol, streamed or not. A turn takes minutes to hours (a batch's window is 24 hours) and is
-billed at the batch rate, so the bridge suits unattended agents that can wait, not a person typing
-in a terminal.
+asynchronous one, for its turns. A request that names an opted-in, batch-only tier is sent as a
+single-item batch job; if that job fails or gets stuck, it can fall through to the tier's next
+reserved entry as another job (see [Which model serves](#which-model-serves)). The agent waits for
+the result and gets a normal answer in its own protocol, streamed or not. A turn takes minutes to
+hours (a batch's window is 24 hours) and is billed at the batch rate, so the bridge suits
+unattended agents that can wait, not a person typing in a terminal.
 
 It is opt-in at three levels: a **tier** (off by default), an **agent** (not ready by default) and
 a **client** configured to keep waiting. Everything else behaves exactly as it did.
@@ -16,6 +17,10 @@ a **client** configured to keep waiting. Everything else behaves exactly as it d
 > LangChain and the Vercel AI SDK tolerate a silent stream) have not run yet, and each recipe says
 > so. Treat a recipe as a starting point and test it with your own agent before you leave it
 > unattended.
+>
+> **The fallback across reserved entries has not been tried against a live provider either.** How
+> fast each provider cancels a job, what it bills for a cancelled item, and whether each client
+> stays attached while a turn moves to its next entry are not yet verified.
 
 ## When a request is bridged
 
@@ -40,16 +45,22 @@ wait that did not name a bridged tier.
 1. **Reserve a batch model for a tier.** On the Routing page, create a tier (not `default`, which
    can never be bridged) and reserve every entry in it for batch, so the page marks it **Batch
    only** (see _Batch-only tiers_ in [Routing](./routing.md)). The first reserved entry's provider
-   must have a batch API.
+   must have a batch API. The reserved entries after it are its fallbacks, tried in position
+   order.
 2. **Turn the bridge on for the tier.** The tier's header carries a bridge control once the tier
    is batch-only. Turning it on opens a dialog that states the terms before anything is saved:
    the wait, that retries attach to the same job, that only agents marked bridge-ready can start
-   one, which entry serves, any provider limit (OpenRouter's batch API takes text only, and tool
-   calls through it are not verified yet), the batch-rate status of each entry, the break-even
-   cache-read share, the per-turn budget reservation, and that bridged requests are never
-   body-captured. The same switch is `PATCH /api/routing/tiers/:id` with
+   one, which entry serves first and how a failed or stuck attempt falls through to the others
+   (each hop a full-price new job, with the worst-case wait), any provider limit (OpenRouter's
+   batch API takes text only, and tool calls through it are not verified yet), the batch-rate
+   status of each entry, the break-even cache-read share, the per-turn budget reservation, and
+   that bridged requests are never body-captured. The dialog also has the per-attempt deadline,
+   **Cancel an attempt after (hours)**, 3 by default. Afterwards the tier's card shows the stored
+   value and edits it in place, and while the bridge is active each later reserved row reads as a
+   **Bridge fallback**. The same switch is `PATCH /api/routing/tiers/:id` with
    `{ "interactiveMode": "bridge" }`, accepted only when the stored chain is non-empty, wholly
-   reserved for batch, and its first reserved entry's provider has a batch API.
+   reserved for batch, and its first reserved entry's provider has a batch API. The same `PATCH`
+   takes `bridgeAttemptDeadlineMs` (see [Deadlines](#deadlines)).
 3. **Mark each agent bridge-ready** (next section) and configure its client with a recipe below.
 
 A tier created or reserved later starts at `refuse`, and so does every tier that existed before
@@ -67,7 +78,7 @@ An agent that is not ready is refused **at once** when it starts a bridged reque
 declares its own hold with `x-polyrouter-bridge-hold` is still refused: the header does not stand
 in for the switch. Only **new** work is gated: an
 agent switched off mid-turn still receives the result of a job it already started, because its
-retries re-attach to that job.
+retries re-attach to that job. No further [fallback](#which-model-serves) is started for it.
 
 ## What every bridged client has to do
 
@@ -133,7 +144,8 @@ ANTHROPIC_CUSTOM_HEADERS='x-polyrouter-bridge-hold: 50'
 - `ANTHROPIC_DEFAULT_HAIKU_MODEL` keeps background calls off the bridge, so they never wait on a
   batch.
 - `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=90000000` is about 25 hours, longer than the 24-hour
-  batch window.
+  batch window, which is also the default total for a turn across its fallbacks. If you raise
+  `BRIDGE_TURN_TOTAL_MS`, raise this with it.
 - `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is a modest cap, which shrinks the amount reserved for each
   turn.
 - The `x-polyrouter-bridge-hold` header makes the 50-second hold explicit even when the
@@ -223,21 +235,23 @@ A request's identity is a fingerprint of the body the client sent, together with
 tier and the protocol, so identical bodies never share a job across agents or tenants. A retry,
 re-send or reconnect then does one of three things:
 
-- **Attaches** to the open job, so the agent never pays twice for one turn, whatever mix of
-  retries, streaming and non-streaming re-sends, reconnects and deploys it goes through.
+- **Attaches** to the open turn, so a retry never buys the same attempt twice, whatever mix of
+  retries, streaming and non-streaming re-sends, reconnects and deploys it goes through. A turn
+  that is due to move to its next entry counts as open, and the retry that attaches to it is what
+  [starts the next job](#a-hop-needs-a-waiting-request).
 - **Delivers or redelivers** a finished result: one nobody received yet, or one delivered within
   `BRIDGE_REDELIVERY_GRACE_MS` (15 minutes), so a response cut mid-write is not lost. A
   deterministic failure (a refused or invalid request) is redelivered the same way, with
   `x-should-retry: false`, instead of buying the same refusal again.
-- **Starts new work.** A transient failure closes its claim at once, so the next retry is a new,
-  capped job, and so is a request after its claim has closed. After a deterministic failure, a
-  request with a different `max_tokens` is new work too, which is how a client retries a
-  context-limit error.
+- **Starts new work.** A transient failure with no fallback left closes its claim at once, so the
+  next retry is a new, capped job that starts at the first entry, and so is a request after its
+  claim has closed. After a deterministic failure, a request with a different `max_tokens` is new
+  work too, which is how a client retries a context-limit error.
 
 Three things tell polyrouter that a repeat is deliberate:
 
 - `x-polyrouter-bridge-fresh` (any value but `0`, `false`, `no` or `off`) always starts new work
-  for a finished match and never skips a live job.
+  for a finished match and never skips a live job, or a turn that is still falling through.
 - A Stainless SDK's first attempt of a new call (`x-stainless-retry-count: 0`) starts new work
   rather than re-delivering a result already delivered, so N identical concurrent calls make N
   jobs, up to `BRIDGE_IDENTICAL_SLOTS`. Claude Code is never treated this way. Which SDKs send the
@@ -247,7 +261,9 @@ Three things tell polyrouter that a repeat is deliberate:
 Resubmitting is capped, so a retry loop cannot buy unbounded batch work: at most
 `BRIDGE_MAX_RESUBMITS` closed claims per fingerprint per `BRIDGE_RESUBMIT_WINDOW_MS`, at most
 `BRIDGE_MAX_OPEN_PER_AGENT` open bridged jobs per agent, and at most `BRIDGE_MAX_HELD` held
-connections per instance. Over a cap the answer is `429 bridge_capacity`.
+connections per instance. Over a cap the answer is `429 bridge_capacity`. A fallback is not new
+work: however many entries a turn tries, it counts once against the resubmission and open-job
+caps.
 
 A client that changes its body on every retry (a timestamp in a reminder, say) misses the claim
 and starts a new job each time, within those caps. Two genuinely different, header-less, identical
@@ -260,52 +276,138 @@ Each bridge answer is distinguishable in both protocols by its status and fixed 
 the Anthropic envelope renders no `code`. No message contains a tier key, model id, digest, spend
 figure or upstream text. Every `Retry-After` is whole seconds, at most 60.
 
-| Code                          | Status | Meaning                                                                                                                            | `Retry-After`, `x-should-retry`                                                                                                                                                             |
-| ----------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `batch_pending`               | 429    | The hold ended and the job has not finished. Retry; the retry attaches to it.                                                      | `BRIDGE_RETRY_AFTER_S` (10), `true`                                                                                                                                                         |
-| `bridge_capacity`             | 429    | A cap on open, held, concurrent or recently resubmitted work was reached.                                                          | The seconds until the oldest counted claim leaves the resubmission window, else `BRIDGE_RETRY_AFTER_S`; `true`                                                                              |
-| `batch_failed`                | 502    | The job ended with nothing to deliver, or its owner cancelled it.                                                                  | `BRIDGE_RETRY_AFTER_S`, `true`; for an owner's cancel, no `Retry-After` and `false`                                                                                                         |
-| `batch_expired`               | 504    | The job expired before it completed. A retry is new, capped work.                                                                  | `BRIDGE_RETRY_AFTER_S`, `true`                                                                                                                                                              |
-| `bridge_client_unconfigured`  | 400    | The agent is not marked bridge-ready.                                                                                              | none                                                                                                                                                                                        |
-| `batch_results_expired`       | 410    | The job finished but the provider no longer holds its results. A retry would be new paid work.                                     | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_not_supported`         | 400    | Batches are disabled on this instance, or the tier's batch model has no batch API.                                                 | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_item_invalid`          | 400    | The request cannot be served by the tier's batch model: it carries an image, or its `max_tokens` exceeds the model's output limit. | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_unbounded`             | 400    | A `block` budget applies and the entry has no batch rate to reserve against.                                                       | `x-should-retry: false`                                                                                                                                                                     |
-| `batch_reserved_tier`         | 400    | The tier is batch-only and its bridge is off, so the request is refused as it always was.                                          | none                                                                                                                                                                                        |
-| _the provider's mapped error_ | varies | The provider rejected the create. Same status, type and message as `POST /v1/batches`.                                             | `false` for a deterministic kind (bad request, content or policy refusal, permission, unknown model); otherwise `true` with `BRIDGE_RETRY_AFTER_S`. Never the provider's own `Retry-After`. |
-| the draining `503`            | 503    | The server is shutting down.                                                                                                       | `PROXY_DRAIN_RETRY_AFTER_S` (60), `true`                                                                                                                                                    |
+| Code                          | Status | Meaning                                                                                                                                                                 | `Retry-After`, `x-should-retry`                                                                                                                                                             |
+| ----------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `batch_pending`               | 429    | The hold ended and the turn has not finished. Retry; the retry attaches to it.                                                                                          | `BRIDGE_RETRY_AFTER_S` (10), `true`                                                                                                                                                         |
+| `bridge_capacity`             | 429    | A cap on open, held, concurrent or recently resubmitted work was reached.                                                                                               | The seconds until the oldest counted claim leaves the resubmission window, else `BRIDGE_RETRY_AFTER_S`; `true`                                                                              |
+| `batch_failed`                | 502    | The job ended with nothing to deliver, or its owner cancelled it.                                                                                                       | `BRIDGE_RETRY_AFTER_S`, `true`; for an owner's cancel, no `Retry-After` and `false`                                                                                                         |
+| `batch_expired`               | 504    | The last attempt expired, or was cancelled at the turn's deadline, with no result. A retry is new, capped work.                                                         | `BRIDGE_RETRY_AFTER_S`, `true`                                                                                                                                                              |
+| `bridge_client_unconfigured`  | 400    | The agent is not marked bridge-ready.                                                                                                                                   | none                                                                                                                                                                                        |
+| `batch_results_expired`       | 410    | The job finished but the provider no longer holds its results. A retry would be new paid work.                                                                          | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_not_supported`         | 400    | Batches are disabled on this instance, or no reserved entry can serve the request and the first has no batch API.                                                       | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_item_invalid`          | 400    | No reserved entry can serve the request, and the first refuses it because it carries an image or its `max_tokens` exceeds the model's output limit.                     | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_unbounded`             | 400    | A `block` budget applies, no reserved entry can serve the request, and the first has no bounded cost to reserve.                                                        | `x-should-retry: false`                                                                                                                                                                     |
+| `batch_reserved_tier`         | 400    | The tier is batch-only and its bridge is off, so the request is refused as it always was.                                                                               | none                                                                                                                                                                                        |
+| _the provider's mapped error_ | varies | The turn ended on a create the provider rejected: no later entry was left, or the rejection describes the request. Same status, type and message as `POST /v1/batches`. | `false` for a deterministic kind (bad request, content or policy refusal, permission, unknown model); otherwise `true` with `BRIDGE_RETRY_AFTER_S`. Never the provider's own `Retry-After`. |
+| the draining `503`            | 503    | The server is shutting down.                                                                                                                                            | `PROXY_DRAIN_RETRY_AFTER_S` (60), `true`                                                                                                                                                    |
 
 A failed item carries `x-should-retry: false` for a deterministic kind and `true` for any other,
-and never a `Retry-After`. Budget refusals (`402`, and `503 budget_enforcement_unavailable`) keep
-their usual messages. polyrouter never answers a bridged request with a `529`, which Claude Code
-may take as a reason to switch models, and sends no `anthropic-ratelimit-*` headers, which it
-would read as plan limits.
+and never a `Retry-After`. When a turn [falls through](#which-model-serves), an earlier attempt's
+error never reaches the client: a turn that ends answers as its last attempt does. Budget refusals
+(`402`, and `503 budget_enforcement_unavailable`) keep their usual messages, at a fallback too.
+polyrouter never answers a bridged request with a `529`, which Claude Code may take as a reason to
+switch models, and sends no `anthropic-ratelimit-*` headers, which it would read as plan limits.
 
-| Header                      | Direction | Meaning                                                                                                                                                                                                                |
-| --------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `x-polyrouter-bridge-hold`  | request   | Seconds the client will hold one attempt. Below 60, the attempt is held before any header, clamped to `BRIDGE_NONSTREAM_HOLD_MS`. At or above 60, a stream is held that long. `0` polls.                               |
-| `x-polyrouter-bridge-fresh` | request   | A deliberate repeat: start new work for a finished match, never skip a live job.                                                                                                                                       |
-| `x-polyrouter-batch-id`     | response  | The id of the caller's own job, on every answer given while the attempt is bound to a committed job, errors and redeliveries included. Readable through that agent's `GET /v1/batches/:id`; another tenant gets a 404. |
-| `Retry-After`               | response  | When to retry, as above.                                                                                                                                                                                               |
-| `x-should-retry`            | response  | Whether a retry can change the outcome. Honoured by the Stainless SDKs and by Claude Code 2.1.311 and later.                                                                                                           |
+| Header                      | Direction | Meaning                                                                                                                                                                                                                                                                |
+| --------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `x-polyrouter-bridge-hold`  | request   | Seconds the client will hold one attempt. Below 60, the attempt is held before any header, clamped to `BRIDGE_NONSTREAM_HOLD_MS`. At or above 60, a stream is held that long. `0` polls.                                                                               |
+| `x-polyrouter-bridge-fresh` | request   | A deliberate repeat: start new work for a finished match, never skip a live job.                                                                                                                                                                                       |
+| `x-polyrouter-batch-id`     | response  | The id of the turn's first job, on every answer given while the attempt is bound to a committed job, errors and redeliveries included. It does not change when the turn falls through. Readable through that agent's `GET /v1/batches/:id`; another tenant gets a 404. |
+| `Retry-After`               | response  | When to retry, as above.                                                                                                                                                                                                                                               |
+| `x-should-retry`            | response  | Whether a retry can change the outcome. Honoured by the Stainless SDKs and by Claude Code 2.1.311 and later.                                                                                                                                                           |
 
 A stream that sent its `200` and SSE headers before its job was recorded carries no
 `x-polyrouter-batch-id`, because no header can be added after the headers go out.
 
 ## Which model serves
 
-**Only the tier's first reserved entry serves.** The bridge submits to the lowest-position
-reserved entry, the same one a `POST /v1/batches` that names the tier resolves to. If it fails,
-the agent gets the error: polyrouter does not try the next reserved entry. Fallback across
-reserved entries is a planned follow-up (BR-5), not part of this release.
+**The bridge walks the tier's reserved entries, one job at a time.** One bridged request is a
+_turn_. Its first job goes to the first reserved entry, in position order, that can serve it. When
+a job ends with no result, the next goes to the first reserved entry after it that can serve, read
+from the tier's current chain. Each such hop is a **full-price new single-item batch job** at that
+entry's own batch rate, with a **cold cache** (a different provider or model has its own cache),
+and never a synchronous call. A turn never has two jobs running. A tier with one reserved entry
+makes one attempt and the agent gets its outcome. `POST /v1/batches` is unchanged: a batch that
+names the tier goes to the first reserved entry only and never falls through.
 
-Until then, put the entry you want serving first. OpenRouter's batch API takes text only, and tool
-calls through it are not verified yet, so a request that carries an image is refused for a tier
-that OpenRouter serves.
+**Which entries can serve.** An entry is passed over, with no job and no cost, when its provider
+has no batch API; when the request carries an image and the entry's batch API takes text only
+(OpenRouter's does, and tool calls through it are not verified yet); when the request's
+`max_tokens` exceeds the model's output limit; or when a `block` budget applies and the job's cost
+has no bound (no known batch rate, or no `max_tokens` and no known output limit). If no entry can
+serve, the request is refused at once with the first reserved entry's own refusal.
+
+### Which failures fall through
+
+One rule: an outcome falls through unless it describes the request rather than the entry.
+
+- **Falls through:** an item that failed because of the provider or the account (a rate limit, an
+  overload, authentication, permission, an unknown model, no credit, a plan quota, any other
+  upstream refusal); a create the provider rejected for such a reason; a job that failed, expired,
+  went missing, was lost or finished with nothing readable; and an attempt cancelled at its
+  deadline with no result.
+- **Ends the turn:** an item or a create that failed as a bad request, a content-policy refusal, a
+  policy block or an oversized response. The agent gets that error, and a policy block is never
+  routed around.
+- **Also ends it:** the owner cancelling the current attempt (`502 batch_failed`, not retried); a
+  budget refusing the next job (`402`, or `503 budget_enforcement_unavailable`, sent to the request
+  that tried to start it); and a create whose outcome stays unknown, which releases the claim as it
+  always has, so the next retry is a new turn at the first entry.
+
+A hop is new paid work, so it is checked like new work. `BATCH_ENABLED` must not be `false`, the
+agent must still be bridge-ready, the tier must still have its bridge on and be wholly reserved, at
+least `BRIDGE_HOP_MIN_REMAINING_MS` (15 minutes) of the turn's total must be left, and a later
+entry must be able to serve. If any check fails, no job is created and the turn ends with the last
+attempt's own answer. Each job reserves its own budget ceiling and releases it when it ends.
+
+### A hop needs a waiting request
+
+polyrouter stores no request body, so **only a request that is waiting on the turn can start the
+next job**.
+
+- A held stream, or a long hold, starts it as soon as the attempt ends. Nothing is sent to the
+  client for the hop: the keepalives carry on, no model output has been sent, and the answer, or
+  the turn's error, arrives on the same response.
+- A client on short holds starts it at its next retry, if none of its requests is waiting when
+  the attempt ends.
+- If no request is waiting, nothing is submitted and nothing is spent. The next attempt of the
+  same request performs the due hop, so an agent that gave up hours ago can still continue the
+  turn by sending it again.
+- A turn nobody comes back to is closed when its total runs out (`bridge_failed`, reason
+  `unattended`), and sending the request again then starts a new turn at the first entry.
+
+### Deadlines
+
+Two clocks bound a turn.
+
+- **Per attempt**, a setting of the tier: **Cancel an attempt after (hours)** in the dialog and on
+  the card, or `bridgeAttemptDeadlineMs` on `PATCH /api/routing/tiers/:id`. The default is 3 hours
+  (`10800000`). It accepts 10 minutes to 24 hours (a `400` outside that), and no more than
+  `BRIDGE_TURN_TOTAL_MS` (a `422`). An attempt that has a later entry to fall through to is
+  cancelled at the provider when it passes. Every tier read returns the value, with the instance's
+  total as a read-only `bridgeTurnTotalMs`.
+- **For the whole turn**, `BRIDGE_TURN_TOTAL_MS`: 24 hours by default, counted from the first job's
+  submission. The last attempt, with no later entry, runs until then.
+
+A deadline is fixed when its job is submitted, so changing either setting affects only later jobs.
+At the worst, the attempts before the last take the per-attempt deadline each and the last takes
+what is left of the total.
+
+A deadline asks the provider to cancel, and polyrouter then **waits for the provider's own final
+state** before moving on, so a cancel that is slow or has no effect delays the turn past these
+times instead of buying a second job. OpenAI documents that a batch can stay `cancelling` for
+[up to 10 minutes](https://developers.openai.com/api/reference/resources/batches/methods/cancel).
+[Anthropic states no bound](https://platform.claude.com/docs/en/build-with-claude/batch-processing).
+For OpenRouter it is unverified, whether its cancel route works included. polyrouter assumes no
+figure for any of them.
+
+**A result that beats the cancel is delivered**: it is billed, recorded and sent to the agent, and
+nothing else is tried. An attempt cancelled with no result is recorded as `bridge_deadline`, not
+billed (what each provider charges for a cancelled item is not yet verified). When the last attempt
+is cut at the turn's deadline, the agent gets `504 batch_expired`.
+
+### The header, the attempts and cancelling
+
+`x-polyrouter-batch-id` names the turn's **first** job on every answer, and that id read through
+`GET /v1/batches/:id` shows that one job, not the later ones. The Batches page lists each attempt
+as its own job, and the dashboard API's `GET /api/batches?turnId=<id>` returns a turn's attempts.
+Cancelling the current attempt ends the turn; cancelling an attempt that has already ended changes
+nothing.
 
 ## Turning it off, editing the chain, deleting the tier
 
-A bridged job is real, paid work, so nothing here strands one:
+A bridged job is real, paid work, so nothing here strands one. Each of these also stops a running
+turn from [falling through](#which-model-serves) to another entry:
 
 - **Turning the bridge off** for a tier is always accepted. The response states how many bridged
   jobs are still open (`openBridgedJobs`), and the dashboard says so. They keep being polled,
@@ -313,34 +415,63 @@ A bridged job is real, paid work, so nothing here strands one:
 - **Editing the chain** so the tier is no longer wholly reserved leaves the bridge stored but
   inert. The Routing page shows it as inactive, new requests are served as they would be without
   the bridge, and a retry that matches an open job still re-attaches to it, so it is never paid
-  twice through the synchronous path.
+  twice through the synchronous path. An edit that leaves the tier wholly reserved does not stop a
+  turn; it applies at the turn's next hop. A removed entry is never tried, an entry placed after
+  the last one tried is reached in order, and one placed at or before it is not tried.
 - **Deleting the tier ends re-attach for its open jobs**, because the `model` field no longer
   names a tier. They still run, settle and are recorded, and one whose result nobody received is
   counted in `polyrouter_bridge_undelivered_total`. The `DELETE` reports how many jobs were open
   (`openBridgedJobs`). A bridged job can be cancelled from the Batches page.
-- **`BATCH_ENABLED=false`** refuses new bridged work only. Open jobs still advance and deliver.
+- **`BATCH_ENABLED=false`** refuses new bridged work only, a fallback included. Open jobs still
+  advance and deliver.
 
 On the Batches page a bridged job carries a **Bridged** marker. Cancelling one tells you what the
 agent will see: while the claim is open, its waiting request and its retries get a failure and
 stop, and no new paid job starts; once it has closed, a retry starts a new paid job.
 
+## When a turn fails
+
+A turn that ends with no result, and not by its owner's cancel, emits **Batch-bridged request
+failed** (`bridge_failed`) to the notification channels subscribed to it. It carries metadata
+only: the tier's key, the number of attempts and of reserved entries, the last attempt's failure
+kind, the turn's id, and a reason.
+
+| Reason       | The turn ended because                                                               |
+| ------------ | ------------------------------------------------------------------------------------ |
+| `exhausted`  | no later reserved entry was left that could serve it                                 |
+| `deadline`   | the turn's total ran out                                                             |
+| `terminal`   | the failure describes the request, so another entry would answer the same            |
+| `budget`     | a budget refused the next job                                                        |
+| `gated`      | another job was no longer allowed to start (a failed check, or too little time left) |
+| `unattended` | no client came back to continue it                                                   |
+
+At most one is sent per agent and tier per hour, and a delivered result or a cancel sends none. A
+slow or failing channel delays nothing. The email or chat link opens the Requests page, where the
+turn's row and the trail of its earlier attempts are.
+
 ## Cost and caching
 
-- A bridged turn is billed at the serving entry's **batch** rate, snapshotted at submission and
-  settled from that snapshot, so a later price change never reprices it. A turn is one
-  `request_log` row with `price_mode = 'batch'`, whatever number of attempts, retries and
-  redeliveries reached it. A request that fails before the job is created records nothing.
-- A retry, re-send or reconnect attaches to the same job. It is never paid twice.
+- Each job of a turn is billed at its own entry's **batch** rate, snapshotted when it is
+  submitted and settled from that snapshot, so a later price change never reprices it. A turn is
+  one `request_log` row with `price_mode = 'batch'`, whatever number of attempts, retries and
+  redeliveries reached it. A request that fails before its first job is created records nothing.
+- A turn that fell through records the attempt it ended on as that row (status `fallback` when it
+  was served), with the earlier attempts in its failure trail and a duration that covers the whole
+  turn. An earlier attempt the provider may have billed is a separate ledger row at its own price
+  snapshot, dated when that attempt ended. All of them are written when the turn ends.
+- A retry, re-send or reconnect attaches to the same turn. It never buys the same attempt twice.
 - A job-level failure is billed only where the provider may have run it. A create the provider
   rejected, a job that expired with nothing processed, an owner's cancel and a job the provider
   reports as failed are recorded not billed. A job the provider may have run (one that cannot be
   shown to be absent, one that went missing, or one that completed with results nobody could
-  read) is recorded at the per-item estimate and flagged `usage_estimated`.
-- **A block budget reserves each turn's ceiling until its job ends**: the request's characters
+  read) is recorded at the per-item estimate and flagged `usage_estimated`. An attempt cancelled
+  at its deadline with no result is recorded not billed.
+- **A block budget reserves each job's ceiling until that job ends**: the request's characters
   divided by 4 at the input rate the ceiling uses (the batch input rate, or the batch cache-write
   rate where that is higher), plus its `max_tokens` (or the model's output cap) at the batch
-  output rate. With no batch rate known the request is refused `400 batch_unbounded`. A re-attach
-  neither checks the budget nor reserves again.
+  output rate, at that entry's rates. An entry with no batch rate known is passed over, and the
+  request is refused `400 batch_unbounded` only when no entry can serve it. A re-attach neither
+  checks the budget nor reserves again, and a turn holds one reservation at a time.
 - **Each turn of an agent re-sends its whole context**, and a batch cannot count on the
   synchronous prompt cache, so a long agent context can cost more as a bridged turn than as a
   cached live one. The dialog shows each entry's batch-rate status (complete, no cache-read rate,
@@ -362,9 +493,14 @@ the rule it follows is written down here.
   (derived, never stored), and it keeps nothing in Redis. A bridged request is never
   body-captured, whatever the capture mode. The result is read from the provider again at each
   delivery and passes through memory only.
+  A turn that falls through moves the digest to its next job's row and erases it from the
+  previous one in the same transaction, so a turn holds one copy at a time.
 - **It is erased.** A maintenance sweep sets `bridge_key` to NULL `BRIDGE_RESUBMIT_WINDOW_MS`
   (one hour) after the job's claim closes, and keeps the row. A digest therefore lives at most
-  about two days from submission, and typically about 75 minutes after delivery.
+  about two days from submission, and typically about 75 minutes after delivery. The two-day
+  figure is for the default settings: a longer `BRIDGE_TURN_TOTAL_MS`, `BRIDGE_CLAIM_TTL_MS` or
+  `BRIDGE_RESUBMIT_WINDOW_MS`, or a provider that does not act on a deadline cancel, lets a digest
+  live longer.
 - **It survives in WAL, replicas and backups.** Erasing the column does not rewrite a Postgres
   write-ahead log, a replica or a backup taken earlier. Those hold the digest for as long as your
   retention does.
@@ -385,7 +521,9 @@ shut down it is **released at once** rather than held for the drain: before any 
 `503` with `Retry-After` (`PROXY_DRAIN_RETRY_AFTER_S`) and `x-should-retry: true`; on a stream that
 already sent its `200`, one in-stream error frame. Its **job is never cancelled**: it keeps running
 at the provider, polyrouter polls it again after the restart, and the client's retry attaches to
-it. A response that is already writing a delivered result drains like any other stream. See
+it. A fallback that is being submitted at that moment is awaited like any create, and a deadline
+cancel is only ever sent by the poller, never by a shutdown. A response that is already writing a
+delivered result drains like any other stream. See
 [Self-hosting](./self-hosting.md#batch-bridge) for the upgrade and rollback notes.
 
 ## Observability
@@ -401,5 +539,13 @@ All series carry no id, key, tier or digest.
   minute to 48 hours.
 - `polyrouter_bridge_undelivered_total{provider}`: jobs that completed and whose claim closed with
   nothing delivered, which is paid work nobody received.
+- `polyrouter_bridge_hops_total{trigger}`: one count per hop, by what happened to the attempt left:
+  `rejected`, `failed`, `expired`, `item_error`, `deadline`, `missing` or `lost`.
+- `polyrouter_bridge_attempt_deadlines_total{provider}`: attempts cancelled at their deadline.
+- `polyrouter_bridge_turns_total{outcome}`: one count per ended turn: `delivered`, `cancelled`, or
+  one of the reasons of `bridge_failed`.
+- `polyrouter_bridge_hop_wait_seconds`: how long a turn was due for a hop before one was taken, on
+  buckets from one second to 48 hours.
 
-A `bridge.hold` span records how each attempt waited and how it ended.
+A `bridge.hold` span records how each attempt waited and how it ended, and a `bridge.hop` span
+records each hop's trigger and outcome.

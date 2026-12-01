@@ -53,6 +53,11 @@ describe('bridgedOutcomeOf: the job-level table (design D15)', () => {
   it.each<[string, BridgedFinishFacts, BridgedOutcome]>([
     ['a cancel with no item', facts('cancelled', null), { status: 'cancelled', billed: false }],
     [
+      'a deadline cut is an error, never a cancel, and never billed (add-bridge-fallback)',
+      facts('cancelled', 'bridge_deadline'),
+      { status: 'error', kind: 'bridge_deadline', billed: false },
+    ],
+    [
       'an expiry with no item',
       facts('expired', null),
       { status: 'error', kind: 'expired', billed: false },
@@ -125,6 +130,35 @@ function rig(): { db: Pick<PersistencePort, 'requestLogs'>; rows: RequestLogInse
   } as unknown as Pick<PersistencePort, 'requestLogs'>;
   return { db, rows };
 }
+
+describe('a job cut at its deadline (add-bridge-fallback D10)', () => {
+  it('records bridge_deadline, error, at a cost of exactly 0, never a billed estimate', async () => {
+    const written: RequestLogInsertInput[] = [];
+    const db = {
+      requestLogs: {
+        insertManyReturning: (_p: unknown, rows: RequestLogInsertInput[]) => {
+          written.push(...rows);
+          return Promise.resolve({ insertedIds: rows.map((r) => r.id) });
+        },
+      },
+    } as unknown as Pick<PersistencePort, 'requestLogs'>;
+    await recordBridgedJobOutcome(
+      db,
+      bridged(),
+      bridgedOutcomeOf(facts('cancelled', 'bridge_deadline')),
+      NOW,
+    );
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      status: 'error',
+      errorKind: 'bridge_deadline',
+      billed: false,
+      cost: 0,
+      usageEstimated: true,
+      inputTokens: 2000,
+    });
+  });
+});
 
 describe('recordBridgedJobOutcome', () => {
   it('writes one row under the id settlement would give the item, carrying the bridge reason', async () => {

@@ -6,10 +6,13 @@ import { BRIDGE_RUNTIME, type BridgeRuntime } from './bridge.config';
 //
 // Every bridged attempt, new work or re-attach, is a WAITER, registered here from arrival
 // under `BRIDGE_MAX_HELD`, so the instance's memory bound is real. A waiter is bound to AT MOST
-// ONE job, ever (U6 Q11): `bind` refuses a waiter that was ever bound, whether it is still
-// bound, was unbound, or had a provisional binding undone by a failed commit. That one rule is
-// what keeps `x-polyrouter-batch-id` naming the single job an attempt is bound to, and what
-// keeps a released or discarded claim from silently re-attaching an attempt to another job.
+// ONE turn, ever (U6 Q11; add-bridge-fallback D7): `bind` refuses a waiter that was ever bound,
+// whether it is still bound, was unbound, or had a provisional binding undone by a failed commit.
+// A turn is one job until a same-turn hop adds another, and its id is its first job's id, so the
+// binding does not move at a hop: the waiter watches the turn's newest job and stays bound. That
+// one rule is what keeps `x-polyrouter-batch-id` naming one job, the turn's first, for an
+// attempt's life, and what keeps a released or discarded claim from silently re-attaching an
+// attempt to another turn.
 //
 // The registry is memory only and disposable: losing it in a crash drops sockets, and every
 // retry re-attaches through the lookup. It holds no request body, no digest and no row.
@@ -38,8 +41,8 @@ export interface WaiterRegistration {
 }
 
 interface WaiterState {
-  /** The job the waiter is bound to now; null while unbound, after `unbind` included. */
-  jobId: string | null;
+  /** The turn the waiter is bound to now; null while unbound, after `unbind` included. */
+  turnId: string | null;
   /** True once the waiter has ever been bound: the binding cannot happen a second time. */
   everBound: boolean;
   /** True from a claimer's pre-commit binding until `confirm`; a failed commit unbinds it. */
@@ -50,7 +53,7 @@ interface WaiterState {
 @Injectable()
 export class BridgeWaiterRegistry implements OnModuleInit {
   private readonly waiters = new Map<WaiterId, WaiterState>();
-  /** Live bindings only: job id to the waiters bound to it, so `hasLiveWaiter` is one lookup. */
+  /** Live bindings only: turn id to the waiters bound to it, so `hasLiveWaiter` is one lookup. */
   private readonly boundTo = new Map<string, Set<WaiterId>>();
   private readonly maxHeld: number;
   private seq = 0;
@@ -92,7 +95,7 @@ export class BridgeWaiterRegistry implements OnModuleInit {
     if (this.waiters.size >= this.maxHeld) return null;
     this.seq += 1;
     this.waiters.set(this.seq, {
-      jobId: null,
+      turnId: null,
       everBound: false,
       provisional: false,
       onRelease: registration.onRelease,
@@ -101,21 +104,22 @@ export class BridgeWaiterRegistry implements OnModuleInit {
   }
 
   /**
-   * Binds the waiter to `jobId`. Returns `false` and binds nothing when the waiter is unknown
-   * or has EVER been bound (still bound, unbound, or undone by a failed commit): no code path
-   * can bind an attempt to a second job. A claimer binds with `provisional: true` from inside
-   * the claim's transaction and either `confirm`s after the commit or `unbind`s on any failure.
+   * Binds the waiter to the turn `turnId` (its first job's id, which is the job id of a
+   * single-attempt turn). Returns `false` and binds nothing when the waiter is unknown or has
+   * EVER been bound (still bound, unbound, or undone by a failed commit): no code path can bind
+   * an attempt to a second turn. A claimer binds with `provisional: true` from inside the claim's
+   * transaction and either `confirm`s after the commit or `unbind`s on any failure.
    */
-  bind(id: WaiterId, jobId: string, opts: { readonly provisional?: boolean } = {}): boolean {
+  bind(id: WaiterId, turnId: string, opts: { readonly provisional?: boolean } = {}): boolean {
     const state = this.waiters.get(id);
     if (state === undefined || state.everBound) return false;
     state.everBound = true;
-    state.jobId = jobId;
+    state.turnId = turnId;
     state.provisional = opts.provisional === true;
-    let set = this.boundTo.get(jobId);
+    let set = this.boundTo.get(turnId);
     if (set === undefined) {
       set = new Set();
-      this.boundTo.set(jobId, set);
+      this.boundTo.set(turnId, set);
     }
     set.add(id);
     return true;
@@ -128,18 +132,18 @@ export class BridgeWaiterRegistry implements OnModuleInit {
   }
 
   /**
-   * Removes the waiter's binding: the commit failed, or the row it was bound to vanished or had
+   * Removes the waiter's binding: the commit failed, or its turn's newest row vanished or had
    * its claim released. It does NOT make the waiter bindable again (`everBound` stays true).
    */
   unbind(id: WaiterId): void {
     const state = this.waiters.get(id);
-    if (state === undefined || state.jobId === null) return;
+    if (state === undefined || state.turnId === null) return;
     this.dropBinding(id, state);
   }
 
-  /** The job the waiter is bound to now, or null. */
+  /** The turn the waiter is bound to now (named by its first job's id), or null. */
   jobOf(id: WaiterId): string | null {
-    return this.waiters.get(id)?.jobId ?? null;
+    return this.waiters.get(id)?.turnId ?? null;
   }
 
   /** Whether the waiter's binding is still the claimer's pre-commit one. */
@@ -148,12 +152,13 @@ export class BridgeWaiterRegistry implements OnModuleInit {
   }
 
   /**
-   * Whether a live waiter is attached to this job in this process (design D6, *Live waiter*):
-   * a claimer counts from its INSERT (its provisional binding included), a re-attaching waiter
-   * from its binding. The retry rule reads it to prefer a waiterless job.
+   * Whether a live waiter is attached to this turn in this process (design D6, *Live waiter*),
+   * whichever of the turn's jobs it is watching: a claimer counts from its INSERT (its
+   * provisional binding included), a re-attaching waiter from its binding. The retry rule reads
+   * it to prefer a waiterless turn.
    */
-  hasLiveWaiter(jobId: string): boolean {
-    const set = this.boundTo.get(jobId);
+  hasLiveWaiter(turnId: string): boolean {
+    const set = this.boundTo.get(turnId);
     return set !== undefined && set.size > 0;
   }
 
@@ -161,7 +166,7 @@ export class BridgeWaiterRegistry implements OnModuleInit {
   deregister(id: WaiterId): void {
     const state = this.waiters.get(id);
     if (state === undefined) return;
-    if (state.jobId !== null) this.dropBinding(id, state);
+    if (state.turnId !== null) this.dropBinding(id, state);
     this.waiters.delete(id);
   }
 
@@ -185,13 +190,13 @@ export class BridgeWaiterRegistry implements OnModuleInit {
   }
 
   private dropBinding(id: WaiterId, state: WaiterState): void {
-    const jobId = state.jobId;
-    state.jobId = null;
+    const turnId = state.turnId;
+    state.turnId = null;
     state.provisional = false;
-    if (jobId === null) return;
-    const set = this.boundTo.get(jobId);
+    if (turnId === null) return;
+    const set = this.boundTo.get(turnId);
     if (set === undefined) return;
     set.delete(id);
-    if (set.size === 0) this.boundTo.delete(jobId);
+    if (set.size === 0) this.boundTo.delete(turnId);
   }
 }

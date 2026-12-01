@@ -3,8 +3,10 @@ import { Inject, Injectable, Logger, Optional, UnprocessableEntityException } fr
 import {
   CallCancelledError,
   ProviderError,
+  explicitTierOf,
   getAdapter,
   isRouteError,
+  participatingAsk,
   resolveRoute,
   violatesBatchLimits,
   type BatchAdapter,
@@ -13,9 +15,11 @@ import {
   type ProviderAdapter,
   type ProviderConfig,
   type RouteDecision,
+  type RouteEntry,
 } from '@polyrouter/data-plane';
 import {
   isBatchJobTerminal,
+  nextBatchReservedEntry,
   parseModelVariant,
   type BatchEndpoint,
   type BatchJobStatus,
@@ -23,8 +27,10 @@ import {
 import {
   PERSISTENCE_PORT,
   type BatchJobRow,
+  type BatchJobTurnRow,
   type BridgeClaimLimits,
   type BridgeClaimResult,
+  type BridgeHopResult,
   type ModelRow,
   type PersistencePort,
   type Principal,
@@ -33,17 +39,22 @@ import {
 import { decodeBatchJobsCursor } from '../database/batch-jobs.cursor';
 import { BudgetEnforcementUnavailableError, BudgetService } from '../budgets/budget-service';
 import { PricingService } from '../pricing/pricing.service';
+import { attemptDeadlineAt, turnDeadlineOf } from '../bridge/deadline-rule';
+import { attemptTurnOutcome, concludeTurn, type TurnEndEffects } from '../bridge/turn-end';
+import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-builder';
 import { observeBatch } from '../observability/observe-adapter';
 import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import {
   bridgedItemError,
   budgetEnforcementUnavailable,
+  internalError,
   providerErrorToProxy,
   routeError,
   serviceUnavailable,
   toProxyError,
   type ClientProtocol,
+  type ProxyError,
 } from '../proxy/proxy-errors';
 import { SubscriptionOauthService } from '../subscription-oauth/subscription-oauth.service';
 import { computeCeiling } from './batch-ceiling';
@@ -64,7 +75,7 @@ import {
 } from './batch-ingress';
 import { renderBatchObject, resultLine } from './batch-object';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from './bridge-wake.bus';
-import { recordBridgedJobOutcome } from './bridged-outcome';
+import { recordBridgedJobOutcome, type BridgedOutcome } from './bridged-outcome';
 import {
   BATCH_ADAPTER_FACTORY,
   BATCH_CONFIG,
@@ -87,6 +98,9 @@ interface ResolvedTarget {
   readonly models: readonly ModelRow[];
   readonly adapter: ProviderAdapter;
   readonly batch: BatchAdapter;
+  /** The STORED chain of the tier the route resolved (empty for an explicit model): what a
+   * bridged attempt's deadline reads to know whether a later reserved entry exists. */
+  readonly entries: readonly RouteEntry[];
 }
 
 /** One request already in the `Normalized*` IR, to be submitted as a one-item batch
@@ -102,23 +116,121 @@ export interface SubmitOneInput {
   readonly chars: number;
   /** Derives the item id from the job id: server-side, never client-authored. */
   readonly customIdFor: (jobId: string) => string;
+  /** The tier's batch-reserved entry to submit to, by its `routing_entry.position`
+   * (add-bridge-fallback D2); absent means the first reserved entry, as a batch resolves. */
+  readonly entryPosition?: number;
 }
 
-/** What a bridged request's pre-flight learns about the candidate it WOULD be submitted to
- * (add-batch-bridge D8.5): the batch seam's limits (null when the provider carries no seam) and
- * the catalog's output cap for the model (null when unknown). Nothing is written or reserved. */
-export interface BatchPreflight {
-  readonly limits: BatchLimits | null;
-  readonly maxOutputTokens: number | null;
+/** A one-item submission as the batch bridge makes it (add-bridge-fallback D2): it always names
+ * the reserved entry it was picked for, which the attempt's row records. */
+export type BridgedItemInput = SubmitOneInput & { readonly entryPosition: number };
+
+/** The walk's knobs a bridged attempt is submitted with (add-bridge-fallback D8, D13): the tier's
+ * per-attempt deadline and the instance's turn bounds. */
+export interface BridgeWalkKnobs {
+  /** The tier's `bridge_attempt_deadline_ms`, as read for this attempt. */
+  readonly attemptDeadlineMs: number;
+  /** `BRIDGE_TURN_TOTAL_MS`. */
+  readonly turnTotalMs: number;
+  /** `BRIDGE_HOP_MIN_REMAINING_MS`. */
+  readonly hopMinRemainingMs: number;
 }
 
 /**
- * What a bridged submission carries beyond the item itself (add-batch-bridge design D5, D9):
- * the claim it makes in place of the plain job-row insert, and the one constant the failure
- * path needs. Passing it makes `submitOne` take the bridge's path; without it `submitOne` is
- * exactly what `prepare-bridge-seams` shipped.
+ * Why a reserved entry cannot serve a bridged request (add-batch-bridge D8.5, add-bridge-fallback
+ * D2), decided by reads alone. This is the ONE place "can this entry serve this request?" is
+ * answered: a later rule is one more reason here, never a second walk.
+ *
+ * - `no_seam`: its provider carries no batch API.
+ * - `text_only`: the request has images and its batch API takes text only.
+ * - `max_tokens`: the requested output budget is above the model's catalog cap.
+ * - `unbounded`: its batch ceiling has no finite bound (no known batch rate, or no `max_tokens`
+ *   and no known cap) while an applicable budget is a `block` limit.
+ * - `unroutable`: the entry cannot be routed to at all (a batch-priced twin, or a position the
+ *   chain no longer holds); `error` is the route's own refusal, as a batch naming the tier gets.
  */
-export interface BridgeSubmission {
+export type EntryRefusal =
+  | { readonly reason: 'no_seam' | 'text_only' | 'max_tokens' | 'unbounded' }
+  | { readonly reason: 'unroutable'; readonly error: ProxyError };
+
+/** What an entry's serviceability is judged against: the request, as it would be submitted. */
+export interface PreflightItem {
+  /** The agent whose budgets apply. */
+  readonly agentId: string;
+  /** The client's IR. */
+  readonly request: NormalizedRequest;
+  /** The wire body's length: the `chars/4` input of the ceiling. */
+  readonly chars: number;
+}
+
+/** A walk over reserved entries (add-bridge-fallback D2). */
+export interface PreflightWalk extends PreflightItem {
+  /** The tier key. */
+  readonly modelField: string;
+  /** The reserved entries' `position`s to try, in walk order. */
+  readonly positions: readonly number[];
+  /** True for a request's first attempt, whose first position is the tier's first reserved
+   * entry: a route refusal there (a batch-priced twin) is the request's own refusal, as a batch
+   * naming the tier gets it, and is never walked past. */
+  readonly firstAttempt: boolean;
+}
+
+/** The first serviceable position; or, when none is, the first position's own refusal (null only
+ * when there was no position to try). */
+export type PreflightWalkResult =
+  { readonly position: number } | { readonly refusal: EntryRefusal | null };
+
+/** The refusals a provider's batch seam and the model's catalog cap give by themselves. */
+export function entryRefusalOf(facts: {
+  /** The seam's limits, or null when the provider carries no seam. */
+  readonly limits: BatchLimits | null;
+  readonly request: NormalizedRequest;
+  /** The catalog's output cap, or null when unknown. */
+  readonly maxOutputTokens: number | null;
+}): 'no_seam' | 'text_only' | 'max_tokens' | null {
+  if (facts.limits === null) return 'no_seam';
+  if (violatesBatchLimits(facts.limits, facts.request)) return 'text_only';
+  // The output budget the client asked for, as the translate module read it. An unknown cap or
+  // an absent ask never refuses: only a known cap the ask exceeds does.
+  const asked = participatingAsk(facts.request.params.maxOutputTokens);
+  return asked !== null && facts.maxOutputTokens !== null && asked > facts.maxOutputTokens
+    ? 'max_tokens'
+    : null;
+}
+
+/**
+ * What every bridged attempt's submission carries beyond the item itself, a claim's and a hop's
+ * alike (add-batch-bridge design D5, D9; add-bridge-fallback D6): the walk's knobs and the hooks
+ * that tell its waiter what became of its row.
+ */
+export interface BridgeAttemptSubmission {
+  readonly walk: BridgeWalkKnobs;
+  /** `BRIDGE_CLAIM_TTL_MS + BRIDGE_REDELIVERY_GRACE_MS`: how far the tier's drain hint outlives
+   * the job's completion window and margin (design D5 *horizon*). */
+  readonly drainHintTailMs: number;
+  /** `BRIDGE_RETRY_AFTER_S`: the `Retry-After` of a transiently rejected create (U6 Q6). */
+  readonly retryAfterS: number;
+  /** Runs once the row has COMMITTED, before the reservation: a claimer is bound to a committed
+   * row from here (its `x-polyrouter-batch-id` may be set). Synchronous. */
+  readonly onCommitted: (row: BatchJobRow) => void;
+  /** Runs when the reservation is refused and the row discarded: the submitter is bound to no job
+   * again, and its refusal carries no job id. Synchronous. */
+  readonly onDiscarded: () => void;
+  /** Runs once the reservation is HELD (or none applies) and the create is about to be sent: a
+   * refusal can no longer happen, so a submitter held only for its refusal (a pure-polling
+   * client's declared hold of 0) may answer now. Optional and synchronous. */
+  readonly onReserved?: () => void;
+  /** What ending the turn does (add-bridge-fallback D10, D12, D15), for a create the upstream
+   * rejects with no walk left: the bridge's own effects, so this ender and its others agree. */
+  readonly turnEnd: TurnEndEffects;
+}
+
+/**
+ * A CLAIM (add-batch-bridge design D5, D9): the turn's first attempt, inserted as the claim in
+ * place of the plain job-row insert. Passing it makes `submitOne` take the bridge's path;
+ * without it (or a hop) `submitOne` is exactly what `prepare-bridge-seams` shipped.
+ */
+export interface BridgeSubmission extends BridgeAttemptSubmission {
   /** The request's fingerprint (64 hex characters). It is never logged, labelled or thrown. */
   readonly bridgeKey: string;
   readonly bridgeSlot: number;
@@ -127,24 +239,25 @@ export interface BridgeSubmission {
   /** The caps the claim is admitted under. `drainHorizonMs` is derived HERE, because only the
    * submission knows the resolved candidate's completion window. */
   readonly limits: Omit<BridgeClaimLimits, 'drainHorizonMs'>;
-  /** `BRIDGE_CLAIM_TTL_MS + BRIDGE_REDELIVERY_GRACE_MS`: how far the tier's drain hint outlives
-   * the job's completion window and margin (design D5 *horizon*). */
-  readonly drainHintTailMs: number;
-  /** `BRIDGE_RETRY_AFTER_S`: the `Retry-After` of a transiently rejected create (U6 Q6). */
-  readonly retryAfterS: number;
   /** Binds the claimer's waiter to its new row, INSIDE the claim's transaction and before the
    * commit. Synchronous and non-throwing; the caller undoes it on any rejection. */
   readonly onInserted: (row: BatchJobRow) => void;
-  /** Runs once the claim has COMMITTED, before the reservation: the claimer is bound to a
-   * committed row from here (its `x-polyrouter-batch-id` may be set). Synchronous. */
-  readonly onCommitted: (row: BatchJobRow) => void;
-  /** Runs when the reservation is refused and the row discarded: the claimer is bound to no job
-   * again, and its refusal carries no job id. Synchronous. */
-  readonly onDiscarded: () => void;
-  /** Runs once the reservation is HELD (or none applies) and the create is about to be sent: a
-   * refusal can no longer happen, so a claimer held only for its refusal (a pure-polling
-   * client's declared hold of 0) may answer now. Optional and synchronous. */
-  readonly onReserved?: () => void;
+}
+
+/**
+ * A HOP (add-bridge-fallback D6): the turn's next attempt, which takes the claim over from the
+ * hop-due previous one. The submitting waiter is bound to the turn already, so nothing binds at
+ * the insert.
+ */
+export interface BridgeHopSubmission extends BridgeAttemptSubmission {
+  /** The hop-due head's job id. */
+  readonly previousJobId: string;
+  /** The turn: its first attempt's job id. */
+  readonly turnId: string;
+  /** The turn's start, attempt 1's `submitted_at`: the new attempt's deadline is capped by it. */
+  readonly turnStart: Date;
+  /** `BRIDGE_IDENTICAL_SLOTS`. */
+  readonly identicalSlots: number;
 }
 
 export interface BatchListPage {
@@ -166,8 +279,68 @@ function spanned(batch: BatchAdapter | undefined, provider: string): BatchAdapte
     : observeBatch(batch, { provider, clientAborted: () => false });
 }
 
+/** A rejected create, as the walk and the turn's end judge it. */
+function rejectedOutcome(row: BatchJobRow, err: ProviderError): AttemptOutcome {
+  return {
+    status: 'failed',
+    completed: 0,
+    failed: 0,
+    kind: err.kind,
+    createRejected: true,
+    deadlineCut: false,
+    ownerCancel: row.cancelRequested && row.bridgeClosedAt === null,
+    claimOpen: row.bridgeClosedAt === null,
+  };
+}
+
+/** A bridged attempt after its row exists: what it was submitted with, and its turn's start. */
+interface BridgedAttempt {
+  readonly submission: BridgeAttemptSubmission;
+  readonly turnStart: Date;
+}
+
 /** The values of one job row insert, as the persistence seam takes them. */
 type BatchJobInsert = Parameters<PersistencePort['batchJobs']['insert']>[1];
+
+/**
+ * When the lane cancels a bridged attempt (add-bridge-fallback D8), computed once at its
+ * submission by the pure deadline rule and stored on its row: the tier's per-attempt deadline for
+ * an attempt with a later reserved entry in the stored chain, the turn's end for the final one.
+ */
+function attemptDeadline(
+  target: Pick<ResolvedTarget, 'entries'>,
+  entryPosition: number,
+  walk: BridgeWalkKnobs,
+  submittedAt: Date,
+  turnStart: Date,
+): Date {
+  return attemptDeadlineAt({
+    submittedAt,
+    perAttemptMs: walk.attemptDeadlineMs,
+    turnStart,
+    totalMs: walk.turnTotalMs,
+    final: nextBatchReservedEntry(target.entries, entryPosition) === null,
+  });
+}
+
+/** The rates the batch ceiling is computed over, from the batch price snapshot (null when no batch
+ * rate is known). Pre-flight and the submission read the same one, so they agree on what is
+ * bounded. */
+function batchRateOf(
+  snapshot: {
+    readonly inputPricePer1m: number;
+    readonly outputPricePer1m: number;
+    readonly cacheWritePricePer1m: number | null;
+  } | null,
+): Parameters<typeof computeCeiling>[1] {
+  return snapshot === null
+    ? null
+    : {
+        inputPricePer1m: snapshot.inputPricePer1m,
+        outputPricePer1m: snapshot.outputPricePer1m,
+        cacheWritePricePer1m: snapshot.cacheWritePricePer1m,
+      };
+}
 
 /** The aggregator twin's captured listed rates for a model (add-batch-inference D7): the batch
  * price's last resort when the catalog has none. Null when the model has no `:batch` twin on its
@@ -355,6 +528,10 @@ export class BatchService {
    * answer is then a VALUE for the cases a throw would lose (a lost claim race, a cap), and the
    * row otherwise, including when the create's outcome is unknown: that job is committed and
    * reconciles, so it is not an error to its caller.
+   *
+   * **With `opts.hop` (add-bridge-fallback, design D6) it is the turn's NEXT attempt:** the claim
+   * moves to the new row in one committed transaction (`BridgeClaimAccessor.hop`, no cap run),
+   * and everything after it is the claim's own tail. A lost race or a full slot set is a value.
    */
   submitOne(
     principal: Principal,
@@ -365,15 +542,21 @@ export class BatchService {
   submitOne(
     principal: Principal,
     agentId: string | null,
-    input: SubmitOneInput,
+    input: BridgedItemInput,
     opts: { claim: BridgeSubmission },
   ): Promise<BridgeClaimResult>;
+  submitOne(
+    principal: Principal,
+    agentId: string | null,
+    input: BridgedItemInput,
+    opts: { hop: BridgeHopSubmission },
+  ): Promise<BridgeHopResult>;
   async submitOne(
     principal: Principal,
     agentId: string | null,
     input: SubmitOneInput,
-    opts: { signal?: AbortSignal; claim?: BridgeSubmission } = {},
-  ): Promise<BatchJobRow | BridgeClaimResult> {
+    opts: { signal?: AbortSignal; claim?: BridgeSubmission; hop?: BridgeHopSubmission } = {},
+  ): Promise<BatchJobRow | BridgeClaimResult | BridgeHopResult> {
     if (!this.cfg.enabled)
       throw batchError('batch_not_supported', 'batches are disabled on this instance');
     if (agentId === null)
@@ -387,7 +570,7 @@ export class BatchService {
       throw batchError('batch_invalid', 'model must be a non-empty string');
     }
     if (modelField.toLowerCase() === 'auto') throw batchError('batch_auto_not_allowed');
-    const target = await this.resolveTarget(principal, modelField);
+    const target = await this.resolveTarget(principal, modelField, input.entryPosition);
 
     const jobId = randomUUID();
     const customId = input.customIdFor(jobId);
@@ -416,10 +599,23 @@ export class BatchService {
         },
       ],
     };
-    if (opts.claim !== undefined) {
+    const bridged = opts.claim ?? opts.hop;
+    if (bridged !== undefined) {
+      // The overloads require it of a bridged caller; a missing one is a defect.
+      if (input.entryPosition === undefined) throw internalError();
       // A bridged create never follows a caller's signal (design D9): a client that gives up
       // mid-create must not leave the job ambiguous.
-      return this.submitClaimed(principal, agentId, target, jobId, job, opts.claim);
+      return opts.claim !== undefined
+        ? this.submitClaimed(
+            principal,
+            agentId,
+            target,
+            jobId,
+            job,
+            input.entryPosition,
+            opts.claim,
+          )
+        : this.submitHopped(principal, agentId, target, jobId, job, input.entryPosition, opts.hop!);
     }
     return this.submitResolved(principal, agentId, target, jobId, job, opts.signal);
   }
@@ -459,9 +655,12 @@ export class BatchService {
     target: ResolvedTarget,
     jobId: string,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    entryPosition: number,
     bridge: BridgeSubmission,
   ): Promise<BridgeClaimResult> {
     const { values, ceiling } = await this.priceJob(agentId, target, jobId, job);
+    // A claim's attempt is its turn's first, so this submission starts the turn.
+    const submittedAt = new Date();
     const claimed = await this.db.bridge.claim(
       principal,
       {
@@ -469,41 +668,95 @@ export class BatchService {
         bridgeKey: bridge.bridgeKey,
         bridgeSlot: bridge.bridgeSlot,
         requestedMaxTokens: bridge.requestedMaxTokens,
-        limits: {
-          ...bridge.limits,
-          // The longest the claim can stay answerable when its job ends within its window.
-          drainHorizonMs:
-            target.batch.limits.completionWindowMs +
-            this.cfg.windowMarginMs +
-            bridge.drainHintTailMs,
-        },
+        entryPosition,
+        deadlineAt: attemptDeadline(target, entryPosition, bridge.walk, submittedAt, submittedAt),
+        limits: { ...bridge.limits, drainHorizonMs: this.drainHorizonMs(target, bridge) },
       },
       bridge.onInserted,
     );
     if (!('row' in claimed)) return claimed;
-    bridge.onCommitted(claimed.row);
-    // Tracked from the moment the claim exists until the create has returned, failed or been
-    // persisted: the release sweep never frees a claim whose create is still running (D10).
+    return {
+      row: await this.submitInserted(principal, agentId, target, claimed.row, job, ceiling, {
+        submission: bridge,
+        turnStart: claimed.row.submittedAt,
+      }),
+    };
+  }
+
+  /**
+   * A hop (add-bridge-fallback D6): step (1) moves the turn's claim to the new row, which then
+   * takes the claim's own tail, so a hop cannot price, reserve, release or persist differently
+   * from a claim. Its price, ceiling and window are this entry's own.
+   */
+  private async submitHopped(
+    principal: Principal,
+    agentId: string,
+    target: ResolvedTarget,
+    jobId: string,
+    job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    entryPosition: number,
+    hop: BridgeHopSubmission,
+  ): Promise<BridgeHopResult> {
+    const { values, ceiling } = await this.priceJob(agentId, target, jobId, job);
+    const moved = await this.db.bridge.hop(
+      principal,
+      {
+        previousJobId: hop.previousJobId,
+        turnId: hop.turnId,
+        job: values,
+        entryPosition,
+        deadlineAt: attemptDeadline(target, entryPosition, hop.walk, new Date(), hop.turnStart),
+        identicalSlots: hop.identicalSlots,
+        drainHorizonMs: this.drainHorizonMs(target, hop),
+      },
+      // The waiter is bound to its turn already: nothing to bind at the insert.
+      () => undefined,
+    );
+    if (!('row' in moved)) return moved;
+    return {
+      row: await this.submitInserted(principal, agentId, target, moved.row, job, ceiling, {
+        submission: hop,
+        turnStart: hop.turnStart,
+      }),
+    };
+  }
+
+  /** The longest the claim can stay answerable when its job ends within its window. */
+  private drainHorizonMs(target: ResolvedTarget, bridge: BridgeAttemptSubmission): number {
+    return (
+      target.batch.limits.completionWindowMs + this.cfg.windowMarginMs + bridge.drainHintTailMs
+    );
+  }
+
+  /**
+   * What follows a bridged row's committed insert, a claim's and a hop's alike (design D5, D9):
+   * the reservation, the create and the persisted id, tracked as in flight from the moment the
+   * row exists until the create has returned, failed or been persisted, so the release sweep
+   * never frees a claim whose create is still running (D10) and shutdown awaits it.
+   */
+  private async submitInserted(
+    principal: Principal,
+    agentId: string,
+    target: ResolvedTarget,
+    row: BatchJobRow,
+    job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
+    ceiling: ReturnType<typeof computeCeiling>,
+    bridged: BridgedAttempt,
+  ): Promise<BatchJobRow> {
+    bridged.submission.onCommitted(row);
     let finished!: () => void;
     this.creates.set(
-      jobId,
+      row.id,
       new Promise<void>((resolve) => {
         finished = resolve;
       }),
     );
     try {
-      const row = await this.reserveAndCreate(
-        principal,
-        agentId,
-        target,
-        claimed.row,
-        job,
-        ceiling,
-        { bridge },
-      );
-      return { row };
+      return await this.reserveAndCreate(principal, agentId, target, row, job, ceiling, {
+        bridged,
+      });
     } finally {
-      this.creates.delete(jobId);
+      this.creates.delete(row.id);
       finished();
     }
   }
@@ -528,13 +781,7 @@ export class BatchService {
     );
     const ceiling = computeCeiling(
       job.items.map((i) => ({ chars: i.chars, maxOutputTokens: i.maxOutputTokens })),
-      snapshot !== null
-        ? {
-            inputPricePer1m: snapshot.inputPricePer1m,
-            outputPricePer1m: snapshot.outputPricePer1m,
-            cacheWritePricePer1m: snapshot.cacheWritePricePer1m,
-          }
-        : null,
+      batchRateOf(snapshot),
       maxOutputTokens,
     );
     return {
@@ -568,7 +815,7 @@ export class BatchService {
    * Steps (2) to (4) of the D6 order, after the row exists: the atomic check-and-reserve, the
    * upstream create, and the persisted id. Shared by `/v1/batches` and the bridge, so neither
    * can reserve, release or persist differently; every bridged difference is a branch on
-   * `opts.bridge`, which `/v1/batches` never passes.
+   * `opts.bridged`, which `/v1/batches` never passes.
    */
   private async reserveAndCreate(
     principal: Principal,
@@ -577,11 +824,11 @@ export class BatchService {
     row: BatchJobRow,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
     ceiling: ReturnType<typeof computeCeiling>,
-    opts: { signal?: AbortSignal | undefined; bridge?: BridgeSubmission },
+    opts: { signal?: AbortSignal | undefined; bridged?: BridgedAttempt },
   ): Promise<BatchJobRow> {
     const { model, batch } = target;
     const jobId = row.id;
-    const bridge = opts.bridge;
+    const bridge = opts.bridged?.submission;
 
     // A refusal before the create removes the row, so the job never existed for its caller. A
     // bridged row may have waiters attached, so they are told at once instead of waiting for
@@ -645,7 +892,18 @@ export class BatchService {
     } catch (err) {
       // The upstream ANSWERED with a rejection: definitive — fail the row, release.
       if (err instanceof ProviderError && err.status !== undefined) {
-        const failed = await this.db.batchJobs.fail(principal, jobId, BATCH_KIND_OF[err.kind]);
+        // add-bridge-fallback (D3, D6): a bridged rejection is an attempt outcome like any other.
+        // When the walk continues, the SAME write that fails the row stamps it hop-due, so no
+        // lookup ever sees a failed row whose claim is open and takes it for new work.
+        const walking =
+          opts.bridged !== undefined &&
+          (await this.walksAfterRejection(principal, row, err, opts.bridged));
+        const failed = await this.db.batchJobs.fail(
+          principal,
+          jobId,
+          BATCH_KIND_OF[err.kind],
+          walking ? { hopDue: true } : undefined,
+        );
         if (reserved) {
           await this.budgets.releaseForBatch(
             principal,
@@ -654,8 +912,15 @@ export class BatchService {
             ceiling.kind === 'bounded' ? ceiling.micros : 0,
           );
         }
-        if (bridge !== undefined) {
-          await this.endRejectedBridgedCreate(principal, failed ?? row, err);
+        if (opts.bridged !== undefined && bridge !== undefined) {
+          // The store refuses the stamp for an owner's cancel or a released claim recorded since
+          // the row was read, so the row itself says whether the walk goes on. Its waiter hops;
+          // nothing is recorded and the claim stays open.
+          if (walking && failed !== null && failed.bridgeHopDueAt !== null) {
+            await this.leaveHopDue(principal, failed, opts.bridged);
+            return failed;
+          }
+          await this.endRejectedBridgedCreate(principal, failed, row, err, opts.bridged);
           // The caller's own client (and every waiter the wake reaches) gets the status, type
           // and message `/v1/batches` gives this kind, with `x-should-retry` set by kind and,
           // for a transient kind, the bridge's fixed `Retry-After`, never the upstream's.
@@ -696,16 +961,91 @@ export class BatchService {
     return updated ?? row;
   }
 
-  /** A bridged create the upstream rejected (design D9, D15): the row is already failed and the
-   * reservation released. Write the job's ONE parent row (not billed: the upstream refused the
-   * job), close its claim so the next retry is new, capped work, and wake every attached
-   * waiter. The poller never sweeps a row that failed on create, so nothing else would. */
-  private async endRejectedBridgedCreate(
+  /**
+   * Whether the walk continues from a create the upstream rejected (add-bridge-fallback D3,
+   * D4): the kind describes the entry, a reserved entry exists above this one in the CURRENT
+   * stored chain, and enough of the turn's total remains. A chain that cannot be read ends the
+   * turn here, exactly as a rejected create did before the walk.
+   */
+  private async walksAfterRejection(
+    principal: Principal,
+    row: BatchJobRow,
+    err: ProviderError,
+    bridged: BridgedAttempt,
+  ): Promise<boolean> {
+    const outcome = rejectedOutcome(row, err);
+    const position = row.bridgeEntryPosition;
+    // A kind that describes the request needs no read of the chain.
+    if (!isWalkTrigger(outcome) || position === null) return false;
+    try {
+      const { snapshot } = await loadRoutingSnapshot(this.db, principal);
+      const tier = snapshot.tiers.find((t) => t.key === row.tierAssigned);
+      const entries = tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []);
+      const { turnTotalMs, hopMinRemainingMs } = bridged.submission.walk;
+      return (
+        decideTurnStep({
+          outcome,
+          hasNextEntry: nextBatchReservedEntry(entries, position) !== null,
+          remainingMs: turnDeadlineOf(bridged.turnStart, turnTotalMs).getTime() - Date.now(),
+          minRemainingMs: hopMinRemainingMs,
+        }) === 'hop_due'
+      );
+    } catch (readErr) {
+      this.logger.warn(
+        `batch ${row.id}: the walk could not be judged after a rejected create (${
+          readErr instanceof Error ? readErr.constructor.name : typeof readErr
+        })`,
+      );
+      return false;
+    }
+  }
+
+  /** A rejected create the walk follows: its claim stays open and hop-due, its tier's drain hint
+   * covers it until the turn's deadline (add-bridge-fallback D4), and its waiters are woken so
+   * the one that holds the request hops at once. */
+  private async leaveHopDue(
     principal: Principal,
     failed: BatchJobRow,
-    err: ProviderError,
+    bridged: BridgedAttempt,
   ): Promise<void> {
-    await recordBridgedJobOutcome(this.db, failed, {
+    if (failed.tierAssigned !== null) {
+      try {
+        await this.db.bridge.raiseDrainHint(
+          principal,
+          failed.tierAssigned,
+          turnDeadlineOf(bridged.turnStart, bridged.submission.walk.turnTotalMs),
+        );
+      } catch (err) {
+        // The hint already covers the claim's own window; the turn is left as it is.
+        this.logger.warn(
+          `batch ${failed.id}: could not raise the drain hint (${
+            err instanceof Error ? err.constructor.name : typeof err
+          })`,
+        );
+      }
+    }
+    this.wake?.publish({ jobId: failed.id, kind: 'finished' });
+  }
+
+  /**
+   * A bridged create the upstream rejected, with no walk left (design D9, D15;
+   * add-bridge-fallback D10): the row is already failed and the reservation released. It ends the
+   * turn: its rows are written (the parent not billed, since the upstream refused the job, with the
+   * earlier attempts' trail), then it is announced and counted; its claim is closed, so the next
+   * retry is new, capped work, and every attached waiter is woken. The poller never sweeps a row
+   * that failed on create, so nothing else would.
+   *
+   * `failed` is null when another transition had ended the row first. That one ended the turn, so
+   * only the insert-once row is offered here.
+   */
+  private async endRejectedBridgedCreate(
+    principal: Principal,
+    failed: BatchJobRow | null,
+    row: BatchJobRow,
+    err: ProviderError,
+    bridged: BridgedAttempt,
+  ): Promise<void> {
+    const outcome: BridgedOutcome = {
       status: 'error',
       kind: err.kind,
       ...(err.status !== undefined ? { errorStatus: err.status } : {}),
@@ -713,59 +1053,153 @@ export class BatchService {
       ...(err.requestId !== undefined ? { requestId: err.requestId } : {}),
       ...(err.markers !== undefined ? { markers: err.markers } : {}),
       billed: false,
-    });
-    await this.db.bridge.closeClaim(principal, failed.id);
-    this.wake?.publish({ jobId: failed.id, kind: 'finished' });
+    };
+    if (failed === null) {
+      await recordBridgedJobOutcome(this.db, row, outcome);
+    } else {
+      const { walk, turnEnd } = bridged.submission;
+      const reason = await attemptTurnOutcome(this.db, failed, rejectedOutcome(failed, err), {
+        minRemainingMs: walk.hopMinRemainingMs,
+        turnDeadline: () => Promise.resolve(turnDeadlineOf(bridged.turnStart, walk.turnTotalMs)),
+      });
+      await concludeTurn(turnEnd, {
+        principal,
+        final: failed,
+        reason,
+        parent: { source: 'outcome', outcome },
+      });
+    }
+    const jobId = (failed ?? row).id;
+    await this.db.bridge.closeClaim(principal, jobId);
+    this.wake?.publish({ jobId, kind: 'finished' });
   }
 
   /** ONE explicit decision through the shared resolver (D3, task 3.2); a tier
-   * resolves to its primary; the provider must carry the batch seam. */
-  private async resolveTarget(principal: Principal, modelField: string): Promise<ResolvedTarget> {
-    const candidate = await this.resolveCandidate(principal, modelField);
+   * resolves to its primary (or, for a bridged attempt, the reserved entry at
+   * `entryPosition`); the provider must carry the batch seam. */
+  private async resolveTarget(
+    principal: Principal,
+    modelField: string,
+    entryPosition?: number,
+  ): Promise<ResolvedTarget> {
+    const candidate = await this.resolveCandidate(principal, modelField, entryPosition);
+    if ('refusal' in candidate) throw candidate.refusal;
     if (candidate.batch === undefined) throw batchError('batch_not_supported');
     return { ...candidate, batch: candidate.batch };
   }
 
   /**
-   * Pre-flight for a bridged request (add-batch-bridge D8.5): resolves the candidate exactly as
-   * a batch naming `modelField` would (the same resolver, in batch mode, so the lowest-position
-   * reserved entry of a wholly reserved tier) and reports its seam limits and catalog output
-   * cap, so the bridge can refuse a doomed request in milliseconds instead of after hours. It
-   * reads only: no row, no reservation, no upstream call. A route failure (the tier changed
-   * since the hand-off) is thrown as the same mapped error `/v1/batches` would give.
+   * Pre-flight of ONE reserved entry for a bridged request (add-batch-bridge D8.5,
+   * add-bridge-fallback D2): resolves it exactly as the submission would (the same resolver, in
+   * batch mode; the entry at `entryPosition`, else the first reserved one) and answers why it
+   * cannot serve the request, or null when it can, so a doomed request is refused in
+   * milliseconds instead of after hours. It reads only: no row, no reservation, no upstream call.
    */
-  async preflight(principal: Principal, modelField: string): Promise<BatchPreflight> {
-    const { provider, model, models, batch } = await this.resolveCandidate(principal, modelField);
-    // The cap the batch ceiling uses: exact catalog row, else the native family's.
-    const { maxOutputTokens } = await this.pricing.resolveBatchPricing(
+  async preflight(
+    principal: Principal,
+    modelField: string,
+    item: PreflightItem & { readonly entryPosition?: number },
+  ): Promise<EntryRefusal | null> {
+    const candidate = await this.resolveCandidate(principal, modelField, item.entryPosition);
+    if ('refusal' in candidate) return { reason: 'unroutable', error: candidate.refusal };
+    const { provider, model, models, batch } = candidate;
+    if (batch === undefined) return { reason: 'no_seam' };
+    // The cap and rates the batch ceiling uses: exact catalog row, else the native family's.
+    const { snapshot, maxOutputTokens } = await this.pricing.resolveBatchPricing(
       model,
       provider.baseUrl,
       provider.kind,
       new Date(),
       listedTwinOf(models, provider, model),
     );
-    return { limits: batch?.limits ?? null, maxOutputTokens };
+    const reason = entryRefusalOf({ limits: batch.limits, request: item.request, maxOutputTokens });
+    if (reason !== null) return { reason };
+    // The submission would refuse an unbounded ceiling under a `block` budget only after its row
+    // existed; a walk has to know before, so this entry can be passed over.
+    const ceiling = computeCeiling(
+      [{ chars: item.chars, maxOutputTokens: outputCapOf(item.request) }],
+      batchRateOf(snapshot),
+      maxOutputTokens,
+    );
+    if (ceiling.kind === 'unbounded' && (await this.blockBudgetApplies(principal, item.agentId))) {
+      return { reason: 'unbounded' };
+    }
+    return null;
+  }
+
+  /**
+   * Walks reserved entries in order (add-bridge-fallback D2): the first serviceable position, or
+   * the FIRST position's own refusal when none is, so a tier with one reserved entry refuses
+   * exactly as it did before the walk. For a first attempt, a route refusal at the first position
+   * (the tier's first reserved entry is a batch-priced twin, or the chain no longer holds it) is
+   * thrown as it is, never walked past; anywhere else such an entry is passed over.
+   */
+  async preflightEntries(principal: Principal, walk: PreflightWalk): Promise<PreflightWalkResult> {
+    let first: EntryRefusal | null = null;
+    for (const [index, position] of walk.positions.entries()) {
+      const refusal = await this.preflight(principal, walk.modelField, {
+        agentId: walk.agentId,
+        request: walk.request,
+        chars: walk.chars,
+        entryPosition: position,
+      });
+      if (refusal === null) return { position };
+      if (index === 0) {
+        if (walk.firstAttempt && refusal.reason === 'unroutable') throw refusal.error;
+        first = refusal;
+      }
+    }
+    return { refusal: first };
+  }
+
+  /** Whether a `block` budget applies to this agent, under the reservation's own fail mode. */
+  private async blockBudgetApplies(principal: Principal, agentId: string): Promise<boolean> {
+    try {
+      return await this.budgets.hasBlockBudget(principal, agentId);
+    } catch (err) {
+      if (err instanceof BudgetEnforcementUnavailableError) throw budgetEnforcementUnavailable();
+      throw err;
+    }
   }
 
   /** The resolved route, provider, model and adapter; `batch` is undefined when the provider
-   * carries no seam (a caller decides whether that is a refusal). */
+   * carries no seam (a caller decides whether that is a refusal), and a route that cannot be
+   * resolved answers its refusal as a value. */
   private async resolveCandidate(
     principal: Principal,
     modelField: string,
-  ): Promise<Omit<ResolvedTarget, 'batch'> & { readonly batch: BatchAdapter | undefined }> {
+    entryPosition?: number,
+  ): Promise<
+    | (Omit<ResolvedTarget, 'batch'> & { readonly batch: BatchAdapter | undefined })
+    | { readonly refusal: ProxyError }
+  > {
     const { snapshot, models } = await loadRoutingSnapshot(this.db, principal);
+    // add-bridge-fallback: a position names an entry of a TIER. A name an owned model has come
+    // to answer to (a collision that appeared mid-turn) would select that model whatever the
+    // position, so it is refused instead of submitted somewhere the chain never named.
+    if (entryPosition !== undefined && explicitTierOf(snapshot, modelField)?.kind !== 'tier') {
+      return { refusal: routeError({ error: 'unresolved_target' }) };
+    }
     // No headers: the tier header and every smart layer are outside the batch
     // path by construction (invariant 1); `auto` was refused by the ingress.
     // `mode: 'batch'` is not cosmetic: the resolver's SYNCHRONOUS composition
     // excludes batch-reserved entries, so reusing it here would refuse a wholly
     // reserved tier with `batch_reserved_tier` — the one configuration a batch is
     // entitled to use (that kind is what a synchronous request gets for it).
-    // It also selects the single never-promoted candidate (add-batch-mode-routing D3).
-    const decision = resolveRoute(snapshot, { modelField, headers: {}, mode: 'batch' });
-    if (isRouteError(decision)) throw routeError(decision);
+    // It also selects the single never-promoted candidate (add-batch-mode-routing D3),
+    // or the reserved entry a bridged attempt asks for by position (add-bridge-fallback).
+    const decision = resolveRoute(snapshot, {
+      modelField,
+      headers: {},
+      mode: 'batch',
+      ...(entryPosition !== undefined ? { batchEntryPosition: entryPosition } : {}),
+    });
+    if (isRouteError(decision)) return { refusal: routeError(decision) };
     const provider = await this.db.providers.findById(principal, decision.providerId);
     const model = models.find((m) => m.id === decision.modelId);
-    if (provider === null || model === undefined) throw routeError({ error: 'unresolved_target' });
+    if (provider === null || model === undefined) {
+      return { refusal: routeError({ error: 'unresolved_target' }) };
+    }
     let config: ProviderConfig;
     try {
       config = await this.builder.buildConfig(principal, provider, {
@@ -781,6 +1215,7 @@ export class BatchService {
       throw err;
     }
     const adapter = this.factory(config);
+    const tier = snapshot.tiers.find((t) => t.key === decision.tierKey);
     return {
       decision,
       provider,
@@ -788,6 +1223,7 @@ export class BatchService {
       models,
       adapter,
       batch: spanned(adapter.batch, provider.name),
+      entries: tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []),
     };
   }
 
@@ -803,6 +1239,12 @@ export class BatchService {
     const row = await this.getForOwner(principal, id);
     if (row === null || row.agentId !== agentId) return null;
     return row;
+  }
+
+  /** One bridged turn's attempts, in attempt order (add-bridge-fallback D14), owner-scoped
+   * through the seam: another tenant's turn id, and a `/v1/batches` job's id, select nothing. */
+  listTurnForOwner(principal: Principal, turnId: string): Promise<BatchJobTurnRow[]> {
+    return this.db.bridge.listTurn(principal, turnId);
   }
 
   /** The dashboard's listing: active jobs first, then terminal newest-first, over
@@ -880,7 +1322,14 @@ export class BatchService {
       const updated = await this.db.batchJobs.update(principal, id, { cancelRequested: true });
       return { row: updated ?? row, changed: true };
     }
-    if (status === 'cancelling') return { row, changed: false };
+    if (status === 'cancelling') {
+      // A bridged attempt the lane is cancelling at its deadline carries no cancel request, and an
+      // owner's cancel of it must still end the turn (add-bridge-fallback D7): record the intent.
+      // The lane already asks the upstream to stop.
+      if (row.origin !== 'bridge' || row.cancelRequested) return { row, changed: false };
+      const updated = await this.db.batchJobs.update(principal, id, { cancelRequested: true });
+      return { row: updated ?? row, changed: true };
+    }
     if (row.bridgeEchoUnverified) {
       // A bridged id adopted by MATCH is not proof of identity until its `custom_id` echo
       // verifies: it may be another tenant's, or another client's, one-item batch on a shared

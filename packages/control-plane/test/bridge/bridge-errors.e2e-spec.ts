@@ -17,20 +17,34 @@ import { PricingService } from '../../src/pricing/pricing.service';
 import { PROXY_RUNTIME, type ProxyRuntime } from '../../src/proxy/proxy.config';
 import { completeStubBatch, type StubBatch } from '../proxy/stub-upstream';
 import { HEARTBEAT, createBatchHarness, type BatchHarness, type Tenant } from '../batch/harness';
-import { idOf, liveJob, untilTerminal } from './delivery-support';
+import { errorBody, idOf, liveJob, streamErrors, untilTerminal } from './delivery-support';
 import {
   PROTOCOLS,
   SUBMISSION_HOLD,
   addTier,
   bridgeTenant,
   eventually,
+  jobOf,
+  jobsOf,
   rawCall,
   runtime,
+  settle,
+  stubOf,
   wire,
   type Protocol,
   type RawCall,
   type RawResponse,
 } from './support';
+import {
+  addWalkTier,
+  attemptNo,
+  endUpstream,
+  failItem,
+  heldCall,
+  quickWaiters,
+  succeed,
+  type WalkTier,
+} from './walk-support';
 
 const POLL = { 'x-polyrouter-bridge-hold': '0' } as const;
 const LONG_HOLD = { 'x-polyrouter-bridge-hold': '20' } as const;
@@ -730,5 +744,266 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
       expect(res.status).toBe(429);
     }
     expect(h.waiters!.held).toBe(0);
+  });
+});
+
+// add-bridge-fallback task 13.4: the walk's answers. The header names the turn's first job on every
+// answer of the turn, buffered or streamed, first or redelivered; the owner's cancel of the current
+// attempt ends the turn; and an attempt whose head vanished or whose claim was released ends in
+// `batch_pending` without attaching anywhere else. A single-attempt turn is the suite above,
+// unchanged.
+describe('a walked turn’s answers over HTTP (add-bridge-fallback task 13.4)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+  const open: RawCall[] = [];
+
+  const proxyRt = (): { streamKeepalive: ProxyRuntime['streamKeepalive'] } =>
+    h.app.get(PROXY_RUNTIME) as { streamKeepalive: ProxyRuntime['streamKeepalive'] };
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    quickWaiters(h);
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    for (const b of h.stub.batches.values()) b.gone = true;
+    await h.pool.query(
+      `UPDATE batch_job SET status = 'failed', error_kind = 'submit_lost', settled_cost_micros = 0,
+         terminal_at = now(), bridge_hop_due_at = NULL, bridge_closed_at = COALESCE(bridge_closed_at, now())
+       WHERE origin = 'bridge' AND owner_user_id = ANY($1)
+         AND (status IN ('submitting','submission_unknown','validating','in_progress','finalizing','cancelling')
+              OR bridge_hop_due_at IS NOT NULL)`,
+      [userIds],
+    );
+    proxyRt().streamKeepalive = { heartbeatMs: 100, earlyCommitMs: 5_000 };
+  });
+
+  afterEach(() => {
+    for (const c of open.splice(0)) c.abort();
+    jest.restoreAllMocks();
+  });
+
+  const track = (call: RawCall): RawCall => {
+    open.push(call);
+    return call;
+  };
+
+  const ask = (
+    t: Tenant,
+    tier: string,
+    protocol: Protocol,
+    content: string,
+    opts: { stream?: boolean; holdS?: number } = {},
+  ): RawCall => track(heldCall(server, t, tier, { protocol, content, ...opts }));
+
+  const walkOn = async (
+    label: string,
+    third: { shape?: 'or' | 'oai'; marker?: string } = {},
+  ): Promise<{ t: Tenant; walk: WalkTier }> => {
+    const t = await bridgeTenant(h, userIds, label);
+    const walk = await addWalkTier(h, t, label, [
+      { shape: 'or' },
+      { shape: 'or' },
+      { shape: 'oai', ...third },
+    ]);
+    return { t, walk };
+  };
+
+  /** A held turn walked to its third attempt. */
+  async function toThird(
+    t: Tenant,
+    walk: WalkTier,
+    protocol: Protocol,
+    content: string,
+  ): Promise<{ call: RawCall; a: string; c: string }> {
+    const call = ask(t, walk.tier, protocol, content);
+    const a = await attemptNo(h, t, 1);
+    await failItem(h, t, a.id, 429);
+    const b = await attemptNo(h, t, 2);
+    await failItem(h, t, b.id, 429);
+    return { call, a: a.id, c: (await attemptNo(h, t, 3)).id };
+  }
+
+  /** The header names the turn's first job, which the caller's agent can read and nobody else. */
+  async function expectNamesTurn(
+    res: RawResponse,
+    t: Tenant,
+    a: string,
+    stranger: Tenant,
+  ): Promise<void> {
+    expect(idOf(res)).toBe(a);
+    const read = await request(server)
+      .get(`/v1/batches/${a}`)
+      .set('Authorization', `Bearer ${t.key}`);
+    expect(read.status).toBe(200);
+    const other = await request(server)
+      .get(`/v1/batches/${a}`)
+      .set('Authorization', `Bearer ${stranger.key}`);
+    expect(other.status).toBe(404);
+  }
+
+  describe.each(PROTOCOLS)('%s client', (protocol) => {
+    const p = protocol[0]!;
+
+    it('names the first job on a result, a pending answer, and each redelivery', async () => {
+      const { t, walk } = await walkOn(`h-res-${p}`);
+      const stranger = await bridgeTenant(h, userIds, `h-res-x-${p}`);
+      const { call, a, c } = await toThird(t, walk, protocol, 'a result');
+      const pending = await ask(t, walk.tier, protocol, 'a result', { holdS: 1 }).done;
+      expect(pending.status).toBe(429);
+      await expectNamesTurn(pending, t, a, stranger);
+      await succeed(h, t, c);
+      const first = await call.done;
+      expect(first.status).toBe(200);
+      await expectNamesTurn(first, t, a, stranger);
+      const again = await ask(t, walk.tier, protocol, 'a result').done;
+      expect(again.text).toBe(first.text);
+      expect(idOf(again)).toBe(a);
+    }, 60_000);
+
+    it('names it on a stream’s headers, sent before any hop', async () => {
+      const { t, walk } = await walkOn(`h-sse-${p}`);
+      const call = ask(t, walk.tier, protocol, 'streamed', { stream: true });
+      const a = await attemptNo(h, t, 1);
+      const head = await call.head;
+      expect(head.status).toBe(200);
+      expect(idOf(head)).toBe(a.id);
+      await failItem(h, t, a.id, 429);
+      await succeed(h, t, (await attemptNo(h, t, 2)).id);
+      expect(idOf(await call.done)).toBe(a.id);
+    }, 60_000);
+
+    it('names it on an item failure, redelivered alike, and on a rejected create', async () => {
+      for (const kind of ['item', 'create'] as const) {
+        // An item's error code reaches the classifier from the inline-results shape; the file
+        // plane's stub writes every error line as a rate limit.
+        const { t, walk } = await walkOn(
+          `h-${kind}-${p}`,
+          kind === 'create' ? { marker: 'create400' } : { shape: 'or' },
+        );
+        let a: string;
+        let res: RawResponse;
+        if (kind === 'item') {
+          const turn = await toThird(t, walk, protocol, kind);
+          a = turn.a;
+          await failItem(h, t, turn.c, 400);
+          res = await turn.call.done;
+        } else {
+          const call = ask(t, walk.tier, protocol, kind);
+          const first = await attemptNo(h, t, 1);
+          a = first.id;
+          await failItem(h, t, first.id, 429);
+          await failItem(h, t, (await attemptNo(h, t, 2)).id, 429);
+          res = await call.done;
+        }
+        expect(res.status).toBe(400);
+        expect(idOf(res)).toBe(a);
+        expect(await jobsOf(h, t)).toHaveLength(3);
+        // A deterministic item failure is redelivered; a rejected create closed its claim.
+        if (kind === 'item') {
+          const again = await ask(t, walk.tier, protocol, kind).done;
+          expect(again.status).toBe(400);
+          expect(idOf(again)).toBe(a);
+        }
+      }
+    }, 90_000);
+
+    it.each([
+      ['failed', 502, 'batch_failed'],
+      ['expired', 504, 'batch_expired'],
+    ] as const)(
+      'names it when the last job ends %s with no item',
+      async (status, code, kind) => {
+        const { t, walk } = await walkOn(`h-${status}-${p}`);
+        const turn = await toThird(t, walk, protocol, status);
+        await endUpstream(h, t, turn.c, status);
+        const res = await turn.call.done;
+        expect(res.status).toBe(code);
+        if (protocol === 'openai') expect(errorBody(res, protocol).code).toBe(kind);
+        expect(idOf(res)).toBe(turn.a);
+      },
+      60_000,
+    );
+
+    it('names it on 410 batch_results_expired, on every redelivery', async () => {
+      const { t, walk } = await walkOn(`h-gone-${p}`);
+      const turn = await toThird(t, walk, protocol, 'gone');
+      turn.call.abort();
+      await eventually(() => h.waiters!.held === 0, 'the client to be gone');
+      await settle(h, t, turn.c);
+      (await stubOf(h, t, turn.c)).gone = true;
+      for (let i = 0; i < 2; i += 1) {
+        const res = await ask(t, walk.tier, protocol, 'gone').done;
+        expect(res.status).toBe(410);
+        expect(idOf(res)).toBe(turn.a);
+      }
+      expect(await jobsOf(h, t)).toHaveLength(3);
+    }, 60_000);
+
+    it('answers the owner’s cancel of the current attempt 502 batch_failed, and a terminal one changes nothing', async () => {
+      const { t, walk } = await walkOn(`h-cancel-${p}`);
+      const call = ask(t, walk.tier, protocol, 'cancel me');
+      const a = await attemptNo(h, t, 1);
+      await failItem(h, t, a.id, 429);
+      const b = await attemptNo(h, t, 2);
+      const auth = { Authorization: `Bearer ${t.key}` };
+      // The finished attempt: the existing no-op, and the turn is unchanged.
+      const noop = await request(server).post(`/v1/batches/${a.id}/cancel`).set(auth);
+      expect(noop.status).toBe(200);
+      expect(await jobOf(h, t, a.id)).toMatchObject({ cancelRequested: false });
+      const cancelled = await request(server).post(`/v1/batches/${b.id}/cancel`).set(auth);
+      expect(cancelled.status).toBe(202);
+      const res = await call.done;
+      expect(res.status).toBe(502);
+      expect(res.headers['x-should-retry']).toBe('false');
+      expect(res.headers['retry-after']).toBeUndefined();
+      expect(idOf(res)).toBe(a.id);
+      expect(errorBody(res, protocol).message).toBe(BRIDGE_MAP.batch_failed.message);
+      if (protocol === 'openai') expect(errorBody(res, protocol).code).toBe('batch_failed');
+      expect((JSON.parse(res.text) as { error: { type: string } }).error.type).toBe('api_error');
+      // The cancelled attempt ends however it ends: no third job.
+      (await stubOf(h, t, b.id)).status = 'cancelled';
+      await untilTerminal(h, t, b.id);
+      expect(await jobsOf(h, t)).toHaveLength(2);
+    }, 60_000);
+
+    it('ends in batch_pending when the head vanishes, attaching nowhere else', async () => {
+      const { t, walk } = await walkOn(`h-vanish-${p}`);
+      const call = ask(t, walk.tier, protocol, 'vanishing');
+      const a = await attemptNo(h, t, 1);
+      await failItem(h, t, a.id, 429);
+      const b = await attemptNo(h, t, 2);
+      const lookups = jest.spyOn(h.port.bridge, 'lookupOpen');
+      await h.pool.query(`DELETE FROM batch_job WHERE id = $1`, [b.id]);
+      const res = await call.done;
+      expect(res.status).toBe(429);
+      expect(errorBody(res, protocol).message).toBe(BRIDGE_MAP.batch_pending.message);
+      expect(idOf(res)).toBeUndefined();
+      expect(lookups).not.toHaveBeenCalled();
+    }, 60_000);
+
+    it('ends a stream whose headers were sent in one retryable frame when the claim is released', async () => {
+      const { t, walk } = await walkOn(`h-released-${p}`);
+      const call = ask(t, walk.tier, protocol, 'released', { stream: true });
+      const a = await attemptNo(h, t, 1);
+      await call.head;
+      await failItem(h, t, a.id, 429);
+      const b = await attemptNo(h, t, 2);
+      const lookups = jest.spyOn(h.port.bridge, 'lookupOpen');
+      await h.pool.query(`UPDATE batch_job SET bridge_closed_at = now() WHERE id = $1`, [b.id]);
+      const res = await call.done;
+      const errors = streamErrors(res, protocol);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]!.message).toBe(BRIDGE_MAP.batch_pending.message);
+      expect(lookups).not.toHaveBeenCalled();
+    }, 60_000);
   });
 });

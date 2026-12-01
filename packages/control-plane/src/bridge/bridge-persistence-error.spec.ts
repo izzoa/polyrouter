@@ -3,6 +3,9 @@
 // parameter in its message (`Failed query: <sql>\nparams: <params>`), which is the leak.
 import { inspect } from 'node:util';
 import { DrizzleQueryError } from 'drizzle-orm';
+import { userPrincipal, type BridgeClaimInput } from '@polyrouter/shared/server';
+import { createBridgeClaimAccessor } from '../database/batch-jobs.queries';
+import type { Db } from '../database/database.internal';
 import {
   BridgeInputError,
   BridgePersistenceError,
@@ -169,5 +172,97 @@ describe('BridgeInputError', () => {
     expect(err.message).toBe('invalid bridge input: bridgeKey');
     expect(err.name).toBe('BridgeInputError');
     expect(err).toBeInstanceOf(Error);
+  });
+});
+
+// The wrapper list: every accessor that takes or moves the digest is wrapped, so a driver failure
+// whose message embeds it reaches the caller with nothing but its SQLSTATE.
+describe('every digest-carrying accessor rethrows only the SQLSTATE', () => {
+  const failing = new Proxy(
+    {},
+    {
+      get: (_t, prop) => {
+        // `select(...)` and `transaction(...)` are the first thing each of them does.
+        if (prop === 'transaction') return () => Promise.reject(drizzleFailure('57P01'));
+        if (prop === 'select') {
+          return () => {
+            throw drizzleFailure('57P01');
+          };
+        }
+        throw new Error(`unexpected ${String(prop)}`);
+      },
+    },
+  ) as unknown as Db;
+  const accessor = createBridgeClaimAccessor(failing);
+  const principal = userPrincipal(OWNER);
+  const job: BridgeClaimInput['job'] = {
+    id: 'job-2',
+    agentId: 'agent-1',
+    providerId: 'prov-1',
+    modelId: 'model-1',
+    tierAssigned: 'overnight',
+    endpoint: '/v1/messages',
+    protocol: 'anthropic_compatible',
+    providerKind: 'api_key',
+    itemCount: 1,
+    estimatedInputTokens: 1,
+    priceMode: 'batch',
+    inputPriceSnapshot: null,
+    outputPriceSnapshot: null,
+    cacheReadPriceSnapshot: null,
+    cacheWritePriceSnapshot: null,
+    cacheWrite1hPriceSnapshot: null,
+    priceVersionId: null,
+    priceSource: null,
+    reservedCeilingMicros: null,
+    completionWindowMs: 1,
+  };
+  const place = { entryPosition: 0, deadlineAt: new Date() };
+  const limits: BridgeClaimInput['limits'] = {
+    maxOpenPerAgent: 1,
+    maxResubmits: 1,
+    resubmitWindowMs: 1,
+    identicalSlots: 1,
+    retryAfterS: 1,
+    drainHorizonMs: 1,
+  };
+  const calls: Array<[string, () => Promise<unknown>]> = [
+    ['lookupOpen', () => accessor.lookupOpen(principal, 'agent-1', [DIGEST], 1)],
+    [
+      'claim',
+      () =>
+        accessor.claim(
+          principal,
+          { job, bridgeKey: DIGEST, bridgeSlot: 0, requestedMaxTokens: null, limits, ...place },
+          () => undefined,
+        ),
+    ],
+    [
+      'hop',
+      () =>
+        accessor.hop(
+          principal,
+          {
+            previousJobId: 'job-1',
+            turnId: 'job-1',
+            job,
+            identicalSlots: 1,
+            drainHorizonMs: 1,
+            ...place,
+          },
+          () => undefined,
+        ),
+    ],
+  ];
+
+  it.each(calls)('%s', async (_name, call) => {
+    const failure = await call().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(failure).toBeInstanceOf(BridgePersistenceError);
+    expect((failure as BridgePersistenceError).code).toBe('57P01');
+    expect(containsNoPartOf(everythingAbout(failure), DIGEST)).toBe(true);
+    expect(everythingAbout(failure)).not.toContain(OWNER);
   });
 });

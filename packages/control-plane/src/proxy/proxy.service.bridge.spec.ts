@@ -2,8 +2,9 @@
 // per-call hook, a typed hand-off thrown at the branch point, and a budget-refusal probe. The
 // service is built bare (its constructor is NOT widened: the inference-proxy e2e hand-wires it),
 // with only the collaborators the seam reads, against an in-memory port that counts every read.
+import { getAdapter } from '@polyrouter/data-plane';
 import type { BatchJobRow, PersistencePort, Principal } from '@polyrouter/shared/server';
-import { userPrincipal } from '@polyrouter/shared/server';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrouter/shared/server';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import type { BridgeHandoff, BridgeHook, BridgeLookupInput } from '../bridge/bridge.types';
 import { isBridgeActive } from '../bridge/bridge.service';
@@ -83,6 +84,7 @@ function makePort(opts: { rules?: unknown[]; tiers?: readonly TierSeed[] } = {})
             key: t.key,
             interactiveMode: t.mode,
             bridgeDrainUntil: t.hint ?? null,
+            bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
           })),
         );
       },
@@ -257,6 +259,24 @@ describe('ProxyService bridge seam (add-batch-bridge task 5.3)', () => {
       });
     });
 
+    // add-bridge-fallback (D5): an attached waiter can only hop a request it holds.
+    it('a hit carries the request the proxy already parsed, and its wire length: nothing is parsed twice', async () => {
+      const parse = jest.spyOn(getAdapter('openai'), 'requestIn');
+      try {
+        const wire = body('night', { max_tokens: 64 });
+        const err = await rejection(
+          call(makeService(makePort()).svc, wire, { hook: makeHook(ATTACH_RESULT) }),
+        );
+        const payload = (err as BridgeRequired<BridgeHandoff>).payload;
+        if (payload.kind !== 'attach') throw new Error(`expected an attach, got ${payload.kind}`);
+        expect(parse).toHaveBeenCalledTimes(1);
+        expect(payload.request).toBe(parse.mock.results[0]!.value);
+        expect(payload.chars).toBe(JSON.stringify(wire).length);
+      } finally {
+        parse.mockRestore();
+      }
+    });
+
     it('an eligible miss throws the claim hand-off with the request, the stored chain and the slot', async () => {
       const hook = makeHook({ kind: 'miss', slot: 2 });
       const wire = body('night', { max_tokens: 64 });
@@ -360,7 +380,11 @@ describe('ProxyService bridge seam (add-batch-bridge task 5.3)', () => {
       const { svc, state } = makeService(makePort(), { hit: HIT });
       const err = await rejection(call(svc, body('night'), { hook }));
       expect(err).toBeInstanceOf(BridgeRequired);
-      expect((err as BridgeRequired<BridgeHandoff>).payload.kind).toBe('attach');
+      const payload = (err as BridgeRequired<BridgeHandoff>).payload;
+      expect(payload.kind).toBe('attach');
+      // The probe attaches before the body is parsed: its waiter holds no request.
+      expect(payload).not.toHaveProperty('request');
+      expect(payload).not.toHaveProperty('chars');
       expect(state.notified).toBe(0);
     });
 

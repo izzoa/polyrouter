@@ -15,6 +15,7 @@ import {
   type RoutingSnapshot,
   bandRuleIsScoped,
 } from './resolve';
+import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS } from '@polyrouter/shared/server';
 
 const model = (
   id: string,
@@ -33,8 +34,17 @@ const model = (
 const routeTier = (
   id: string,
   key: string,
-  over: Partial<Pick<RouteTier, 'interactiveMode' | 'bridgeDrainUntil'>> = {},
-): RouteTier => ({ id, key, interactiveMode: 'refuse', bridgeDrainUntil: null, ...over });
+  over: Partial<
+    Pick<RouteTier, 'interactiveMode' | 'bridgeDrainUntil' | 'bridgeAttemptDeadlineMs'>
+  > = {},
+): RouteTier => ({
+  id,
+  key,
+  interactiveMode: 'refuse',
+  bridgeDrainUntil: null,
+  bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  ...over,
+});
 
 const rule = (over: Partial<RouteRule>): RouteRule => ({
   id: over.id ?? 'r1',
@@ -903,6 +913,80 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
       expect(sync(s)).toMatchObject({ modelId: 'm_a' });
       expect((sync(s) as RouteDecision).chain.map((c) => c.modelId)).toEqual(['m_a', 'm_b']);
     }
+  });
+
+  // ── add-bridge-fallback: the walk asks for ONE reserved entry by its position ──
+  describe('batchEntryPosition (add-bridge-fallback D2)', () => {
+    const reserved = [entry('m_a', 0, 'batch'), entry('m_b', 2, 'batch'), entry('m_c', 3, 'batch')];
+    const at = (s: RoutingSnapshot, batchEntryPosition: number) =>
+      resolveRoute(s, { modelField: 'default', headers: {}, mode: 'batch', batchEntryPosition });
+
+    it('resolves to the reserved entry at that position, as a one-member chain', () => {
+      for (const [position, modelId] of [
+        [0, 'm_a'],
+        [2, 'm_b'],
+        [3, 'm_c'],
+      ] as const) {
+        const r = at(tier(reserved), position);
+        expect(r).toMatchObject({ modelId, tierKey: 'default', decisionLayer: 'explicit' });
+        expect((r as RouteDecision).chain.map((c) => c.modelId)).toEqual([modelId]);
+      }
+    });
+
+    it('reads position, not index, over an interleaved chain in any storage order', () => {
+      const entries = [entry('m_c', 4, 'batch'), entry('m_a', 1), entry('m_b', 2, 'batch')];
+      expect(at(tier(entries), 2)).toMatchObject({ modelId: 'm_b' });
+      expect(at(tier(entries), 4)).toMatchObject({ modelId: 'm_c' });
+    });
+
+    it('is unresolved for a position that is absent or holds an unreserved entry', () => {
+      const mixed = tier([entry('m_a', 0), entry('m_b', 2, 'batch')]);
+      const unresolved = { error: 'unresolved_target', detail: 'default' };
+      // Absent: neither the next reserved entry nor the first is promoted into its place.
+      expect(at(tier(reserved), 1)).toEqual(unresolved);
+      expect(at(tier(reserved), 4)).toEqual(unresolved);
+      // Unreserved, position 0 included.
+      expect(at(mixed, 0)).toEqual(unresolved);
+      // A chain with no reservation at all never falls back to position 0 on an exact ask.
+      expect(at(tier([entry('m_a', 0)]), 0)).toEqual(unresolved);
+      // An empty tier asked by position is unresolved too: the asked entry is not there.
+      expect(at(tier([]), 0)).toEqual(unresolved);
+    });
+
+    it('absent, a batch still resolves to the first reserved entry', () => {
+      expect(batch(tier(reserved))).toMatchObject({ modelId: 'm_a' });
+      expect(batch(tier([entry('m_a', 0), entry('m_b', 2, 'batch')]))).toMatchObject({
+        modelId: 'm_b',
+      });
+    });
+
+    it('still refuses a non-routable entry at the asked position by name', () => {
+      const s = snap({
+        entriesByTierId: new Map([
+          ['t_default', [entry('m_a', 0, 'batch'), entry('m_twin', 1, 'batch')]],
+        ]),
+        models: [...models, model('m_twin', 'p1', 'alpha:batch', 'batch')],
+      });
+      expect(at(s, 1)).toMatchObject({ error: 'batch_only_model', baseModelId: 'alpha' });
+    });
+
+    it('is ignored by a synchronous resolution', () => {
+      const mixed = tier([entry('m_a', 0), entry('m_b', 2, 'batch')]);
+      for (const batchEntryPosition of [0, 2, 9]) {
+        const r = resolveRoute(mixed, { modelField: 'default', headers: {}, batchEntryPosition });
+        expect(r).toMatchObject({ modelId: 'm_a' });
+        expect((r as RouteDecision).chain.map((c) => c.modelId)).toEqual(['m_a']);
+      }
+      // A wholly reserved tier stays refused to a synchronous request, whatever is asked.
+      expect(
+        resolveRoute(tier(reserved), {
+          modelField: 'default',
+          headers: {},
+          mode: 'sync',
+          batchEntryPosition: 2,
+        }),
+      ).toEqual({ error: 'batch_reserved_tier', detail: 'default' });
+    });
   });
 
   it('leaves an explicitly named model untouched by any reservation', () => {

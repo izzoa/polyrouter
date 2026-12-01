@@ -28,6 +28,7 @@ import {
   type Protocol,
   type RawCall,
 } from './support';
+import { addWalkTier, attemptNo, failItem, heldCall } from './walk-support';
 
 const POLL = { 'x-polyrouter-bridge-hold': '0' } as const;
 const LONG = { 'x-polyrouter-bridge-hold': '40' } as const;
@@ -265,6 +266,138 @@ describe('shutdown releases bridged waiters and cancels no job (add-batch-bridge
       expect(await pendingOf(h2, t)).toBe(committed.job.reservedCeilingMicros ?? 0);
     });
   });
+
+  /** A held request walked to a second attempt whose create the upstream has not answered. */
+  async function hopInFlight(label: string): Promise<{
+    b: Booted;
+    t: Tenant;
+    call: RawCall;
+    first: string;
+  }> {
+    const b = await boot();
+    const t = await tenant(b, label);
+    const walk = await addWalkTier(b.h, t, label, [
+      { shape: 'or' },
+      { shape: 'or', marker: 'createhold' },
+    ]);
+    const held = heldCall(b.h.app.getHttpServer(), t, walk.tier, { holdS: 40 });
+    b.calls.push(held);
+    const a = await attemptNo(b.h, t, 1);
+    await failItem(b.h, t, a.id, 429);
+    await eventually(() => b.h.stub.heldCreates.count() === 1, 'the hop’s create to be parked');
+    return { b, t, call: held, first: a.id };
+  }
+
+  const secondAttempt = async (
+    b: Booted,
+    t: Tenant,
+  ): Promise<{ status: string; upstream_batch_id: string | null; cancel_requested: boolean }> =>
+    (
+      await b.h.pool.query<{
+        status: string;
+        upstream_batch_id: string | null;
+        cancel_requested: boolean;
+      }>(
+        `SELECT status, upstream_batch_id, cancel_requested FROM batch_job
+         WHERE owner_user_id = $1 AND bridge_attempt = 2`,
+        [t.userId],
+      )
+    ).rows[0]!;
+
+  it('awaits a hop in flight at drain start, so its upstream id is persisted', async () => {
+    const { b, t, call: held, first } = await hopInFlight('hop-drain');
+    const startedAt = Date.now();
+    setTimeout(() => b.h.stub.heldCreates.release(), 1_500);
+    await closeApp(b.h);
+    const elapsed = Date.now() - startedAt;
+    expect(elapsed).toBeGreaterThanOrEqual(1_400);
+    expect(elapsed).toBeLessThan(5_000 + 4_000);
+    expect(await secondAttempt(b, t)).toMatchObject({
+      status: 'validating',
+      cancel_requested: false,
+    });
+    expect((await secondAttempt(b, t)).upstream_batch_id).not.toBeNull();
+    const res = await held.done;
+    expect(res.status).toBe(503);
+    expect(res.headers['x-should-retry']).toBe('true');
+    expect(idOf(res)).toBe(first);
+    expect(b.h.stub.requests.filter((r) => /cancel/.test(r.path))).toEqual([]);
+  });
+
+  it('leaves a hop cut by exit as an ambiguous create, and cancels nothing', async () => {
+    const { b, t } = await hopInFlight('hop-cut');
+    const startedAt = Date.now();
+    await closeApp(b.h);
+    // The drain waits for it at most 5 s.
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(4_500);
+    expect(await secondAttempt(b, t)).toEqual({
+      status: 'submitting',
+      upstream_batch_id: null,
+      cancel_requested: false,
+    });
+    expect(b.h.stub.requests.filter((r) => /cancel/.test(r.path))).toEqual([]);
+  }, 60_000);
+
+  it('releases a walking turn’s waiter with the retryable 503, and a restart resumes the turn and hops', async () => {
+    const b = await boot();
+    const t = await tenant(b, 'walk-restart');
+    const walk = await addWalkTier(b.h, t, 'walk-restart', [
+      { shape: 'or' },
+      { shape: 'or' },
+      { shape: 'or' },
+    ]);
+    const held = heldCall(b.h.app.getHttpServer(), t, walk.tier, { holdS: 40 });
+    b.calls.push(held);
+    const a = await attemptNo(b.h, t, 1);
+    await failItem(b.h, t, a.id, 429);
+    const second = await attemptNo(b.h, t, 2);
+    await closeApp(b.h);
+    const released = await held.done;
+    expect(released.status).toBe(503);
+    expect(released.headers['retry-after']).toBe(drainRetryAfter(b.h));
+    expect(released.headers['x-should-retry']).toBe('true');
+    // The turn's first job, on the draining answer of its second attempt.
+    expect(idOf(released)).toBe(a.id);
+    expect(b.h.stub.requests.filter((r) => /cancel/.test(r.path))).toEqual([]);
+
+    // The upstream ends the second attempt with a failure while nothing is running.
+    const up = b.h.stub.batches.get(second.upstreamBatchId!)!;
+    completeStubBatch(up, {
+      results: [
+        {
+          custom_id: up.requests[0]!.custom_id,
+          response: null,
+          error: { code: 429, message: 'stub item failure' },
+        },
+      ],
+    });
+    const h2 = await createBatchHarness({ withBridge: true, withPoller: true });
+    const b2: Booted = { h: h2, userIds: b.userIds, calls: [] };
+    booted.push(b2);
+    await h2.app.listen(0, '127.0.0.1');
+    (h2.app.get<BridgeRuntime>(BRIDGE_RUNTIME) as Mutable<BridgeRuntime>).wakePollMs = 150;
+    for (let i = 0; i < 8; i += 1) {
+      await h2.poller!.sweepBridged();
+      if ((await jobOf(h2, t, second.id)).status === 'completed') break;
+    }
+    expect((await jobOf(h2, t, second.id)).bridgeHopDueAt).not.toBeNull();
+
+    const retry = heldCall(h2.app.getHttpServer(), t, walk.tier, { holdS: 40 });
+    b2.calls.push(retry);
+    const third = await attemptNo(h2, t, 3);
+    expect(third.bridgeTurnId).toBe(a.id);
+    // The upstream jobs live in the first application's stub, which outlives it.
+    completeStubBatch(b.h.stub.batches.get(third.upstreamBatchId!)!);
+    for (let i = 0; i < 8; i += 1) {
+      await h2.poller!.sweepBridged();
+      if ((await jobOf(h2, t, third.id)).status === 'completed') break;
+    }
+    const res = await retry.done;
+    expect(res.status).toBe(200);
+    expect(res.text).toContain(`Hello pr-${third.id}`);
+    expect(idOf(res)).toBe(a.id);
+    expect(await jobsOf(h2, t)).toHaveLength(3);
+  }, 90_000);
 
   it('a create in flight at drain start is awaited, so its upstream id is persisted', async () => {
     const b = await boot();

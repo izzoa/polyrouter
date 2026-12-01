@@ -7,12 +7,14 @@ import {
   isNotNull,
   isNull,
   lt,
+  lte,
   ne,
   notInArray,
   or,
   sql,
   type SQL,
 } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { BATCH_JOB_TERMINAL_STATUSES } from '@polyrouter/shared';
 import {
   batchJobs,
@@ -126,6 +128,8 @@ function createBatchJobMaintenance(db: Db): BatchJobMaintenance {
           and(
             eq(batchJobs.origin, 'bridge'),
             isNull(batchJobs.bridgeClosedAt),
+            // A hop-due head is a live turn (add-bridge-fallback D4): no fixed window closes it.
+            isNull(batchJobs.bridgeHopDueAt),
             sql`${batchJobs.status} IN (${TERMINAL_LIST})`,
             sql`${closesAt} <= ${now.toISOString()}::timestamptz`,
           ),
@@ -139,6 +143,57 @@ function createBatchJobMaintenance(db: Db): BatchJobMaintenance {
           undeliveredSuccess: sql<boolean>`(${batchJobs.status} = 'completed' AND ${batchJobs.completedCount} > 0 AND ${batchJobs.bridgeDeliveredAt} IS NULL)`,
         });
       return rows;
+    },
+
+    // add-bridge-fallback (design D8): the predicate is `batch_job_bridge_deadline_idx`'s, so
+    // the scan reads only live bridged rows that carry a deadline.
+    async bridgeDeadlineDue(now, limit) {
+      assertInstant(now, 'now');
+      return db
+        .select()
+        .from(batchJobs)
+        .where(
+          and(
+            eq(batchJobs.origin, 'bridge'),
+            notTerminal(),
+            isNotNull(batchJobs.bridgeDeadlineAt),
+            lte(batchJobs.bridgeDeadlineAt, now),
+            isNotNull(batchJobs.upstreamBatchId),
+            // A match-adopted id whose echo never verified may be a stranger's: never cancelled.
+            eq(batchJobs.bridgeEchoUnverified, false),
+          ),
+        )
+        .orderBy(asc(batchJobs.bridgeDeadlineAt), asc(batchJobs.id))
+        .limit(Math.max(0, limit));
+    },
+
+    // add-bridge-fallback (design D4): a hop-due head nobody came back for. The turn's start is
+    // attempt 1's submission, joined by the turn id (a row from before the walk is its own turn).
+    async bridgeAbandonedHops(now, turnTotalMs, limit) {
+      assertInstant(now, 'now');
+      assertDuration(turnTotalMs, 'turnTotalMs');
+      const first = alias(batchJobs, 'turn_first');
+      const rows = await db
+        .select({ head: batchJobs })
+        .from(batchJobs)
+        .innerJoin(
+          first,
+          and(
+            eq(first.id, sql`COALESCE(${batchJobs.bridgeTurnId}, ${batchJobs.id})`),
+            eq(first.ownerUserId, batchJobs.ownerUserId),
+          ),
+        )
+        .where(
+          and(
+            eq(batchJobs.origin, 'bridge'),
+            isNotNull(batchJobs.bridgeHopDueAt),
+            isNull(batchJobs.bridgeClosedAt),
+            sql`${first.submittedAt} + (${turnTotalMs}::double precision * interval '1 millisecond') <= ${now.toISOString()}::timestamptz`,
+          ),
+        )
+        .orderBy(asc(batchJobs.bridgeHopDueAt), asc(batchJobs.id))
+        .limit(Math.max(0, limit));
+      return rows.map((r) => r.head);
     },
 
     // Design D10: a still-unadopted bridged row whose create is no longer in flight, and whose

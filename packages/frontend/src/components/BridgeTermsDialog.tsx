@@ -1,17 +1,21 @@
-import { For, Show } from 'solid-js';
-import { BATCH_COMPLETION_WINDOW_TEXT, batchReservedEntries } from '@polyrouter/shared';
+import { createEffect, For, on, Show } from 'solid-js';
+import { BATCH_COMPLETION_WINDOW_TEXT } from '@polyrouter/shared';
 import {
   breakEvenShare,
   bridgeRatesOf,
+  formatHours,
   rateStatus,
   reservationFormula,
   servingEntry,
   textOnlyBatchProvider,
+  walkOrder,
+  worstCaseWait,
   type RateStatus,
 } from '../data/bridgeTerms';
 import { fmtUsd } from '../data/format';
 import type { ModelDto, TierDto, TierEntryDto } from '../data/api';
 import type { Provider } from '../types';
+import { BridgeDeadlineField, createDeadlineEntry } from './BridgeDeadlineField';
 import { ConsentConfirm } from './ConsentConfirm';
 
 /** What each batch-rate status says, in the dialog's words. The consequence leads, because the
@@ -19,7 +23,8 @@ import { ConsentConfirm } from './ConsentConfirm';
 const STATUS_TEXT: Record<RateStatus, string> = {
   complete: 'complete',
   no_cache_read: 'no cache-read rate. Cached reads record an unknown cost.',
-  unknown: 'unknown. A block budget refuses the request.',
+  unknown:
+    'unknown. A block budget passes this entry over, and refuses a request only when no entry can serve it.',
 };
 
 /**
@@ -32,6 +37,10 @@ const STATUS_TEXT: Record<RateStatus, string> = {
  * body is the dialog's accessible description, so the terms are read out before the commit can
  * be accepted. The card scrolls inside the window (`.confirm-card--long`): eight terms are
  * taller than a short screen.
+ *
+ * One field comes with the commit (add-bridge-fallback): the per-attempt deadline, below the
+ * terms and outside the description. The walk term reads what the field holds, so what the
+ * dialog says about waiting is what accepting it would store.
  */
 export function BridgeTermsDialog(props: {
   tier: TierDto;
@@ -40,7 +49,12 @@ export function BridgeTermsDialog(props: {
   providers: readonly Provider[];
   busy: boolean;
   onCancel: () => void;
-  onConfirm: () => void;
+  /** Commit, with the per-attempt deadline the field holds. */
+  onConfirm: (attemptDeadlineMs: number) => void;
+  /** The server refused that deadline: the dialog stays open and the field says why. */
+  deadlineRefusal: string | null;
+  /** The field was edited, so a refusal of the old value no longer applies. */
+  onDeadlineEdit: () => void;
   /** Where the recipes link goes: the Agents page, where the recipes live. */
   onOpenRecipes: () => void;
   restoreTo: () => HTMLElement | null;
@@ -49,8 +63,41 @@ export function BridgeTermsDialog(props: {
     props.models.find((m) => m.id === e.modelId);
   const labelOf = (e: TierEntryDto): string =>
     e.model?.externalModelId ?? modelOf(e)?.externalModelId ?? e.modelId;
-  const reserved = (): TierEntryDto[] => batchReservedEntries(props.entries);
+  const reserved = (): TierEntryDto[] => walkOrder(props.entries);
   const serving = (): TierEntryDto | null => servingEntry(props.entries);
+  const servingLabel = (): string => {
+    const s = serving();
+    return s === null ? '' : labelOf(s);
+  };
+  const deadline = createDeadlineEntry(() => props.tier.bridgeAttemptDeadlineMs);
+  const total = (): string => formatHours(props.tier.bridgeTurnTotalMs);
+  const wait = () =>
+    worstCaseWait(
+      reserved().length,
+      deadline.ms() ?? props.tier.bridgeAttemptDeadlineMs,
+      props.tier.bridgeTurnTotalMs,
+    );
+  let field: HTMLInputElement | undefined;
+  // A refused value takes focus, so its message is read with the field it concerns.
+  createEffect(
+    on(
+      () => props.deadlineRefusal,
+      (refusal) => {
+        if (refusal !== null) field?.focus();
+      },
+      { defer: true },
+    ),
+  );
+  const accept = (): void => {
+    if (props.busy) return;
+    const ms = deadline.ms();
+    if (ms === null) {
+      deadline.check();
+      field?.focus();
+      return;
+    }
+    props.onConfirm(ms);
+  };
   const rates = () => {
     const s = serving();
     return bridgeRatesOf(s === null ? undefined : modelOf(s));
@@ -73,7 +120,28 @@ export function BridgeTermsDialog(props: {
       busy={props.busy}
       restoreTo={props.restoreTo}
       onCancel={props.onCancel}
-      onConfirm={props.onConfirm}
+      onConfirm={accept}
+      fields={
+        <div data-testid="bridge-deadline">
+          <BridgeDeadlineField
+            id="bridge-dialog-deadline"
+            entry={deadline}
+            turnTotalMs={props.tier.bridgeTurnTotalMs}
+            {...(reserved().length > 1 ? {} : { note: 'Applies once a second entry is reserved.' })}
+            refusal={
+              props.deadlineRefusal === null
+                ? null
+                : `Couldn’t turn the bridge on. ${props.deadlineRefusal}`
+            }
+            onEdit={props.onDeadlineEdit}
+            readOnly={props.busy}
+            onEnter={accept}
+            ref={(el) => {
+              field = el;
+            }}
+          />
+        </div>
+      }
       body={
         <div class="bridge-terms prose">
           <p data-term="lead">
@@ -82,8 +150,9 @@ export function BridgeTermsDialog(props: {
           </p>
           <ul class="bridge-terms-list">
             <li data-testid="bridge-term" data-term="wait">
-              Each turn takes minutes to hours, and up to {BATCH_COMPLETION_WINDOW_TEXT}. A task of
-              N turns can wait N times that.
+              Each turn takes minutes to hours, at most {total()} across all its attempts. Each job
+              also has to finish within its provider’s completion window of{' '}
+              {BATCH_COMPLETION_WINDOW_TEXT}. A task of N turns can wait N times that.
             </li>
             <li data-testid="bridge-term" data-term="retries">
               A retry, re-send or reconnect attaches to the same paid job instead of buying another.
@@ -95,9 +164,43 @@ export function BridgeTermsDialog(props: {
                 See the client recipes on the Agents page
               </button>
             </li>
-            <li data-testid="bridge-term" data-term="serving">
-              Only <span class="mono">{serving() === null ? '' : labelOf(serving()!)}</span> serves.
-              If it fails, the agent gets the error. polyrouter doesn’t try the next reserved entry.
+            <li data-testid="bridge-term" data-term="walk">
+              <Show
+                when={reserved().length > 1}
+                fallback={
+                  <>
+                    <span class="mono">{servingLabel()}</span> serves. It is the only reserved
+                    entry, so there is nothing to fall through to: if it fails, the agent gets the
+                    error. Its one attempt runs until the turn’s total of {total()}.
+                  </>
+                }
+              >
+                <span class="mono">{servingLabel()}</span> serves first. If an attempt fails or gets
+                stuck, polyrouter falls through to the next reserved entry in position order, one
+                job at a time:{' '}
+                <For each={reserved().slice(1)}>
+                  {(e, i) => (
+                    <>
+                      <Show when={i() > 0}>, then </Show>
+                      <span class="mono">{labelOf(e)}</span>
+                    </>
+                  )}
+                </For>
+                . Each hop is a full-price new job at that entry’s batch rate, with a cold cache. An
+                attempt is cancelled after{' '}
+                {deadline.ms() === null ? 'the time you set below' : formatHours(deadline.ms()!)},
+                and the whole request after {total()}.{' '}
+                <span data-testid="bridge-worst-case">
+                  Worst case: up to {total()} in all,{' '}
+                  <Show
+                    when={wait().finalMs > 0}
+                    fallback={<>and the earlier entries can use all of it.</>}
+                  >
+                    up to {formatHours(wait().nonFinalMs)} across the earlier entries and the rest
+                    on the last.
+                  </Show>
+                </span>
+              </Show>
             </li>
             <Show when={textOnly()}>
               {(p) => (
@@ -152,7 +255,7 @@ export function BridgeTermsDialog(props: {
                     <>
                       Each turn reserves its characters ÷ 4 at the batch input rate plus its max
                       tokens at the batch output rate. This entry’s rates are unknown, so a block
-                      budget refuses the request.
+                      budget passes it over, and refuses a request only when no entry can serve it.
                     </>
                   );
                 }

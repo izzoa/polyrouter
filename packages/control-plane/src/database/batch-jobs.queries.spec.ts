@@ -71,6 +71,8 @@ const valid = (): BridgeClaimInput => ({
   bridgeSlot: 0,
   requestedMaxTokens: 4_096,
   limits,
+  entryPosition: 0,
+  deadlineAt: new Date('2026-11-26T03:00:00Z'),
 });
 
 /** `valid()` with one change, as an input. */
@@ -165,6 +167,27 @@ describe('bridge.claim input validation (before any statement)', () => {
       expect(await claimField(withJob(over))).toBe(field);
     },
   );
+
+  it.each([
+    ['a negative entry position', { entryPosition: -1 }, 'entryPosition'],
+    ['an entry position past the chain', { entryPosition: 5 }, 'entryPosition'],
+    ['a fractional entry position', { entryPosition: 1.5 }, 'entryPosition'],
+    ['an unusable deadline', { deadlineAt: new Date(Number.NaN) }, 'deadlineAt'],
+    ['a deadline that is not a date', { deadlineAt: 12 as never }, 'deadlineAt'],
+  ] as Array<[string, Partial<BridgeClaimInput>, string]>)(
+    '%s is a defect naming %s (add-bridge-fallback D1)',
+    async (_label, over, field) => {
+      expect(await claimField({ ...valid(), ...over })).toBe(field);
+    },
+  );
+
+  it('accepts every position a chain can hold', async () => {
+    for (const entryPosition of [0, 4]) {
+      await expect(
+        accessor.claim(principal, { ...valid(), entryPosition }, () => undefined),
+      ).rejects.toBeInstanceOf(BridgePersistenceError);
+    }
+  });
 
   it('accepts a request with no output budget, no rates (a job admitted under no block budget) and no ceiling', async () => {
     // These are the legal nulls, so validation lets them reach the database: the Proxy then

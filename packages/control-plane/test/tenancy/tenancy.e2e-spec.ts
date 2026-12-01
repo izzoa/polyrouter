@@ -610,6 +610,8 @@ describe("the batch bridge's accessors are owner-scoped (add-batch-bridge, task 
       retryAfterS: 10,
       drainHorizonMs: 49 * 3_600_000,
     },
+    entryPosition: 0,
+    deadlineAt: new Date(Date.now() + 3 * 3_600_000),
   });
   const hintOf = async (owner: TestPrincipal, key: string): Promise<Date | null> =>
     (

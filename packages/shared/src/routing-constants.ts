@@ -13,6 +13,15 @@ export const DEFAULT_TIER_KEY = 'default';
 export const TIER_INTERACTIVE_MODES = ['refuse', 'bridge'] as const;
 export type TierInteractiveMode = (typeof TIER_INTERACTIVE_MODES)[number];
 
+/** A tier's per-attempt deadline for the bridge walk (add-bridge-fallback, design D13): how long
+ * a non-final attempt may run before it is cancelled and the next reserved entry is tried. One
+ * source for the database CHECK, the DTO and the dashboard. The floor sits above the usual batch
+ * turnaround, so a deadline does not cancel healthy jobs and pay cold hops; the ceiling is the
+ * providers' completion window. */
+export const TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS = 600_000;
+export const TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS = 86_400_000;
+export const TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS = 10_800_000;
+
 /** Default header a `header` RoutingRule matches on to force a tier (spec §7.2).
  * Stored lower-cased; HTTP header names are case-insensitive. */
 export const TIER_HEADER_NAME = 'x-polyrouter-tier';
@@ -57,6 +66,22 @@ export function batchReservedEntries<
   E extends { readonly mode: string; readonly position: number },
 >(entries: readonly E[]): E[] {
   return entries.filter((e) => e.mode === 'batch').sort((a, b) => a.position - b.position);
+}
+
+/** The bridge walk's candidate rule (BR-5, add-bridge-fallback): the first batch-reserved
+ * entry whose `position` is above `afterPosition`, or the first reserved entry when it is
+ * `null`; `null` when none is left. It reads the same shared order as every other reader
+ * (`batchReservedEntries`), over the chain as stored NOW, and compares positions, never array
+ * indexes: a deleted or inserted entry changes only the answers for the positions it occupies,
+ * so a mid-turn edit neither repeats an entry nor skips one that was not yet tried. Never
+ * mutates its input. */
+export function nextBatchReservedEntry<
+  E extends { readonly mode: string; readonly position: number },
+>(entries: readonly E[], afterPosition: number | null): E | null {
+  const next = batchReservedEntries(entries).find(
+    (e) => afterPosition === null || e.position > afterPosition,
+  );
+  return next ?? null;
 }
 
 /** Valid rule match types (spec §5, §7.2). `header`/`default` drive Layer-0

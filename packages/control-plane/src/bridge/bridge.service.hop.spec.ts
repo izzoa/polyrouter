@@ -1,0 +1,1179 @@
+// The hop (add-bridge-fallback design D5, D6): its gates, its order, its refusals and a create the
+// upstream rejected at any attempt, over a REAL `BatchService` whose collaborators (the port,
+// pricing, budgets, the adapter) are fakes that log what they were asked, so the claim move, the
+// reservation, the create and the persisted id are seen in order. The store's own rules (the move
+// in one transaction, the slots, the single winner) are proven in
+// `test/bridge/bridge-hop-store.e2e-spec.ts`.
+import 'reflect-metadata';
+import {
+  ProviderError,
+  getAdapter,
+  type BatchItemOutcome,
+  type BatchSubmitInput,
+  type NormalizedRequest,
+  type ProviderErrorKind,
+} from '@polyrouter/data-plane';
+import {
+  userPrincipal,
+  type BatchJobRow,
+  type BridgeHopInput,
+  type PersistencePort,
+  type Principal,
+} from '@polyrouter/shared/server';
+import { BatchService } from '../batch/batch.service';
+import type { BatchRuntime } from '../batch/batch.config';
+import { InProcessBridgeWakeBus, type BridgeWakeEvent } from '../batch/bridge-wake.bus';
+import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
+import { BridgeRequired, ProxyError, renderProxyError } from '../proxy/proxy-errors';
+import type { BridgeAttempt } from './bridge-attempt';
+import { bridgeConfigSchema, resolveBridgeRuntime } from './bridge.config';
+import { BridgeService } from './bridge.service';
+import { BridgeWaiterRegistry } from './bridge-waiter.registry';
+import { chooseHold } from './hold-rule';
+import type { BridgeHandoff, BridgeRequestContext, HoldControl } from './bridge.types';
+import { endHopDueTurn, type EndedTurn, type TurnEndEffects } from './turn-end';
+
+const P: Principal = userPrincipal('owner-1');
+const AGENT = 'agent-1';
+const HOUR = 3_600_000;
+
+type Chain = Array<{ modelId: string; position: number; mode: 'batch' | 'any' }>;
+
+interface Entry {
+  /** False: its provider carries no batch seam. */
+  seam?: boolean;
+  /** What its create does: succeed, or be rejected with this kind. */
+  create?: ProviderErrorKind;
+  /** Its create returns only once this settles. */
+  held?: Promise<void>;
+}
+
+interface RigOptions {
+  /** One entry per provider name; the chain is those names at positions 0, 1, ... */
+  entries?: Record<string, Entry>;
+  chain?: Chain;
+  batchesOn?: boolean;
+  ready?: boolean;
+  tierMode?: 'bridge' | 'refuse';
+  tierGone?: boolean;
+  reserve?: 'reserved' | 'rejected' | 'unavailable';
+  /** What the store answers a hop with, instead of making one. */
+  hopAnswer?: { lost: true } | { refused: 'bridge_capacity' };
+  /** The turn's start as the store reads it for a later attempt. */
+  turnStart?: Date;
+  /** An owner's cancel recorded while the create was out. */
+  cancelledDuringCreate?: boolean;
+  /** What a result read of any attempt answers. */
+  results?: BatchItemOutcome[];
+}
+
+/** The row a hop leaves from: attempt 1 on position 0, ended and hop-due. */
+const head = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
+  ({
+    id: 'job-1',
+    ownerUserId: 'owner-1',
+    agentId: AGENT,
+    origin: 'bridge',
+    providerId: 'a',
+    modelId: 'm-a',
+    tierAssigned: 'night',
+    status: 'expired',
+    errorKind: null,
+    submittedAt: new Date(Date.now() - 60_000),
+    terminalAt: new Date(),
+    resultsExpireAt: null,
+    cancelRequested: false,
+    bridgeSlot: 0,
+    bridgeClosedAt: null,
+    bridgeDeliveredAt: null,
+    bridgeTurnId: 'job-1',
+    bridgeAttempt: 1,
+    bridgeEntryPosition: 0,
+    bridgeDeadlineAt: null,
+    bridgeHopDueAt: new Date(),
+    requestedMaxTokens: 40,
+    completedCount: 0,
+    failedCount: 0,
+    ...over,
+  }) as unknown as BatchJobRow;
+
+/** The turn's newest attempt among the fake rows, as the store's `turnHead` reads it. */
+const headOf = (rows: Map<string, BatchJobRow>, turnId: string): BatchJobRow | null =>
+  [...rows.values()]
+    .filter((row) => (row.bridgeTurnId ?? row.id) === turnId)
+    .sort((a, b) => (b.bridgeAttempt ?? 1) - (a.bridgeAttempt ?? 1))[0] ?? null;
+
+function rig(opts: RigOptions = {}) {
+  const entries: Record<string, Entry> = opts.entries ?? { a: {}, b: {} };
+  const chain: Chain =
+    opts.chain ??
+    Object.keys(entries).map((name, position) => ({
+      modelId: `m-${name}`,
+      position,
+      mode: 'batch' as const,
+    }));
+  const log: string[] = [];
+  const reads: string[] = [];
+  const rows = new Map<string, BatchJobRow>();
+  const submitted: Array<{ provider: string; input: BatchSubmitInput }> = [];
+  const hops: BridgeHopInput[] = [];
+  const hints: Array<{ tier: string; until: Date }> = [];
+  const released: number[] = [];
+  const records: Array<Record<string, unknown>> = [];
+  const wakes: BridgeWakeEvent[] = [];
+  /** Runs inside the hop's insert, as another waiter of the turn would see the new row. */
+  const onHopInsert: { run: (row: BatchJobRow) => void } = { run: () => undefined };
+
+  const insert = (job: Record<string, unknown>, over: Partial<BatchJobRow>): BatchJobRow => {
+    const row = head({
+      ...(job as Partial<BatchJobRow>),
+      status: 'submitting',
+      submittedAt: new Date(),
+      terminalAt: null,
+      bridgeHopDueAt: null,
+      ...over,
+    });
+    rows.set(row.id, row);
+    return row;
+  };
+  const patch = (id: string, change: Partial<BatchJobRow>): BatchJobRow | null => {
+    const row = rows.get(id);
+    if (row === undefined) return null;
+    const next = { ...row, ...change } as BatchJobRow;
+    rows.set(id, next);
+    return next;
+  };
+  const db = {
+    agents: {
+      findById: () => {
+        reads.push('agent');
+        return Promise.resolve({ id: AGENT, bridgeReady: opts.ready ?? true });
+      },
+    },
+    tiers: {
+      list: () => {
+        reads.push('chain');
+        return Promise.resolve(
+          opts.tierGone === true
+            ? []
+            : [
+                {
+                  id: 't-night',
+                  key: 'night',
+                  interactiveMode: opts.tierMode ?? 'bridge',
+                  bridgeDrainUntil: null,
+                  bridgeAttemptDeadlineMs: 3 * HOUR,
+                },
+              ],
+        );
+      },
+    },
+    routingRules: { list: () => Promise.resolve([]) },
+    models: {
+      findById: (_p: Principal, id: string) =>
+        Promise.resolve({ id, externalModelId: `x-${id.slice(2)}` }),
+      listForPrincipal: () =>
+        Promise.resolve(
+          Object.keys(entries).map((name) => ({
+            id: `m-${name}`,
+            providerId: name,
+            externalModelId: `x-${name}`,
+            variant: null,
+          })),
+        ),
+    },
+    routingEntries: { listForTier: () => Promise.resolve(chain.map((e) => ({ ...e }))) },
+    providers: {
+      findById: (_p: Principal, id: string) =>
+        Promise.resolve({
+          id,
+          name: id,
+          kind: 'local',
+          protocol: 'openai_compatible',
+          baseUrl: `http://127.0.0.1:1/${id}`,
+          firstByteTimeoutMs: null,
+          idleTimeoutMs: null,
+        }),
+    },
+    bridge: {
+      claim: (
+        _p: Principal,
+        input: { job: Record<string, unknown>; entryPosition: number },
+        onInserted: (row: BatchJobRow) => void,
+      ) => {
+        log.push('claim');
+        const row = insert(input.job, {
+          bridgeTurnId: input.job['id'] as string,
+          bridgeAttempt: 1,
+          bridgeEntryPosition: input.entryPosition,
+        });
+        onInserted(row);
+        return Promise.resolve({ row });
+      },
+      hop: (_p: Principal, input: BridgeHopInput, onInserted: (row: BatchJobRow) => void) => {
+        log.push('hop');
+        hops.push(input);
+        if (opts.hopAnswer !== undefined) return Promise.resolve(opts.hopAnswer);
+        patch(input.previousJobId, { bridgeClosedAt: new Date(), bridgeHopDueAt: null });
+        const row = insert(input.job as unknown as Record<string, unknown>, {
+          bridgeTurnId: input.turnId,
+          bridgeAttempt: (rows.get(input.previousJobId)?.bridgeAttempt ?? 1) + 1,
+          bridgeEntryPosition: input.entryPosition,
+        });
+        onInserted(row);
+        onHopInsert.run(row);
+        return Promise.resolve({ row });
+      },
+      turnStart: () => {
+        reads.push('turnStart');
+        return Promise.resolve(opts.turnStart ?? new Date(Date.now() - 60_000));
+      },
+      turnHead: (_p: Principal, turnId: string) => Promise.resolve(headOf(rows, turnId)),
+      listTurn: (_p: Principal, turnId: string) =>
+        Promise.resolve(
+          [...rows.values()]
+            .filter((row) => (row.bridgeTurnId ?? row.id) === turnId)
+            .sort((a, b) => (a.bridgeAttempt ?? 1) - (b.bridgeAttempt ?? 1)),
+        ),
+      endHopDue: (_p: Principal, id: string, o: { closeClaim: boolean }) => {
+        // One conditional update: only a head that still carries its stamp is returned.
+        const row = rows.get(id);
+        if (row === undefined || row.bridgeHopDueAt === null) return Promise.resolve(null);
+        log.push(o.closeClaim ? 'end:close' : 'end:keep');
+        return Promise.resolve(
+          patch(id, {
+            bridgeHopDueAt: null,
+            ...(o.closeClaim ? { bridgeClosedAt: new Date() } : {}),
+          }),
+        );
+      },
+      raiseDrainHint: (_p: Principal, tier: string, until: Date) => {
+        hints.push({ tier, until });
+        return Promise.resolve();
+      },
+      closeClaim: (_p: Principal, id: string) => {
+        log.push('close');
+        patch(id, { bridgeClosedAt: new Date() });
+        return Promise.resolve(true);
+      },
+    },
+    batchJobs: {
+      findById: (_p: Principal, id: string) => Promise.resolve(rows.get(id) ?? null),
+      update: (_p: Principal, id: string, change: Partial<BatchJobRow>) => {
+        log.push('persist');
+        return Promise.resolve(patch(id, change));
+      },
+      discard: (_p: Principal, id: string) => {
+        log.push('discard');
+        rows.delete(id);
+        return Promise.resolve(true);
+      },
+      fail: (_p: Principal, id: string, errorKind: string, o?: { hopDue?: boolean }) => {
+        log.push(o?.hopDue === true ? 'fail:hopDue' : 'fail');
+        const cancelled = opts.cancelledDuringCreate === true;
+        return Promise.resolve(
+          patch(id, {
+            status: 'failed',
+            errorKind: errorKind as BatchJobRow['errorKind'],
+            terminalAt: new Date(),
+            cancelRequested: cancelled,
+            // The store never stamps over an owner's recorded cancel.
+            bridgeHopDueAt: o?.hopDue === true && !cancelled ? new Date() : null,
+          }),
+        );
+      },
+    },
+    requestAttempts: { insertMany: () => Promise.resolve() },
+    requestLogs: {
+      insertManyReturning: (_p: Principal, inserted: Array<Record<string, unknown>>) => {
+        log.push('record');
+        records.push(...inserted);
+        return Promise.resolve({ insertedIds: inserted.map((r) => r['id'] as string) });
+      },
+    },
+  } as unknown as PersistencePort;
+
+  const budgets = {
+    reserveForBatch: () => {
+      log.push('reserve');
+      if (opts.reserve === 'unavailable') {
+        return Promise.reject(new BudgetEnforcementUnavailableError());
+      }
+      return Promise.resolve(
+        opts.reserve === 'rejected'
+          ? {
+              outcome: 'rejected',
+              hit: { budget: { name: 'cap' }, resetAt: new Date('2030-01-01T00:00:00Z') },
+            }
+          : { outcome: 'reserved' },
+      );
+    },
+    hasBlockBudget: () => Promise.resolve(false),
+    releaseForBatch: () => {
+      released.push(1);
+      return Promise.resolve();
+    },
+  };
+  const pricing = {
+    resolveBatchPricing: () =>
+      Promise.resolve({
+        snapshot: {
+          priceVersionId: 'pv-1',
+          modelKey: 'k',
+          inputPricePer1m: 2,
+          outputPricePer1m: 8,
+          cacheReadPricePer1m: null,
+          cacheWritePricePer1m: null,
+          cacheWrite1hPricePer1m: null,
+          isFree: false,
+          source: 'catalog',
+        },
+        maxOutputTokens: 1000,
+      }),
+  };
+  const factory = (config: { providerId: string }) => {
+    const entry = entries[config.providerId] ?? {};
+    return {
+      batch:
+        entry.seam === false
+          ? undefined
+          : {
+              limits: {
+                maxItems: null,
+                maxBytes: null,
+                customIdPattern: null,
+                completionWindowMs: 86_400_000,
+                textOnly: false,
+              },
+              results: () =>
+                (async function* () {
+                  await Promise.resolve();
+                  yield* opts.results ?? [];
+                })(),
+              submit: (input: BatchSubmitInput) => {
+                log.push('create');
+                submitted.push({ provider: config.providerId, input });
+                if (entry.create !== undefined) {
+                  return Promise.reject(
+                    new ProviderError(entry.create, 'rejected', {
+                      status: entry.create === 'bad_request' ? 400 : 529,
+                    }),
+                  );
+                }
+                return Promise.resolve(entry.held).then(() => ({
+                  upstreamId: `up-${config.providerId}`,
+                  status: 'validating' as const,
+                  completionWindowMs: 86_400_000,
+                  resultsExpireAt: null,
+                }));
+              },
+            },
+    };
+  };
+  const cfg = {
+    enabled: opts.batchesOn ?? true,
+    maxItems: 50,
+    maxBodyBytes: 1_000_000,
+    windowMarginMs: HOUR,
+  };
+  const bus = new InProcessBridgeWakeBus();
+  jest.spyOn(bus, 'publish').mockImplementation((wake) => {
+    wakes.push(wake);
+  });
+  const batch = new BatchService(
+    db,
+    cfg as never,
+    { key: 'k', mode: 'selfhosted' } as unknown as BatchRuntime,
+    factory as never,
+    pricing as never,
+    budgets as never,
+    {} as never,
+    bus,
+  );
+  Object.assign(batch, {
+    builder: {
+      buildConfig: (_p: unknown, provider: { id: string }) =>
+        Promise.resolve({ kind: 'local', providerId: provider.id }),
+    },
+  });
+  const rt = { ...resolveBridgeRuntime(bridgeConfigSchema.parse({})), wakePollMs: 5 };
+  const registry = new BridgeWaiterRegistry(rt);
+  const svc = new BridgeService(db, rt, batch, registry, bus);
+  return {
+    svc,
+    batch,
+    db,
+    registry,
+    rt,
+    log,
+    reads,
+    rows,
+    submitted,
+    hops,
+    hints,
+    released,
+    records,
+    wakes,
+    chain,
+    onHopInsert,
+  };
+}
+
+type Rig = ReturnType<typeof rig>;
+
+const IR: NormalizedRequest = {
+  ...getAdapter('openai').requestIn({
+    model: 'night',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 40,
+    stream: true,
+    stream_options: { include_usage: true },
+  }),
+};
+
+const ctx = (protocol: 'openai' | 'anthropic' = 'openai'): BridgeRequestContext => ({
+  principal: P,
+  agentId: AGENT,
+  bridgeReady: false,
+  protocol,
+  headers: {},
+  wireBody: { model: 'night' },
+  signal: new AbortController().signal,
+  arrivedAt: new Date(),
+});
+
+function holdControl() {
+  const set: Array<string | null> = [];
+  const control: HoldControl = {
+    cancelEarlyCommit: () => false,
+    headersSent: () => false,
+    setBatchIdHeader: (id) => {
+      set.push(id);
+      return true;
+    },
+    onFinish: () => undefined,
+  };
+  return { control, set };
+}
+
+/** The span an attempt reports into. */
+const trace = () => ({ mode: 'buffered' as const, outcome: undefined });
+
+/** A waiter attached to a row's turn (a bare id is a first attempt), holding the request unless
+ * `holds` is false. */
+function waiter(r: Rig, job: string | BatchJobRow, holds = true, boundMs = 60_000) {
+  const hold = holdControl();
+  const attempt: BridgeAttempt = r.svc['begin'](hold.control)!;
+  attempt.arm({
+    signal: new AbortController().signal,
+    wakePollMs: r.rt.wakePollMs,
+    boundAt: new Date(Date.now() + boundMs),
+  });
+  r.svc['bindCommitted'](
+    attempt,
+    typeof job === 'string' ? { id: job, bridgeTurnId: null, bridgeAttempt: 1 } : job,
+  );
+  if (holds) attempt.held = { tierKey: 'night', request: IR, chars: 90 };
+  return { attempt, hold, end: () => r.svc['end'](attempt) };
+}
+
+/** Waits for the detached submission this attempt drives. */
+async function settled(attempt: BridgeAttempt) {
+  while (attempt.sub === undefined) await attempt.next();
+  return attempt.sub;
+}
+
+const waitOn = (
+  r: Rig,
+  attempt: BridgeAttempt,
+  hold: HoldControl,
+  protocol: 'openai' | 'anthropic' = 'openai',
+) =>
+  r.svc['waitOn'](
+    attempt,
+    ctx(protocol),
+    chooseHold({
+      stream: false,
+      headers: {},
+      knobs: { nonstreamHoldMs: 60_000, earlyCommitMs: 0, heartbeatMs: 0 },
+      earlyCommitFired: false,
+      arrivedAt: new Date(),
+    }),
+    { hold, stream: false },
+    trace(),
+  );
+
+const rejection = async (p: Promise<unknown>): Promise<ProxyError> => {
+  try {
+    await p;
+  } catch (e) {
+    if (e instanceof ProxyError) return e;
+    throw e;
+  }
+  throw new Error('expected a ProxyError');
+};
+
+const saved = { secret: process.env['API_KEY_HMAC_SECRET'], mode: process.env['MODE'] };
+beforeAll(() => {
+  process.env['API_KEY_HMAC_SECRET'] = 'd'.repeat(64);
+  process.env['MODE'] = 'selfhosted';
+});
+afterAll(() => {
+  if (saved.secret === undefined) delete process.env['API_KEY_HMAC_SECRET'];
+  else process.env['API_KEY_HMAC_SECRET'] = saved.secret;
+  if (saved.mode === undefined) delete process.env['MODE'];
+  else process.env['MODE'] = saved.mode;
+});
+
+/** Hops once from `from` and waits for the submission, if one started. */
+async function hopFrom(r: Rig, from: BatchJobRow = head()) {
+  r.rows.set(from.id, from);
+  const w = waiter(r, from);
+  const step = await r.svc['hop'](w.attempt, from, ctx(), trace());
+  const sub = step.kind === 'wait' ? await settled(w.attempt) : undefined;
+  return { ...w, step, sub };
+}
+
+describe('the hop gates (add-bridge-fallback D5, Q4)', () => {
+  it.each<[string, RigOptions, Partial<BatchJobRow>, 'gated' | 'exhausted', string[]]>([
+    ['batches switched off', { batchesOn: false }, {}, 'gated', []],
+    ['an agent no longer ready', { ready: false }, {}, 'gated', ['agent']],
+    ['a tier switched to refuse', { tierMode: 'refuse' }, {}, 'gated', ['agent', 'chain']],
+    [
+      'a tier no longer wholly reserved',
+      {
+        chain: [
+          { modelId: 'm-a', position: 0, mode: 'batch' },
+          { modelId: 'm-b', position: 1, mode: 'any' },
+        ],
+      },
+      {},
+      'gated',
+      ['agent', 'chain'],
+    ],
+    ['a tier since deleted', { tierGone: true }, {}, 'gated', ['agent', 'chain']],
+    [
+      'too little of the turn left',
+      {},
+      { submittedAt: new Date(Date.now() - 24 * HOUR + 60_000) },
+      'gated',
+      ['agent', 'chain'],
+    ],
+    [
+      "a later attempt whose turn's start is too old",
+      { turnStart: new Date(Date.now() - 24 * HOUR + 60_000), entries: { a: {}, b: {}, c: {} } },
+      { id: 'job-2', bridgeAttempt: 2, bridgeEntryPosition: 1 },
+      'gated',
+      ['agent', 'chain', 'turnStart'],
+    ],
+    [
+      'no entry above the last one',
+      {},
+      { bridgeEntryPosition: 1 },
+      'exhausted',
+      ['agent', 'chain'],
+    ],
+    [
+      'no entry above that can serve',
+      { entries: { a: {}, b: { seam: false } } },
+      {},
+      'exhausted',
+      ['agent', 'chain', 'chain'],
+    ],
+    [
+      'a head with no recorded position',
+      {},
+      { bridgeEntryPosition: null },
+      'exhausted',
+      ['agent', 'chain'],
+    ],
+  ])('%s: nothing is submitted and the turn ends', async (_label, opts, over, reason, reads) => {
+    const r = rig(opts);
+    const { step, hold } = await hopFrom(r, head(over));
+    expect(step).toEqual({ kind: 'end', reason });
+    expect(r.log).toEqual([]);
+    expect(r.submitted).toEqual([]);
+    // In order, and nothing past the first failed gate.
+    expect(r.reads).toEqual(reads);
+    // The turn's first job stays named, whichever attempt is its head.
+    expect(hold.set).toEqual(['job-1']);
+  });
+
+  it('a waiter that holds no request cannot hop: batch_pending, and nothing is read', async () => {
+    const r = rig();
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1', false);
+    const err = await rejection(r.svc['hop'](w.attempt, head(), ctx(), trace()));
+    expect(err.code).toBe('batch_pending');
+    expect(err.status).toBe(429);
+    expect(err.headers['x-should-retry']).toBe('true');
+    expect(w.hold.set).toEqual(['job-1']);
+    expect([r.reads, r.log]).toEqual([[], []]);
+    w.end();
+  });
+
+  it('a waiter whose client left starts nothing', async () => {
+    const r = rig();
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1');
+    w.attempt.aborted = true;
+    await expect(r.svc['hop'](w.attempt, head(), ctx(), trace())).resolves.toEqual({
+      kind: 'wait',
+    });
+    expect(r.log).toEqual([]);
+    w.end();
+  });
+});
+
+describe('a hop that passes its gates (add-bridge-fallback D6)', () => {
+  it('moves the claim, then reserves, creates and persists the id, in that order, never counting a cap', async () => {
+    const r = rig();
+    const { step, sub, hold, end } = await hopFrom(r);
+    expect(step).toEqual({ kind: 'wait' });
+    expect(sub).toEqual({ kind: 'committed' });
+    // The claim's caps live in `claim`: a hop never calls it.
+    expect(r.log).toEqual(['hop', 'reserve', 'create', 'persist']);
+    expect(r.hops[0]).toMatchObject({
+      previousJobId: 'job-1',
+      turnId: 'job-1',
+      entryPosition: 1,
+      identicalSlots: r.rt.identicalSlots,
+    });
+    expect(r.hops[0]!.job).toMatchObject({
+      agentId: AGENT,
+      providerId: 'b',
+      modelId: 'm-b',
+      tierAssigned: 'night',
+      priceMode: 'batch',
+    });
+    // The final entry: its deadline is the turn's.
+    expect(r.hops[0]!.deadlineAt.getTime()).toBeLessThanOrEqual(Date.now() + 24 * HOUR - 55_000);
+    expect(r.hops[0]!.deadlineAt.getTime()).toBeGreaterThan(Date.now() + 23 * HOUR);
+    // The tier's chain keeps the waiter bound to the same job.
+    expect(hold.set).toEqual(['job-1']);
+    end();
+  });
+
+  it("submits the held IR as a non-streaming item with an id derived from the new job, and leaves the caller's IR alone", async () => {
+    const r = rig();
+    const before = structuredClone(IR);
+    const { end } = await hopFrom(r);
+    const { input, provider } = r.submitted[0]!;
+    expect(provider).toBe('b');
+    const item = input.items[0]!;
+    expect(item.request.stream).toBe(false);
+    expect(item.request).not.toHaveProperty('includeUsage');
+    expect(item.customId).toBe(`pr-${r.hops[0]!.job.id}`);
+    expect(input.jobId).toBe(r.hops[0]!.job.id);
+    expect(IR).toStrictEqual(before);
+    expect(IR.stream).toBe(true);
+    end();
+  });
+
+  it('gives a non-final attempt the tier deadline, and reads the next entry by position from the current chain', async () => {
+    // The owner deleted B between the pick and the hop: C is the first reserved entry above A.
+    const gone = rig({
+      entries: { a: {}, b: {}, c: {} },
+      chain: [
+        { modelId: 'm-a', position: 0, mode: 'batch' },
+        { modelId: 'm-c', position: 2, mode: 'batch' },
+      ],
+    });
+    (await hopFrom(gone)).end();
+    expect(gone.submitted.map((s) => s.provider)).toEqual(['c']);
+
+    // The owner added a reserved entry above A: it is taken in position order.
+    const added = rig({
+      entries: { a: {}, b: {}, c: {} },
+      chain: [
+        { modelId: 'm-a', position: 0, mode: 'batch' },
+        { modelId: 'm-c', position: 3, mode: 'batch' },
+        { modelId: 'm-b', position: 1, mode: 'batch' },
+      ],
+    });
+    (await hopFrom(added)).end();
+    expect(added.submitted.map((s) => s.provider)).toEqual(['b']);
+    expect(added.hops[0]!.entryPosition).toBe(1);
+    const deadline = added.hops[0]!.deadlineAt.getTime() - Date.now();
+    expect(deadline).toBeGreaterThan(3 * HOUR - 5_000);
+    expect(deadline).toBeLessThanOrEqual(3 * HOUR);
+  });
+
+  it("a hop still creating at the waiter's bound answers batch_pending while the create goes on, tracked for shutdown", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const r = rig({ entries: { a: {}, b: { held } } });
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1', true, 30);
+    await expect(r.svc['hop'](w.attempt, head(), ctx(), trace())).resolves.toEqual({
+      kind: 'wait',
+    });
+    const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+    expect(err.code).toBe('batch_pending');
+    // The turn's job is still the one named, and the row is not read while the hop is out.
+    expect(w.hold.set).toEqual(['job-1']);
+    expect(r.reads.filter((x) => x === 'agent')).toHaveLength(1);
+    const nextId = r.hops[0]!.job.id;
+    expect([...r.batch.inFlightCreateIds()]).toEqual([nextId]);
+    await expect(r.batch.awaitCreates(5)).resolves.toBe(false);
+    // The client leaving cannot cut the create: it ends on its own and persists its id.
+    w.end();
+    release();
+    await expect(r.batch.awaitCreates(1_000)).resolves.toBe(true);
+    expect(r.rows.get(nextId)).toMatchObject({ upstreamBatchId: 'up-b', status: 'validating' });
+  });
+
+  it('a lost race is a value: the waiter reads the head again and waits on it', async () => {
+    const r = rig({ hopAnswer: { lost: true } });
+    const w = await hopFrom(r);
+    expect(w.sub).toEqual({ kind: 'lost' });
+    expect(r.log).toEqual(['hop']);
+    // The waiter re-reads the head and waits on the job it finds running.
+    r.rows.set('job-1', head({ status: 'in_progress', terminalAt: null, bridgeHopDueAt: null }));
+    const read = jest.spyOn(r.db.bridge, 'turnHead');
+    setTimeout(() => {
+      w.attempt.boundReached = true;
+      w.attempt.notify();
+    }, 25);
+    expect((await rejection(waitOn(r, w.attempt, w.hold.control))).code).toBe('batch_pending');
+    expect(read).toHaveBeenCalledWith(P, 'job-1');
+    w.end();
+  });
+
+  it('with no slot free the turn stays hop-due and the waiter answers batch_pending, never bridge_capacity', async () => {
+    const r = rig({ hopAnswer: { refused: 'bridge_capacity' } });
+    const w = await hopFrom(r);
+    expect(w.sub).toEqual({ kind: 'pending' });
+    expect(r.log).toEqual(['hop']);
+    const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+    expect(err.code).toBe('batch_pending');
+    expect(err.headers['retry-after']).toBe(String(r.rt.retryAfterS));
+    expect(w.hold.set).toEqual(['job-1']);
+    expect(r.rows.get('job-1')!.bridgeHopDueAt).not.toBeNull();
+    w.end();
+  });
+});
+
+describe('a create the upstream rejected, at any attempt (add-bridge-fallback D3, D6)', () => {
+  /** The claimer's first attempt, driven as `admitNew` drives it. */
+  const claim = async (r: Rig) => {
+    const hold = holdControl();
+    const attempt = r.svc['begin'](hold.control)!;
+    attempt.arm({
+      signal: new AbortController().signal,
+      wakePollMs: r.rt.wakePollMs,
+      boundAt: new Date(Date.now() + 60_000),
+    });
+    attempt.held = { tierKey: 'night', request: IR, chars: 90 };
+    attempt.beginSubmission();
+    const sub = await r.svc['driveClaim'](
+      {
+        kind: 'claim',
+        tier: {
+          id: 't-night',
+          key: 'night',
+          interactiveMode: 'bridge',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: 3 * HOUR,
+        },
+        entries: r.chain,
+        protocol: 'openai',
+        wireBody: { model: 'night' },
+        request: IR,
+        chars: 90,
+        slot: 0,
+      },
+      ctx(),
+      attempt,
+      0,
+    );
+    attempt.settle(sub);
+    const id = r.registry.jobOf(attempt.waiter)!;
+    return { attempt, hold, sub, id, row: () => r.rows.get(id)! };
+  };
+
+  it('a 529 at attempt 1 leaves the turn hop-due, and the same waiter hops to attempt 2 without a retry', async () => {
+    const r = rig({ entries: { a: { create: 'unavailable' }, b: {} } });
+    const first = await claim(r);
+    expect(first.sub).toEqual({ kind: 'committed' });
+    expect(r.log).toEqual(['claim', 'reserve', 'create', 'fail:hopDue']);
+    expect(r.released).toHaveLength(1);
+    // Nothing recorded, the claim open, the turn hop-due and covered until its deadline.
+    expect(r.records).toEqual([]);
+    expect(first.row()).toMatchObject({
+      status: 'failed',
+      errorKind: 'unavailable',
+      bridgeClosedAt: null,
+    });
+    expect(first.row().bridgeHopDueAt).not.toBeNull();
+    expect(r.hints.map((h) => h.tier)).toEqual(['night']);
+    expect(r.hints[0]!.until.getTime()).toBe(first.row().submittedAt.getTime() + r.rt.turnTotalMs);
+    expect(r.wakes).toContainEqual({ jobId: first.id, kind: 'finished' });
+
+    const step = await r.svc['hop'](first.attempt, first.row(), ctx(), trace());
+    expect(step).toEqual({ kind: 'wait' });
+    expect(await settled(first.attempt)).toEqual({ kind: 'committed' });
+    expect(r.submitted.map((s) => s.provider)).toEqual(['a', 'b']);
+    expect(r.log.slice(4)).toEqual(['hop', 'reserve', 'create', 'persist']);
+    expect(r.hops[0]).toMatchObject({ previousJobId: first.id, turnId: first.id });
+  });
+
+  it('a bad_request ends the turn with that rejection mapped, closes the claim and records it', async () => {
+    const r = rig({ entries: { a: { create: 'bad_request' }, b: {} } });
+    const first = await claim(r);
+    expect(first.sub.kind).toBe('failed');
+    const error = (first.sub as { error: ProxyError }).error;
+    expect(error.status).toBe(400);
+    expect(error.headers['x-should-retry']).toBe('false');
+    expect(r.log).toEqual(['claim', 'reserve', 'create', 'fail', 'record', 'close']);
+    expect(r.submitted).toHaveLength(1);
+    expect(r.hints).toEqual([]);
+    expect(first.row().bridgeHopDueAt).toBeNull();
+  });
+
+  it.each<[string, RigOptions]>([
+    ['no later entry', { entries: { a: { create: 'unavailable' } } }],
+    [
+      "an owner's cancel recorded while the create was out",
+      { entries: { a: { create: 'unavailable' }, b: {} }, cancelledDuringCreate: true },
+    ],
+  ])('a walking kind with %s ends the turn as a first-entry rejection did', async (_l, opts) => {
+    const r = rig(opts);
+    const first = await claim(r);
+    expect(first.sub.kind).toBe('failed');
+    // The mapped `unavailable`: 503 to the client, retryable.
+    expect((first.sub as { error: ProxyError }).error.status).toBe(503);
+    expect(r.log.slice(-2)).toEqual(['record', 'close']);
+    expect(r.submitted).toHaveLength(1);
+    expect(r.hints).toEqual([]);
+  });
+
+  it('at a hop: a walking kind is hop-due again, and a stop kind answers the waiter with that rejection', async () => {
+    const walking = rig({ entries: { a: {}, b: { create: 'rate_limit' }, c: {} } });
+    const hopped = await hopFrom(walking);
+    expect(hopped.sub).toEqual({ kind: 'committed' });
+    expect(walking.log).toEqual(['hop', 'reserve', 'create', 'fail:hopDue']);
+    const next = walking.rows.get(walking.hops[0]!.job.id)!;
+    expect(next.bridgeHopDueAt).not.toBeNull();
+    expect(next.bridgeClosedAt).toBeNull();
+    // The same waiter hops again, on to C.
+    await walking.svc['hop'](hopped.attempt, next, ctx(), trace());
+    expect(await settled(hopped.attempt)).toEqual({ kind: 'committed' });
+    expect(walking.submitted.map((s) => s.provider)).toEqual(['b', 'c']);
+    hopped.end();
+
+    const stop = rig({ entries: { a: {}, b: { create: 'bad_request' }, c: {} } });
+    const refused = await hopFrom(stop);
+    expect(refused.sub?.kind).toBe('failed');
+    const err = await rejection(waitOn(stop, refused.attempt, refused.hold.control));
+    expect(err.status).toBe(400);
+    expect(stop.log.slice(-2)).toEqual(['record', 'close']);
+    // The turn's row is its final attempt's, with the one it hopped from as the trail.
+    expect(stop.records).toHaveLength(1);
+    expect(stop.records[0]).toMatchObject({
+      status: 'error',
+      errorKind: 'bad_request',
+      attemptFailures: [{ index: 0, model: 'x-a', kind: 'expired', dispatched: true }],
+      routingReason: 'explicit tier night batch bridge; fell back after: expired@x-a',
+    });
+    // The turn's job is still the one named.
+    expect(refused.hold.set).toEqual(['job-1']);
+    refused.end();
+  });
+
+  it('nothing is recorded, announced or counted while the walk continues', async () => {
+    const r = rig({ entries: { a: { create: 'unavailable' }, b: {} } });
+    const { effects } = recordedEffects(r);
+    const first = await claim(r);
+    await r.svc['hop'](first.attempt, first.row(), ctx(), trace());
+    expect(await settled(first.attempt)).toEqual({ kind: 'committed' });
+    expect(effects.record).not.toHaveBeenCalled();
+    expect(effects.announce).not.toHaveBeenCalled();
+    expect(effects.count).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, RigOptions, 'terminal' | 'exhausted' | 'cancelled']>([
+    ['a request-class kind', { entries: { a: { create: 'bad_request' }, b: {} } }, 'terminal'],
+    ['no later entry', { entries: { a: { create: 'unavailable' } } }, 'exhausted'],
+    [
+      "the owner's cancel",
+      { entries: { a: { create: 'unavailable' }, b: {} }, cancelledDuringCreate: true },
+      'cancelled',
+    ],
+  ])('a rejected create that ends the turn (%s) ends it once', async (_label, opts, reason) => {
+    const r = rig(opts);
+    const { effects, ended } = recordedEffects(r);
+    await claim(r);
+    expect(effects.record).toHaveBeenCalledTimes(1);
+    expect(effects.count).toHaveBeenCalledTimes(1);
+    expect(ended[0]).toMatchObject({
+      reason,
+      parent: { source: 'outcome', outcome: { status: 'error', billed: false } },
+    });
+  });
+});
+
+describe('a refusal at a hop ends the turn and reaches the submitter (add-bridge-fallback D6)', () => {
+  it.each<[string, 'rejected' | 'unavailable', number, string]>([
+    ['a 402 under a block budget', 'rejected', 402, 'budget_exceeded'],
+    ['a fail-closed 503', 'unavailable', 503, 'budget_enforcement_unavailable'],
+  ])(
+    '%s discards the new row; the submitter gets it in its envelope, another waiter batch_pending',
+    async (_label, reserve, status, code) => {
+      const r = rig({ reserve });
+      const { effects, ended } = recordedEffects(r);
+      let other: ReturnType<typeof waiter> | undefined;
+      // Another waiter of the turn is already waiting on the new row.
+      r.onHopInsert.run = (row) => {
+        other = waiter(r, row, false);
+      };
+      const w = await hopFrom(r);
+      expect(w.sub?.kind).toBe('failed');
+      expect(r.log).toEqual(['hop', 'reserve', 'discard']);
+      expect(r.wakes).toContainEqual({ jobId: r.hops[0]!.job.id, kind: 'discarded' });
+      // The submitter is bound to no job, and its refusal names none.
+      expect(w.hold.set).toEqual(['job-1', null]);
+      expect(r.registry.jobOf(w.attempt.waiter)).toBeNull();
+      const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+      expect([err.status, err.code]).toEqual([status, code]);
+      for (const protocol of ['openai', 'anthropic'] as const) {
+        const rendered = renderProxyError(err, protocol);
+        expect(rendered.status).toBe(status);
+        expect(rendered.body).toMatchObject({ error: { message: err.publicMessage } });
+      }
+      // The previous attempt's claim was closed by the move: a retry is new work.
+      expect(r.rows.get('job-1')!.bridgeClosedAt).not.toBeNull();
+      // The turn ended, once, with the previous attempt as its final one.
+      expect(effects.record).toHaveBeenCalledTimes(1);
+      expect([ended[0]!.reason, ended[0]!.final.id]).toEqual(['budget', 'job-1']);
+      expect((await rejection(waitOn(r, other!.attempt, other!.hold.control))).code).toBe(
+        'batch_pending',
+      );
+      w.end();
+      other!.end();
+    },
+  );
+});
+
+/** What the one winner of a turn's end is asked to do, recorded in order. */
+function recordedEffects(r: Rig) {
+  const ended: EndedTurn[] = [];
+  const effects = {
+    record: jest.fn((turn: EndedTurn) => {
+      ended.push(turn);
+      return Promise.resolve();
+    }),
+    announce: jest.fn(),
+    count: jest.fn(),
+  } satisfies TurnEndEffects;
+  Object.assign(r.svc, { turnEnd: effects });
+  return { effects, ended };
+}
+
+describe('a failed gate ends the turn once (add-bridge-fallback D4, D5; task 6.3)', () => {
+  it('two waiters and the lane racing to end one turn make one row write, one event and one count', async () => {
+    const r = rig({ batchesOn: false });
+    const { effects, ended } = recordedEffects(r);
+    r.rows.set('job-1', head());
+    const first = waiter(r, 'job-1');
+    const second = waiter(r, 'job-1');
+    const [a, b] = await Promise.all([
+      rejection(waitOn(r, first.attempt, first.hold.control)),
+      rejection(waitOn(r, second.attempt, second.hold.control)),
+      endHopDueTurn(r.db, effects, P, head(), { reason: 'unattended', closeClaim: true }),
+    ]);
+    // Winner and losers alike answer the final attempt's own rendering.
+    expect([a.code, b.code]).toEqual(['batch_expired', 'batch_expired']);
+    expect(effects.record).toHaveBeenCalledTimes(1);
+    expect(effects.announce).toHaveBeenCalledTimes(1);
+    expect(effects.count).toHaveBeenCalledTimes(1);
+    expect(r.log.filter((x) => x.startsWith('end:'))).toEqual(['end:close']);
+    // The winner is handed the head as the final attempt, its stamp cleared.
+    expect(ended[0]!.final).toMatchObject({ id: 'job-1', bridgeHopDueAt: null });
+    first.end();
+    second.end();
+  });
+
+  it('writes the rows before it announces, and a failed write stops neither', async () => {
+    const r = rig({ batchesOn: false });
+    const order: string[] = [];
+    Object.assign(r.svc, {
+      turnEnd: {
+        record: () => {
+          order.push('record');
+          return Promise.reject(new Error('db down'));
+        },
+        announce: () => order.push('announce'),
+        count: () => order.push('count'),
+      } satisfies TurnEndEffects,
+    });
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1');
+    expect((await rejection(waitOn(r, w.attempt, w.hold.control))).code).toBe('batch_expired');
+    expect(order).toEqual(['record', 'announce', 'count']);
+    w.end();
+  });
+
+  it.each<[string, RigOptions, Partial<BatchJobRow>, 'gated' | 'exhausted']>([
+    ['batches switched off', { batchesOn: false }, {}, 'gated'],
+    ['an agent no longer ready', { ready: false }, {}, 'gated'],
+    ['a tier no longer stored bridge', { tierMode: 'refuse' }, {}, 'gated'],
+    [
+      'a tier no longer wholly reserved',
+      {
+        chain: [
+          { modelId: 'm-a', position: 0, mode: 'batch' },
+          { modelId: 'm-b', position: 1, mode: 'any' },
+        ],
+      },
+      {},
+      'gated',
+    ],
+    [
+      'too little time left',
+      {},
+      { submittedAt: new Date(Date.now() - 24 * HOUR + 60_000) },
+      'gated',
+    ],
+    ['no serviceable next entry', { entries: { a: {}, b: { seam: false } } }, {}, 'exhausted'],
+  ])(
+    "%s answers the final attempt's own expiry in both protocols, closing its claim",
+    async (_label, opts, over, reason) => {
+      for (const protocol of ['openai', 'anthropic'] as const) {
+        const r = rig(opts);
+        const { effects, ended } = recordedEffects(r);
+        r.rows.set('job-1', head(over));
+        const w = waiter(r, head(over));
+        const err = await rejection(waitOn(r, w.attempt, w.hold.control, protocol));
+        expect(err.status).toBe(504);
+        expect(err.headers['x-should-retry']).toBe('true');
+        expect(err.headers['retry-after']).toBe(String(r.rt.retryAfterS));
+        const rendered = renderProxyError(err, protocol);
+        expect(rendered.status).toBe(504);
+        expect(rendered.body).toMatchObject(
+          protocol === 'openai'
+            ? { error: { type: 'api_error', code: 'batch_expired', message: err.publicMessage } }
+            : { type: 'error', error: { type: 'api_error', message: err.publicMessage } },
+        );
+        if (protocol === 'anthropic') {
+          expect((rendered.body as { error: object }).error).not.toHaveProperty('code');
+        }
+        expect(w.hold.set).toEqual(['job-1']);
+        expect(r.log).toEqual(['end:close']);
+        expect(r.submitted).toEqual([]);
+        expect(r.rows.get('job-1')).toMatchObject({ bridgeHopDueAt: null });
+        expect(r.rows.get('job-1')!.bridgeClosedAt).not.toBeNull();
+        expect(effects.record).toHaveBeenCalledTimes(1);
+        expect(ended[0]!.reason).toBe(reason);
+        w.end();
+      }
+    },
+  );
+
+  it.each<[ProviderErrorKind, 'keep' | 'close', number, string]>([
+    ['permission', 'keep', 403, 'false'],
+    ['unknown_model', 'keep', 404, 'false'],
+    ['rate_limit', 'close', 429, 'true'],
+  ])(
+    'a final item failed as %s is rendered as it is and its claim is left as batch-bridge leaves it (%s)',
+    async (kind, claim, status, shouldRetry) => {
+      const r = rig({
+        batchesOn: false,
+        results: [
+          { customId: 'pr-job-1', ok: false, statusCode: status, kind, reportedFailed: true },
+        ],
+      });
+      recordedEffects(r);
+      const failed = head({
+        status: 'completed',
+        failedCount: 1,
+        errorKind: kind as BatchJobRow['errorKind'],
+        providerId: 'a',
+        upstreamBatchId: 'up-a',
+        bridgeEchoUnverified: false,
+      });
+      r.rows.set('job-1', failed);
+      const w = waiter(r, failed);
+      const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+      expect(err.status).toBe(status);
+      expect(err.headers['x-should-retry']).toBe(shouldRetry);
+      expect(r.log).toEqual([`end:${claim}`]);
+      expect(r.rows.get('job-1')!.bridgeClosedAt === null).toBe(claim === 'keep');
+      w.end();
+    },
+  );
+
+  it('a retry attaches to a hop-due turn whose tier was switched off, and its waiter ends the turn', async () => {
+    // Re-attach is never gated: only the hop is.
+    const r = rig({ batchesOn: false, tierMode: 'refuse' });
+    const { effects } = recordedEffects(r);
+    const row = head();
+    r.rows.set('job-1', row);
+    const hold = holdControl();
+    const err = await rejection(
+      r.svc.serve(
+        new BridgeRequired<BridgeHandoff>({
+          kind: 'attach',
+          tier: {
+            id: 't-night',
+            key: 'night',
+            interactiveMode: 'refuse',
+            bridgeDrainUntil: new Date(Date.now() + HOUR),
+            bridgeAttemptDeadlineMs: 3 * HOUR,
+          },
+          job: row,
+          decision: { action: 'attach', row },
+          request: IR,
+          chars: 90,
+        }),
+        ctx(),
+        hold.control,
+      ),
+    );
+    expect(err.code).toBe('batch_expired');
+    expect(hold.set).toEqual(['job-1']);
+    expect(effects.record).toHaveBeenCalledTimes(1);
+  });
+
+  /** The tier's stored chain loses `gone` from the third read on: after the gates picked it
+   * (the gate's own read, then its pre-flight's) and before its submission resolves it. */
+  function editedAfterThePick(r: Rig, gone: string) {
+    const real = r.db.routingEntries.listForTier.bind(r.db.routingEntries);
+    let reads = 0;
+    jest.spyOn(r.db.routingEntries, 'listForTier').mockImplementation(async (p, tierId) => {
+      const entries = await real(p, tierId);
+      reads += 1;
+      return reads > 2 ? entries.filter((e) => e.modelId !== gone) : entries;
+    });
+  }
+
+  it('an entry deleted between the pick and the submission leaves none: the turn ends, nothing is written', async () => {
+    const r = rig();
+    const { ended } = recordedEffects(r);
+    editedAfterThePick(r, 'm-b');
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1');
+    const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+    expect(err.code).toBe('batch_expired');
+    expect(r.log).toEqual(['end:close']);
+    expect(r.submitted).toEqual([]);
+    expect(ended.map((e) => e.reason)).toEqual(['exhausted']);
+    expect(w.hold.set).toEqual(['job-1']);
+    w.end();
+  });
+
+  it('an entry deleted between the pick and the submission is passed over for the next one', async () => {
+    const r = rig({ entries: { a: {}, b: {}, c: {} } });
+    editedAfterThePick(r, 'm-b');
+    r.rows.set('job-1', head());
+    const w = waiter(r, 'job-1', true, 60);
+    // The new attempt on C runs past the hold: the waiter is answered while it does.
+    const err = await rejection(waitOn(r, w.attempt, w.hold.control));
+    expect(err.code).toBe('batch_pending');
+    expect(r.submitted.map((s) => s.provider)).toEqual(['c']);
+    expect(w.hold.set).toEqual(['job-1']);
+    w.end();
+  });
+});

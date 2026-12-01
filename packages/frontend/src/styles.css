@@ -2372,6 +2372,11 @@ button:disabled[aria-busy='true'] {
   /* A model id in a note is a long unbroken token: it wraps rather than widening the row. */
   overflow-wrap: anywhere;
 }
+/* A note that states how the row is used rather than warning about it (the bridge fallback of a
+   later reserved entry, add-bridge-fallback): neutral ink, since amber is a status. */
+.chain-note-neutral {
+  color: var(--text3);
+}
 
 /* ---- a wholly batch-reserved tier (clarify-batch-reserved-tier-refusal D8) ----
  *
@@ -3762,6 +3767,24 @@ button:disabled[aria-busy='true'] {
   color: var(--red-text);
 }
 
+/* The per-attempt deadline field (add-bridge-fallback): a few characters, so it is held narrow
+   rather than stretched across the dialog or the card, with any control that goes with it on its
+   own line. The field may shrink and never grows. */
+.bridge-deadline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bridge-deadline-row > .bridge-deadline-input {
+  flex: 0 1 8rem;
+  min-width: 0;
+}
+/* The field on the card of a tier stored as `bridge`: the card's notes' inset and rule. */
+.chain-bridge-deadline {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border2);
+  overflow-wrap: anywhere;
+}
 .confirm-card--long .section-title {
   overflow-wrap: anywhere;
 }

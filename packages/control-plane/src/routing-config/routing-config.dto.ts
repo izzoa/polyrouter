@@ -17,6 +17,8 @@ import {
 import {
   MAX_MODELS_PER_TIER,
   RULE_MATCH_TYPES,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
   TIER_INTERACTIVE_MODES,
   TIER_KEY_PATTERN,
   WORKLOAD_CLASSES,
@@ -83,6 +85,16 @@ export class UpdateTierDto {
   @IfDefined()
   @IsIn(TIER_INTERACTIVE_MODES)
   interactiveMode?: TierInteractiveMode;
+
+  /** After how long, in milliseconds, the batch bridge cancels a non-final attempt and tries the
+   * next reserved entry (add-bridge-fallback D13). `@IfDefined`, so an explicit `null` is a clean
+   * 400. The service also refuses a value above the instance's `BRIDGE_TURN_TOTAL_MS`. Like the
+   * mode, it is absent from the CREATE DTO: a tier is created with the default. */
+  @IfDefined()
+  @IsInt()
+  @Min(TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS)
+  @Max(TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS)
+  bridgeAttemptDeadlineMs?: number;
 }
 
 /** One member of a chain replacement in the canonical body. */

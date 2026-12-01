@@ -62,16 +62,29 @@ import { BRIDGE_RUNTIME, type BridgeRuntime } from '../../src/bridge/bridge.conf
 import type { ProxyRuntime as ProxyRt } from '../../src/proxy/proxy.config';
 import { completeStubBatch } from '../proxy/stub-upstream';
 import { liveJob, untilTerminal } from '../bridge/delivery-support';
+import { BudgetCache } from '../../src/budgets/budget-cache';
+import {
+  addWalkTier,
+  attemptNo,
+  endUpstream,
+  failItem,
+  heldCall,
+  quickWaiters,
+  succeed,
+} from '../bridge/walk-support';
 import {
   SUBMISSION_HOLD,
   addTier,
+  backdate,
   bridgeTenant,
   eventually,
   gate,
   holdReservations,
+  jobOf,
   jobsOf,
   post as bridgePost,
   rawCall,
+  runtime as bridgeDefaults,
   sweepAll,
   wire,
   type RawCall,
@@ -686,4 +699,333 @@ describe('bridge series e2e (add-batch-bridge task 13.1)', () => {
     );
     expect(deltas(before, await scrape())).toMatchObject({ attached: 1, aborted: 1, pending: 0 });
   });
+});
+
+// add-bridge-fallback task 11.1 (`observability` delta): the walk's series over real walks. Each
+// is labelled by a fixed vocabulary (the deadline counter by the provider's name), and none by an
+// id, a tier, a model or a digest.
+describe('walk series e2e (add-bridge-fallback task 11.1)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+  const open: RawCall[] = [];
+  /** Every id, tier key, model and digest the walks made: none may reach a series. */
+  const secrets = new Set<string>();
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    quickWaiters(h);
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+  });
+
+  afterEach(() => {
+    for (const c of open.splice(0)) c.abort();
+    jest.restoreAllMocks();
+  });
+
+  const scrape = async (): Promise<string> => (await request(server).get('/metrics')).text;
+  /** Every `name{labels} value` line of the walk's series. */
+  const seriesOf = (text: string): Map<string, number> =>
+    new Map(
+      text
+        .split('\n')
+        .filter((l) => /^polyrouter_bridge_(hops|turns|attempt_deadlines)_total\{/.test(l))
+        .map((l) => {
+          const at = l.lastIndexOf(' ');
+          return [l.slice(0, at), Number(l.slice(at + 1))];
+        }),
+    );
+  /** What changed between two scrapes, by series. */
+  const changed = (before: string, after: string): Record<string, number> => {
+    const was = seriesOf(before);
+    return Object.fromEntries(
+      [...seriesOf(after)]
+        .map(([series, value]) => [series, value - (was.get(series) ?? 0)] as const)
+        .filter(([, delta]) => delta !== 0),
+    );
+  };
+  const hop = (trigger: string): string => `polyrouter_bridge_hops_total{trigger="${trigger}"}`;
+  const turn = (outcome: string): string => `polyrouter_bridge_turns_total{outcome="${outcome}"}`;
+  const deadlines = (provider: string): string =>
+    `polyrouter_bridge_attempt_deadlines_total{provider="${provider}"}`;
+
+  const walkOn = async (
+    label: string,
+    entries: ReadonlyArray<{ shape: 'or' | 'oai' | 'ant'; marker?: string }>,
+    budget: { amount: number } | null = null,
+  ) => {
+    const t = await bridgeTenant(h, userIds, label, { budget });
+    const walk = await addWalkTier(h, t, label, entries);
+    for (const s of [t.userId, t.agentId, walk.tier, ...walk.entries.map((e) => e.model)]) {
+      secrets.add(s);
+    }
+    return { t, walk };
+  };
+  const hold = (t: Awaited<ReturnType<typeof walkOn>>['t'], tier: string): RawCall => {
+    const call = heldCall(server, t, tier);
+    open.push(call);
+    return call;
+  };
+  /** A client that asks once and leaves: nobody holds the request. */
+  const askAndLeave = (t: Awaited<ReturnType<typeof walkOn>>['t'], tier: string) =>
+    bridgePost(server, t, 'openai', wire('openai', tier, {}), SUBMISSION_HOLD);
+  const dueNow = (jobId: string) =>
+    h.pool.query(
+      `UPDATE batch_job SET bridge_deadline_at = now() - interval '1 second' WHERE id = $1`,
+      [jobId],
+    );
+  const seeJobs = async (t: Awaited<ReturnType<typeof walkOn>>['t']): Promise<void> => {
+    const rows = await h.pool.query<{ id: string; key: string | null; up: string | null }>(
+      `SELECT id, bridge_key AS key, upstream_batch_id AS up FROM batch_job WHERE owner_user_id = $1`,
+      [t.userId],
+    );
+    for (const r of rows.rows) {
+      secrets.add(r.id);
+      if (r.key !== null) secrets.add(r.key);
+    }
+  };
+
+  it('counts each hop once by what ended the attempt it left, and the delivered turn once', async () => {
+    const expectOneHop = async (
+      label: string,
+      trigger: string,
+      entries: ReadonlyArray<{ shape: 'or' | 'oai' | 'ant'; marker?: string }>,
+      end: (
+        t: Awaited<ReturnType<typeof walkOn>>['t'],
+        first: () => Promise<string>,
+      ) => Promise<void>,
+    ): Promise<void> => {
+      const { t, walk } = await walkOn(label, entries);
+      const before = await scrape();
+      const call = hold(t, walk.tier);
+      await end(t, async () => (await attemptNo(h, t, 1)).id);
+      const second = await attemptNo(h, t, 2);
+      await succeed(h, t, second.id);
+      expect((await call.done).status).toBe(200);
+      await seeJobs(t);
+      const delta = changed(before, await scrape());
+      // A deadline cut also raises its own counter, asserted by its own case below.
+      for (const series of Object.keys(delta)) {
+        if (series.startsWith('polyrouter_bridge_attempt_deadlines_total')) delete delta[series];
+      }
+      expect(delta).toEqual({ [hop(trigger)]: 1, [turn('delivered')]: 1 });
+    };
+    const two = [{ shape: 'or' as const }, { shape: 'or' as const }];
+
+    await expectOneHop(
+      'm-rejected',
+      'rejected',
+      [{ shape: 'or', marker: '-create529' }, { shape: 'or' }],
+      () => Promise.resolve(),
+    );
+    await expectOneHop('m-failed', 'failed', two, async (t, first) => {
+      await endUpstream(h, t, await first(), 'failed');
+    });
+    await expectOneHop('m-expired', 'expired', two, async (t, first) => {
+      await endUpstream(h, t, await first(), 'expired');
+    });
+    await expectOneHop('m-item', 'item_error', two, async (t, first) => {
+      await failItem(h, t, await first(), 429);
+    });
+    await expectOneHop('m-deadline', 'deadline', two, async (t, first) => {
+      const id = await first();
+      await dueNow(id);
+      await sweepAll(h);
+      await endUpstream(h, t, id, 'cancelled');
+    });
+    await expectOneHop(
+      'm-missing',
+      'missing',
+      [{ shape: 'ant' }, { shape: 'or' }],
+      async (t, first) => {
+        const id = await first();
+        await h.pool.query('DELETE FROM provider WHERE id = $1', [t.providers!.ant]);
+        await untilTerminal(h, t, id);
+      },
+    );
+    await expectOneHop('m-lost', 'lost', two, async (t, first) => {
+      const row = await jobOf(h, t, await first());
+      h.stub.batches.get(row.upstreamBatchId!)!.gone = true;
+      await untilTerminal(h, t, row.id);
+    });
+  }, 240_000);
+
+  it('counts a deadline cancel once per attempt, under the provider name, however often it is re-sent', async () => {
+    const { t, walk } = await walkOn('m-cancel-twice', [{ shape: 'oai' }, { shape: 'or' }]);
+    const call = hold(t, walk.tier);
+    const first = await attemptNo(h, t, 1);
+    const before = await scrape();
+    await dueNow(first.id);
+    await sweepAll(h);
+    expect(changed(before, await scrape())).toEqual({ [deadlines('openai-m-cancel-twice')]: 1 });
+    // The upstream answers in progress again, which resets the row's status: the cancel is re-sent.
+    h.stub.batches.get(first.upstreamBatchId!)!.status = 'in_progress';
+    await h.pool.query(`UPDATE batch_job SET status = 'in_progress' WHERE id = $1`, [first.id]);
+    await sweepAll(h);
+    expect((await jobOf(h, t, first.id)).status).toBe('cancelling');
+    expect(changed(before, await scrape())).toEqual({ [deadlines('openai-m-cancel-twice')]: 1 });
+    await endUpstream(h, t, first.id, 'cancelled');
+    const second = await attemptNo(h, t, 2);
+    await succeed(h, t, second.id);
+    expect((await call.done).status).toBe(200);
+    await seeJobs(t);
+  }, 120_000);
+
+  it('counts every other ended turn once by how it ended, and a lost or refused hop as no hop', async () => {
+    const two = [{ shape: 'or' as const }, { shape: 'or' as const }];
+
+    // Exhausted, after one hop.
+    const exhausted = await walkOn('m-exhausted', two);
+    let before = await scrape();
+    const walked = hold(exhausted.t, exhausted.walk.tier);
+    await failItem(h, exhausted.t, (await attemptNo(h, exhausted.t, 1)).id, 429);
+    await failItem(h, exhausted.t, (await attemptNo(h, exhausted.t, 2)).id, 429);
+    expect((await walked.done).status).toBe(429);
+    expect(changed(before, await scrape())).toEqual({
+      [hop('item_error')]: 1,
+      [turn('exhausted')]: 1,
+    });
+    await seeJobs(exhausted.t);
+
+    // A request-class failure.
+    const terminal = await walkOn('m-terminal', two);
+    before = await scrape();
+    await askAndLeave(terminal.t, terminal.walk.tier);
+    await failItem(h, terminal.t, (await attemptNo(h, terminal.t, 1)).id, 400);
+    expect(changed(before, await scrape())).toEqual({ [turn('terminal')]: 1 });
+    await seeJobs(terminal.t);
+
+    // The turn's own deadline: the final attempt is cut at it.
+    const overdue = await walkOn('m-overdue', [{ shape: 'or' }]);
+    before = await scrape();
+    await askAndLeave(overdue.t, overdue.walk.tier);
+    const last = await attemptNo(h, overdue.t, 1);
+    await backdate(h, last.id, bridgeDefaults.turnTotalMs);
+    await dueNow(last.id);
+    await sweepAll(h);
+    await endUpstream(h, overdue.t, last.id, 'cancelled');
+    expect(changed(before, await scrape())).toEqual({
+      [turn('deadline')]: 1,
+      [deadlines('openrouter-m-overdue')]: 1,
+    });
+    await seeJobs(overdue.t);
+
+    // A hop refused by the budget: no hop is counted.
+    const poor = await walkOn('m-budget', two, { amount: 100 });
+    before = await scrape();
+    const refused = hold(poor.t, poor.walk.tier);
+    const reserved = await attemptNo(h, poor.t, 1);
+    await h.pool.query(`UPDATE budget SET amount = 0.000001 WHERE owner_user_id = $1`, [
+      poor.t.userId,
+    ]);
+    h.app.get(BudgetCache).invalidate(poor.t.principal);
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    await failItem(h, poor.t, reserved.id, 429);
+    expect((await refused.done).status).toBe(402);
+    expect(changed(before, await scrape())).toEqual({ [turn('budget')]: 1 });
+    await seeJobs(poor.t);
+
+    // A failed gate, with two retries racing to end the turn: counted once.
+    const gated = await walkOn('m-gated', two);
+    before = await scrape();
+    await askAndLeave(gated.t, gated.walk.tier);
+    await failItem(h, gated.t, (await attemptNo(h, gated.t, 1)).id, 429);
+    await h.port.tiers.update(gated.t.principal, gated.walk.tierId, { interactiveMode: 'refuse' });
+    await Promise.all([
+      askAndLeave(gated.t, gated.walk.tier),
+      askAndLeave(gated.t, gated.walk.tier),
+    ]);
+    expect(changed(before, await scrape())).toEqual({ [turn('gated')]: 1 });
+    await seeJobs(gated.t);
+
+    // Abandoned: no client came back.
+    const abandoned = await walkOn('m-abandoned', two);
+    before = await scrape();
+    await askAndLeave(abandoned.t, abandoned.walk.tier);
+    const due = await attemptNo(h, abandoned.t, 1);
+    await failItem(h, abandoned.t, due.id, 429);
+    await backdate(h, due.id, bridgeDefaults.turnTotalMs);
+    await sweepAll(h);
+    await sweepAll(h);
+    expect(changed(before, await scrape())).toEqual({ [turn('unattended')]: 1 });
+    await seeJobs(abandoned.t);
+
+    // The owner's cancel of the current attempt.
+    const cancelled = await walkOn('m-cancelled', two);
+    before = await scrape();
+    await askAndLeave(cancelled.t, cancelled.walk.tier);
+    const current = await attemptNo(h, cancelled.t, 1);
+    await request(server)
+      .post(`/v1/batches/${current.id}/cancel`)
+      .set('Authorization', `Bearer ${cancelled.t.key}`)
+      .expect(202);
+    await endUpstream(h, cancelled.t, current.id, 'cancelled');
+    expect(changed(before, await scrape())).toEqual({ [turn('cancelled')]: 1 });
+    await seeJobs(cancelled.t);
+  }, 240_000);
+
+  it('measures the hop wait on batch-scale buckets, and names nothing in any series', async () => {
+    const waitOf = (text: string, suffix: 'sum' | 'count'): number => {
+      const line = text
+        .split('\n')
+        .find((l) => l.startsWith(`polyrouter_bridge_hop_wait_seconds_${suffix} `));
+      return line === undefined ? 0 : Number(line.split(' ')[1]);
+    };
+    const before = await scrape();
+    for (const [label, seconds] of [
+      ['m-wait-short', 4],
+      ['m-wait-long', 21_600],
+    ] as const) {
+      const { t, walk } = await walkOn(label, [{ shape: 'or' }, { shape: 'or' }]);
+      await askAndLeave(t, walk.tier);
+      const first = await attemptNo(h, t, 1);
+      await failItem(h, t, first.id, 429);
+      await h.pool.query(
+        `UPDATE batch_job SET bridge_hop_due_at = now() - ($2::int * interval '1 second') WHERE id = $1`,
+        [first.id, seconds],
+      );
+      // The client comes back: its waiter hops.
+      const back = bridgePost(server, t, 'openai', wire('openai', walk.tier, {}), SUBMISSION_HOLD);
+      await back;
+      await attemptNo(h, t, 2);
+      await seeJobs(t);
+    }
+    const text = await scrape();
+    expect(waitOf(text, 'count') - waitOf(before, 'count')).toBe(2);
+    const waited = waitOf(text, 'sum') - waitOf(before, 'sum');
+    expect(waited).toBeGreaterThanOrEqual(21_604);
+    expect(waited).toBeLessThan(21_604 + 60);
+    // Both landed in finite buckets.
+    const bucket = (le: string): string =>
+      text
+        .split('\n')
+        .find((l) => l.startsWith(`polyrouter_bridge_hop_wait_seconds_bucket{le="${le}"}`))!;
+    expect(bucket('172800').split(' ')[1]).toBe(bucket('+Inf').split(' ')[1]);
+
+    // No walk series names a job, turn, agent, tenant, tier, model or digest.
+    const walkSeries = text
+      .split('\n')
+      .filter((l) => /^polyrouter_bridge_(hops|turns|attempt_deadlines|hop_wait)/.test(l));
+    expect(walkSeries.length).toBeGreaterThan(10);
+    for (const line of walkSeries) {
+      expect(line).toMatch(
+        /^polyrouter_bridge_(hops_total\{trigger="[a-z_]+"\}|turns_total\{outcome="[a-z]+"\}|attempt_deadlines_total\{provider="[^"]+"\}|hop_wait_seconds_(bucket\{le="[^"]+"\}|sum|count)) /,
+      );
+    }
+    const dump = walkSeries.join('\n');
+    expect(secrets.size).toBeGreaterThan(30);
+    for (const secret of secrets) {
+      // A provider's display name is its label by design and carries the test's own label.
+      if (secret.startsWith('t-m-') || secret.length >= 16) expect(dump).not.toContain(secret);
+    }
+  }, 120_000);
 });

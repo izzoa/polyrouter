@@ -492,6 +492,14 @@ export interface BatchJobSettlement {
    * (U5 A2). Ignored for a `/v1/batches` job, which carries no claim.
    */
   closeClaim?: boolean;
+  /**
+   * The walk continues from this attempt (add-bridge-fallback D4): the SAME write that makes the
+   * job terminal stamps `bridge_hop_due_at` with `terminalAt`, so no lookup ever sees the ended
+   * row with an open claim and no stamp. The store never stamps over an owner's recorded cancel
+   * or on a closed claim, nor on a `/v1/batches` job: the returned row says whether it did. Never
+   * given together with `closeClaim`.
+   */
+  hopDue?: boolean;
 }
 
 /** Keyset cursor over the job listing's order — active first (non-terminal before
@@ -558,8 +566,18 @@ export interface BatchJobAccessor {
   discard(principal: Principal, id: string): Promise<boolean>;
   /** A DEFINITIVE failure with no settlement (a provider-rejected create, a
    * provably lost submission): terminal `failed` from any non-terminal state, with
-   * the taxonomy kind and a zero settled cost. Null when already terminal. */
-  fail(principal: Principal, id: string, errorKind: BatchJobErrorKind): Promise<BatchJobRow | null>;
+   * the taxonomy kind and a zero settled cost. Null when already terminal.
+   *
+   * With `hopDue` (add-bridge-fallback D6, a bridged create the walk follows) the same write
+   * stamps `bridge_hop_due_at` with the terminal instant, so no lookup ever sees the failed row
+   * with an open claim and no stamp. It is never stamped over an owner's recorded cancel or on a
+   * closed claim, nor on a `/v1/batches` job: the returned row says whether it was. */
+  fail(
+    principal: Principal,
+    id: string,
+    errorKind: BatchJobErrorKind,
+    opts?: { readonly hopDue?: boolean },
+  ): Promise<BatchJobRow | null>;
 }
 
 /** The caps and windows one bridged claim is admitted under (add-batch-bridge, D5). They come
@@ -598,6 +616,11 @@ export interface BridgeClaimInput {
   /** The output budget the client asked for, outside the digest; null when it sent none. */
   readonly requestedMaxTokens: number | null;
   readonly limits: BridgeClaimLimits;
+  /** The `routing_entry.position` the claim's attempt is submitted to (add-bridge-fallback D1). */
+  readonly entryPosition: number;
+  /** When the lane cancels this attempt (D8): computed by the caller's deadline rule at
+   * submission, stored once and never rewritten. */
+  readonly deadlineAt: Date;
 }
 
 /** What a claim attempt answers, as a VALUE: a throw inside the claim's locked transaction
@@ -611,15 +634,54 @@ export type BridgeClaimResult =
   /** A cap refused new work; nothing was written. `retryAfterS` is a whole number of seconds. */
   | { readonly refused: 'bridge_capacity'; readonly retryAfterS: number };
 
+/** One hop of a bridged turn (add-bridge-fallback D6): the hop-due previous attempt, its turn,
+ * and the next attempt's own row and entry. It carries NO digest: the store reads it from the
+ * locked previous row and moves it, so no caller ever holds or passes it. */
+export interface BridgeHopInput {
+  /** The hop-due previous attempt's job id. */
+  readonly previousJobId: string;
+  /** The turn: the first attempt's job id. */
+  readonly turnId: string;
+  /** The next attempt's own row: its id (pre-allocated like any submit), provider, model, price
+   * snapshot, ceiling and window. Nothing of it is copied from the previous attempt. `agentId`
+   * names the advisory lock and must be the previous row's; `tierAssigned` is the tier KEY whose
+   * drain hint rises. */
+  readonly job: BatchJobInsertInput;
+  /** The `routing_entry.position` this attempt is submitted to. */
+  readonly entryPosition: number;
+  /** When the lane cancels this attempt (D8). */
+  readonly deadlineAt: Date;
+  /** `BRIDGE_IDENTICAL_SLOTS`: the slots the fingerprint's open claims may occupy. */
+  readonly identicalSlots: number;
+  /** How far ahead the tier's drain hint is raised, as a claim raises it. */
+  readonly drainHorizonMs: number;
+}
+
+/** What a hop answers, as a VALUE, like a claim. */
+export type BridgeHopResult =
+  /** The hop committed: the previous claim is closed and this row holds the turn's claim. */
+  | { readonly row: BatchJobRow }
+  /** Another hopper or an ender got there first (the previous row is gone, not hop-due or
+   * already has a successor): nothing was written. */
+  | { readonly lost: true }
+  /** Every slot of the fingerprint is held by an open claim: nothing was written and the turn
+   * stays hop-due. */
+  | { readonly refused: 'bridge_capacity' };
+
+/** A bridged turn's row as the walk reads it (add-bridge-fallback D1, D14): every column but the
+ * digest, which no turn read selects or returns. */
+export type BatchJobTurnRow = Omit<BatchJobRow, 'bridgeKey'>;
+
 /**
  * The batch bridge's claim store (add-batch-bridge, design D5, D6). Owner-scoped like every
  * accessor (invariant 5): every method takes the principal, and another tenant's row is
  * invisible.
  *
- * `claim` and `lookupOpen` take the fingerprint digest, so every failure of either rejects
- * with a `BridgePersistenceError` that carries only a SQLSTATE: no query text, parameter,
- * driver message or cause, because a drizzle error message embeds every bound parameter and
- * the codebase flattens error messages into log lines (D5 *Errors carry no digest*).
+ * `claim`, `hop` and `lookupOpen` take or move the fingerprint digest, so every failure of any
+ * of them rejects with a `BridgePersistenceError` that carries only a SQLSTATE: no query text,
+ * parameter, driver message or cause, because a drizzle error message embeds every bound
+ * parameter and the codebase flattens error messages into log lines (D5 *Errors carry no
+ * digest*).
  */
 export interface BridgeClaimAccessor {
   /**
@@ -652,6 +714,41 @@ export interface BridgeClaimAccessor {
     input: BridgeClaimInput,
     onInserted: (row: BatchJobRow) => void,
   ): Promise<BridgeClaimResult>;
+  /**
+   * Moves a hop-due turn's claim to its next attempt (add-bridge-fallback D6), in one
+   * transaction under the claim's (owner, agent) advisory lock: the previous row, locked and read
+   * only while it is terminal, hop-due, open and of that turn, has its digest read and cleared
+   * and its claim closed; the next row is inserted `ON CONFLICT DO NOTHING` with that digest,
+   * its slot (or the next free one when an unrelated identical turn took it) and its
+   * `requested_max_tokens`, `bridge_attempt` one higher; the tier's drain hint is raised, and
+   * `onInserted(row)` runs last, synchronous and non-throwing.
+   *
+   * It runs NO per-agent or resubmission cap: it replaces the open unit the turn already held,
+   * and the digest moves, so no earlier attempt counts as a closed claim. A loser of any race
+   * answers `lost` and writes nothing; with every slot held it answers `bridge_capacity`.
+   */
+  hop(
+    principal: Principal,
+    input: BridgeHopInput,
+    onInserted: (row: BatchJobRow) => void,
+  ): Promise<BridgeHopResult>;
+  /** The turn's attempts in attempt order (at most `MAX_MODELS_PER_TIER`), without the digest.
+   * A bridged row from before the walk (no turn id) is its own turn, matched by id. */
+  listTurn(principal: Principal, turnId: string): Promise<BatchJobTurnRow[]>;
+  /** The turn's head, its highest attempt, without the digest; null when the turn has none. */
+  turnHead(principal: Principal, turnId: string): Promise<BatchJobTurnRow | null>;
+  /** The turn's start, attempt 1's `submitted_at`, read by id; null when there is none. */
+  turnStart(principal: Principal, turnId: string): Promise<Date | null>;
+  /**
+   * Ends a hop-due head (D4), as ONE conditional update: its hop-due stamp is cleared, and with
+   * `closeClaim` its claim is closed. Of every concurrent caller exactly one gets the row, and
+   * every other null: only the winner writes the turn's rows, emits the event and counts it.
+   */
+  endHopDue(
+    principal: Principal,
+    headId: string,
+    opts: { readonly closeClaim: boolean },
+  ): Promise<BatchJobTurnRow | null>;
   /** Stamps `bridge_delivered_at` once, when the first delivery's response finishes. True only
    * for the call that stamped it. */
   stampDelivered(principal: Principal, jobId: string): Promise<boolean>;
@@ -1650,9 +1747,24 @@ export interface BatchJobMaintenance {
    * Closes every terminal bridged claim that has outlived its window (design D6): `graceMs`
    * after `bridge_delivered_at`, or `ttlMs` after `terminal_at` when it was never delivered,
    * each capped at `results_expire_at`. Stamps `bridge_closed_at = now` and returns what it
-   * closed, once: a closed claim is never returned again.
+   * closed, once: a closed claim is never returned again. A hop-due claim is never closed here
+   * (add-bridge-fallback D4): only its hop, its turn's end or its turn's deadline closes it.
    */
   bridgeCloseExpiredClaims(now: Date, graceMs: number, ttlMs: number): Promise<BridgeClosedClaim[]>;
+  /**
+   * The lane's deadline scan (add-bridge-fallback D8): the bridged, non-terminal rows of every
+   * owner whose `bridge_deadline_at` is at or before `now` and that carry an upstream id that
+   * may be cancelled (never one adopted by match whose echo is unverified: it may be a
+   * stranger's), earliest deadline first, bounded by `limit`. Each row carries its own owner,
+   * from which the lane derives the principal it acts under.
+   */
+  bridgeDeadlineDue(now: Date, limit: number): Promise<BatchJobRow[]>;
+  /**
+   * The lane's abandoned-hop scan (add-bridge-fallback D4): the hop-due heads of every owner
+   * whose claim is still open and whose turn deadline (attempt 1's `submitted_at` plus
+   * `turnTotalMs`) is at or before `now`, longest hop-due first, bounded by `limit`.
+   */
+  bridgeAbandonedHops(now: Date, turnTotalMs: number, limit: number): Promise<BatchJobRow[]>;
   /**
    * Releases the claims of bridged rows still unadopted `windowMs` after `submitted_at`
    * (design D10): no upstream id, not terminal, claim open. It skips every id in `inFlight` (a

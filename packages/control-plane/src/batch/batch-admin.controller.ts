@@ -1,10 +1,15 @@
 import { Body, Controller, Get, NotFoundException, Param, Post, Query } from '@nestjs/common';
-import { IsBooleanString, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBooleanString, IsInt, IsOptional, IsString, Length, Max, Min } from 'class-validator';
 import { Transform } from 'class-transformer';
-import { isBatchJobTerminal, type BatchJobOrigin, type BatchJobStatus } from '@polyrouter/shared';
+import {
+  isBatchJobTerminal,
+  turnOf,
+  type BatchJobOrigin,
+  type BatchJobStatus,
+} from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
-  type BatchJobRow,
+  type BatchJobTurnRow,
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
@@ -32,6 +37,13 @@ export class BatchesQueryDto {
   @IsOptional()
   @IsBooleanString()
   active?: string;
+
+  /** One bridged turn's attempts, in attempt order (add-bridge-fallback D14): the turn is its
+   * first job's id. The whole turn is returned, so `cursor`, `limit` and `active` do not apply. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 64)
+  turnId?: string;
 }
 
 /**
@@ -77,6 +89,19 @@ export interface SafeBatchJob {
    * which the dashboard shows as "retention unknown" rather than inventing one. */
   resultsExpireAt: string | null;
   errorKind: string | null;
+  // The five turn fields of a BRIDGED job (add-bridge-fallback D14), absent on a `/v1/batches`
+  // job: identifiers, a position and timestamps, none derived from a request's text.
+  /** The turn: its first attempt's job id. */
+  turnId?: string;
+  /** Which attempt of the turn this job is, from 1. */
+  attempt?: number;
+  /** The reserved entry's `position` when the attempt was submitted; null on a job from before
+   * the walk. */
+  entryPosition?: number | null;
+  /** When the lane cancels this attempt; null on a job from before the walk. */
+  deadlineAt?: string | null;
+  /** Set only while the turn is between entries: this attempt ended and the next one is due. */
+  hopDueAt?: string | null;
 }
 
 /**
@@ -96,6 +121,10 @@ export class BatchAdminController {
     @CurrentPrincipal() principal: Principal,
     @Query() q: BatchesQueryDto,
   ): Promise<{ rows: SafeBatchJob[]; nextCursor: string | null }> {
+    if (q.turnId !== undefined) {
+      const attempts = await this.svc.listTurnForOwner(principal, q.turnId);
+      return { rows: await this.toSafe(principal, attempts), nextCursor: null };
+    }
     const page = await this.svc.listForOwner(principal, {
       limit: q.limit ?? 25,
       ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
@@ -137,7 +166,7 @@ export class BatchAdminController {
    * model must not hide the job that used it). */
   private async toSafe(
     principal: Principal,
-    rows: readonly BatchJobRow[],
+    rows: readonly BatchJobTurnRow[],
   ): Promise<SafeBatchJob[]> {
     if (rows.length === 0) return [];
     const [providers, models] = await Promise.all([
@@ -171,6 +200,17 @@ export class BatchAdminController {
         settledCostMicros: terminal ? r.settledCostMicros : null,
         resultsExpireAt: r.resultsExpireAt?.toISOString() ?? null,
         errorKind: r.errorKind,
+        // An explicit list, never a spread of the row: the digest, the slot and the claim's
+        // timestamps stay out of every view.
+        ...(r.origin === 'bridge'
+          ? {
+              turnId: turnOf(r),
+              attempt: r.bridgeAttempt ?? 1,
+              entryPosition: r.bridgeEntryPosition ?? null,
+              deadlineAt: r.bridgeDeadlineAt?.toISOString() ?? null,
+              hopDueAt: r.bridgeHopDueAt?.toISOString() ?? null,
+            }
+          : {}),
       };
     });
   }

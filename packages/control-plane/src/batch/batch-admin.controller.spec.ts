@@ -41,6 +41,11 @@ const row = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
     bridgeDeliveredAt: null,
     bridgeClosedAt: null,
     bridgeEchoUnverified: false,
+    bridgeTurnId: null,
+    bridgeAttempt: null,
+    bridgeEntryPosition: null,
+    bridgeDeadlineAt: null,
+    bridgeHopDueAt: null,
     ...over,
   }) as unknown as BatchJobRow;
 
@@ -88,6 +93,16 @@ const DOCUMENTED_KEYS = [
   'upstreamIdWithheld',
 ];
 
+/** The five turn fields a bridged job's view carries besides (add-bridge-fallback D14). */
+const BRIDGED_KEYS = [
+  ...DOCUMENTED_KEYS,
+  'attempt',
+  'deadlineAt',
+  'entryPosition',
+  'hopDueAt',
+  'turnId',
+].sort();
+
 describe('the dashboard safe batch view (add-batch-bridge task 6.4)', () => {
   it('claimOpen is true for a bridged row whose claim is open, whatever its status or cancel', async () => {
     for (const status of ['submitting', 'in_progress', 'completed', 'failed', 'cancelled']) {
@@ -132,7 +147,7 @@ describe('the dashboard safe batch view (add-batch-bridge task 6.4)', () => {
       }),
     );
     expect(bridged['origin']).toBe('bridge');
-    expect(Object.keys(bridged).sort()).toEqual(DOCUMENTED_KEYS);
+    expect(Object.keys(bridged).sort()).toEqual(BRIDGED_KEYS);
     for (const forbidden of [
       'bridgeKey',
       'bridgeSlot',
@@ -158,6 +173,57 @@ describe('the dashboard safe batch view (add-batch-bridge task 6.4)', () => {
       row({ origin: 'bridge', bridgeEchoUnverified: true, status: 'failed', terminalAt: AT }),
     );
     expect(failed).toMatchObject({ upstreamBatchId: null, upstreamIdWithheld: true });
+  });
+
+  it('reads a bridged attempt with its turn fields, and a job from before the walk as its own turn', async () => {
+    const attempt = await viewOf(
+      row({
+        id: 'job-2',
+        origin: 'bridge',
+        bridgeTurnId: 'job-1',
+        bridgeAttempt: 2,
+        bridgeEntryPosition: 3,
+        bridgeDeadlineAt: AT,
+        bridgeHopDueAt: AT,
+      }),
+    );
+    expect(attempt).toMatchObject({
+      turnId: 'job-1',
+      attempt: 2,
+      entryPosition: 3,
+      deadlineAt: AT.toISOString(),
+      hopDueAt: AT.toISOString(),
+    });
+    expect(await viewOf(row({ origin: 'bridge' }))).toMatchObject({
+      turnId: 'job-1',
+      attempt: 1,
+      entryPosition: null,
+      deadlineAt: null,
+      hopDueAt: null,
+    });
+  });
+
+  it("lists one turn through the owner's turn read, in its order, with no cursor", async () => {
+    const asked: unknown[] = [];
+    const controller = controllerOver([row({ id: 'other' })]);
+    Object.assign(controller, {
+      svc: {
+        listTurnForOwner: (p: unknown, turnId: string) => {
+          asked.push([p, turnId]);
+          return Promise.resolve([
+            row({ id: 'job-1', origin: 'bridge', bridgeTurnId: 'job-1', bridgeAttempt: 1 }),
+            row({ id: 'job-2', origin: 'bridge', bridgeTurnId: 'job-1', bridgeAttempt: 2 }),
+          ]);
+        },
+      },
+    });
+    const page = await controller.list(PRINCIPAL, { turnId: 'job-1' } as never);
+    expect(asked).toEqual([[PRINCIPAL, 'job-1']]);
+    expect(page.rows.map((r) => [r.id, r.attempt])).toEqual([
+      ['job-1', 1],
+      ['job-2', 2],
+    ]);
+    expect(page.nextCursor).toBeNull();
   });
 
   it('applies the same projection to a listing', async () => {

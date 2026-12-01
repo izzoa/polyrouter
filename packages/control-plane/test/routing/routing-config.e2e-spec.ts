@@ -116,10 +116,16 @@ describe('routing-config e2e', () => {
   let A: Tenant;
   let B: Tenant;
 
+  /** The instance's turn total, below the database's 24 h ceiling so the service's own bound is
+   * the one a too-long deadline meets (add-bridge-fallback). */
+  const TURN_TOTAL_MS = 43_200_000;
+  const savedTotal = process.env['BRIDGE_TURN_TOTAL_MS'];
+
   beforeAll(async () => {
     process.env['NODE_ENV'] = 'test';
     process.env['MODE'] = 'selfhosted';
     process.env['BIND_ADDRESS'] = '127.0.0.1';
+    process.env['BRIDGE_TURN_TOTAL_MS'] = String(TURN_TOTAL_MS);
     pool = new Pool({ connectionString: databaseUrl, max: 2 });
     try {
       await pool.query('SELECT 1');
@@ -143,6 +149,8 @@ describe('routing-config e2e', () => {
     await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[A.userId, B.userId]]);
     await app.close();
     await pool.end();
+    if (savedTotal === undefined) delete process.env['BRIDGE_TURN_TOTAL_MS'];
+    else process.env['BRIDGE_TURN_TOTAL_MS'] = savedTotal;
   });
 
   const asA = (m: 'get' | 'post' | 'patch' | 'delete' | 'put', path: string) =>
@@ -787,6 +795,8 @@ describe('routing-config e2e', () => {
           retryAfterS: 10,
           drainHorizonMs: 90_000_000,
         },
+        entryPosition: 0,
+        deadlineAt: new Date(Date.now() + 3 * 3_600_000),
       },
       () => undefined,
     );
@@ -930,6 +940,118 @@ describe('routing-config e2e', () => {
     expect(Number(left.rows[0]!.n)).toBe(2);
     // Another tenant cannot read A's tier mode, switch it, or learn its open count.
     expect((await asB('get', `/api/routing/tiers/${id}`)).status).toBe(404);
+  });
+
+  // --- the walk's per-attempt deadline (add-bridge-fallback D13) ---
+
+  it("carries a tier's per-attempt deadline and the instance total, sets it within its bounds, and never rewrites a stored attempt deadline", async () => {
+    type TierBody = {
+      id: string;
+      key: string;
+      bridgeAttemptDeadlineMs: number;
+      bridgeTurnTotalMs: number;
+    };
+    const read = { bridgeAttemptDeadlineMs: 10_800_000, bridgeTurnTotalMs: TURN_TOTAL_MS };
+
+    // A created tier, the seeded default and a row written without the column all read 3 hours.
+    const created = await asA('post', '/api/routing/tiers').send({ key: 'walked' });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject(read);
+    const id = (created.body as TierBody).id;
+    const legacyId = (
+      await pool.query<{ id: string }>(
+        `INSERT INTO tier (id, owner_user_id, key) VALUES (gen_random_uuid(), $1, 'legacy-tier')
+         RETURNING id`,
+        [A.userId],
+      )
+    ).rows[0]!.id;
+    const listed = (await asA('get', '/api/routing/tiers')).body as TierBody[];
+    for (const row of listed) expect(row).toMatchObject(read);
+    expect(listed.map((t) => t.key)).toEqual(expect.arrayContaining(['default', 'legacy-tier']));
+    expect((await asA('get', `/api/routing/tiers/${legacyId}`)).body).toMatchObject(read);
+
+    // A PATCH naming it alone is accepted, and every later read returns it.
+    const patched = await asA('patch', `/api/routing/tiers/${id}`).send({
+      bridgeAttemptDeadlineMs: 7_200_000,
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.body.bridgeAttemptDeadlineMs).toBe(7_200_000);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.bridgeAttemptDeadlineMs).toBe(
+      7_200_000,
+    );
+
+    // Out of bounds, above this instance's total, a fraction or an explicit null: refused, with
+    // the stored value unchanged.
+    const tooLong = await asA('patch', `/api/routing/tiers/${id}`).send({
+      bridgeAttemptDeadlineMs: TURN_TOTAL_MS + 1_000,
+    });
+    expect(tooLong.status).toBe(422);
+    expect(String(tooLong.body.message)).toMatch(/BRIDGE_TURN_TOTAL_MS/);
+    for (const bad of [599_999, 86_400_001, 700_000.5, null, '700000']) {
+      expect(
+        (await asA('patch', `/api/routing/tiers/${id}`).send({ bridgeAttemptDeadlineMs: bad }))
+          .status,
+      ).toBe(400);
+    }
+    // The total is derived from configuration: no body may name it.
+    expect(
+      (await asA('patch', `/api/routing/tiers/${id}`).send({ bridgeTurnTotalMs: 7_200_000 }))
+        .status,
+    ).toBe(400);
+    expect((await asA('get', `/api/routing/tiers/${id}`)).body.bridgeAttemptDeadlineMs).toBe(
+      7_200_000,
+    );
+
+    // A create body naming either field is a 400 and no tier exists afterwards.
+    for (const body of [
+      { key: 'named-deadline', bridgeAttemptDeadlineMs: 7_200_000 },
+      { key: 'named-total', bridgeTurnTotalMs: 7_200_000 },
+    ]) {
+      expect((await asA('post', '/api/routing/tiers').send(body)).status).toBe(400);
+    }
+    const after = (await asA('get', '/api/routing/tiers')).body as TierBody[];
+    expect(after.some((t) => t.key.startsWith('named-'))).toBe(false);
+
+    // A change while an attempt runs leaves that attempt's stored deadline alone.
+    await seedOpenBridgedJob(A, 'walked');
+    const deadlineOf = async (): Promise<number> =>
+      (
+        await pool.query<{ bridge_deadline_at: Date }>(
+          `SELECT bridge_deadline_at FROM batch_job WHERE owner_user_id = $1 AND tier_assigned = 'walked'`,
+          [A.userId],
+        )
+      ).rows[0]!.bridge_deadline_at.getTime();
+    const stored = await deadlineOf();
+    await asA('patch', `/api/routing/tiers/${id}`)
+      .send({ bridgeAttemptDeadlineMs: 600_000 })
+      .expect(200);
+    expect(await deadlineOf()).toBe(stored);
+
+    // Eligibility reads the FIRST reserved entry alone: a later entry without a batch seam does
+    // not block the opt-in, and a first entry without one does.
+    await port.routingEntries.replaceForTier(A.principal, id, [
+      { modelId: A.batchModelId, mode: 'batch' },
+      { modelId: A.modelIds[0]!, mode: 'batch' },
+    ]);
+    await asA('patch', `/api/routing/tiers/${id}`).send({ interactiveMode: 'bridge' }).expect(200);
+    await asA('patch', `/api/routing/tiers/${id}`).send({ interactiveMode: 'refuse' }).expect(200);
+    await port.routingEntries.replaceForTier(A.principal, id, [
+      { modelId: A.modelIds[0]!, mode: 'batch' },
+      { modelId: A.batchModelId, mode: 'batch' },
+    ]);
+    const seamless = await asA('patch', `/api/routing/tiers/${id}`).send({
+      interactiveMode: 'bridge',
+    });
+    expect(seamless.status).toBe(422);
+    expect(String(seamless.body.message)).toMatch(/no batch API/);
+
+    // Another tenant's tier is a 404, whatever the value.
+    expect(
+      (await asB('patch', `/api/routing/tiers/${id}`).send({ bridgeAttemptDeadlineMs: 7_200_000 }))
+        .status,
+    ).toBe(404);
+    await asA('delete', `/api/routing/tiers/${id}`).expect(200);
+    await asA('delete', `/api/routing/tiers/${legacyId}`).expect(200);
   });
 
   // --- tenant isolation ---

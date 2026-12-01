@@ -13,6 +13,8 @@ function tier(key: string): TierDto {
     description: null,
     createdAt: T0,
     interactiveMode: 'refuse',
+    bridgeAttemptDeadlineMs: 10_800_000,
+    bridgeTurnTotalMs: 86_400_000,
   };
 }
 

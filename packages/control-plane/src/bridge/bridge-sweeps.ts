@@ -8,7 +8,12 @@ import {
 import { jobFailureReason } from '../notifications/notify.queue';
 import type { ProxyMetrics } from '../observability/proxy-metrics';
 import type { BatchService } from '../batch/batch.service';
+import type { JobLeases } from '../batch/job-lease';
 import type { BridgeRuntime } from './bridge.config';
+import { endHopDueTurn, type TurnEndEffects } from './turn-end';
+
+/** Abandoned turns closed per occurrence; the next one takes the rest, longest hop-due first. */
+const ABANDONED_LIMIT = 100;
 
 /** What the bridge's maintenance sweeps need, passed explicitly so the class is a plain object
  * and carries no module of its own: the sweeps read the instance-level maintenance accessors,
@@ -20,8 +25,12 @@ export interface BridgeSweepDeps {
   readonly batch: Pick<BatchService, 'batchFor' | 'inFlightCreateIds'>;
   readonly rt: Pick<
     BridgeRuntime,
-    'submissionUnknownMs' | 'redeliveryGraceMs' | 'claimTtlMs' | 'resubmitWindowMs'
+    'submissionUnknownMs' | 'redeliveryGraceMs' | 'claimTtlMs' | 'resubmitWindowMs' | 'turnTotalMs'
   >;
+  /** The per-job lease the lane advances under: an abandoned turn is closed under its head's. */
+  readonly leases: Pick<JobLeases, 'acquire'>;
+  /** What the one winner of a turn's end does, as the waiters are wired. */
+  readonly turnEnd: TurnEndEffects;
   /** The bridge's undelivered-work counter (design D19). Optional, so a sweep assembled without
    * metrics (a unit rig) still closes claims. */
   readonly metrics?: Pick<ProxyMetrics, 'recordBridgeUndelivered'>;
@@ -124,6 +133,44 @@ export class BridgeSweeps {
       );
     }
     this.deps.metrics?.recordBridgeUndelivered(provider);
+  }
+
+  /**
+   * Closes every turn left hop-due past its deadline (add-bridge-fallback D4): an attempt ended
+   * with a fallback trigger and no client came back with the request that could hop it. Nothing is
+   * ever submitted for a turn nobody waits on, so no money is spent: the single-winner step ends
+   * it, its claim closed, as `unattended`, under the head's job lease, so two lanes cannot both
+   * act on it. One turn's failure is contained. Returns the ids of the heads this call ended.
+   */
+  async closeAbandonedHops(now: Date = new Date()): Promise<string[]> {
+    const heads = await this.deps.maintenance.batchJobs.bridgeAbandonedHops(
+      now,
+      this.deps.rt.turnTotalMs,
+      ABANDONED_LIMIT,
+    );
+    const ended: string[] = [];
+    for (const head of heads) {
+      const lease = await this.deps.leases.acquire(head.id);
+      if (lease === null) continue;
+      try {
+        const won = await endHopDueTurn(
+          this.deps.db,
+          this.deps.turnEnd,
+          userPrincipal(head.ownerUserId),
+          head,
+          { reason: 'unattended', closeClaim: true },
+        );
+        if (won) ended.push(head.id);
+      } catch (err) {
+        // The id and the failure class only. The head stays hop-due for the next occurrence.
+        this.logger.warn(
+          `bridge turn at ${head.id}: could not close the abandoned hop: ${jobFailureReason(err)}`,
+        );
+      } finally {
+        await lease.release();
+      }
+    }
+    return ended;
   }
 
   /**

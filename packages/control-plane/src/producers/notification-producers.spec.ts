@@ -27,6 +27,71 @@ function make(evalResult: number | Error) {
   return { producers: new NotificationProducers(notifications, redis, cfg), emit };
 }
 
+describe('NotificationProducers.bridgeFailed (add-bridge-fallback D12)', () => {
+  const failure = {
+    ownerUserId: 'u1',
+    agentId: 'ag1',
+    tier: 'night',
+    attempts: 2,
+    entries: 3,
+    reason: 'exhausted',
+    lastKind: 'rate_limit',
+    turnId: 'job-1',
+  } as const;
+
+  it('emits metadata only, deduped per owner, agent and tier', () => {
+    const { producers, emit } = make(1);
+    producers.bridgeFailed(failure);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith({
+      type: 'bridge_failed',
+      scope: { ownerUserId: 'u1', agentId: 'ag1', lifecycleId: 'night' },
+      fields: {
+        tier: 'night',
+        attempts: 2,
+        entries: 3,
+        reason: 'exhausted',
+        lastKind: 'rate_limit',
+        turnId: 'job-1',
+      },
+    });
+    producers.bridgeFailed({ ...failure, agentId: null });
+    expect((emit.mock.calls[1]![0] as { scope: object }).scope).toEqual({
+      ownerUserId: 'u1',
+      lifecycleId: 'night',
+    });
+  });
+
+  const producersOver = (emit: () => unknown): NotificationProducers =>
+    new NotificationProducers(
+      { emit } as unknown as NotificationService,
+      { eval: () => Promise.resolve(1) } as unknown as Redis,
+      {
+        mode: 'selfhosted',
+        allowedEndpoints: [],
+        systemSmtp: undefined,
+        failureThreshold: 3,
+        failureWindowMs: 900_000,
+        weeklyEnabled: false,
+        weeklyCron: '0 8 * * 1',
+      },
+    );
+
+  it('swallows and logs a throwing emit', () => {
+    const producers = producersOver(() => {
+      throw new Error('notification service down');
+    });
+    const warn = jest.spyOn(producers['logger'], 'warn').mockImplementation(() => undefined);
+    expect(() => producers.bridgeFailed(failure)).not.toThrow();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('bridge_failed emit skipped'));
+  });
+
+  it('never waits for the channel: it returns while the emit is still pending', () => {
+    const producers = producersOver(() => new Promise<void>(() => undefined));
+    expect(producers.bridgeFailed(failure)).toBeUndefined();
+  });
+});
+
 describe('NotificationProducers.providerDown', () => {
   it('emits an owner-scoped provider_down with the provider name', () => {
     const { producers, emit } = make(1);

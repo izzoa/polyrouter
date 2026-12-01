@@ -5,7 +5,26 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BatchPoller } from '../../src/batch/batch.poller';
 import { completeStubBatch } from '../proxy/stub-upstream';
-import { addTier, backdate, bridgeTenant, jobsOf, post, runtime, wire } from '../bridge/support';
+import {
+  addTier,
+  backdate,
+  bridgeTenant,
+  eventually,
+  jobsOf,
+  post,
+  runtime,
+  wire,
+  type RawCall,
+} from '../bridge/support';
+import { untilTerminal } from '../bridge/delivery-support';
+import {
+  addWalkTier,
+  attemptNo,
+  failItem,
+  heldCall,
+  quickWaiters,
+  succeed,
+} from '../bridge/walk-support';
 import {
   createBatchHarness,
   doc,
@@ -218,4 +237,186 @@ describe('dashboard batch surface — Phase B §4 (add-batch-inference)', () => 
       (await request(server).get('/v1/batches').set('Authorization', `Bearer ${owner.key}`)).status,
     ).toBe(200);
   });
+});
+
+// add-bridge-fallback task 10.2 (`analytics-api`, design D14): a bridged turn's attempts through
+// the owner-scoped job read, and the owner's cancel of the current one.
+describe('a bridged turn on the dashboard batch surface (add-bridge-fallback)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+  const open: RawCall[] = [];
+
+  const asOwner = (t: Tenant, path: string) =>
+    request(server).get(path).set('x-test-user', t.userId);
+  const cancel = (t: Tenant, id: string) =>
+    request(server).post(`/api/batches/${id}/cancel`).set('x-test-user', t.userId);
+  const turnFields = ['turnId', 'attempt', 'entryPosition', 'deadlineAt', 'hopDueAt'];
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withPoller: true, withBridge: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    quickWaiters(h);
+  }, 90_000);
+
+  afterAll(async () => {
+    for (const call of open.splice(0)) call.abort();
+    await h.close(userIds);
+  });
+
+  const digestsOf = async (t: Tenant): Promise<string[]> =>
+    (
+      await h.pool.query<{ bridge_key: string }>(
+        `SELECT bridge_key FROM batch_job WHERE owner_user_id = $1 AND bridge_key IS NOT NULL`,
+        [t.userId],
+      )
+    ).rows.map((r) => r.bridge_key);
+
+  it('lists a three-attempt turn in attempt order with the five fields, and nothing of the claim', async () => {
+    const t = await bridgeTenant(h, userIds, 'dash-turn');
+    const stranger = await bridgeTenant(h, userIds, 'dash-turn-stranger');
+    const walk = await addWalkTier(h, t, 'dash-turn', [
+      { shape: 'or' },
+      { shape: 'or' },
+      { shape: 'or' },
+    ]);
+    // Nobody holds the request at first, so the failed attempt stays hop-due.
+    const body = wire('openai', walk.tier, { messages: [{ role: 'user', content: 'dash turn' }] });
+    await post(server, t, 'openai', body, { 'x-polyrouter-bridge-hold': '1' });
+    const first = await attemptNo(h, t, 1);
+    await failItem(h, t, first.id, 429);
+    const due = await asOwner(t, `/api/batches/${first.id}`);
+    expect(due.body).toMatchObject({
+      origin: 'bridge',
+      turnId: first.id,
+      attempt: 1,
+      entryPosition: 0,
+      claimOpen: true,
+    });
+    expect(due.body.deadlineAt).toEqual(expect.any(String));
+    expect(due.body.hopDueAt).toEqual(expect.any(String));
+
+    const call = heldCall(server, t, walk.tier, { content: 'dash turn' });
+    open.push(call);
+    const second = await attemptNo(h, t, 2);
+    await failItem(h, t, second.id, 429);
+    const third = await attemptNo(h, t, 3);
+    await succeed(h, t, third.id);
+    expect((await call.done).status).toBe(200);
+
+    const listed = await asOwner(t, `/api/batches?turnId=${first.id}`);
+    expect(listed.status).toBe(200);
+    expect(listed.body.nextCursor).toBeNull();
+    const rows = listed.body.rows as Record<string, unknown>[];
+    expect(rows.map((r) => [r['id'], r['attempt'], r['entryPosition'], r['turnId']])).toEqual([
+      [first.id, 1, 0, first.id],
+      [second.id, 2, 1, first.id],
+      [third.id, 3, 2, first.id],
+    ]);
+    // Hop-due only while it was due: every hop cleared its stamp.
+    expect(rows.map((r) => r['hopDueAt'])).toEqual([null, null, null]);
+    for (const row of rows) {
+      const one = await asOwner(t, `/api/batches/${String(row['id'])}`);
+      expect(one.body).toEqual(row);
+      for (const field of turnFields) expect(one.body).toHaveProperty(field);
+      for (const column of [
+        'bridgeKey',
+        'bridgeSlot',
+        'bridgeClosedAt',
+        'bridgeDeliveredAt',
+        'requestedMaxTokens',
+      ]) {
+        expect(one.body).not.toHaveProperty(column);
+      }
+    }
+    const digests = await digestsOf(t);
+    expect(digests.length).toBeGreaterThan(0);
+    for (const digest of digests) expect(listed.text).not.toContain(digest);
+    expect(listed.text).not.toContain('dash turn "');
+
+    // Another tenant's turn lists nothing, and its attempt is a 404 like an unknown id.
+    const foreign = await asOwner(stranger, `/api/batches?turnId=${first.id}`);
+    expect(foreign.body).toEqual({ rows: [], nextCursor: null });
+    const theirs = await asOwner(stranger, `/api/batches/${second.id}`);
+    const unknown = await asOwner(stranger, '/api/batches/no-such-job');
+    expect([theirs.status, unknown.status]).toEqual([404, 404]);
+    expect(theirs.body).toEqual(unknown.body);
+
+    // A job from before the walk reads as its own single-attempt turn.
+    await h.pool.query(
+      `UPDATE batch_job SET bridge_turn_id = NULL, bridge_attempt = NULL,
+         bridge_entry_position = NULL, bridge_deadline_at = NULL WHERE id = $1`,
+      [third.id],
+    );
+    expect((await asOwner(t, `/api/batches/${third.id}`)).body).toMatchObject({
+      turnId: third.id,
+      attempt: 1,
+      entryPosition: null,
+      deadlineAt: null,
+      hopDueAt: null,
+    });
+    expect((await asOwner(t, `/api/batches?turnId=${third.id}`)).body.rows).toHaveLength(1);
+
+    // A `/v1/batches` job carries none of the five, on the dashboard or the agent plane; nor does
+    // a bridged job's agent-plane object.
+    const api = await request(server)
+      .post('/v1/batches')
+      .set('Authorization', `Bearer ${t.key}`)
+      .set('content-type', 'application/json')
+      .send(doc('gpt-4o', [item('turn-api')]));
+    expect(api.status).toBe(202);
+    const apiId = api.body.id as string;
+    const apiView = (await asOwner(t, `/api/batches/${apiId}`)).body as Record<string, unknown>;
+    for (const field of turnFields) expect(apiView).not.toHaveProperty(field);
+    expect((await asOwner(t, `/api/batches?turnId=${apiId}`)).body.rows).toEqual([]);
+    for (const id of [apiId, second.id]) {
+      const agentView = await request(server)
+        .get(`/v1/batches/${id}`)
+        .set('Authorization', `Bearer ${t.key}`);
+      expect(agentView.status).toBe(200);
+      for (const field of [...turnFields, 'turn_id', 'entry_position', 'deadline_at']) {
+        expect(agentView.body).not.toHaveProperty(field);
+      }
+    }
+  }, 120_000);
+
+  it("the owner's cancel of the current attempt ends the turn; of an ended one, does nothing", async () => {
+    const t = await bridgeTenant(h, userIds, 'dash-turn-cancel');
+    const walk = await addWalkTier(h, t, 'dash-turn-cancel', [{ shape: 'or' }, { shape: 'or' }]);
+    const call = heldCall(server, t, walk.tier, { content: 'dash cancel' });
+    open.push(call);
+    const first = await attemptNo(h, t, 1);
+    await failItem(h, t, first.id, 429);
+    const second = await attemptNo(h, t, 2);
+
+    const ended = await cancel(t, first.id);
+    expect(ended.status).toBe(201);
+    expect(ended.body).toMatchObject({ id: first.id, status: 'completed', attempt: 1 });
+    expect((await h.port.batchJobs.findById(t.principal, second.id))!.cancelRequested).toBe(false);
+
+    const cancelled = await cancel(t, second.id);
+    expect(cancelled.status).toBe(201);
+    expect(cancelled.body).toMatchObject({ id: second.id, attempt: 2, turnId: first.id });
+    const held = await call.done;
+    expect(held.status).toBe(502);
+    expect(held.headers['x-should-retry']).toBe('false');
+    expect(held.headers['retry-after']).toBeUndefined();
+    const retry = await post(
+      server,
+      t,
+      'openai',
+      wire('openai', walk.tier, { messages: [{ role: 'user', content: 'dash cancel' }] }),
+      { 'x-polyrouter-bridge-hold': '1' },
+    );
+    expect(retry.status).toBe(502);
+    expect(retry.headers['x-should-retry']).toBe('false');
+
+    const upstream = h.stub.batches.get(second.upstreamBatchId!)!;
+    upstream.status = 'cancelled';
+    await untilTerminal(h, t, second.id);
+    await eventually(async () => (await h.port.requestLogs.list(t.principal)).length > 0, 'a row');
+    // No hop followed the cancel.
+    expect(await jobsOf(h, t)).toHaveLength(2);
+  }, 120_000);
 });

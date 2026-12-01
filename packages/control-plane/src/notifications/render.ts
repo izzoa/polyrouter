@@ -38,6 +38,7 @@ const SEVERITY: Record<EventType, ChatSeverity> = {
   request_failures_spike: 'warning',
   weekly_spend_summary: 'info',
   batch_stalled: 'warning',
+  bridge_failed: 'warning',
   test: 'info',
 };
 
@@ -59,6 +60,8 @@ const LINK_PAGE: Record<EventType, string> = {
   // The Batches page (Phase D). Until then the link lands on the dashboard's
   // batch surface, which is where an operator acts on a stalled job.
   batch_stalled: 'batches',
+  // The turn's parent row and its failure trail live on the Requests page.
+  bridge_failed: 'requests',
   test: 'settings',
 };
 

@@ -166,6 +166,8 @@ function baseOptions(): FakeOptions {
     tiers: [
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 'tier-default',
         key: 'default',
         displayName: null,
@@ -174,6 +176,8 @@ function baseOptions(): FakeOptions {
       },
       {
         interactiveMode: 'refuse',
+        bridgeAttemptDeadlineMs: 10_800_000,
+        bridgeTurnTotalMs: 86_400_000,
         id: 'tier-heavy',
         key: 'heavy',
         displayName: null,
@@ -652,6 +656,27 @@ const SCENARIOS: Record<string, Scenario> = {
     },
     find: (h) => byLabel(h.host, 'clean up'),
     settled: 'gone',
+  },
+  'pages/Routing.tsx saveAttemptDeadline': {
+    page: 'routing',
+    // A stored bridge shows its deadline on the card, active or not (add-bridge-fallback).
+    opts: {
+      tiers: [
+        {
+          interactiveMode: 'bridge',
+          bridgeAttemptDeadlineMs: 10_800_000,
+          bridgeTurnTotalMs: 86_400_000,
+          id: 'tier-heavy',
+          key: 'heavy',
+          displayName: null,
+          description: null,
+          createdAt: NOW,
+        },
+      ],
+    },
+    find: (h) =>
+      h.host.querySelector<HTMLButtonElement>('[data-testid="tier-bridge-deadline"] button'),
+    settled: 'rest',
   },
   'pages/Routing.tsx app.deleteTier': {
     page: 'routing',

@@ -33,8 +33,9 @@ lowest-position reserved entry only.
 
 **Batch bridge.** One exception to that refusal is opt-in per tier. A batch-only tier whose
 bridge is turned on (the control in the tier's header on the Routing page) serves a request that
-names the tier's key in the `model` field as a single-item batch job on its lowest-position
-reserved entry, and the agent waits for the result. Nothing else reaches it: the
+names the tier's key in the `model` field as a single-item batch job on a reserved entry, and the
+agent waits for the result. The entries are tried one job at a time in position order, falling
+through to the next when one fails or runs past its deadline. Nothing else reaches it: the
 `x-polyrouter-tier` header, a header or default rule, `auto`, a band, workload or cascade target
 and the `default` tier are still refused or skipped as above, a tier left at its default still
 answers `400 batch_reserved_tier`, and the `default` tier can never be bridged. Only agents you

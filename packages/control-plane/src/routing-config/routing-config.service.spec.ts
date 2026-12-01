@@ -9,10 +9,19 @@ import type {
   TierRow,
   ReplaceEntryInput,
 } from '@polyrouter/shared/server';
-import { replaceEntryModelId, userPrincipal } from '@polyrouter/shared/server';
+import {
+  replaceEntryModelId,
+  TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
+  userPrincipal,
+} from '@polyrouter/shared/server';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { CreateTierDto, UpdateTierDto } from './routing-config.dto';
 import { RoutingConfigService } from './routing-config.service';
 
 const P: Principal = userPrincipal('u1');
+/** An instance total below the database's ceiling, so the two bounds can be told apart. */
+const TURN_TOTAL_MS = 43_200_000;
 
 function tier(key: string, over: Partial<TierRow> = {}): TierRow {
   return {
@@ -24,6 +33,7 @@ function tier(key: string, over: Partial<TierRow> = {}): TierRow {
     description: null,
     interactiveMode: 'refuse',
     bridgeDrainUntil: null,
+    bridgeAttemptDeadlineMs: TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS,
     createdAt: over.createdAt ?? new Date('2026-01-01T00:00:00Z'),
     ...over,
   };
@@ -235,7 +245,7 @@ function makePort(seed: { tiers: TierRow[]; models: ModelRow[]; rules?: RoutingR
 
 function svcWith(seed: Parameters<typeof makePort>[0]) {
   const built = makePort(seed);
-  return { svc: new RoutingConfigService(built.port), ...built };
+  return { svc: new RoutingConfigService(built.port, { turnTotalMs: TURN_TOTAL_MS }), ...built };
 }
 
 describe('RoutingConfigService — tiers', () => {
@@ -267,6 +277,84 @@ describe('RoutingConfigService — tiers', () => {
       deleted: true,
       openBridgedJobs: 0,
     });
+  });
+});
+
+describe("a tier's per-attempt deadline (add-bridge-fallback D13)", () => {
+  const seed = () => ({ tiers: [tier('default'), tier('fast')], models: [] });
+  const bodyErrors = async (cls: new () => object, body: object): Promise<string[]> =>
+    (
+      await validate(plainToInstance(cls, body) as object, {
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      })
+    ).map((e) => e.property);
+
+  it('reads the default and the instance total on every read, the seeded default included', async () => {
+    const { svc } = svcWith(seed());
+    const read = {
+      bridgeAttemptDeadlineMs: 10_800_000,
+      bridgeTurnTotalMs: TURN_TOTAL_MS,
+    };
+    for (const row of await svc.listTiers(P)) expect(row).toMatchObject(read);
+    await expect(svc.getTier(P, 't_default')).resolves.toMatchObject(read);
+    await expect(svc.createTier(P, { key: 'new' })).resolves.toMatchObject(read);
+  });
+
+  it('sets a value inside its bounds, alone', async () => {
+    const { svc } = svcWith(seed());
+    for (const value of [600_000, 7_200_000, TURN_TOTAL_MS]) {
+      await expect(
+        svc.updateTier(P, 't_fast', { bridgeAttemptDeadlineMs: value }),
+      ).resolves.toMatchObject({ bridgeAttemptDeadlineMs: value, interactiveMode: 'refuse' });
+    }
+  });
+
+  it('refuses a value above the instance total by name, storing nothing, and another tenant is a 404', async () => {
+    const { svc } = svcWith(seed());
+    // Inside the database's ceiling, above this instance's total.
+    const refused = svc.updateTier(P, 't_fast', {
+      displayName: 'Changed',
+      bridgeAttemptDeadlineMs: TURN_TOTAL_MS + 1,
+    });
+    await expect(refused).rejects.toBeInstanceOf(UnprocessableEntityException);
+    await expect(refused).rejects.toThrow(/BRIDGE_TURN_TOTAL_MS \(43200000\)/);
+    await expect(svc.getTier(P, 't_fast')).resolves.toMatchObject({
+      displayName: null,
+      bridgeAttemptDeadlineMs: 10_800_000,
+    });
+    await expect(
+      svc.updateTier(P, 'nope', { bridgeAttemptDeadlineMs: TURN_TOTAL_MS + 1 }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it.each<[string, unknown]>([
+    ['below the floor', 599_999],
+    ['above the ceiling', 86_400_001],
+    ['a fraction', 700_000.5],
+    ['text', '700000'],
+    ['an explicit null', null],
+  ])('a PATCH body with %s is refused by the DTO', async (_label, value) => {
+    await expect(bodyErrors(UpdateTierDto, { bridgeAttemptDeadlineMs: value })).resolves.toEqual([
+      'bridgeAttemptDeadlineMs',
+    ]);
+  });
+
+  it('accepts the bounds, refuses the read-only total, and refuses both on a create', async () => {
+    await expect(bodyErrors(UpdateTierDto, { bridgeAttemptDeadlineMs: 600_000 })).resolves.toEqual(
+      [],
+    );
+    await expect(
+      bodyErrors(UpdateTierDto, { bridgeAttemptDeadlineMs: 86_400_000 }),
+    ).resolves.toEqual([]);
+    await expect(bodyErrors(UpdateTierDto, { bridgeTurnTotalMs: 7_200_000 })).resolves.toEqual([
+      'bridgeTurnTotalMs',
+    ]);
+    for (const field of ['bridgeAttemptDeadlineMs', 'bridgeTurnTotalMs']) {
+      await expect(bodyErrors(CreateTierDto, { key: 'x', [field]: 7_200_000 })).resolves.toEqual([
+        field,
+      ]);
+    }
   });
 });
 

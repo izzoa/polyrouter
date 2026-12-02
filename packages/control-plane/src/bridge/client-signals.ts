@@ -1,7 +1,9 @@
-// The request headers the batch bridge's two fixed rules read (add-batch-bridge, design D6 and
-// D11): which client sent the request, how long it will wait, and whether it says this is a
-// brand-new call. PURE: a header map in, a plain value out, no clock and no I/O, so the hold
-// rule (hold-rule.ts) and the retry rule (retry-rule.ts) can share one reading of them.
+// The request headers the batch bridge's three fixed rules read (add-batch-bridge, design D6 and
+// D11; add-batch-admission-limits, design D17): which client sent the request, how long it will
+// wait, whether it says this is a brand-new call, and whether it asks to keep its own cache
+// lifetimes. PURE: a header map in, a plain value out, no clock and no I/O, so the hold rule
+// (hold-rule.ts), the retry rule (retry-rule.ts) and the cache-policy wiring can share one
+// reading of them.
 //
 // A malformed value is never an error here. It reads as ABSENT, so a header a client got wrong
 // can neither pick a row of either rule nor bound a hold, and the request is never refused for
@@ -17,6 +19,10 @@ export const BRIDGE_HOLD_HEADER = 'x-polyrouter-bridge-hold';
 /** A deliberate repeat: it starts new work for a terminal match and never skips a live job
  * (design D6). */
 export const BRIDGE_FRESH_HEADER = 'x-polyrouter-bridge-fresh';
+/** A bridged request that asks to keep its cache markers exactly as it sent them, whatever a
+ * `1h` tier would otherwise do to them (add-batch-admission-limits, design D17). The one value
+ * that means anything is `keep`; see `declaresCacheKeep`. */
+export const BRIDGE_CACHE_TTL_HEADER = 'x-polyrouter-cache-ttl';
 /** The Stainless SDKs' per-attempt deadlines, in seconds. */
 export const STAINLESS_TIMEOUT_HEADER = 'x-stainless-timeout';
 export const STAINLESS_READ_TIMEOUT_HEADER = 'x-stainless-read-timeout';
@@ -70,4 +76,16 @@ export function stainlessRetryCount(headers: RequestHeaders): number | null {
 export function declaresFresh(headers: RequestHeaders): boolean {
   const text = textOf(headers, BRIDGE_FRESH_HEADER);
   return text !== undefined && !['0', 'false', 'no', 'off'].includes(text.toLowerCase());
+}
+
+/**
+ * Whether the request carries `x-polyrouter-cache-ttl: keep` (design D17, H-F6, H-F7). The
+ * value is read as exactly `keep`, case-insensitively and with surrounding whitespace ignored;
+ * every other value, an empty one and a repeated header (joined, so never a clean `keep`) read
+ * as absent. It deliberately does not copy `declaresFresh`'s "any non-empty value except an
+ * explicit off": that shape would read `1h` or `5m` as `keep`, the opposite of what the sender
+ * meant.
+ */
+export function declaresCacheKeep(headers: RequestHeaders): boolean {
+  return textOf(headers, BRIDGE_CACHE_TTL_HEADER)?.toLowerCase() === 'keep';
 }

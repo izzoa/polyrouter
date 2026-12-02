@@ -1081,6 +1081,212 @@ describe('inference proxy e2e', () => {
     expect(res.text).not.toContain('SECRET'); // raw upstream detail never leaks
   });
 
+  // add-batch-admission-limits task 14.14 (design D18): a `role: "system"` entry inside an
+  // Anthropic client's `messages` (the shape Claude Code 2.1.333 sends, probe P-K1) reaches the
+  // upstream as a system message in its place, never as an `assistant` turn. The module-level
+  // contracts are the goldens in the translate module's own specs; this proves the proxy hands
+  // the serializers exactly that, on the live path, and that a role the wire does not define is
+  // answered the generic 400 before any upstream call.
+  describe('a role-system message inside messages (BR-8)', () => {
+    const MARKER = { type: 'ephemeral' };
+    const REMINDER = 'Reminder: the working tree is clean.';
+    /** What Claude Code sends: three top-level system blocks (markers on 2 and 3), a `user`
+     * turn, then a `system` entry that is the LAST message and carries a marker. */
+    const claudeCode = (model: string, stream: boolean): Record<string, unknown> => ({
+      model,
+      stream,
+      max_tokens: 64,
+      system: [
+        { type: 'text', text: 'x-billing: plan=pro' },
+        { type: 'text', text: 'You are a code reviewer.', cache_control: MARKER },
+        { type: 'text', text: 'Answer in short sentences.', cache_control: MARKER },
+      ],
+      messages: [
+        { role: 'user', content: 'Review the diff.' },
+        { role: 'system', content: [{ type: 'text', text: REMINDER, cache_control: MARKER }] },
+      ],
+    });
+    /** A system entry in the MIDDLE of the conversation, string content and a marked one. */
+    const conversation = (model: string): Record<string, unknown> => ({
+      model,
+      max_tokens: 64,
+      system: 'You are a code reviewer.',
+      messages: [
+        { role: 'user', content: 'one' },
+        { role: 'system', content: 'The reviewer is on call.' },
+        { role: 'assistant', content: 'two' },
+        { role: 'user', content: 'three' },
+        { role: 'system', content: [{ type: 'text', text: REMINDER, cache_control: MARKER }] },
+      ],
+    });
+    const post = (body: object) =>
+      request(server).post('/v1/messages').set('x-api-key', A.key).send(body);
+
+    /** The one chat body the stub received after `from`, on the given upstream path. */
+    const upstreamBody = (from: number, suffix: string): Record<string, unknown> => {
+      const seen = stub.requests
+        .slice(from)
+        .filter((r) => r.path.split('?')[0]!.endsWith(suffix) && r.body !== undefined);
+      expect(seen).toHaveLength(1);
+      return seen[0]!.body as Record<string, unknown>;
+    };
+    const roles = (body: Record<string, unknown>): unknown[] =>
+      (body['messages'] as Array<{ role: string }>).map((m) => m.role);
+
+    // (1) Anthropic client, Anthropic upstream.
+    it.each([false, true])(
+      'an Anthropic upstream receives it last, as role system, with its marker, never as assistant (stream: %s)',
+      async (stream) => {
+        const from = stub.requests.length;
+        const res = await post(claudeCode('claude-x', stream));
+        expect(res.status).toBe(200);
+        const sent = upstreamBody(from, '/messages');
+        expect(sent['stream'] === true).toBe(stream);
+        expect(roles(sent)).toEqual(['user', 'system']);
+        expect((sent['messages'] as unknown[]).at(-1)).toEqual({
+          role: 'system',
+          content: [{ type: 'text', text: REMINDER, cache_control: MARKER }],
+        });
+        // The top-level prompt is untouched: three blocks, the markers where the client put them.
+        expect(sent['system']).toEqual([
+          { type: 'text', text: 'x-billing: plan=pro' },
+          { type: 'text', text: 'You are a code reviewer.', cache_control: MARKER },
+          { type: 'text', text: 'Answer in short sentences.', cache_control: MARKER },
+        ]);
+        // The request does not end with an assistant turn (a prefill, a 400 where the provider
+        // documents one).
+        expect(JSON.stringify(sent['messages'])).not.toContain('"assistant"');
+      },
+    );
+
+    it('an Anthropic upstream receives a mid-conversation entry in place, between its neighbours', async () => {
+      const from = stub.requests.length;
+      const res = await post(conversation('claude-x'));
+      expect(res.status).toBe(200);
+      const sent = upstreamBody(from, '/messages');
+      expect(roles(sent)).toEqual(['user', 'system', 'assistant', 'user', 'system']);
+      expect((sent['messages'] as Array<{ content: unknown }>)[1]!.content).toEqual([
+        { type: 'text', text: 'The reviewer is on call.' },
+      ]);
+    });
+
+    // (2) Anthropic client, OpenAI upstream.
+    it.each([false, true])(
+      'an OpenAI upstream receives it as a system message in place, with no marker and no user stand-in (stream: %s)',
+      async (stream) => {
+        const from = stub.requests.length;
+        const res = await post({ ...conversation('gpt-4o'), stream });
+        expect(res.status).toBe(200);
+        const sent = upstreamBody(from, '/chat/completions');
+        // The top-level prompt leads; the two entries keep their places, as `system` messages.
+        expect(sent['messages']).toEqual([
+          { role: 'system', content: 'You are a code reviewer.' },
+          { role: 'user', content: 'one' },
+          { role: 'system', content: 'The reviewer is on call.' },
+          { role: 'assistant', content: 'two' },
+          { role: 'user', content: 'three' },
+          { role: 'system', content: REMINDER },
+        ]);
+        // The cache marker is a documented drop on this wire: nothing of it is sent.
+        expect(JSON.stringify(sent)).not.toContain('cache_control');
+        expect(JSON.stringify(sent)).not.toContain('ephemeral');
+      },
+    );
+
+    it('an OpenAI upstream omits an entry that holds nothing, and fabricates nothing', async () => {
+      const from = stub.requests.length;
+      const res = await post({
+        model: 'gpt-4o',
+        max_tokens: 64,
+        messages: [
+          { role: 'user', content: 'one' },
+          { role: 'system', content: [] },
+          { role: 'assistant', content: 'two' },
+          { role: 'user', content: 'three' },
+        ],
+      });
+      expect(res.status).toBe(200);
+      expect(roles(upstreamBody(from, '/chat/completions'))).toEqual(['user', 'assistant', 'user']);
+    });
+
+    // (3) OpenAI client: a mid-conversation system or developer message is still hoisted.
+    it.each([
+      ['an Anthropic upstream', 'claude-x', '/messages'],
+      ['an OpenAI upstream', 'gpt-4o', '/chat/completions'],
+    ] as const)(
+      "an OpenAI client's late system and developer messages are hoisted into the prompt for %s",
+      async (_label, model, suffix) => {
+        const from = stub.requests.length;
+        const res = await chat(A.key, {
+          model,
+          max_tokens: 64,
+          messages: [
+            { role: 'system', content: 'You are a code reviewer.' },
+            { role: 'user', content: 'one' },
+            { role: 'assistant', content: 'two' },
+            { role: 'system', content: 'Reminder: answer in one word.' },
+            { role: 'developer', content: 'Never use markdown.' },
+            { role: 'user', content: 'three' },
+          ],
+        });
+        expect(res.status).toBe(200);
+        const sent = upstreamBody(from, suffix);
+        if (suffix === '/messages') {
+          // The three texts are the top-level `system` array, in order; `messages` hold no
+          // entry for either late message.
+          expect(sent['system']).toEqual([
+            { type: 'text', text: 'You are a code reviewer.' },
+            { type: 'text', text: 'Reminder: answer in one word.' },
+            { type: 'text', text: 'Never use markdown.' },
+          ]);
+          expect(roles(sent)).toEqual(['user', 'assistant', 'user']);
+        } else {
+          // One leading system message of three text parts, and no system or developer
+          // message anywhere after it.
+          expect(roles(sent)).toEqual(['system', 'user', 'assistant', 'user']);
+          expect((sent['messages'] as Array<{ content: unknown }>)[0]!.content).toEqual([
+            { type: 'text', text: 'You are a code reviewer.' },
+            { type: 'text', text: 'Reminder: answer in one word.' },
+            { type: 'text', text: 'Never use markdown.' },
+          ]);
+        }
+      },
+    );
+
+    // (4) An unknown role is refused, not re-roled to assistant.
+    it.each([
+      ['developer', false],
+      ['developer', true],
+      ['tool', false],
+      ['an empty string', false],
+    ] as const)(
+      'a message role of %s (stream: %s) is the generic 400, with nothing sent upstream and nothing recorded',
+      async (label, stream) => {
+        const role = label === 'an empty string' ? '' : label;
+        const fromStub = stub.requests.length;
+        const fromRecorded = recorded.length;
+        const res = await post({
+          model: 'claude-x',
+          stream,
+          max_tokens: 64,
+          messages: [
+            { role: 'user', content: 'one' },
+            { role, content: 'a message the wire does not define' },
+          ],
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.type).toBe('error'); // the Anthropic envelope
+        expect(res.body.error.type).toBe('invalid_request_error');
+        expect(res.body.error.message).toBe('invalid request body');
+        expect(JSON.stringify(res.body)).not.toContain('a message the wire does not define');
+        // Give an async writer the chance a served request would get.
+        await new Promise((r) => setTimeout(r, 150));
+        expect(stub.requests.length).toBe(fromStub); // no upstream call at all
+        expect(recorded.length).toBe(fromRecorded); // no served request recorded
+      },
+    );
+  });
+
   // --- /v1/models & isolation ---
 
   it('lists routable ids and isolates tenants', async () => {

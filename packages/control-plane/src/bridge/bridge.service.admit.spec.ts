@@ -1065,11 +1065,19 @@ describe('the claim carries the cache policy’s inputs (add-bridge-cache-policy
     resolveBridgeCacheRuntime(bridgeCacheConfigSchema.parse(env));
 
   /** One new bridged request on a tier with this setting; the rig and its claim. */
-  async function claimed(bridgeCacheTtl: 'keep' | '1h', cacheRt?: BridgeCacheRuntime) {
+  async function claimed(
+    bridgeCacheTtl: 'keep' | '1h',
+    cacheRt?: BridgeCacheRuntime,
+    headers: BridgeRequestContext['headers'] = {},
+  ) {
     const r = rig(cacheRt === undefined ? {} : { cacheRt });
     const handoff = { ...claim(), tier: { ...TIER, bridgeCacheTtl } };
     await rejection(
-      r.svc.serve(new BridgeRequired<BridgeHandoff>(handoff), ctx(), holdControl().control),
+      r.svc.serve(
+        new BridgeRequired<BridgeHandoff>(handoff),
+        ctx({ headers }),
+        holdControl().control,
+      ),
     );
     return { r, cache: r.submitOne.mock.calls[0]![3].claim.cache };
   }
@@ -1105,6 +1113,67 @@ describe('the claim carries the cache policy’s inputs (add-bridge-cache-policy
     expect(await read()).toEqual([]);
     cache.onOutcome('applied');
     expect(await read()).toEqual(['polyrouter_bridge_cache_policy_total{outcome="applied"} 1']);
+  });
+
+  // add-batch-admission-limits task 13.6 (design D17 "The walk", H-F3): the one boolean the
+  // claim takes from the claimer's own headers.
+  describe('and, from its own request, whether it declared x-polyrouter-cache-ttl: keep (D17)', () => {
+    const HEADER = 'x-polyrouter-cache-ttl';
+
+    it.each<[string, string | string[]]>([
+      ['keep', 'keep'],
+      ['Keep', 'Keep'],
+      ['KEEP', 'KEEP'],
+      ['keep with whitespace', ' keep '],
+      ['keep in an array', ['keep']],
+    ])('reads %s as a declaration', async (_label, value) => {
+      const { cache } = await claimed('1h', undefined, { [HEADER]: value });
+      expect(cache.requestKeep).toBe(true);
+    });
+
+    it.each<[string, string | string[] | undefined]>([
+      ['no header', undefined],
+      ['an empty value', ''],
+      ['1h', '1h'],
+      ['5m', '5m'],
+      ['true', 'true'],
+      ['keeps', 'keeps'],
+      ['keep;x', 'keep;x'],
+      ['a repeated header, joined', 'keep,keep'],
+      ['a repeated header, as an array', ['keep', 'keep']],
+    ])('reads %s as absent', async (_label, value) => {
+      const headers = value === undefined ? {} : { [HEADER]: value };
+      const { cache } = await claimed('1h', undefined, headers);
+      expect(cache.requestKeep).toBe(false);
+    });
+
+    it('carries the declaration on a keep tier too, where the step ignores it', async () => {
+      const { cache } = await claimed('keep', undefined, { [HEADER]: 'keep' });
+      expect(cache).toMatchObject({ ttl: 'keep', requestKeep: true });
+    });
+
+    it('leaves the other headers out of it: the bridge’s own headers do not read as the declaration', async () => {
+      const { cache } = await claimed('1h', undefined, {
+        'x-polyrouter-bridge-hold': 'keep',
+        'x-polyrouter-bridge-fresh': 'keep',
+        'x-polyrouter-tier': 'keep',
+      });
+      expect(cache.requestKeep).toBe(false);
+    });
+
+    it('hands BatchService a boolean and nothing else from the headers: the value never leaves the service', async () => {
+      const value = 'keep';
+      for (const headers of [{ [HEADER]: value }, { [HEADER]: 'secret-looking-value-1h' }, {}]) {
+        const { cache } = await claimed('1h', undefined, headers);
+        expect(Object.keys(cache).sort()).toEqual(
+          ['betaHeaders', 'cacheKey', 'onOutcome', 'requestKeep', 'ttl'].sort(),
+        );
+        expect(typeof cache.requestKeep).toBe('boolean');
+        // No field of it, however nested, holds the header's text.
+        expect(JSON.stringify(cache)).not.toContain('secret-looking-value');
+        expect(JSON.stringify(cache)).not.toContain('x-polyrouter-cache-ttl');
+      }
+    });
   });
 });
 

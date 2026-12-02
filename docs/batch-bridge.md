@@ -150,6 +150,10 @@ ANTHROPIC_CUSTOM_HEADERS='x-polyrouter-bridge-hold: 50'
   turn.
 - The `x-polyrouter-bridge-hold` header makes the 50-second hold explicit even when the
   User-Agent is rewritten.
+- To keep a five-minute cache setting (`FORCE_PROMPT_CACHING_5M` or
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`) on a tier set to `1h`, add `x-polyrouter-cache-ttl: keep` on
+  its own line of `ANTHROPIC_CUSTOM_HEADERS`. That variable is one value, so keep the hold line
+  that is already there. See [The request header](#the-request-header).
 - Don't set `API_TIMEOUT_MS=0`. It fails every request before 2.1.305, and a 50-second hold
   doesn't need it.
 - Don't set a fallback model, and keep prompt caching on.
@@ -593,7 +597,8 @@ it when:
 - any marker says `ttl: "5m"`;
 - any marker has a shape polyrouter cannot read (another `type`, another `ttl` value, or another
   field);
-- there is no marker at all.
+- there is no marker at all;
+- the request carries `x-polyrouter-cache-ttl: keep`: see [The request header](#the-request-header).
 
 An OpenAI-protocol client sends no markers, so nothing changes for it. An OpenAI or OpenRouter
 entry drops markers, so `1h` changes nothing there.
@@ -607,18 +612,144 @@ entry that item is reserved as a 1-hour write, and its 1-hour cache writes are p
 Observed with Claude Code 2.1.333 against a local capture stub with a fake key, on 2026-12-01; no
 provider was called.
 
-| Claude Code setting               | Markers it sends | On a `1h` tier         |
-| --------------------------------- | ---------------- | ---------------------- |
-| none of these                     | no `ttl`         | upgraded to 1 hour     |
-| `ENABLE_PROMPT_CACHING_1H=1`      | `ttl: "1h"`      | sent as is             |
-| `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` | no `ttl`         | **upgraded to 1 hour** |
-| `FORCE_PROMPT_CACHING_5M=1`       | no `ttl`         | **upgraded to 1 hour** |
-| `DISABLE_PROMPT_CACHING=1`        | none             | left untouched         |
+| Claude Code setting               | Markers it sends | On a `1h` tier                                                        |
+| --------------------------------- | ---------------- | --------------------------------------------------------------------- |
+| none of these                     | no `ttl`         | upgraded to 1 hour                                                    |
+| `ENABLE_PROMPT_CACHING_1H=1`      | `ttl: "1h"`      | sent as is                                                            |
+| `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` | no `ttl`         | **upgraded to 1 hour**, unless `x-polyrouter-cache-ttl: keep` is sent |
+| `FORCE_PROMPT_CACHING_5M=1`       | no `ttl`         | **upgraded to 1 hour**, unless `x-polyrouter-cache-ttl: keep` is sent |
+| `DISABLE_PROMPT_CACHING=1`        | none             | left untouched                                                        |
 
-Neither five-minute setting is visible in the request: both look exactly like the default. **To
-keep five-minute lifetimes, set the tier to `keep`.** The capture used `ANTHROPIC_API_KEY` and one
+Neither five-minute setting is visible in the request: both look exactly like the default, so a
+`1h` tier upgrades them. **There are two ways to keep five-minute lifetimes.** Set the tier to
+`keep`, which keeps them for every agent on the tier, or add `x-polyrouter-cache-ttl: keep` to the
+requests of one agent, which keeps them for that agent: see
+[The request header](#the-request-header). The capture used `ANTHROPIC_API_KEY` and one
 `claude -p` request per setting; the recipe's `ANTHROPIC_AUTH_TOKEN`, interactive sessions and
 later turns of a conversation were not captured.
+
+#### A system message inside the conversation
+
+Claude Code's default request has three cache markers, and the third is not on a user turn. It is
+on the one text block of a message whose `role` is `system`, the **last** entry of `messages`,
+after the user turn; the other two are on the second and third blocks of the top-level `system`.
+That is what the capture above saw (probe P-K1, Claude Code 2.1.333, a local capture stub with a
+fake key, 2026-12-01; no provider was called). Other versions and later turns of a conversation
+were not captured.
+
+polyrouter carries that message **in place, with its text and its marker**, on the synchronous
+path, in a bridged item and in a `POST /v1/batches` item alike. A request to an Anthropic entry
+ends with the same `role: "system"` entry it started with. Earlier versions sent it upstream as an
+`assistant` turn, so the request ended with an assistant message. On a `1h` tier its marker is
+upgraded with the others: the markers' count and order do not change. To an OpenAI Chat entry it
+is a `system` message in the same place with its text only (a cache marker is dropped on that wire
+as everywhere); to the OpenAI Responses protocol it is a `developer` message. It is never turned
+into a `user` message.
+
+What is **not** carried: a turn-scoped `clear_at`, a message-level `output_config` (a per-message
+effort directive) and `tool_addition` and `tool_removal` blocks. The text and its marker are kept
+and those constructs are dropped, as they always were. polyrouter forwards no client
+`anthropic-beta` header, so it could not honour them. An entry with nothing it can carry (empty,
+effort-only or tool-only) is left out, never sent empty.
+
+An OpenAI-protocol client is different: its `system` and `developer` messages are still merged
+into the system prompt wherever they sit, so the position of a late one is not kept. A late
+reminder that changes on each turn therefore changes the start of the prompt for such a client.
+
+A message whose role is none of `user`, `assistant` and `system` is now refused, where it used to
+go upstream as an `assistant` turn. On `/v1/messages`, a bridged request included, it is the
+generic `400` for an invalid request body, before any job exists. In a `POST /v1/batches` item it
+is `batch_item_invalid`, naming the item. The role itself is never echoed.
+
+A bridged request's claim key is a function of the body the client sent, so none of this changes
+it: a retry sent after an upgrade still attaches to its open job. A client that changes the text of
+a reminder between an attempt and its retry has sent a different body, hence a different request,
+as with any other change.
+
+What the provider does with the entry is _pending probe verification_; none of it has been tried
+against a live provider (probes P-T1 to P-T3). From Anthropic's documentation, retrieved
+2026-12-02:
+
+- A model that does not support a system message inside the conversation answers `400`
+  ([mid-conversation system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages);
+  the pages disagree on one model, so polyrouter keeps no model list). The old behaviour turned the
+  entry into assistant text, which sometimes passed; now the provider's own `400` comes back, and a
+  fallback chain walks it like any `bad_request`: see
+  [Which failures fall through](#which-failures-fall-through).
+- A request that ends with an assistant turn is a prefill, which Anthropic documents as a `400` on
+  the models that accept the role
+  ([Messages API reference](https://platform.claude.com/docs/en/api/messages/create)). That is
+  what the old behaviour sent for Claude Code's default request.
+- Placement is the provider's rule: the entry cannot be first, must follow a `user` turn and cannot
+  sit between a `tool_use` and its `tool_result`. polyrouter checks none of it. For a batch item a
+  violation is reported only when the whole batch ends
+  ([batch processing](https://platform.claude.com/docs/en/build-with-claude/batch-processing)).
+- The marker on the carried entry is documented to cache like any other
+  ([working with messages](https://platform.claude.com/docs/en/build-with-claude/working-with-messages)).
+  Whether a batch item reports the cache write for it has not been checked.
+
+#### The request header
+
+A bridged request that carries `x-polyrouter-cache-ttl: keep` is sent to Anthropic with its cache
+markers exactly as the client wrote them, whatever the tier's setting would otherwise do.
+
+- **The value.** Exactly `keep`; case and surrounding spaces are ignored. Any other value, an empty
+  one and a repeated header are ignored, and the request is never refused, warned about or logged
+  for it. `1h`, `5m` and `true` mean nothing.
+- **What it does.** It only leaves the markers the client sent as they are. It never adds,
+  lengthens or shortens one, so a client's own `ttl: "1h"` stays `1h`. To run five minutes in a
+  client that asks for an hour, change the client's setting. A request whose cache layout the
+  provider would reject is still refused, header or not.
+- **Where it is read.** Only when a bridged request is submitted to an entry that takes a cache
+  lifetime, on a tier set to `1h`: the first submission of a claim, and a later hop. On a tier set
+  to `keep`, on `POST /v1/batches` and on the synchronous path it changes nothing, and neither
+  does it for an OpenAI or OpenRouter entry. It is not a way to raise a lifetime or to bypass the
+  tier's consent: it can only leave the request as it was sent.
+- **A retry.** The header is not part of a request's identity. A retry that adds or drops it
+  attaches to the open job, and the job keeps what it was submitted with.
+- **A hop.** Each attempt is judged by the request that drives it. If the first attempt was
+  submitted with the header and the request that drives the hop to the next Anthropic entry
+  carries none, that attempt is shaped by the tier's `1h` setting. It needs a client to change its
+  own configuration in the middle of a turn.
+- **Never echoed.** The value is in no response, log line, metric label or stored column, and no
+  response reports the lifetime that was applied. Only the decision is counted, under
+  [Measuring it](#measuring-it).
+
+Claude Code reads its custom headers from the one `ANTHROPIC_CUSTOM_HEADERS` variable, one
+`Name: Value` per line (2.1.227 or later), so the header is a second line of the recipe's value,
+not a second variable. If you already use the variable, merge the lines. In a settings file's `env`
+block, the line break is a real newline:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_CUSTOM_HEADERS": "x-polyrouter-bridge-hold: 50\nx-polyrouter-cache-ttl: keep"
+  }
+}
+```
+
+and in a shell:
+
+```text
+export ANTHROPIC_CUSTOM_HEADERS=$'x-polyrouter-bridge-hold: 50\nx-polyrouter-cache-ttl: keep'
+```
+
+The recipe does not send it by default: an owner who sets a tier to `1h` has agreed to the upgrade
+for agents that send plain markers, and the header is the agent's own opt-out. It is per process,
+not per turn, because Claude Code reads the variable from its environment. A call that goes to a
+model that is not bridged, such as Claude Code's Haiku background calls, never reads it.
+
+An intermediary that strips unknown `x-` headers, or a mistyped value, silently leaves the upgrade
+on. If `kept_by_request` stays at zero while an agent you set up this way sends bridged requests
+to a `1h` tier, the header is not arriving: see [Measuring it](#measuring-it).
+
+Observed with Claude Code 2.1.334 against a local capture stub with a fake key, on 2026-12-02; no
+provider was called. Both lines of a two-line `ANTHROPIC_CUSTOM_HEADERS` arrived on every
+`POST /v1/messages` of a one-shot run (`claude -p`), a run with a tool turn, a run with a subagent,
+an interactive session with a tool turn, and the requests that followed `/compact`, whether the
+value was set in a settings file's `env` block or in the shell. The value reached the stub as
+written, case included. With `FORCE_PROMPT_CACHING_5M=1` and `x-polyrouter-cache-ttl: keep` set,
+the three markers still carried no `ttl`. Other Claude Code versions were not captured.
 
 #### The 1-hour write rate
 
@@ -661,7 +792,9 @@ Under a `block` budget, an item sent to Anthropic with a 1-hour marker reserves 
 price states another figure. That holds whether the client wrote the marker or the tier set it,
 and for `POST /v1/batches` items too. A bridged turn holds more of the budget until its job ends,
 and a `/v1/batches` job that fitted before may now be refused. An OpenAI or OpenRouter item drops
-the marker and reserves what it did before.
+the marker and reserves what it did before. A request that kept its markers with
+`x-polyrouter-cache-ttl: keep` reserves as it was sent, which is the 1-hour rate only when the
+client wrote `ttl: "1h"` itself.
 
 #### Layouts that are refused
 
@@ -698,11 +831,11 @@ refused: the provider just does not cache it. `POST /v1/batches` items are not c
   dashboard page shows it.
 - **Metrics.** `polyrouter_bridge_cache_policy_total{outcome}` counts what happened to each
   submission on a `1h` tier: `applied`, `unchanged`, `no_markers`, `degraded_no_rate`,
-  `below_minimum`, `not_offered` (the entry takes no lifetime) or `policy_invalid_fallback` (the
-  rewrite itself failed the layout check and was discarded). `refused_layout` counts refused
-  requests on any tier. `polyrouter_bridge_cache_tokens_total{kind}` counts the input tokens of
-  successful bridged items whose usage the provider reported: `read`, `write_5m`, `write_1h` or
-  `fresh`.
+  `below_minimum`, `not_offered` (the entry takes no lifetime), `kept_by_request` (the request
+  carried `x-polyrouter-cache-ttl: keep`) or `policy_invalid_fallback` (the rewrite itself failed
+  the layout check and was discarded). `refused_layout` counts refused requests on any tier.
+  `polyrouter_bridge_cache_tokens_total{kind}` counts the input tokens of successful bridged items
+  whose usage the provider reported: `read`, `write_5m`, `write_1h` or `fresh`.
 - **Alert.** `bridge_cache_below_breakeven` (**Batch caching not paying off** on a notification
   channel) is sent to subscribed channels at most once a day per agent, entry and lifetime, when
   at least `BRIDGE_CACHE_ALERT_MIN_TURNS` turns that day reported usage long enough to cache and
@@ -778,6 +911,14 @@ the rule it follows is written down here.
   `log_min_duration_statement` and `auto_explain` record bind parameters, the digest included,
   when an operator enables them. All three are off by default. If you turn one on, the digest
   can reach your Postgres log.
+- **What OpenAI keeps of a bridged job.** OpenAI stores the batch's prompt as an uploaded input
+  file and writes the result to an output file. polyrouter has the input file expire 48 hours
+  after it is uploaded and deletes it within seconds of recording the job as over, deletes the
+  upload of a create OpenAI rejected, and has the output file of a bridged job expire 48 hours
+  after it is written instead of OpenAI's 30-day default. A `/v1/batches` job's result keeps the
+  30-day default, and polyrouter never deletes an output or error file. Anthropic's and
+  OpenRouter's data is not deleted by polyrouter. These settings change what the provider keeps and
+  nothing polyrouter stores. See [Batch upstream retention](./self-hosting.md#batch-upstream-retention).
 
 ## Deploys
 
@@ -811,6 +952,18 @@ All series carry no id, key, tier or digest.
   one of the reasons of `bridge_failed`.
 - `polyrouter_bridge_hop_wait_seconds`: how long a turn was due for a hop before one was taken, on
   buckets from one second to 48 hours.
+- `polyrouter_batch_provider_refusals_total{provider,op}`: one count for each batch call a provider
+  refuses with a rate-limit answer, bridged or `/v1/batches`, where `op` is `submit`, `status`,
+  `results`, `cancel` or `list`. It is counted for **any cause**: a monthly spend cap or a billing
+  quota is counted like a capacity limit, because polyrouter classifies the answer by its status, so
+  the series cannot tell the two apart, and for a bridged request its `request_log` row's stated
+  reason does. An authentication error, a server error, a timeout or an abort is not counted. It
+  feeds none of the synchronous request series.
+- `polyrouter_batch_upstream_cleanup_total{provider,outcome}`: one count for each terminal job,
+  where `outcome` is `deleted`, `already_gone`, `failed` or `skipped`. `skipped` is a job with
+  nothing provably its own to delete: an Anthropic or OpenRouter job, one with no provider id or an
+  unconfirmed one, or one whose provider was removed (labelled `(removed)`). The delete after a
+  rejected create is logged by job id and error class and is not a series.
 
 The two cache series, `polyrouter_bridge_cache_policy_total` and
 `polyrouter_bridge_cache_tokens_total`, are described under [Measuring it](#measuring-it).

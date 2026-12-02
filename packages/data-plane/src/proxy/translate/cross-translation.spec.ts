@@ -94,6 +94,38 @@ describe('cross-translation — request (Anthropic → OpenAI)', () => {
   });
 });
 
+describe('cross-translation — a system message inside the conversation (Anthropic → OpenAI)', () => {
+  it('Anthropic to OpenAI keeps a mid-conversation system message as a system message', () => {
+    const ir = ant.requestIn({
+      model: 'claude-sonnet-4-5',
+      max_tokens: 64,
+      system: [{ type: 'text', text: 'You are terse.' }],
+      messages: [
+        { role: 'user', content: 'first' },
+        {
+          role: 'system',
+          content: [
+            { type: 'text', text: 'remember the date', cache_control: { type: 'ephemeral' } },
+          ],
+        },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'second' },
+      ],
+    });
+    const out = oai.requestOut(ir) as { messages: { role: string; content: unknown }[] };
+    // the top prompt, then the four conversation entries in their own order
+    expect(out.messages.map((m) => m.role)).toEqual([
+      'system',
+      'user',
+      'system',
+      'assistant',
+      'user',
+    ]);
+    expect(out.messages[2]?.content).toBe('remember the date');
+    expect(JSON.stringify(out)).not.toContain('cache_control');
+  });
+});
+
 describe('cross-translation — automatic caching (Anthropic → OpenAI)', () => {
   it('drops the request-level and block-level cache_control, fabricating nothing', () => {
     const ir = ant.requestIn(antAutomatic.request);

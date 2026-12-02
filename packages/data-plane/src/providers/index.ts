@@ -186,6 +186,7 @@ export type {
   BatchAdapter,
   BatchLimits,
   BatchCounts,
+  BatchInputDeletion,
   BatchItem,
   BatchItemOutcome,
   BatchListEntry,

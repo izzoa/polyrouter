@@ -35,6 +35,23 @@ export interface BatchSubmitInput {
    * (add-bridge-cache-policy). Read ONLY by the Anthropic seam, which joins them into one
    * header; every other seam ignores them. */
   readonly betaHeaders?: readonly string[];
+  /** Seconds the uploaded input file may live at the provider, counted from its creation
+   * (add-batch-admission-limits). Plain and provider-neutral: a seam with no file plane ignores
+   * it, and absent means the bytes sent before this change. Only the OpenAI seam turns it into
+   * the provider's field; the range is the caller's to validate, not the adapter's. */
+  readonly inputExpiresAfterS?: number;
+  /** Seconds the batch's output file may live at the provider, counted from the file's creation.
+   * Same rules as `inputExpiresAfterS`; a bridged create sets it, a `/v1/batches` create never
+   * does. */
+  readonly outputExpiresAfterS?: number;
+  /** The bound, in milliseconds, on the ONE best-effort delete of an uploaded input file after
+   * its create was rejected. Absent means that seam deletes nothing. Ignored by a seam with no
+   * file plane. */
+  readonly rejectedDeleteTimeoutMs?: number;
+  /** Called once with an error CLASS name (never a message, body, credential or file id) when
+   * the delete above fails. The data plane has no logger, so this is the one logging hook; the
+   * seam contains every throw from it. */
+  readonly onInputDeleteFailure?: (errorClass: string) => void;
 }
 
 export interface BatchSubmitResult {
@@ -176,6 +193,9 @@ export function violatesBatchLimits(
   return limits.textOnly && capabilityDemandOf(request).includes('vision');
 }
 
+/** What `deleteInput` reports: the input file was deleted, or the provider no longer has it. */
+export type BatchInputDeletion = 'deleted' | 'already_gone';
+
 export interface BatchAdapter {
   readonly limits: BatchLimits;
   /** Create the upstream job. Classifies through the provider-error taxonomy like
@@ -189,6 +209,13 @@ export interface BatchAdapter {
   /** Bounded, most-recent-first listing for reconciliation (D6). */
   list(ctx?: CallContext): Promise<readonly BatchListEntry[]>;
   cancel(upstreamId: string, ctx?: CallContext): Promise<void>;
+  /** OPTIONAL (add-batch-admission-limits): delete a finished job's INPUT file at the provider.
+   * Implemented by the OpenAI seam only, the one family whose prompt sits in a file; a caller
+   * that finds none treats the cleanup as skipped without an upstream call. A file the provider
+   * no longer has is `'already_gone'`, not a failure; any other failure is a typed provider
+   * error that carries no body, credential or file id. Never reads or deletes an output or
+   * error file. */
+  deleteInput?(upstreamId: string, ctx?: CallContext): Promise<BatchInputDeletion>;
 }
 
 /**

@@ -92,6 +92,67 @@ describe('the bridge recipes — one source for the dashboard and the docs', () 
     }
   });
 
+  // add-batch-admission-limits task 13.8 (design D17 "Recipe and docs", H-F5): the Claude Code
+  // recipe names the opt-in cache header in one note, and no recipe sends it by default.
+  describe('the cache-lifetime header (add-batch-admission-limits D17)', () => {
+    const CACHE_HEADER = 'x-polyrouter-cache-ttl';
+    const notes = BRIDGE_RECIPES.claude_code.notes;
+    const note = notes.find((line) => line.includes(CACHE_HEADER));
+
+    it('is named in one Claude Code note, after the version floor, with the variable it goes in', () => {
+      expect(note).toBeDefined();
+      expect(notes.filter((line) => line.includes(CACHE_HEADER))).toHaveLength(1);
+      expect(note).toContain(`${CACHE_HEADER}: keep`);
+      expect(note).toContain('ANTHROPIC_CUSTOM_HEADERS');
+      // It names the two five-minute settings it is for, and the tier setting it overrides.
+      expect(note).toContain('FORCE_PROMPT_CACHING_5M');
+      expect(note).toContain('CLAUDE_CODE_PROMPT_CACHE_TTL=5m');
+      expect(note).toContain('1h');
+      // After the version-floor note, which stays first and unchanged.
+      expect(notes[0]).toContain('2.1.311');
+      expect(notes.indexOf(note as string)).toBe(1);
+      // No other recipe mentions it.
+      for (const id of BRIDGE_RECIPE_IDS.filter((i) => i !== 'claude_code')) {
+        expect(JSON.stringify(BRIDGE_RECIPES[id]), id).not.toContain(CACHE_HEADER);
+      }
+    });
+
+    it('spells the header exactly as the server reads it', () => {
+      const source = readFileSync(
+        fileURLToPath(new URL('../../control-plane/src/bridge/client-signals.ts', import.meta.url)),
+        'utf8',
+      );
+      // `@polyrouter/shared` cannot import the control plane, so the constant is read as text.
+      const exported = /export const BRIDGE_CACHE_TTL_HEADER = '([^']+)'/.exec(source)?.[1];
+      expect(exported).toBe(CACHE_HEADER);
+      expect(note).toContain(`${exported}: keep`);
+    });
+
+    it('is sent by no recipe setting: no header-kind setting carries its name', () => {
+      for (const id of BRIDGE_RECIPE_IDS) {
+        for (const s of bridgeRecipeSettings(BRIDGE_RECIPES[id])) {
+          if (s.kind === 'header') expect(s.name.toLowerCase(), id).not.toBe(CACHE_HEADER);
+          expect(bridgeSettingText(s).toLowerCase(), `${id}: ${s.name}`).not.toContain(
+            CACHE_HEADER,
+          );
+        }
+      }
+    });
+
+    it('leaves the default recipe’s ANTHROPIC_CUSTOM_HEADERS as the hold header alone', () => {
+      const custom = bridgeRecipeSettings(BRIDGE_RECIPES.claude_code).filter(
+        (s) => s.name === 'ANTHROPIC_CUSTOM_HEADERS',
+      );
+      expect(custom).toHaveLength(1);
+      // The value is one shell-quoted line: the hold header, and nothing else.
+      expect(custom[0]!.value).toBe("'x-polyrouter-bridge-hold: 50'");
+      expect(custom[0]!.value.slice(1, -1)).toBe('x-polyrouter-bridge-hold: 50');
+      expect(bridgeSettingText(custom[0]!)).toBe(
+        "ANTHROPIC_CUSTOM_HEADERS='x-polyrouter-bridge-hold: 50'",
+      );
+    });
+  });
+
   it('declares a hold below the 60 second reap floor wherever a recipe sends the hold header', () => {
     const headers: BridgeSetting[] = BRIDGE_RECIPE_IDS.flatMap((id) =>
       bridgeRecipeSettings(BRIDGE_RECIPES[id]).filter((s) => s.kind === 'header'),

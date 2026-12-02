@@ -58,6 +58,11 @@ own normalized form, not against a provider's live output.
   (`cached_tokens + cache_write_tokens ≤ prompt_tokens`), so it round-trips; there
   is no overlap fixture, because an overlapping count cannot round-trip and is
   covered by a unit case in `usage.spec.ts` instead.
+- `system-role` (Anthropic) — a request whose `messages` hold `role: "system"` entries
+  inside the conversation, committed as `{ request }`. See "System messages inside the
+  conversation" below.
+- `mid-conversation-system` (OpenAI) — an OpenAI request with a non-leading `system`
+  message and a `developer` message, committed as `{ request, normalized }`. Same section.
 
 ## Request-control passthrough & intentional cross-protocol drops
 
@@ -177,7 +182,13 @@ prompt-caching page
 - `anthropic/cache-policy.json` is a list of cases, each
   `{ name, tier, request, applied, wire, openai, outcome }`: `request` is the client's
   wire body, `applied` the IR after the policy, `wire` the Anthropic serialization of
-  `applied`, and `openai` the OpenAI one.
+  `applied`, and `openai` the OpenAI one. The case `system-role-message-marker-upgraded`
+  (add-batch-admission-limits) is the Claude Code shape (probe P-K1, Claude Code 2.1.333): a
+  `user` turn, then a trailing `role: "system"` message whose one text block carries a
+  marker, beside a marker on system blocks 2 and 3. On a `1h` tier all three markers
+  are upgraded and `wire` still ends with the `system` message; `openai` holds that
+  message as a `system` message with no marker, because every marker is dropped on that
+  wire.
 - `openai/prompt-cache-key.json` holds
   `{ normalized, openai, anthropic, responses, clientKey }`.
 
@@ -200,6 +211,72 @@ marker on a nested block never reaches the wire); the suite asserts its synchron
 serialization is a fixed point instead. The checks live in `cache-policy-golden.spec.ts`,
 including that the policy's marker walk and an independent reader of the serialized wire
 report the same markers in the same order.
+
+## System messages inside the conversation (add-batch-admission-limits)
+
+An Anthropic client may put a `role: "system"` entry in `messages`, at the point where
+an instruction starts to apply (Anthropic's mid-conversation system message, documented
+at https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages,
+retrieved 2026-12-02). Claude Code 2.1.333 sends one as the last message of its default
+request (probe P-K1). It is not the system prompt: the top-level `system` stays
+`NormalizedRequest.system`, and only the Anthropic `requestIn` produces a message with
+role `system` in the IR.
+
+**What each direction does:**
+
+- **Anthropic to Anthropic.** The entry is carried **in place**, with its text blocks and
+  their cache markers, and serialized as `role: "system"` with a block array, never as
+  `assistant` and never merged into a neighbouring turn. A batch item is built by the
+  same `requestOut`, so its `messages` equal the synchronous ones. Before this fixture
+  the entry went out as `assistant`.
+- **OpenAI Chat upstream.** A `system` message in the same place, with its text only.
+  The marker is a documented drop, as every marker is on that wire. It is `system`, not
+  `developer`, because the module's own system prompt is `system`.
+- **OpenAI Responses.** A `developer` item with `input_text` parts, in place (the module
+  already uses `developer` for a multi-block system prompt). Whether the live backend
+  accepts either is unverified.
+- No IR system entry ever becomes a `user` message.
+
+**Dropped, as before and now deliberately.** A turn-scoped `clear_at`, a message-level
+`output_config` and `tool_addition` and `tool_removal` blocks are never read, so they
+reach no wire (polyrouter forwards no client `anthropic-beta`, so it could not honour them).
+An entry with no block the IR can carry (empty, effort-only or tool-only content) is
+skipped, so no wire carries an empty message. A role that is none of `user`,
+`assistant` and `system` makes `requestIn` throw a `SerializationError`, where it used
+to leave as `assistant`: the proxy answers its generic `400` and a `/v1/batches` item is
+refused as an invalid item.
+
+**The OpenAI-origin asymmetry.** The OpenAI adapter still merges **every** `system` or
+`developer` message, wherever it sits, into the top-level system prompt, so an OpenAI
+client's position is **not** preserved while an Anthropic client's is. The change leaves
+it alone on purpose: keeping the position would hand Anthropic a mid-conversation
+system message that models without the feature answer with a `400`, a regression for
+traffic that works today.
+
+**What the fixtures pin:**
+
+- `anthropic/system-role.json` is `{ request }`: a two-block `system`, then `user`, a
+  `system` entry with string content, `assistant`, `user` and a trailing `system`
+  entry whose one text block carries a plain `cache_control`. The suite
+  (`anthropic.spec.ts`) checks `canon(requestOut(requestIn(request)))` equals
+  `canon(request)` and that `requestIn(requestOut(requestIn(request)))` equals
+  `requestIn(request)`, that the IR and the wire keep the five roles in order with the
+  top prompt outside `messages`, and that the marker stays on the same block.
+- `openai/mid-conversation-system.json` is `{ request, normalized }`, where `normalized`
+  is an OpenAI wire request: the three system texts (the leading one, the late `system`
+  message and the `developer` message) as one leading `system` message of three text
+  parts, and no entry for either late message. `openai.spec.ts` checks `In(request)`
+  equals `In(normalized)` and `canon(Out(In(request)))` equals `canon(normalized)`, and
+  `request-fidelity.spec.ts` that serialized to an Anthropic upstream the three blocks
+  are the top-level `system` array and not among `messages`.
+
+**What `system-role.json` deliberately leaves out**, because each is pinned by a unit
+case instead: a `clear_at`, a message-level `output_config`, `tool_addition` and
+`tool_removal` blocks (the documented drops, `anthropic.spec.ts`), an empty, effort-only
+or tool-only entry (the skip), an unknown role (the refusal) and every cross-protocol
+output (`request-fidelity.spec.ts` and the `system-role-message-marker-upgraded` case of
+`cache-policy.json`, whose OpenAI serialization carries the entry as a `system`
+message). The fixture is hand-authored to the documented wire, not a live capture.
 
 ## Error matrix
 

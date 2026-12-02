@@ -1,4 +1,6 @@
 import {
+  BATCH_CLEANUP_OUTCOMES,
+  BATCH_SEAM_OPS,
   BRIDGE_CACHE_POLICY_OUTCOMES,
   BRIDGE_CACHE_TOKEN_KINDS,
   ProxyMetrics,
@@ -354,6 +356,7 @@ describe('ProxyMetrics (#21)', () => {
         'refused_layout',
         'policy_invalid_fallback',
         'not_offered',
+        'kept_by_request',
       ]);
       expect([...BRIDGE_CACHE_TOKEN_KINDS]).toEqual(['read', 'write_5m', 'write_1h', 'fresh']);
     });
@@ -365,6 +368,22 @@ describe('ProxyMetrics (#21)', () => {
         expect(await seriesOf(m, POLICY)).toEqual([`${POLICY}{outcome="${outcome}"} 1`]);
         expect(await seriesOf(m, TOKENS)).toEqual([]);
       }
+    });
+
+    // add-batch-admission-limits design D17 (H-F1): a request that kept its own lifetimes by
+    // header is its own label, and the series' only label name stays `outcome`.
+    it('counts a request kept by header once under its own label, with no new label name', async () => {
+      expect(BRIDGE_CACHE_POLICY_OUTCOMES).toContain('kept_by_request');
+      const m = new ProxyMetrics();
+      m.recordBridgeCachePolicy('kept_by_request');
+      const lines = await seriesOf(m, POLICY);
+      expect(lines).toEqual([`${POLICY}{outcome="kept_by_request"} 1`]);
+      expect(lines[0]).toMatch(/^[a-z_]+\{outcome="[a-z_]+"\} 1$/);
+      const help = (await m.metricsText())
+        .split('\n')
+        .find((l) => l.startsWith(`# HELP ${POLICY} `));
+      expect(help).toContain('kept_by_request');
+      expect(help).toContain('x-polyrouter-cache-ttl: keep');
     });
 
     it('adds the tokens of each kind under its own label value, and no other', async () => {
@@ -405,6 +424,114 @@ describe('ProxyMetrics (#21)', () => {
         m.recordBridgeCachePolicy('bogus');
         // @ts-expect-error nor does an unknown token kind
         m.recordBridgeCacheTokens('write', 1);
+      };
+      expect(never).toBeInstanceOf(Function);
+    });
+  });
+  // add-batch-admission-limits design D15: the refusal evidence signal and the cleanup counter.
+  describe('the refusal and cleanup series (add-batch-admission-limits, design D15)', () => {
+    const REFUSALS = 'polyrouter_batch_provider_refusals_total';
+    const CLEANUP = 'polyrouter_batch_upstream_cleanup_total';
+    const seriesOf = async (m: ProxyMetrics, name: string): Promise<string[]> =>
+      (await m.metricsText()).split('\n').filter((l) => l.startsWith(`${name}{`));
+    const helpOf = async (m: ProxyMetrics, name: string): Promise<string> =>
+      (await m.metricsText()).split('\n').find((l) => l.startsWith(`# HELP ${name} `)) ?? '';
+
+    it("closes both label sets to the spec's lists", () => {
+      expect([...BATCH_SEAM_OPS]).toEqual(['submit', 'status', 'results', 'cancel', 'list']);
+      expect([...BATCH_CLEANUP_OUTCOMES]).toEqual(['deleted', 'already_gone', 'failed', 'skipped']);
+    });
+
+    it('counts a refusal under the provider and its op, each op on its own series', async () => {
+      const m = new ProxyMetrics();
+      for (const op of BATCH_SEAM_OPS) m.recordBatchProviderRefusal('openai-main', op);
+      m.recordBatchProviderRefusal('openai-main', 'submit');
+      m.recordBatchProviderRefusal('anthropic-main', 'status');
+      const lines = await seriesOf(m, REFUSALS);
+      expect(lines).toHaveLength(BATCH_SEAM_OPS.length + 1);
+      expect(lines).toContain(`${REFUSALS}{provider="openai-main",op="submit"} 2`);
+      expect(lines).toContain(`${REFUSALS}{provider="openai-main",op="status"} 1`);
+      expect(lines).toContain(`${REFUSALS}{provider="anthropic-main",op="status"} 1`);
+      for (const line of lines) {
+        expect(line).toMatch(/^[a-z_]+\{provider="[a-z-]+",op="[a-z]+"\} \d+$/);
+      }
+    });
+
+    it('counts a cleanup under the provider and its outcome', async () => {
+      const m = new ProxyMetrics();
+      for (const outcome of BATCH_CLEANUP_OUTCOMES)
+        m.recordBatchUpstreamCleanup('openai-main', outcome);
+      m.recordBatchUpstreamCleanup('(removed)', 'skipped');
+      const lines = await seriesOf(m, CLEANUP);
+      expect(lines).toHaveLength(BATCH_CLEANUP_OUTCOMES.length + 1);
+      for (const outcome of BATCH_CLEANUP_OUTCOMES) {
+        expect(lines).toContain(`${CLEANUP}{provider="openai-main",outcome="${outcome}"} 1`);
+      }
+      expect(lines).toContain(`${CLEANUP}{provider="(removed)",outcome="skipped"} 1`);
+    });
+
+    it('carries `provider` and `op` / `outcome` as the only label names, so no id can ride them', async () => {
+      const m = new ProxyMetrics();
+      m.recordBatchProviderRefusal('p', 'list');
+      m.recordBatchUpstreamCleanup('p', 'deleted');
+      const text = await m.metricsText();
+      const labelNames = (name: string): string[] =>
+        (text.split('\n').find((l) => l.startsWith(`${name}{`)) ?? '')
+          .replace(/^[^{]*\{|\}.*$/g, '')
+          .split(',')
+          .map((pair) => pair.split('=')[0]!);
+      expect(labelNames(REFUSALS)).toEqual(['provider', 'op']);
+      expect(labelNames(CLEANUP)).toEqual(['provider', 'outcome']);
+    });
+
+    it('states that a refusal of ANY cause is counted, and where the causes are told apart', async () => {
+      const help = await helpOf(new ProxyMetrics(), REFUSALS);
+      expect(help).toMatch(/ANY cause/);
+      expect(help).toContain('spend cap');
+      expect(help).toContain('billing quota');
+      expect(help).toContain('request_log');
+      expect(help).toContain('submit, status, results, cancel, list');
+      const cleanup = await helpOf(new ProxyMetrics(), CLEANUP);
+      expect(cleanup).toContain('deleted, already_gone, failed, skipped');
+    });
+
+    it('feeds neither the request counter nor the upstream series', async () => {
+      const m = new ProxyMetrics();
+      m.recordBatchProviderRefusal('p', 'submit');
+      m.recordBatchUpstreamCleanup('p', 'failed');
+      const text = await m.metricsText();
+      expect(text).not.toMatch(/^polyrouter_requests_total\{/m);
+      expect(text).not.toMatch(/^polyrouter_request_duration_seconds_(bucket|count)\{/m);
+      expect(text).not.toMatch(/^polyrouter_upstream_requests_total\{/m);
+      expect(text).not.toMatch(/^polyrouter_upstream_duration_seconds_(bucket|count)\{/m);
+      expect(text).not.toMatch(/^polyrouter_batches_total\{/m);
+      expect(text).not.toMatch(/^polyrouter_batch_items_total\{/m);
+    });
+
+    it('swallows a metric that throws instead of throwing into a poll or a settlement', () => {
+      const m = new ProxyMetrics();
+      // An op outside the closed set is a compile-time error, so it is forced past the types: the
+      // counter rejects an unknown label name's value only by throwing, which `safe` contains.
+      const registry = (m as unknown as { batchProviderRefusals: { inc: () => void } })
+        .batchProviderRefusals;
+      registry.inc = () => {
+        throw new Error('exploded');
+      };
+      expect(() => m.recordBatchProviderRefusal('p', 'submit')).not.toThrow();
+      const cleanup = (m as unknown as { batchUpstreamCleanup: { inc: () => void } })
+        .batchUpstreamCleanup;
+      cleanup.inc = () => {
+        throw new Error('exploded');
+      };
+      expect(() => m.recordBatchUpstreamCleanup('p', 'deleted')).not.toThrow();
+    });
+
+    it('cannot express a value outside the closed sets (a compile-time fact)', () => {
+      const never = (m: ProxyMetrics): void => {
+        // @ts-expect-error an unknown op does not type-check
+        m.recordBatchProviderRefusal('p', 'delete_input');
+        // @ts-expect-error nor does an unknown outcome
+        m.recordBatchUpstreamCleanup('p', 'retried');
       };
       expect(never).toBeInstanceOf(Function);
     });

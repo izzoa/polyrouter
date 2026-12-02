@@ -198,6 +198,71 @@ describe('bridgeKeys', () => {
     it('an allow-listed header with an empty value names nothing and is ignored', () => {
       expect(keyOf({ headers: { 'x-claude-code-session-id': '' } })).toBe(keyOf());
     });
+
+    // add-batch-admission-limits task 13.7 (design D17 "Claim identity", A5): a retry that adds,
+    // drops or changes `x-polyrouter-cache-ttl` must key the same, so it attaches to the open
+    // claim and buys no second batch.
+    describe('the cache-lifetime header (add-batch-admission-limits D17)', () => {
+      const HEADER = 'x-polyrouter-cache-ttl';
+      /** A body that carries plain and 1-hour markers, the one thing the header is about. */
+      const marked = (): Record<string, unknown> => ({
+        model: 'overnight',
+        max_tokens: 32_000,
+        system: [{ type: 'text', text: 'You are terse.', cache_control: { type: 'ephemeral' } }],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Summarise.', cache_control: { type: 'ephemeral', ttl: '1h' } },
+            ],
+          },
+        ],
+      });
+
+      it.each([
+        ['keep', 'keep'],
+        ['Keep', 'Keep'],
+        [' keep ', ' keep '],
+        ['1h', '1h'],
+        ['5m', '5m'],
+        ['a repeated keep, joined', 'keep,keep'],
+        ['a repeated keep, as a list', ['keep', 'keep']],
+        ['an empty value', ''],
+      ] as const)(
+        'one wire body keys the same with the header set to %s as without it',
+        (_l, v) => {
+          for (const wireBody of [body(), marked()]) {
+            expect(keyOf({ wireBody, headers: { [HEADER]: v } })).toBe(keyOf({ wireBody }));
+          }
+        },
+      );
+
+      it('keys the same beside an allow-listed header: the Claude Code ids still tell sessions apart', () => {
+        const session = { 'x-claude-code-session-id': 's-1' };
+        expect(keyOf({ headers: { ...session, [HEADER]: 'keep' } })).toBe(
+          keyOf({ headers: session }),
+        );
+        expect(
+          keyOf({ headers: { 'x-claude-code-session-id': 's-2', [HEADER]: 'keep' } }),
+        ).not.toBe(keyOf({ headers: { ...session, [HEADER]: 'keep' } }));
+      });
+
+      it('every version computes the same keys with and without the header', () => {
+        const without = bridgeKeys(input({ wireBody: marked() }));
+        const withIt = bridgeKeys(input({ wireBody: marked(), headers: { [HEADER]: 'keep' } }));
+        expect(withIt).toEqual(without);
+      });
+
+      it('the allow-list is exactly the two Claude Code ids, so the header cannot join it unseen', () => {
+        expect([...FINGERPRINT_V1.allowHeaders]).toEqual([
+          'x-claude-code-agent-id',
+          'x-claude-code-session-id',
+        ]);
+        for (const version of FINGERPRINT_VERSIONS) {
+          expect(version.allowHeaders).not.toContain(HEADER);
+        }
+      });
+    });
   });
 
   describe('what it distinguishes', () => {
@@ -399,5 +464,93 @@ describe('the fingerprint is stable across an IR change (it is pure)', () => {
     const before = bridgeKeys(input({ wireBody: wire }));
     const after = bridgeKeys(input({ wireBody: JSON.parse(JSON.stringify(wire)) as unknown }));
     expect(after).toEqual(before);
+  });
+});
+
+// add-batch-admission-limits task 14.12 (design D18 "Not touched", R7): a `role: "system"` entry
+// inside `messages` is part of the client's wire body like any other message, so its key is the
+// one this build and every earlier one computes from that body alone. The translator now carries
+// the entry instead of re-roling it to `assistant`; if the key ever depended on that, a deploy
+// would make a waiting turn's retry miss its open job and pay for the batch twice. The literals
+// below were computed by an independent re-implementation of the documented algorithm (a
+// per-version HMAC key, then an HMAC over the NUL-joined fields), not by this module, so a change
+// that moves the key moves a value pinned in the spec.
+describe('a system-role entry in messages (add-batch-admission-limits D18 R7)', () => {
+  /** The shape Claude Code 2.1.333 sends (probe P-K1): three system blocks (markers on the second
+   * and third), a `user` turn, then a `system` entry that is the LAST message and carries a
+   * marker. `stream` and `max_tokens` are the two fields the fingerprint ignores. */
+  const claudeCode = (
+    reminder = 'Reminder: the working tree is clean.',
+  ): Record<string, unknown> => ({
+    model: 'overnight',
+    max_tokens: 32_000,
+    stream: true,
+    system: [
+      { type: 'text', text: 'x-billing: plan=pro' },
+      { type: 'text', text: 'You are a code reviewer.', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'Answer in short sentences.', cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [
+      { role: 'user', content: 'Review the diff.' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: reminder, cache_control: { type: 'ephemeral' } }],
+      },
+    ],
+  });
+
+  /** The canonical body of `claudeCode()`: sorted keys at every depth, no whitespace, `stream`
+   * and `max_tokens` removed, and the entry's `role` still `system`. */
+  const CANONICAL =
+    '{"messages":[{"content":"Review the diff.","role":"user"},' +
+    '{"content":[{"cache_control":{"type":"ephemeral"},"text":"Reminder: the working tree is clean.","type":"text"}],"role":"system"}],' +
+    '"model":"overnight",' +
+    '"system":[{"text":"x-billing: plan=pro","type":"text"},' +
+    '{"cache_control":{"type":"ephemeral"},"text":"You are a code reviewer.","type":"text"},' +
+    '{"cache_control":{"type":"ephemeral"},"text":"Answer in short sentences.","type":"text"}]}';
+  /** `bridgeKeys` of `claudeCode()` under SECRET, owner-1, agent-1, tier `overnight`, protocol
+   * `anthropic`, no allow-listed header, `bridge-fp/v1`. */
+  const KEY = 'd849adb70d8440d8f043a21b76e27f093a53f5ec56efc1bf15cb2328eb777e67';
+  /** The same body with the entry's text `Reminder: the working tree is dirty.`. */
+  const CHANGED_REMINDER_KEY = 'a20b11d7d8afa5bc5d7ae9e27b81826c24b965386dccd26996fa9dbebd7efaae';
+
+  it('the canonical body keeps the entry as the client wrote it, `role: "system"` included', () => {
+    expect(canonicalWireBody(claudeCode()).canonical).toBe(CANONICAL);
+  });
+
+  it('is keyed to a literal digest computed from the wire body alone', () => {
+    expect(keyOf({ wireBody: claudeCode() })).toBe(KEY);
+  });
+
+  it('the same body re-sent keys the same, from a fresh parse, with the ignored fields changed', () => {
+    const resent = JSON.parse(JSON.stringify(claudeCode())) as Record<string, unknown>;
+    resent['stream'] = false;
+    resent['max_tokens'] = 8;
+    expect(keyOf({ wireBody: resent })).toBe(KEY);
+  });
+
+  it('the one current version computes exactly this one key', () => {
+    expect(bridgeKeys(input({ wireBody: claudeCode() }))).toEqual([KEY]);
+  });
+
+  it('a changed reminder is a different key (a new request, by design: R7)', () => {
+    const changed = claudeCode('Reminder: the working tree is dirty.');
+    expect(keyOf({ wireBody: changed })).toBe(CHANGED_REMINDER_KEY);
+    expect(CHANGED_REMINDER_KEY).not.toBe(KEY);
+  });
+
+  it('the entry is part of the key: the body without it, and with it as another role, are other requests', () => {
+    const withoutEntry = claudeCode();
+    withoutEntry['messages'] = [{ role: 'user', content: 'Review the diff.' }];
+    const asAssistant = JSON.parse(JSON.stringify(claudeCode())) as {
+      messages: Array<{ role: string }>;
+    };
+    (asAssistant.messages[1] as { role: string }).role = 'assistant';
+    const keys = new Set([
+      keyOf({ wireBody: claudeCode() }),
+      keyOf({ wireBody: withoutEntry }),
+      keyOf({ wireBody: asAssistant }),
+    ]);
+    expect(keys.size).toBe(3);
   });
 });

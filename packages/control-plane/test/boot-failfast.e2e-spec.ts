@@ -53,6 +53,51 @@ const BRIDGE_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
   ['BRIDGE_OPENAI_CACHE_KEY', 'maybe424242'],
 ];
 
+/** One out-of-bound value per upstream-retention knob (add-batch-admission-limits, design D14).
+ * `BATCH_OPENAI_DELETE_INPUT_FILE` has no bound: only the word `false` changes it. */
+const UPSTREAM_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
+  ['BATCH_OPENAI_INPUT_EXPIRES_S', '424242424'], // above 2 592 000
+  ['BATCH_OPENAI_INPUT_EXPIRES_S', '1234'], // neither 0 nor at least 3 600
+  ['BRIDGE_OPENAI_OUTPUT_EXPIRES_S', '424242424'], // above 2 592 000
+  ['BRIDGE_OPENAI_OUTPUT_EXPIRES_S', '1234'], // neither 0 nor at least 3 600
+  ['BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS', '424242'], // above 30 000
+  ['BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS', '77'], // below 500
+];
+
+/** The two cross-field minimums, asserted when Nest builds `BatchModule`, which is before any
+ * port binds. Each names the variable that has to change and never a value. `expected` is the
+ * variable the failure must name; `supplied` is every value that must stay out of stderr. */
+const UPSTREAM_CROSS_FIELD: ReadonlyArray<{
+  readonly name: string;
+  readonly env: Record<string, string>;
+  readonly expected: string;
+}> = [
+  {
+    // Within 3 600 to 2 592 000, and below the 93 600 the default window and margin need.
+    name: 'an input expiry shorter than the batch window plus its margin',
+    env: { BATCH_OPENAI_INPUT_EXPIRES_S: '56789' },
+    expected: 'BATCH_OPENAI_INPUT_EXPIRES_S',
+  },
+  {
+    // Below the 90 900 the default claim windows need.
+    name: 'an output expiry shorter than the claim windows',
+    env: { BRIDGE_OPENAI_OUTPUT_EXPIRES_S: '45678' },
+    expected: 'BRIDGE_OPENAI_OUTPUT_EXPIRES_S',
+  },
+  {
+    // The default 172 800-second expiry no longer outlives a claim of about 2.4 days.
+    name: 'a raised BRIDGE_CLAIM_TTL_MS past the configured output expiry',
+    env: { BRIDGE_CLAIM_TTL_MS: '211111000' },
+    expected: 'BRIDGE_OPENAI_OUTPUT_EXPIRES_S',
+  },
+  {
+    // The longest turn BR-5 allows (72 hours) no longer fits the default expiry.
+    name: 'a raised BRIDGE_TURN_TOTAL_MS past the configured output expiry',
+    env: { BRIDGE_TURN_TOTAL_MS: '259200000' },
+    expected: 'BRIDGE_OPENAI_OUTPUT_EXPIRES_S',
+  },
+];
+
 describe('fail-fast boot (app-config)', () => {
   beforeAll(() => {
     if (!existsSync(fixture)) {
@@ -95,5 +140,41 @@ describe('fail-fast boot (app-config)', () => {
       expect(stderr).not.toContain(value);
     },
     30_000,
+  );
+
+  it.each(UPSTREAM_OUT_OF_BOUND)(
+    'an upstream-retention knob out of bound fails boot naming the variable and not the value (%s=%s)',
+    async (variable, value) => {
+      const { code, stderr } = await runFixture({
+        PATH: process.env['PATH'],
+        TEST_REQUIRED_TOKEN: 'present',
+        [variable]: value,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toContain('Invalid configuration');
+      expect(stderr).toContain(variable);
+      expect(stderr).not.toContain(value);
+    },
+    30_000,
+  );
+
+  it.each(UPSTREAM_CROSS_FIELD)(
+    'a cross-field upstream-retention rule fails boot before any port binds: $name',
+    async ({ env, expected }) => {
+      const { code, stderr } = await runFixture({
+        PATH: process.env['PATH'],
+        TEST_REQUIRED_TOKEN: 'present',
+        ...env,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toContain('Invalid configuration');
+      expect(stderr).toContain(expected);
+      // Never a supplied value: the variable raised and the one it breaks are both named, and
+      // neither number is printed.
+      for (const value of Object.values(env)) expect(stderr).not.toContain(value);
+      // And the server never got as far as binding a port.
+      expect(stderr).not.toContain('polyrouter listening');
+    },
+    60_000,
   );
 });

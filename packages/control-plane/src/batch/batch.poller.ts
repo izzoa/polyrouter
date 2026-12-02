@@ -2,6 +2,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   type OnApplicationBootstrap,
   type OnApplicationShutdown,
 } from '@nestjs/common';
@@ -50,7 +51,7 @@ import {
 import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { DashboardEvents } from '../events/dashboard-events';
 import { jobFailureReason, withDeadline } from '../notifications/notify.queue';
-import { ProxyMetrics } from '../observability/proxy-metrics';
+import { ProxyMetrics, type BatchCleanupOutcome } from '../observability/proxy-metrics';
 import { NotificationProducers } from '../producers/notification-producers';
 import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import { BudgetService } from '../budgets/budget-service';
@@ -63,6 +64,7 @@ import { bridgedOutcomeOf } from './bridged-outcome';
 import { billedEstimateMicros, turnParentFields, type TurnParentSource } from './bridged-turn';
 import { bridgedErrorKind, clampBridgedCounts } from './bridged-writes';
 import { JobLeases, deadlineCountedKey, type JobLease } from './job-lease';
+import { BATCH_UPSTREAM_RUNTIME, type BatchUpstreamRuntime } from './upstream.config';
 
 const QUEUE_NAME = 'batch-poll';
 const SCHEDULER_ID = 'batch-poll';
@@ -229,6 +231,46 @@ const endsCut = (job: BatchJobRow, status: AttemptEnd['status'], at: Date): bool
     terminalAt: at,
   });
 
+/** The class a terminal job's input cleanup is logged under when its own bound ended it. */
+class InputCleanupTimeoutError extends Error {
+  constructor() {
+    super('input file cleanup exceeded its bound');
+    this.name = 'InputCleanupTimeoutError';
+  }
+}
+
+/**
+ * Races a call against a bound, so the bound stands even for a seam that ignores its signal. The
+ * loser's later settlement is observed, so an abandoned call that fails afterwards is never an
+ * unhandled rejection, and the timer never outlives the call. Un-refed, as `withDeadline`'s is:
+ * a cleanup must not be what keeps a process alive.
+ */
+function withinBound<T>(call: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new InputCleanupTimeoutError()), ms);
+    timer.unref();
+    call.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e: unknown) => {
+        clearTimeout(timer);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+  });
+}
+
+/** The class of a failed cleanup, and nothing else: a message may quote a body or a file id. The
+ * one abort source on the call is its own bound, so a cancelled call is the bound's. */
+function cleanupFailureClass(err: unknown): string {
+  if (err instanceof CallCancelledError || err instanceof InputCleanupTimeoutError) {
+    return InputCleanupTimeoutError.name;
+  }
+  return err instanceof Error ? err.constructor.name : typeof err;
+}
+
 /** What one job's advance produced, for the sweep's accounting. */
 interface Advance {
   readonly settled: boolean;
@@ -294,6 +336,11 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     private readonly events: DashboardEvents,
     @Inject(BRIDGE_RUNTIME) private readonly bridgeRt: BridgeRuntime,
     @Inject(BRIDGE_WAKE_BUS) private readonly wake: BridgeWakeBus,
+    // What polyrouter asks OpenAI to keep of a job (add-batch-admission-limits D11, D14). Optional:
+    // a poller assembled without it never deletes an input file, exactly as before.
+    @Optional()
+    @Inject(BATCH_UPSTREAM_RUNTIME)
+    private readonly upstream?: BatchUpstreamRuntime,
   ) {
     this.producerConn = redis.duplicate({
       maxRetriesPerRequest: 3,
@@ -613,7 +660,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         // The upstream no longer knows it. Past the local window that IS the
         // confirmation the expiry rule waits for; before it, the job was never
         // really created and is provably lost.
-        return this.expiredOrLost(principal, row, provider);
+        return this.expiredOrLost(principal, row, provider, batch);
       }
       throw err;
     }
@@ -706,6 +753,8 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
             row.origin === 'bridge' &&
             batch.limits.echoesJobId &&
             listingReachesBack(entries, row.submittedAt),
+          provider,
+          batch,
         },
       );
     }
@@ -902,7 +951,10 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
           // fails `submit_unresolved` and keeps its unverified mark, so its id stays withheld
           // (add-batch-bridge, design D10). Ids only are logged.
           this.logger.warn(`batch ${job.id}: the upstream batch is not this job's; failing it`);
-          return this.finish(principal, job, 'failed', 'submit_unresolved');
+          return this.finish(principal, job, 'failed', 'submit_unresolved', undefined, {
+            provider,
+            batch,
+          });
         }
         completed = outcome.completed;
         failed = outcome.failed;
@@ -930,6 +982,8 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         providerName: provider.name,
         ...(decision !== undefined ? { decision } : {}),
         withheld,
+        provider,
+        batch,
       },
     );
   }
@@ -980,6 +1034,10 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       decision?: TurnDecision;
       /** The item row settlement withheld because the walk continues. */
       withheld?: RequestLogInsertInput | null;
+      /** The job's provider row and its seam, for the input-file cleanup that ends the call. A
+       * caller that has none (a job whose provider is gone) passes neither. */
+      provider?: ProviderRow;
+      batch?: BatchAdapter;
     } = {},
   ): Promise<Advance> {
     const bridged = job.origin === 'bridge';
@@ -1120,7 +1178,62 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         decision.step === 'hop_due' ? decision.turnStart : null,
       );
     }
+    // LAST, once the terminal row is committed, the reservation released, the event published and
+    // a bridged job's waiters woken, so no delivery ever waits on a network call to the provider
+    // (add-batch-admission-limits D11, layer 3).
+    await this.cleanupInput(done, facts);
     return { settled: items.completed + items.failed > 0, terminal: status };
+  }
+
+  /**
+   * Deletes a finished OpenAI job's INPUT file, once per terminal job, and counts how that ended
+   * (add-batch-admission-limits D11, D15). Off the critical path and never able to fail the job:
+   * it throws nothing, writes no row, raises no notification and trips no breaker (the poller's
+   * seam calls never go through the synchronous breaker). The seam reads the batch object for its
+   * input file id and deletes only that, never an output or error file, which a bridged delivery
+   * and a `/v1/batches` results request still read.
+   *
+   * Only a file this row provably owns is touched: a job with no upstream id, or whose id was
+   * adopted by match and never verified (a stranger's batch is possible), has none, and neither
+   * has one whose provider is gone or whose seam has no delete (every family but OpenAI). Each
+   * of those is `skipped`. A failure, and a call that outruns `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS`,
+   * is `failed`, logged by job id and error class alone; the file is left to its own expiry.
+   */
+  private async cleanupInput(
+    done: BatchJobRow,
+    facts: { provider?: ProviderRow; batch?: BatchAdapter },
+  ): Promise<void> {
+    // A shutdown loses nothing: the job is terminal and settled, and the file expires on its own.
+    if (this.shuttingDown) return;
+    const provider = facts.provider?.name ?? '(removed)';
+    const count = (outcome: BatchCleanupOutcome): void => {
+      this.metrics.recordBatchUpstreamCleanup(provider, outcome);
+    };
+    const rt = this.upstream;
+    const batch = facts.batch;
+    const upstreamId = done.upstreamBatchId;
+    if (
+      rt === undefined ||
+      !rt.deleteInputFile ||
+      upstreamId === null ||
+      done.bridgeEchoUnverified ||
+      facts.provider === undefined ||
+      batch?.deleteInput === undefined
+    ) {
+      count('skipped');
+      return;
+    }
+    let outcome: BatchCleanupOutcome;
+    try {
+      outcome = await withinBound(
+        batch.deleteInput(upstreamId, { signal: AbortSignal.timeout(rt.cleanupTimeoutMs) }),
+        rt.cleanupTimeoutMs,
+      );
+    } catch (err) {
+      this.logger.warn(`batch ${done.id} input cleanup failed: ${cleanupFailureClass(err)}`);
+      outcome = 'failed';
+    }
+    count(outcome);
   }
 
   /**
@@ -1208,12 +1321,18 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     principal: Principal,
     row: BatchJobRow,
     provider: ProviderRow,
+    batch: BatchAdapter,
   ): Promise<Advance> {
-    void provider;
     const deadline = row.submittedAt.getTime() + row.completionWindowMs + this.cfg.windowMarginMs;
-    if (Date.now() >= deadline) return this.finish(principal, row, 'expired', null);
+    if (Date.now() >= deadline) {
+      return this.finish(principal, row, 'expired', null, undefined, { provider, batch });
+    }
     // The upstream answered 404 for the job: it provably never ran it (design D15).
-    return this.finish(principal, row, 'failed', 'submit_lost', undefined, { absenceProven: true });
+    return this.finish(principal, row, 'failed', 'submit_lost', undefined, {
+      absenceProven: true,
+      provider,
+      batch,
+    });
   }
 
   /**

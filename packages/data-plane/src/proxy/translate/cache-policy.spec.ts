@@ -392,3 +392,77 @@ describe('the marker reading', () => {
     expect(ttlOf(undefined)).toBeNull();
   });
 });
+
+// BR-8: a message with `role: "system"` inside `messages` (Anthropic's mid-conversation system
+// message; Claude Code 2.1.333 puts its third marker on one, probe P-K1). The policy and the
+// walk read it like any message, so they needed no change; these cases make that a pin.
+describe('a system message inside the conversation (BR-8)', () => {
+  const REMINDER = 'The working tree is clean.';
+
+  /** The Claude Code shape: markers on system blocks 2 and 3 and on the one text block of a
+   * trailing system-role message. */
+  const claudeCode = (...markers: [unknown, unknown, unknown]): Json =>
+    body({
+      system: [
+        text('billing'),
+        text('You are a code reviewer.', markers[0]),
+        text('Answer briefly.', markers[1]),
+      ],
+      messages: [
+        { role: 'user', content: 'Review the diff.' },
+        { role: 'system', content: [text(REMINDER, markers[2])] },
+      ],
+    });
+
+  /** A second, independent reading of the serialized wire: tools, system, messages. */
+  function readWireMarkers(wire: unknown): unknown[] {
+    const found: unknown[] = [];
+    const root = wire as Json;
+    const own = (node: Json): void => {
+      if (node['cache_control'] !== undefined) found.push(node['cache_control']);
+    };
+    ((root['tools'] ?? []) as Json[]).forEach(own);
+    if (Array.isArray(root['system'])) (root['system'] as Json[]).forEach(own);
+    for (const message of root['messages'] as Json[]) {
+      if (Array.isArray(message['content'])) (message['content'] as Json[]).forEach(own);
+    }
+    own(root);
+    return found;
+  }
+
+  it('the marker walk and a reader of the wire report the same three markers, in order', () => {
+    const ir = frozenIr(claudeCode(PLAIN, FIVE_MINUTES, ONE_HOUR));
+    expect(cacheMarkersOf(ir)).toStrictEqual([PLAIN, FIVE_MINUTES, ONE_HOUR]);
+    expect(readWireMarkers(wireOf(ir))).toStrictEqual([PLAIN, FIVE_MINUTES, ONE_HOUR]);
+    const messages = (wireOf(ir) as { messages: { role: string }[] }).messages;
+    expect(messages.at(-1)?.role).toBe('system');
+  });
+
+  it('reads the lifetime as before: a plain marker is five minutes, a one-hour one any other', () => {
+    expect(cacheTtlOf(frozenIr(claudeCode(PLAIN, PLAIN, PLAIN)))).toBe('5m');
+    expect(cacheTtlOf(frozenIr(claudeCode(PLAIN, PLAIN, ONE_HOUR)))).toBe('1h');
+    expect(cacheTtlOf(frozenIr(claudeCode(undefined, undefined, PLAIN)))).toBe('5m');
+    expect(cacheTtlOf(frozenIr(claudeCode(undefined, undefined, undefined)))).toBeNull();
+  });
+
+  it('under a one-hour policy all three markers carry ttl 1h, and nothing else moves', () => {
+    const input = frozenIr(claudeCode(PLAIN, PLAIN, PLAIN));
+    const { request, report } = oneHourPolicy(input);
+    expect(report.outcome).toBe('applied');
+    expect(report.upgraded).toBe(3);
+    expect(cacheMarkersOf(request)).toStrictEqual([ONE_HOUR, ONE_HOUR, ONE_HOUR]);
+    expect(readWireMarkers(wireOf(request))).toStrictEqual([ONE_HOUR, ONE_HOUR, ONE_HOUR]);
+    expect(wireOf(request)).toStrictEqual(withOneHour(wireOf(input)));
+    expect((wireOf(request) as { messages: { role: string }[] }).messages.at(-1)?.role).toBe(
+      'system',
+    );
+  });
+
+  it('upgrades the marker on a system-role message when it is the only one', () => {
+    const input = frozenIr(claudeCode(undefined, undefined, PLAIN));
+    const { request, report } = oneHourPolicy(input);
+    expect(report.upgraded).toBe(1);
+    expect(cacheMarkersOf(request)).toStrictEqual([ONE_HOUR]);
+    expect(request.messages[1]?.role).toBe('system');
+  });
+});

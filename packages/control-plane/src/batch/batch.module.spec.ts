@@ -31,6 +31,7 @@ import { BatchPoller } from './batch.poller';
 import { BatchSettlement } from './batch-settlement';
 import { BatchService } from './batch.service';
 import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from './bridge-wake.bus';
+import { BATCH_UPSTREAM_RUNTIME, resolveBatchUpstreamRuntime } from './upstream.config';
 
 const exportsOf = (m: unknown): unknown[] =>
   (Reflect.getMetadata('exports', m as object) as unknown[] | undefined) ?? [];
@@ -178,5 +179,44 @@ describe('the cache statistics module (add-bridge-cache-policy, design D14)', ()
       expect(importsOf(module)).not.toContain(BridgeCacheModule);
     }
     expect(importsOf(BridgeCacheModule)).toEqual([AuthModule, RedisModule]);
+  });
+});
+
+describe('the upstream retention runtime (add-batch-admission-limits, design D14, D16)', () => {
+  const providerOf = (token: string): { useFactory?: unknown } | undefined =>
+    (Reflect.getMetadata('providers', BatchModule) as unknown[]).find(
+      (p) => typeof p === 'object' && p !== null && (p as { provide?: unknown }).provide === token,
+    ) as { useFactory?: unknown } | undefined;
+
+  it('provides it from the resolver that asserts the cross-field minimums, and exports it', () => {
+    // The factory is what runs at module init, before any port binds: a provider built from a
+    // plain value would let a violated minimum surface on the first request instead.
+    expect(providerOf(BATCH_UPSTREAM_RUNTIME)?.useFactory).toBe(resolveBatchUpstreamRuntime);
+    expect(exportsOf(BatchModule)).toContain(BATCH_UPSTREAM_RUNTIME);
+  });
+
+  it('imports the observability module the refusal counter lives in, and adds no cycle', () => {
+    // `BatchService` takes `ProxyMetrics` as an OPTIONAL argument, so a missing import would not
+    // fail boot: it would silently count no refusal.
+    expect(importsOf(BatchModule)).toContain(ObservabilityModule);
+    expect(importsOf(ObservabilityModule)).toEqual([]);
+    const types = (Reflect.getMetadata('design:paramtypes', BatchService) as unknown[]) ?? [];
+    expect(types).toContain(ProxyMetrics);
+  });
+
+  it('hands the service and the poller the runtime they read, optionally', () => {
+    const injected = (cls: unknown): unknown[] =>
+      (
+        (Reflect.getMetadata('self:paramtypes', cls as object) as
+          { index: number; param: unknown }[] | undefined) ?? []
+      ).map((p) => p.param);
+    expect(injected(BatchService)).toContain(BATCH_UPSTREAM_RUNTIME);
+    expect(injected(BatchPoller)).toContain(BATCH_UPSTREAM_RUNTIME);
+    // Both are trailing OPTIONAL arguments: a hand-wired harness that lists its dependencies
+    // keeps compiling and behaves exactly as before.
+    const optional = (cls: unknown): number[] =>
+      (Reflect.getMetadata('optional:paramtypes', cls as object) as number[] | undefined) ?? [];
+    expect(optional(BatchService).length).toBeGreaterThanOrEqual(3);
+    expect(optional(BatchPoller).length).toBeGreaterThanOrEqual(1);
   });
 });

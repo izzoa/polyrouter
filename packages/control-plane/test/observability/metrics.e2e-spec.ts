@@ -8,7 +8,7 @@ import { APP_FILTER } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { loadConfig } from '@polyrouter/shared';
+import { isBatchJobTerminal, loadConfig, type BatchJobStatus } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   userPrincipal,
@@ -56,11 +56,32 @@ import { PricingModule } from '../../src/pricing/pricing.module';
 import { DatabaseModule } from '../../src/database/database.module';
 import { SemanticModule } from '../../src/semantic/semantic.module';
 import { COMPOSE_HINT } from '../tenancy/harness';
-import { HEARTBEAT, createBatchHarness, doc, item, type BatchHarness } from '../batch/harness';
+import {
+  HEARTBEAT,
+  createBatchHarness,
+  doc,
+  item,
+  type BatchHarness,
+  type Tenant,
+} from '../batch/harness';
 import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from '../../src/batch/bridge-wake.bus';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../../src/bridge/bridge.config';
 import type { ProxyRuntime as ProxyRt } from '../../src/proxy/proxy.config';
 import { completeStubBatch } from '../proxy/stub-upstream';
+import { SUBMITTING_GRACE_MS } from '../../src/batch/batch.config';
+import {
+  CLEANUP,
+  REFUSALS,
+  cleanupCounts,
+  refusalCounts,
+  resetOpenAiStub,
+  restoreUpstream,
+  snapshotUpstream,
+  submitV1,
+  uploadOf,
+  v1Job,
+  deletesOf,
+} from '../batch/upstream-support';
 import { liveJob, untilTerminal } from '../bridge/delivery-support';
 import { BudgetCache } from '../../src/budgets/budget-cache';
 import {
@@ -85,6 +106,8 @@ import {
   post as bridgePost,
   rawCall,
   runtime as bridgeDefaults,
+  settle,
+  stubOf,
   sweepAll,
   wire,
   type RawCall,
@@ -1027,5 +1050,308 @@ describe('walk series e2e (add-bridge-fallback task 11.1)', () => {
       // A provider's display name is its label by design and carries the test's own label.
       if (secret.startsWith('t-m-') || secret.length >= 16) expect(dump).not.toContain(secret);
     }
+  }, 120_000);
+});
+
+// add-batch-admission-limits task 3.7 (`observability` delta): the refusal evidence signal and the
+// cleanup counter, over real refusals and real terminal jobs on the OpenAI-shaped stub provider.
+// Both series are labelled by the provider's display name and a closed set, never an id, and
+// neither feeds the synchronous request series.
+describe('refusal and cleanup series e2e (add-batch-admission-limits task 3.7)', () => {
+  let h: BatchHarness;
+  let server: App;
+  const userIds: string[] = [];
+  /** Every provider display name the cases made: the only `provider` label values allowed. */
+  const names = new Set<string>(['(removed)']);
+  /** Every id, key and file id the cases made: none may reach a series. */
+  const secrets = new Set<string>();
+  let booted: ReturnType<typeof snapshotUpstream>;
+  let seq = 0;
+
+  beforeAll(async () => {
+    h = await createBatchHarness({ withBridge: true, withPoller: true, withUpstream: true });
+    await h.app.listen(0, '127.0.0.1');
+    server = h.app.getHttpServer();
+    booted = snapshotUpstream(h);
+  }, 90_000);
+
+  afterAll(async () => {
+    await h.close(userIds);
+  });
+
+  beforeEach(async () => {
+    await h.redis.set(HEARTBEAT, String(Date.now()));
+    // Every upstream job an earlier case left is hidden and ended without the poller, so the
+    // sweeps of this case advance, count and clean up only what this case made.
+    for (const b of h.stub.batches.values()) b.gone = true;
+    await h.pool.query(
+      `UPDATE batch_job SET status = 'failed', error_kind = 'submit_lost', settled_cost_micros = 0, terminal_at = now()
+       WHERE owner_user_id = ANY($1)
+         AND status IN ('submitting','submission_unknown','validating','in_progress','finalizing','cancelling')`,
+      [userIds],
+    );
+  });
+
+  afterEach(async () => {
+    resetOpenAiStub(h);
+    restoreUpstream(h, booted);
+    await h.pool.query(
+      `UPDATE provider SET first_byte_timeout_ms = NULL WHERE owner_user_id = ANY($1)`,
+      [userIds],
+    );
+    jest.restoreAllMocks();
+  });
+
+  type Seeded = Tenant & { readonly oai: string; readonly ant: string; readonly or: string };
+  /** A tenant whose provider display names carry a label unique to this case. */
+  const tenant = async (name: string): Promise<Seeded> => {
+    seq += 1;
+    const label = `ms${String(seq)}-${name}`;
+    const t = await bridgeTenant(h, userIds, label);
+    const seeded = {
+      ...t,
+      oai: `openai-${label}`,
+      ant: `anthropic-${label}`,
+      or: `openrouter-${label}`,
+    };
+    for (const n of [seeded.oai, seeded.ant, seeded.or]) names.add(n);
+    for (const s of [t.userId, t.agentId, t.key, ...Object.values(t.providers!)]) secrets.add(s);
+    for (const id of Object.values(t.models)) secrets.add(id);
+    return seeded;
+  };
+
+  const scrape = async (): Promise<string> => (await request(server).get('/metrics')).text;
+  const NONE = { submit: 0, status: 0, results: 0, cancel: 0, list: 0 };
+  const refusals = async (t: Seeded): Promise<Record<string, number>> =>
+    refusalCounts(await scrape(), t.oai);
+  /** The synchronous series: they must never move for a batch seam call. */
+  const syncLines = (text: string): string =>
+    text
+      .split('\n')
+      .filter((l) =>
+        /^polyrouter_(requests_total|request_duration_seconds|upstream_requests_total|upstream_duration_seconds)/.test(
+          l,
+        ),
+      )
+      .join('\n');
+  /** The batch job and item counters, which only the poller's terminal transition moves. */
+  const batchLines = (text: string): string =>
+    text
+      .split('\n')
+      .filter((l) => /^polyrouter_(batches_total|batch_items_total)\{/.test(l))
+      .join('\n');
+  const auth = (t: Tenant): Record<string, string> => ({ Authorization: `Bearer ${t.key}` });
+  const statusOf = async (t: Tenant, id: string): Promise<BatchJobStatus> =>
+    (await jobOf(h, t, id)).status as BatchJobStatus;
+
+  it('a create the provider refuses is counted once, fails its job as before, and moves no batch or synchronous series', async () => {
+    const t = await tenant('create');
+    const before = await scrape();
+
+    const tier = await addTier(h, t, { tier: 't-ms-create', shape: 'oai', model: 'ms-create429' });
+    const bridged = await bridgePost(
+      server,
+      t,
+      'openai',
+      wire('openai', tier.tier),
+      SUBMISSION_HOLD,
+    );
+    expect(bridged.status).toBe(429);
+    await addTier(h, t, { tier: 't-ms-v1', shape: 'oai', model: 'ms-v1-create429' });
+    expect((await submitV1(server, t, 'ms-v1-create429')).status).toBe(429);
+
+    const after = await scrape();
+    expect(refusalCounts(after, t.oai)).toEqual({ ...NONE, submit: 2 });
+    const jobs = await jobsOf(h, t);
+    expect(jobs).toHaveLength(2);
+    for (const job of jobs) {
+      expect(job).toMatchObject({ status: 'failed', errorKind: 'rate_limit' });
+      // The adapter deleted each rejected create's file, and that delete is no series.
+      expect(deletesOf(h, uploadOf(h, job.id)!.fileId)).toHaveLength(1);
+    }
+    expect(cleanupCounts(after, t.oai)).toEqual({
+      deleted: 0,
+      already_gone: 0,
+      failed: 0,
+      skipped: 0,
+    });
+    // The job never became terminal through the poller, and no request was a served one.
+    expect(batchLines(after)).toBe(batchLines(before));
+    expect(syncLines(after)).toBe(syncLines(before));
+  });
+
+  it('a create refused for any other reason raises nothing', async () => {
+    const t = await tenant('other-create');
+    for (const marker of ['create529', 'create400']) {
+      const tier = await addTier(h, t, {
+        tier: `t-ms-${marker}`,
+        shape: 'oai',
+        model: `ms-${marker}`,
+      });
+      const res = await bridgePost(server, t, 'openai', wire('openai', tier.tier), SUBMISSION_HOLD);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+    }
+    expect(await refusals(t)).toEqual(NONE);
+  });
+
+  it('a refused poll is counted under op=status, the job stays non-terminal, and the next sweep polls it again', async () => {
+    const t = await tenant('poll');
+    const id = await v1Job(h, server, t, 'oai', 'ms-poll-model');
+    const before = await scrape();
+
+    h.stub.statusFault = 429;
+    await h.poller!.sweep();
+    const refused = await scrape();
+    expect(refusalCounts(refused, t.oai)).toEqual({ ...NONE, status: 1 });
+    expect(isBatchJobTerminal(await statusOf(t, id))).toBe(false);
+    expect(batchLines(refused)).toBe(batchLines(before));
+    expect(syncLines(refused)).toBe(syncLines(before));
+
+    // The provider answers again: the same job is polled afresh and goes on to its end.
+    h.stub.statusFault = null;
+    completeStubBatch(await stubOf(h, t, id));
+    expect(await untilTerminal(h, t, id)).toMatchObject({ status: 'completed' });
+    expect(await refusals(t)).toEqual({ ...NONE, status: 1 });
+  });
+
+  it('a refused results, cancel or list is counted under its own op', async () => {
+    const t = await tenant('ops');
+    const before = await scrape();
+
+    const done = await v1Job(h, server, t, 'oai', 'ms-ops-results');
+    await settle(h, t, done);
+    h.stub.resultsFault = 429;
+    await request(server).get(`/v1/batches/${done}/results`).set(auth(t));
+    h.stub.resultsFault = null;
+    expect(await refusals(t)).toEqual({ ...NONE, results: 1 });
+
+    const live = await v1Job(h, server, t, 'oai', 'ms-ops-cancel');
+    h.stub.cancelFault = 429;
+    await request(server).post(`/v1/batches/${live}/cancel`).set(auth(t));
+    h.stub.cancelFault = null;
+    expect(await refusals(t)).toEqual({ ...NONE, results: 1, cancel: 1 });
+
+    // A lost submission is reconciled by listing the provider's batches.
+    await addTier(h, t, { tier: 't-ms-lost', shape: 'oai', model: 'ms-ops-createlost' });
+    expect((await submitV1(server, t, 'ms-ops-createlost')).status).toBe(503);
+    const lost = (await jobsOf(h, t)).find((j) => j.upstreamBatchId === null)!;
+    await backdate(h, lost.id, SUBMITTING_GRACE_MS + 60_000);
+    await sweepAll(h);
+    expect(await statusOf(t, lost.id)).toBe('submission_unknown');
+    h.stub.listFault = 429;
+    await sweepAll(h);
+    h.stub.listFault = null;
+    expect(await statusOf(t, lost.id)).toBe('submission_unknown');
+    expect(await refusals(t)).toEqual({ ...NONE, results: 1, cancel: 1, list: 1 });
+
+    // None of the three touched the synchronous series or fed a terminal-job counter.
+    const after = await scrape();
+    expect(syncLines(after)).toBe(syncLines(before));
+  });
+
+  it.each([
+    { what: 'a 401', fault: 401 as const },
+    { what: 'a 500', fault: 500 as const },
+    { what: 'a malformed body', fault: 'malformed' as const },
+    { what: 'a timeout', fault: 'hang' as const },
+  ])(
+    '$what from the provider raises nothing',
+    async ({ fault }) => {
+      const t = await tenant('quiet');
+      const id = await v1Job(h, server, t, 'oai', 'ms-quiet-model');
+      // The poller's call is bounded by the provider's own first-byte timeout (1 s at least).
+      if (fault === 'hang') {
+        await h.pool.query(`UPDATE provider SET first_byte_timeout_ms = 1000 WHERE id = $1`, [
+          t.providers!.oai,
+        ]);
+      }
+      h.stub.statusFault = fault;
+      await h.poller!.sweep();
+      expect(await refusals(t)).toEqual(NONE);
+      expect(await jobOf(h, t, id)).toBeDefined();
+    },
+    30_000,
+  );
+
+  it('states in its help text that a refusal of any cause is counted', async () => {
+    const text = await scrape();
+    const help = text.split('\n').find((l) => l.startsWith(`# HELP ${REFUSALS} `)) ?? '';
+    expect(help).toMatch(/ANY cause/);
+    expect(help).toMatch(/request_log/);
+  });
+
+  it('a completed job, a 404 delete, a failing delete and a skipped job each raise their outcome once', async () => {
+    const t = await tenant('cleanup');
+    const before = await scrape();
+    for (const mode of ['ok', 'gone', 'fail'] as const) {
+      h.stub.fileDelete = mode;
+      await settle(h, t, await v1Job(h, server, t, 'oai', `ms-clean-${mode}`));
+    }
+    h.stub.fileDelete = 'ok';
+    await settle(h, t, await v1Job(h, server, t, 'ant', 'ms-clean-ant'));
+
+    // Once per terminal job: later sweeps of those same terminal rows add nothing.
+    for (let i = 0; i < 2; i += 1) await sweepAll(h);
+    const text = await scrape();
+    expect(cleanupCounts(text, t.oai)).toEqual({
+      deleted: 1,
+      already_gone: 1,
+      failed: 1,
+      skipped: 0,
+    });
+    expect(cleanupCounts(text, t.ant)).toEqual({
+      deleted: 0,
+      already_gone: 0,
+      failed: 0,
+      skipped: 1,
+    });
+    // The synchronous series did not move for any of it.
+    expect(syncLines(text)).toBe(syncLines(before));
+  }, 60_000);
+
+  it('no refusal or cleanup series carries an owner, agent, job, provider, model or file id, a key or a digest', async () => {
+    const owners = [await tenant('ids-a'), await tenant('ids-b')];
+    for (const t of owners) {
+      // A bridged job and a /v1/batches job to completion (a delete each), an Anthropic job (a
+      // skip), a refused create and a refused poll.
+      const bridged = await liveJob(h, server, t, `ms-ids-${t.userId.slice(0, 8)}`, {
+        shape: 'oai',
+      });
+      await settle(h, t, bridged.job.id);
+      await settle(h, t, await v1Job(h, server, t, 'oai', `ms-ids-v1-${t.userId.slice(0, 8)}`));
+      await settle(h, t, await v1Job(h, server, t, 'ant', `ms-ids-ant-${t.userId.slice(0, 8)}`));
+      await addTier(h, t, {
+        tier: `t-ms-r-${t.userId.slice(0, 8)}`,
+        shape: 'oai',
+        model: 'ms-r-create429',
+      });
+      expect((await submitV1(server, t, 'ms-r-create429')).status).toBe(429);
+      await v1Job(h, server, t, 'oai', `ms-ids-live-${t.userId.slice(0, 8)}`);
+      h.stub.statusFault = 429;
+      await h.poller!.sweep();
+      h.stub.statusFault = null;
+    }
+    const rows = await h.pool.query<{ id: string; key: string | null; up: string | null }>(
+      `SELECT id, bridge_key AS key, upstream_batch_id AS up FROM batch_job WHERE owner_user_id = ANY($1)`,
+      [owners.map((o) => o.userId)],
+    );
+    for (const r of rows.rows) for (const v of [r.id, r.key, r.up]) if (v !== null) secrets.add(v);
+    for (const u of h.stub.uploads) secrets.add(u.fileId);
+
+    const text = await scrape();
+    const lines = text
+      .split('\n')
+      .filter((l) => l.startsWith(`${REFUSALS}{`) || l.startsWith(`${CLEANUP}{`));
+    // Both series, for both owners, were exercised.
+    expect(lines.length).toBeGreaterThanOrEqual(8);
+    for (const line of lines) {
+      expect(line).toMatch(
+        /^polyrouter_batch_(provider_refusals_total\{provider="[^"]+",op="(?:submit|status|results|cancel|list)"\}|upstream_cleanup_total\{provider="[^"]+",outcome="(?:deleted|already_gone|failed|skipped)"\}) \d+$/,
+      );
+      expect(names.has(/provider="([^"]+)"/.exec(line)![1]!)).toBe(true);
+    }
+    const dump = lines.join('\n');
+    expect(secrets.size).toBeGreaterThan(40);
+    for (const secret of secrets) expect(dump).not.toContain(secret);
   }, 120_000);
 });

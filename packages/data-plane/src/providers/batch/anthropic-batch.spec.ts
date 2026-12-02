@@ -504,6 +504,33 @@ describe('Anthropic batch adapter — beta header values (add-bridge-cache-polic
   });
 });
 
+describe('Anthropic batch adapter — the OpenAI file-plane hints (add-batch-admission-limits)', () => {
+  it('ignores all four: the create is what it was, and no file call exists', async () => {
+    const input = { items, model: 'claude-sonnet-4-5', jobId: 'job-1' };
+    const plain = build(() => jsonResponse(create.response));
+    await plain.batch.submit(input);
+    const withHints = build(() => jsonResponse(create.response));
+    const failures: string[] = [];
+    await withHints.batch.submit({
+      ...input,
+      inputExpiresAfterS: 172_800,
+      outputExpiresAfterS: 172_800,
+      rejectedDeleteTimeoutMs: 5_000,
+      onInputDeleteFailure: (c) => failures.push(c),
+    });
+
+    expect(withHints.calls.map((c) => c.url)).toEqual([BATCHES]);
+    expect(withHints.calls[0]!.init.method).toBe('POST');
+    expect(withHints.calls[0]!.init.headers).toEqual(plain.calls[0]!.init.headers);
+    expect(await drain(withHints.calls[0]!.init.body)).toBe(await drain(plain.calls[0]!.init.body));
+    expect(failures).toEqual([]);
+  });
+
+  it('declares no deleteInput: the seam has no file plane', () => {
+    expect('deleteInput' in build(() => jsonResponse(create.response)).batch).toBe(false);
+  });
+});
+
 /** Every `user-agent` key (any case) on a recorded call's headers. */
 const uaOf = (h: Record<string, string>): [string, string][] =>
   Object.entries(h).filter(([k]) => k.toLowerCase() === 'user-agent');
@@ -527,5 +554,62 @@ describe('Anthropic batch adapter — User-Agent (outbound-user-agent)', () => {
     }
     expect(calls[0]!.init.headers['Content-Type']).toBe('application/json');
     expect(calls[0]!.init.headers['Idempotency-Key']).toBe('job-1');
+  });
+});
+
+describe('Anthropic batch adapter — a system message inside the conversation (BR-8)', () => {
+  // An Anthropic client's request with a system-role entry in the middle and a trailing one,
+  // each text block carrying a marker: the shape Claude Code sends (probe P-K1) plus a
+  // mid-conversation entry. Only an Anthropic client's request can hold such an entry.
+  const marker = { type: 'ephemeral' };
+  const wire = {
+    model: 'ignored-by-batch',
+    max_tokens: 64,
+    system: [{ type: 'text', text: 'You are a code reviewer.' }],
+    messages: [
+      { role: 'user', content: 'Review the diff.' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'The working tree is clean.', cache_control: marker }],
+      },
+      { role: 'assistant', content: 'Which diff?' },
+      { role: 'user', content: 'The last one.' },
+      { role: 'system', content: [{ type: 'text', text: 'Be brief.', cache_control: marker }] },
+    ],
+  };
+  const request = anthropicAdapter.requestIn(wire);
+
+  it('carries the entry onto the item as role system with its marker, as the synchronous path does', async () => {
+    const { batch, calls } = build(() => jsonResponse(create.response));
+    await batch.submit({
+      items: [{ customId: 'req-1', request }],
+      model: 'claude-sonnet-5-5',
+      jobId: 'job-1',
+    });
+    const sent = JSON.parse(await drain(calls[0]!.init.body)) as {
+      requests: Array<{ custom_id: string; params: { messages: { role: string }[] } }>;
+    };
+    const params = sent.requests[0]!.params;
+    // The item's messages are the synchronous serialization of the same request...
+    const sync = anthropicAdapter.requestOut({ ...request, model: 'claude-sonnet-5-5' }) as {
+      messages: unknown;
+    };
+    expect(params.messages).toEqual(sync.messages);
+    // ...stated literally too: role system where the client sent it, never an assistant turn.
+    expect(params.messages.map((m) => m.role)).toEqual([
+      'user',
+      'system',
+      'assistant',
+      'user',
+      'system',
+    ]);
+    expect(params.messages[1]).toEqual({
+      role: 'system',
+      content: [{ type: 'text', text: 'The working tree is clean.', cache_control: marker }],
+    });
+    expect(params.messages.at(-1)).toEqual({
+      role: 'system',
+      content: [{ type: 'text', text: 'Be brief.', cache_control: marker }],
+    });
   });
 });

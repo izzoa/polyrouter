@@ -133,7 +133,10 @@ export const BRIDGE_RECIPES: Readonly<Record<BridgeRecipeId, BridgeRecipe>> = {
       'Don’t set API_TIMEOUT_MS=0. It fails every request before 2.1.305, and a 50-second hold doesn’t need it.',
       'Don’t set a fallback model, and keep prompt caching on.',
     ],
-    notes: ['Needs Claude Code 2.1.311 or later, the first version that follows x-should-retry.'],
+    notes: [
+      'Needs Claude Code 2.1.311 or later, the first version that follows x-should-retry.',
+      'To keep a five-minute cache setting (FORCE_PROMPT_CACHING_5M or CLAUDE_CODE_PROMPT_CACHE_TTL=5m) on a tier set to 1h, add x-polyrouter-cache-ttl: keep on its own line of ANTHROPIC_CUSTOM_HEADERS. That variable is one value, so keep the hold line that is already there.',
+    ],
   },
   openai_sdk: {
     id: 'openai_sdk',

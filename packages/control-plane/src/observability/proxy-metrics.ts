@@ -54,9 +54,25 @@ export type BridgeOutcome =
   | 'refused'
   | 'capacity';
 
+/** The five batch-seam methods whose rate-limit answers are counted: the ONLY `op` values of
+ * `polyrouter_batch_provider_refusals_total` (add-batch-admission-limits, design D15). They are
+ * the seam's own method names, which are also the `upstream.batch` span's `polyrouter.batch.op`
+ * values, so an operator learns one vocabulary. A cleanup `deleteInput` is a span too, but never
+ * one of these: it has no value here. */
+export const BATCH_SEAM_OPS = ['submit', 'status', 'results', 'cancel', 'list'] as const;
+export type BatchSeamOp = (typeof BATCH_SEAM_OPS)[number];
+
+/** How one terminal job's input-file cleanup ended: the ONLY `outcome` values of
+ * `polyrouter_batch_upstream_cleanup_total`. `skipped` is a job with nothing provably its own to
+ * delete (no upstream id, an unverified echo, a seam with no delete, a removed provider). */
+export const BATCH_CLEANUP_OUTCOMES = ['deleted', 'already_gone', 'failed', 'skipped'] as const;
+export type BatchCleanupOutcome = (typeof BATCH_CLEANUP_OUTCOMES)[number];
+
 /** What the bridge cache policy did with one bridged submission (add-bridge-cache-policy D15):
  * the ONLY label of `polyrouter_bridge_cache_policy_total`. One per submission on a `1h` tier
- * that reaches the policy step, plus `refused_layout` for a layout refusal on any tier. */
+ * that reaches the policy step, plus `refused_layout` for a layout refusal on any tier.
+ * `kept_by_request` (add-batch-admission-limits D17, H-F1) is a request that kept its own
+ * lifetimes because it carried `x-polyrouter-cache-ttl: keep`; the header's value is on no label. */
 export const BRIDGE_CACHE_POLICY_OUTCOMES = [
   'applied',
   'unchanged',
@@ -66,6 +82,7 @@ export const BRIDGE_CACHE_POLICY_OUTCOMES = [
   'refused_layout',
   'policy_invalid_fallback',
   'not_offered',
+  'kept_by_request',
 ] as const;
 export type BridgeCachePolicyOutcome = (typeof BRIDGE_CACHE_POLICY_OUTCOMES)[number];
 
@@ -195,6 +212,25 @@ export class ProxyMetrics {
     labelNames: ['outcome'] as const,
     registers: [this.registry],
   });
+  /** Rate-limit answers at the batch seam (add-batch-admission-limits D15): the evidence signal for
+   * whether an admission gate is worth building. Counted at the seam, by STATUS, so the cause is
+   * not known here and the help text says so. Never `requests_total` or the upstream series: a
+   * batch call is not a request the router served. Labelled by the provider's display name and
+   * the seam's method name, never an id. */
+  private readonly batchProviderRefusals = new Counter({
+    name: 'polyrouter_batch_provider_refusals_total',
+    help: 'Batch-seam calls a provider refused with a rate-limit answer of ANY cause (a monthly spend cap or a billing quota is counted too; the bridged request_log row stated reason tells them apart), by provider and op: submit, status, results, cancel, list',
+    labelNames: ['provider', 'op'] as const,
+    registers: [this.registry],
+  });
+  /** Terminal-job input-file cleanups (add-batch-admission-limits D15), once per terminal job. The
+   * delete the adapter makes after a rejected create has no metrics access and is log-only. */
+  private readonly batchUpstreamCleanup = new Counter({
+    name: 'polyrouter_batch_upstream_cleanup_total',
+    help: 'Terminal batch jobs whose provider-side input file was cleaned up, by provider and outcome: deleted, already_gone, failed, skipped',
+    labelNames: ['provider', 'outcome'] as const,
+    registers: [this.registry],
+  });
   private readonly bridgeOpenJobs = new Gauge({
     name: 'polyrouter_bridge_open_jobs',
     help: 'Non-terminal bridged jobs observed by the most recent bridged poll-lane sweep',
@@ -244,7 +280,7 @@ export class ProxyMetrics {
    * from a closed list. No tenant, agent, tier, model, job or digest rides either. */
   private readonly bridgeCachePolicy = new Counter({
     name: 'polyrouter_bridge_cache_policy_total',
-    help: 'Bridge cache-policy decisions: applied, unchanged, no_markers, degraded_no_rate, below_minimum, refused_layout, policy_invalid_fallback, not_offered',
+    help: 'Bridge cache-policy decisions: applied, unchanged, no_markers, degraded_no_rate, below_minimum, refused_layout, policy_invalid_fallback, not_offered, kept_by_request (a request that kept its own lifetimes because it carried x-polyrouter-cache-ttl: keep)',
     labelNames: ['outcome'] as const,
     registers: [this.registry],
   });
@@ -364,6 +400,17 @@ export class ProxyMetrics {
    * router served, and it must never enter the synchronous latency histogram. */
   recordBatchItem(provider: string, status: string): void {
     this.safe(() => this.batchItems.inc({ provider, status }));
+  }
+
+  /** One batch-seam call the provider refused with a rate-limit answer, whatever its cause
+   * (add-batch-admission-limits D15). */
+  recordBatchProviderRefusal(provider: string, op: BatchSeamOp): void {
+    this.safe(() => this.batchProviderRefusals.inc({ provider, op }));
+  }
+
+  /** How one terminal job's provider-side input file ended up, once per terminal job. */
+  recordBatchUpstreamCleanup(provider: string, outcome: BatchCleanupOutcome): void {
+    this.safe(() => this.batchUpstreamCleanup.inc({ provider, outcome }));
   }
 
   /** One bridge event (add-batch-bridge D19), counted when it happens. */

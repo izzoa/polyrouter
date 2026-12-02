@@ -82,7 +82,9 @@ describe('extractSemanticInput v1 (goldens)', () => {
 
   it('never emits more than totalChars', () => {
     const ir = req({
-      messages: Array.from({ length: 20 }, (_, i) => user(`message number ${String(i)} padded out`)),
+      messages: Array.from({ length: 20 }, (_, i) =>
+        user(`message number ${String(i)} padded out`),
+      ),
     });
     expect(extractSemanticInput(ir, { totalChars: 120 }).length).toBeLessThanOrEqual(120);
   });
@@ -112,5 +114,39 @@ describe('extractSemanticInput v1 (goldens)', () => {
     // Does not hang / allocate unboundedly; output is capped.
     const out = extractSemanticInput(many, { totalChars: 200 });
     expect(out.length).toBeLessThanOrEqual(200);
+  });
+});
+
+// BR-8, design D18 R6: a `role: "system"` message inside an Anthropic client's conversation is
+// a message like any other for the extractor (it renders under its own role), while the
+// top-level system prompt stays excluded.
+describe('extractSemanticInput: a system message inside the conversation (BR-8)', () => {
+  const systemMessage = (t: string) => ({ role: 'system' as const, content: [text(t)] });
+
+  it('renders the entry as `system: ...`, in its place among the prior context', () => {
+    const ir = req({
+      system: [text('SYSTEM_SECRET rules')],
+      messages: [
+        user('first question'),
+        systemMessage('the working tree is clean'),
+        assistant('first answer'),
+        user('newest question'),
+      ],
+    });
+    const out = extractSemanticInput(ir, { totalChars: 2000 });
+    expect(out).toBe(
+      'user: newest question\nassistant: first answer\nsystem: the working tree is clean\nuser: first question',
+    );
+    expect(out).not.toContain('SYSTEM_SECRET');
+  });
+
+  it('renders a trailing entry (the shape Claude Code sends) after the newest user turn', () => {
+    const ir = req({ messages: [user('hi'), systemMessage('ctx')] });
+    expect(extractSemanticInput(ir, { totalChars: 2000 })).toBe('user: hi\nsystem: ctx');
+  });
+
+  it('contributes nothing when it has no renderable content', () => {
+    const ir = req({ messages: [user('hi'), { role: 'system', content: [] }] });
+    expect(extractSemanticInput(ir, { totalChars: 2000 })).toBe('user: hi');
   });
 });

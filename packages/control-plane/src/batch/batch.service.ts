@@ -13,6 +13,7 @@ import {
   violatesBatchLimits,
   type BatchAdapter,
   type BatchLimits,
+  type BatchSubmitInput,
   type CacheLevers,
   type NormalizedRequest,
   type ProviderAdapter,
@@ -51,7 +52,11 @@ import { attemptTurnOutcome, concludeTurn, type TurnEndEffects } from '../bridge
 import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-builder';
 import { observeBatch } from '../observability/observe-adapter';
-import type { BridgeCachePolicyOutcome } from '../observability/proxy-metrics';
+import {
+  ProxyMetrics,
+  type BatchSeamOp,
+  type BridgeCachePolicyOutcome,
+} from '../observability/proxy-metrics';
 import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import {
   bridgeError,
@@ -94,6 +99,7 @@ import {
   type BatchConfig,
   type BatchRuntime,
 } from './batch.config';
+import { BATCH_UPSTREAM_RUNTIME, type BatchUpstreamRuntime } from './upstream.config';
 
 /** Lets the transport learn the caller's protocol as soon as the body reveals it
  * (D22), so any later failure renders in the endpoint's envelope. */
@@ -229,6 +235,10 @@ export interface BridgeCacheInputs {
   readonly betaHeaders: readonly string[];
   /** Reports what the policy decided. Synchronous and non-throwing. */
   readonly onOutcome: (outcome: BridgeCachePolicyOutcome) => void;
+  /** The request declared `x-polyrouter-cache-ttl: keep`, so a `1h` tier leaves its markers as
+   * sent (add-batch-admission-limits D17); a boolean, never the header's value. Required, so a
+   * caller that forgets it fails the typecheck instead of defaulting to the upgrade. */
+  readonly requestKeep: boolean;
 }
 
 /**
@@ -305,13 +315,31 @@ export interface BatchListPage {
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
 
 /** A batch seam whose every call is an `upstream.batch` span (add-batch-inference D4; a bridged
- * claim's create is one, add-batch-bridge D19). The seam is absent for a provider with none. */
-function spanned(batch: BatchAdapter, provider: string): BatchAdapter;
-function spanned(batch: BatchAdapter | undefined, provider: string): BatchAdapter | undefined;
-function spanned(batch: BatchAdapter | undefined, provider: string): BatchAdapter | undefined {
+ * claim's create is one, add-batch-bridge D19). The seam is absent for a provider with none.
+ * `onRefusal` hears each call the provider answers with a rate limit, by the seam's own method
+ * name (add-batch-admission-limits D15). */
+function spanned(
+  batch: BatchAdapter,
+  provider: string,
+  onRefusal?: (op: BatchSeamOp) => void,
+): BatchAdapter;
+function spanned(
+  batch: BatchAdapter | undefined,
+  provider: string,
+  onRefusal?: (op: BatchSeamOp) => void,
+): BatchAdapter | undefined;
+function spanned(
+  batch: BatchAdapter | undefined,
+  provider: string,
+  onRefusal?: (op: BatchSeamOp) => void,
+): BatchAdapter | undefined {
   return batch === undefined
     ? undefined
-    : observeBatch(batch, { provider, clientAborted: () => false });
+    : observeBatch(batch, {
+        provider,
+        clientAborted: () => false,
+        ...(onRefusal !== undefined ? { onRefusal } : {}),
+      });
 }
 
 /** A rejected create, as the walk and the turn's end judge it. */
@@ -421,6 +449,13 @@ export class BatchService {
     // The wake the bridge's waiters subscribe to (design D12). Optional: a surface assembled
     // without the bridge publishes to nobody, exactly as before.
     @Optional() @Inject(BRIDGE_WAKE_BUS) private readonly wake?: BridgeWakeBus,
+    // What polyrouter asks OpenAI to keep of a job (add-batch-admission-limits D11, D12, D14).
+    // Optional: a surface assembled without it sends exactly the bytes it sent before.
+    @Optional()
+    @Inject(BATCH_UPSTREAM_RUNTIME)
+    private readonly upstream?: BatchUpstreamRuntime,
+    // The registry the refusal counter lives in (D15). Optional: without it nothing is counted.
+    @Optional() private readonly metrics?: ProxyMetrics,
   ) {
     // The SAME builder the request path uses (D4) — credentials, OAuth, SSRF,
     // quirks and bounds resolve identically for a batch.
@@ -647,6 +682,7 @@ export class BatchService {
       promptCacheKey: bridged.cache.cacheKey,
       chars: input.chars,
       externalModelId: target.model.externalModelId,
+      requestKeep: bridged.cache.requestKeep,
     });
     if ('kind' in step) {
       // Refused before any row, reservation or upstream call. Only a claim's refusal reaches a
@@ -988,6 +1024,7 @@ export class BatchService {
           ...(bridge !== undefined && row.cacheTtl === '1h' && bridge.cache.betaHeaders.length > 0
             ? { betaHeaders: bridge.cache.betaHeaders }
             : {}),
+          ...this.retentionInput(row.id, bridge !== undefined),
         },
         opts.signal !== undefined ? { signal: opts.signal } : undefined,
       );
@@ -1061,6 +1098,45 @@ export class BatchService {
       },
     );
     return updated ?? row;
+  }
+
+  /**
+   * What the create asks the provider to keep of the job's files (add-batch-admission-limits D11,
+   * D12), as the plain numbers `BatchSubmitInput` carries; only the OpenAI seam writes them, and a
+   * seam with no file plane ignores them. Each is absent when its knob is `0` (the provider's own
+   * default applies) and all are absent without the runtime, so such a create is the bytes sent
+   * before this change.
+   *
+   * - The input file's expiry, for every job.
+   * - The output file's expiry, for a BRIDGED job only: a `/v1/batches` caller expects its results
+   *   for as long as the provider keeps them.
+   * - The bound on the one delete after a rejected create, and the logging hook for its failure,
+   *   when the delete is on. The hook gets an error class only, and logs it by job id.
+   */
+  private retentionInput(
+    jobId: string,
+    bridged: boolean,
+  ): Pick<
+    BatchSubmitInput,
+    | 'inputExpiresAfterS'
+    | 'outputExpiresAfterS'
+    | 'rejectedDeleteTimeoutMs'
+    | 'onInputDeleteFailure'
+  > {
+    const rt = this.upstream;
+    if (rt === undefined) return {};
+    return {
+      ...(rt.inputExpiresS > 0 ? { inputExpiresAfterS: rt.inputExpiresS } : {}),
+      ...(bridged && rt.outputExpiresS > 0 ? { outputExpiresAfterS: rt.outputExpiresS } : {}),
+      ...(rt.deleteInputFile
+        ? {
+            rejectedDeleteTimeoutMs: rt.cleanupTimeoutMs,
+            onInputDeleteFailure: (errorClass: string): void => {
+              this.logger.warn(`batch ${jobId} uploaded input file not deleted (${errorClass})`);
+            },
+          }
+        : {}),
+    };
   }
 
   /**
@@ -1332,7 +1408,7 @@ export class BatchService {
       model,
       models,
       adapter,
-      batch: spanned(adapter.batch, provider.name),
+      batch: spanned(adapter.batch, provider.name, this.refusalSink(provider.name)),
       entries: tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []),
     };
   }
@@ -1511,7 +1587,15 @@ export class BatchService {
     }
     const adapter = this.factory(config, { batchPurpose: 'servicing' });
     if (adapter.batch === undefined) throw batchError('batch_not_supported');
-    return spanned(adapter.batch, provider.name);
+    return spanned(adapter.batch, provider.name, this.refusalSink(provider.name));
+  }
+
+  /** What a seam call the provider answers with a rate limit is counted by (D15), or nothing
+   * without the registry. The provider label is the provider's display name. */
+  private refusalSink(provider: string): ((op: BatchSeamOp) => void) | undefined {
+    return this.metrics === undefined
+      ? undefined
+      : (op) => this.metrics?.recordBatchProviderRefusal(provider, op);
   }
 
   /**

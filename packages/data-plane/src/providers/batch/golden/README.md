@@ -24,6 +24,12 @@ Hand-authored to the published documentation as of 2026-09:
   the eight-value status enum, `{total, completed, failed}` counts, results split
   across `output_file_id` and `error_file_id`, and NO output expiry unless one is
   requested at create time — hence a null retention deadline).
+  add-batch-admission-limits adds the file plane's retention: the upload may carry the
+  creation-anchored `expires_after[anchor]` / `expires_after[seconds]` text parts (the encoding of the
+  reference's own `curl` example for `POST /v1/files`, retrieved 2026-11-26), pinned inline in
+  `openai-batch.spec.ts` against the literal multipart envelope, and `file-delete.json` pins the
+  reference's response to `DELETE /v1/files/{id}`. The fixtures above are the unchanged baseline: a
+  request without the new hints is byte-identical to them.
 
 `anthropic/results-cache-split.json` (add-batch-cache-pricing) holds one `succeeded` line whose
 usage carries the `cache_creation` TTL split, pinning that the outcome's usage keeps the 1-hour

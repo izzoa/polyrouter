@@ -2,6 +2,7 @@
 // protocol. These goldens PIN the implemented wire shape (field names are
 // verify-at-implementation against the live backend, task 6.2).
 import { createResponsesAdapter } from './responses';
+import { anthropicAdapter } from './anthropic';
 import { fromChunks } from './stream';
 import type { NormalizedRequest, NormalizedStreamEvent } from './ir';
 
@@ -113,6 +114,94 @@ describe('openai_responses — request out (golden)', () => {
       { type: 'function_call', call_id: 'call_abc', name: 'get_time', arguments: '{"tz":"UTC"}' },
       { type: 'function_call_output', call_id: 'call_abc', output: '12:00' },
     ]);
+  });
+});
+
+describe('openai_responses — a system message inside an Anthropic conversation (BR-8)', () => {
+  const marker = { type: 'ephemeral' };
+  const antWire = (messages: unknown[], system?: unknown): unknown => ({
+    model: 'claude-sonnet-4-5',
+    max_tokens: 64,
+    ...(system !== undefined ? { system } : {}),
+    messages,
+  });
+  const inputOf = (wire: unknown): Record<string, unknown>[] =>
+    (adapter.requestOut(anthropicAdapter.requestIn(wire)) as { input: Record<string, unknown>[] })
+      .input;
+
+  // The request of the OpenAI Chat tests: a system-role entry in the middle, its text
+  // block carrying a marker.
+  const middle = antWire([
+    { role: 'user', content: 'first' },
+    {
+      role: 'system',
+      content: [{ type: 'text', text: 'remember the date', cache_control: marker }],
+    },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'second' },
+  ]);
+
+  it('is a developer message item with input_text parts, in its place among the other items', () => {
+    expect(inputOf(middle)).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] },
+      {
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'remember the date' }],
+      },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'second' }] },
+    ]);
+    // there is no cache marker on this wire
+    expect(JSON.stringify(inputOf(middle))).not.toContain('cache_control');
+  });
+
+  it('a system entry with no text block (image-only, tool-only) produces no item', () => {
+    for (const content of [
+      [{ type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } }],
+      [{ type: 'tool_use', id: 't1', name: 'Read', input: { path: 'a' } }],
+    ]) {
+      const items = inputOf(
+        antWire([
+          { role: 'user', content: 'first' },
+          { role: 'system', content },
+          { role: 'assistant', content: 'ok' },
+        ]),
+      );
+      expect(items.map((i) => i.role)).toEqual(['user', 'assistant']);
+    }
+  });
+
+  it('keeps the system-prompt handling and the order of the other items', () => {
+    const wire = adapter.requestOut(
+      anthropicAdapter.requestIn(
+        antWire(
+          [
+            { role: 'user', content: 'first' },
+            { role: 'system', content: 'remember the date' },
+          ],
+          [
+            { type: 'text', text: 'block one' },
+            { type: 'text', text: 'block two' },
+          ],
+        ),
+      ),
+    ) as { instructions?: string; input: Record<string, unknown>[] };
+    expect(wire.instructions).toBeUndefined();
+    // the two system-prompt developer items lead, then the conversation in its own order
+    expect(wire.input.map((i) => i.role)).toEqual(['developer', 'developer', 'user', 'developer']);
+    expect(wire.input[3]).toEqual({
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'remember the date' }],
+    });
+    // a single-block system prompt still becomes `instructions`
+    const single = adapter.requestOut(
+      anthropicAdapter.requestIn(
+        antWire([{ role: 'user', content: 'first' }], [{ type: 'text', text: 'be terse' }]),
+      ),
+    ) as { instructions?: string };
+    expect(single.instructions).toBe('be terse');
   });
 });
 

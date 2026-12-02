@@ -233,6 +233,23 @@ function requestIn(wireInput: unknown): NormalizedRequest {
       if (trailing.length > 0) messages.push({ role: 'user', content: trailing });
       continue;
     }
+    if (msg.role === 'system') {
+      // A system message the client placed inside its conversation (Anthropic's
+      // mid-conversation system message): carried in place with its text and markers.
+      // An entry with no block the IR can carry (empty, effort-only, tool-only) is
+      // skipped, never emitted empty. A turn-scoped `clear_at`, a message-level
+      // `output_config` and `tool_addition`/`tool_removal` blocks are never read, so they
+      // stay documented drops (golden README), exactly as before this role existed.
+      const content = antContentToBlocks(msg.content);
+      if (content.length > 0) messages.push({ role: 'system', content });
+      continue;
+    }
+    if (msg.role !== 'user' && msg.role !== 'assistant') {
+      // A role the wire does not define was once copied through and left as an
+      // `assistant` turn on the way out. It is a malformed request now; the proxy
+      // answers its generic 400 (the role is untrusted, so the message names none).
+      throw new SerializationError('anthropic: a message role must be user, assistant or system');
+    }
     messages.push({ role: msg.role, content: antContentToBlocks(msg.content) });
   }
 
@@ -311,9 +328,25 @@ function requestOut(ir: NormalizedRequest, options: AnthropicAdapterOptions): An
     } else if (m.role === 'user') {
       messages.push({ role: 'user', content: m.content.map(irBlockToAnt) });
       i += 1;
-    } else {
+    } else if (m.role === 'system') {
+      // Native on this wire, in place and always a block array so a text marker keeps
+      // its position. An entry with nothing in it is skipped, never emitted empty. A
+      // tool run before it is already grouped above, so `[assistant(tool_use), tool,
+      // system]` goes out as `[assistant, user(tool_result), system]`.
+      if (m.content.length > 0) {
+        messages.push({ role: 'system', content: m.content.map(irBlockToAnt) });
+      }
+      i += 1;
+    } else if (m.role === 'assistant') {
       messages.push({ role: 'assistant', content: m.content.map(irBlockToAnt) });
       i += 1;
+    } else {
+      // Exhaustive: a role added to the IR fails this assignment at type-check time
+      // instead of being re-roled to `assistant` (the old catch-all `else`).
+      const unsupported: never = m.role;
+      throw new SerializationError(
+        `anthropic: cannot serialize a message with role ${String(unsupported)}`,
+      );
     }
   }
 

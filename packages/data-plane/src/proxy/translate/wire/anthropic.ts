@@ -29,7 +29,8 @@ export interface AntToolResultBlock {
 export type AntContentBlock = AntTextBlock | AntImageBlock | AntToolUseBlock | AntToolResultBlock;
 
 export interface AntMessage {
-  role: 'user' | 'assistant';
+  /** `'system'` is Anthropic's mid-conversation system message (no beta header). */
+  role: 'user' | 'assistant' | 'system';
   content: string | AntContentBlock[];
 }
 

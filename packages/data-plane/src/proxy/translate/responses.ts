@@ -26,6 +26,7 @@ import type {
   NormalizedStopReason,
   NormalizedStreamEvent,
   NormalizedUsage,
+  Role,
   ToolUseBlock,
 } from './ir';
 import type { AdapterQuirks, UpstreamProtocolAdapter } from './adapter';
@@ -51,7 +52,9 @@ function imagePartOut(b: Extract<ContentBlock, { type: 'image' }>): Rec {
   };
 }
 
-function contentPartsOut(blocks: readonly ContentBlock[], role: 'user' | 'assistant'): Rec[] {
+/** Message content parts for a non-tool role. Only an assistant turn speaks `output_text`;
+ * `user` and the mid-conversation `system` role both carry `input_text`. */
+function contentPartsOut(blocks: readonly ContentBlock[], role: Exclude<Role, 'tool'>): Rec[] {
   const parts: Rec[] = [];
   for (const b of blocks) {
     if (b.type === 'text') {
@@ -121,6 +124,19 @@ function requestOut(ir: NormalizedRequest): unknown {
           });
         }
       }
+      continue;
+    }
+    if (m.role === 'system') {
+      // A system message the client placed inside its (Anthropic) conversation becomes a
+      // `developer` message item in its place, `input_text` parts only (the module already
+      // speaks `developer` for a multi-block system prompt above). An entry with no text
+      // produces no item. UNVERIFIED live whether the backend takes `developer` or
+      // `system` mid-`input` (probe P-T5).
+      const parts = contentPartsOut(
+        m.content.filter((b) => b.type === 'text'),
+        'system',
+      );
+      if (parts.length > 0) input.push({ type: 'message', role: 'developer', content: parts });
       continue;
     }
     const toolUses = m.content.filter((b): b is ToolUseBlock => b.type === 'tool_use');

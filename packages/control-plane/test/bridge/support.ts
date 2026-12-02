@@ -4,6 +4,7 @@
 // (Postgres, Redis, a stub upstream) wired by `createBatchHarness({ withBridge: true })`.
 import http, { type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { ConsoleLogger, Logger } from '@nestjs/common';
 import {
   isBatchJobTerminal,
   type BatchJobStatus,
@@ -285,7 +286,9 @@ export function rawCall(
   t: Tenant,
   protocol: Protocol,
   body: object,
-  headers: Record<string, string> = {},
+  // An array value is sent as that many header lines, which a repeated header needs (supertest's
+  // `.set` keeps one value per name).
+  headers: Record<string, string | string[]> = {},
 ): RawCall {
   const port = (server as unknown as { address(): AddressInfo | string | null }).address();
   if (port === null || typeof port === 'string') throw new Error('the app is not listening');
@@ -349,6 +352,42 @@ export function rawCall(
   });
   req.end(payload);
   return { head, done, snapshot, abort: () => req.destroy() };
+}
+
+/** Every log method a `Logger` or the console exposes: a line at ANY level counts, because the
+ * level filter lives below these calls and an operator can turn debug logging on. */
+const LOG_METHODS = ['log', 'warn', 'error', 'debug', 'verbose', 'fatal'] as const;
+
+/**
+ * Collects what the process logs through Nest's `Logger` (instance and static) and the console,
+ * from now until `jest.restoreAllMocks()`. A suite that asserts a value is in no log line calls it
+ * before the traffic and restores in `afterEach`.
+ */
+export function captureLogs(): { lines: string[]; text(): string } {
+  const lines: string[] = [];
+  const keep = (args: unknown[]): void => {
+    lines.push(
+      args
+        .map((a) => {
+          if (typeof a === 'string') return a;
+          try {
+            return JSON.stringify(a, Object.getOwnPropertyNames(a as object));
+          } catch {
+            return String(a);
+          }
+        })
+        .join(' '),
+    );
+  };
+  for (const m of LOG_METHODS) {
+    jest.spyOn(Logger.prototype, m).mockImplementation((...a: unknown[]) => keep(a));
+    jest.spyOn(ConsoleLogger.prototype, m).mockImplementation((...a: unknown[]) => keep(a));
+    jest.spyOn(Logger, m).mockImplementation((...a: unknown[]) => keep(a));
+  }
+  for (const m of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+    jest.spyOn(console, m).mockImplementation((...a: unknown[]) => keep(a));
+  }
+  return { lines, text: () => lines.join('\n') };
 }
 
 /** A promise a test settles by hand: the way to hold one step of a request open. */

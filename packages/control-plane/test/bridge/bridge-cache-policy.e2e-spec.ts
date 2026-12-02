@@ -16,6 +16,8 @@ import { BatchService } from '../../src/batch/batch.service';
 import * as cacheStep from '../../src/batch/bridge-cache-step';
 import { bridgedCustomId } from '../../src/batch/bridged-outcome';
 import { BudgetService } from '../../src/budgets/budget-service';
+import { periodInfo } from '../../src/budgets/period';
+import { BRIDGE_CACHE_POLICY_OUTCOMES } from '../../src/observability/proxy-metrics';
 import { BRIDGE_MAP } from '../../src/proxy/proxy-errors';
 import { completeStubBatch, type StubBatch } from '../proxy/stub-upstream';
 import { HEARTBEAT, createBatchHarness, type BatchHarness, type Tenant } from '../batch/harness';
@@ -24,6 +26,7 @@ import {
   SUBMISSION_HOLD,
   addTier,
   bridgeTenant,
+  captureLogs,
   jobOf,
   jobsOf,
   post,
@@ -43,6 +46,9 @@ import { attemptNo, failItem, quickWaiters, succeed } from './walk-support';
 const MARK = { type: 'ephemeral' } as const;
 const FIVE = { type: 'ephemeral', ttl: '5m' } as const;
 const HOUR = { type: 'ephemeral', ttl: '1h' } as const;
+/** The opt-in header (add-batch-admission-limits D17), spelled out: a rename must fail here. */
+const KEEP_HEADER = 'x-polyrouter-cache-ttl';
+const KEEP = { [KEEP_HEADER]: 'keep' } as const;
 
 /** Names every model of this run, so its catalog rows (shared by every run) are its own. */
 const RUN = Math.random().toString(36).slice(2, 8);
@@ -164,9 +170,11 @@ describe('the bridge cache policy over HTTP (add-bridge-cache-policy task 9.4)',
       row?: AnthropicRow | null;
       model?: string;
       shape?: ProviderShape;
+      /** A global `block` budget in USD, so a reservation shows on the counter. */
+      budget?: { amount: number };
     } = {},
   ): Promise<{ t: Tenant; tier: BridgedTier }> {
-    const t = await bridgeTenant(h, userIds, `cp-${label}`);
+    const t = await bridgeTenant(h, userIds, `cp-${label}`, { budget: opts.budget ?? null });
     const row = opts.row === undefined ? RATE : opts.row;
     const tier = await addTier(h, t, {
       tier: `cp-${label}`,
@@ -183,14 +191,30 @@ describe('the bridge cache policy over HTTP (add-bridge-cache-policy task 9.4)',
     await h.port.tiers.update(t.principal, row.id, { bridgeCacheTtl });
   }
 
+  /** One bridged request's answer: `headers` ride beside the submission hold. A header whose
+   * value is a list is sent once per element, which only a raw socket can do. */
+  async function send(
+    t: Tenant,
+    protocol: Protocol,
+    body: Record<string, unknown>,
+    headers: Record<string, string | string[]> = {},
+  ): Promise<{ status: number; headers: Record<string, unknown> }> {
+    const all = { ...SUBMISSION_HOLD, ...headers };
+    if (Object.values(headers).some(Array.isArray)) {
+      return rawCall(server, t, protocol, body, all).done;
+    }
+    return post(server, t, protocol, body, all as Record<string, string>);
+  }
+
   /** One new bridged turn: its job once created, and the item the stub received. */
   async function submit(
     t: Tenant,
     body: Record<string, unknown>,
     protocol: Protocol = 'anthropic',
+    headers: Record<string, string | string[]> = {},
   ): Promise<{ id: string; job: BatchJobRow; item: Record<string, unknown> }> {
     const before = (await jobsOf(h, t)).length;
-    const res = await post(server, t, protocol, body, { ...SUBMISSION_HOLD });
+    const res = await send(t, protocol, body, headers);
     expect(res.status).toBe(429);
     const id = idOf(res)!;
     expect(await jobsOf(h, t)).toHaveLength(before + 1);
@@ -204,9 +228,10 @@ describe('the bridge cache policy over HTTP (add-bridge-cache-policy task 9.4)',
     model: string,
     body: Record<string, unknown>,
     protocol: Protocol = 'anthropic',
+    headers: Record<string, string> = {},
   ): Promise<Record<string, unknown>> {
     const before = h.stub.requests.length;
-    const res = await post(server, t, protocol, { ...body, model });
+    const res = await post(server, t, protocol, { ...body, model }, headers);
     expect(res.status).toBe(200);
     const sent = h.stub.requests.slice(before).find((r) => r.body !== undefined);
     return sent!.body as Record<string, unknown>;
@@ -257,11 +282,13 @@ describe('the bridge cache policy over HTTP (add-bridge-cache-policy task 9.4)',
     t: Tenant,
     model: string,
     bodies: readonly Record<string, unknown>[],
+    headers: Record<string, string> = {},
   ): Promise<BatchJobRow> {
     const res = await request(server)
       .post('/v1/batches')
       .set('Authorization', `Bearer ${t.key}`)
       .set('content-type', 'application/json')
+      .set(headers)
       .send(
         JSON.stringify({
           endpoint: '/v1/messages',
@@ -789,5 +816,588 @@ describe('the bridge cache policy over HTTP (add-bridge-cache-policy task 9.4)',
       cacheWrite1hBasis: null,
       cacheWrite1hBasisUrl: null,
     });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // add-batch-admission-limits tasks 13.9 and 13.10 (design D17): the opt-in header
+  // `x-polyrouter-cache-ttl: keep`. A bridged claim or hop on a one-hour tier whose request carries
+  // it is submitted with the client's markers exactly as sent. It is judged before the rate gate
+  // and the minimum, read by nothing else, no part of a claim's identity, and read per attempt
+  // from the request that submits it.
+  // ---------------------------------------------------------------------------------------------
+
+  /** Names a tenant and model of this case apart from every other. */
+  let sequence = 0;
+  const uniq = (prefix: string): string => `${prefix}-${String((sequence += 1))}`;
+
+  /** The same wire body is new work again: its open claim is released. */
+  const release = (t: Tenant, id: string): Promise<unknown> =>
+    h.port.bridge.closeClaim(t.principal, id);
+
+  /** Claude Code's request on the wire (probe P-K1, Claude Code 2.1.333,
+   * `Plans/bridge-research/cache-ttl-wire.md`): twelve tools, three system blocks and three
+   * default markers, none with a `ttl`, whichever of its two five-minute settings is on. The
+   * markers sit on system blocks 2 and 3 and on the text block of a `role: "system"` message that
+   * is the LAST entry of `messages`, after the `user` turn. The translator carries that entry in
+   * place since add-batch-admission-limits task 14 (it used to send it upstream as `assistant`). */
+  const claudeCode = (model: string, tag: string): Record<string, unknown> => ({
+    model,
+    max_tokens: 64,
+    tools: Array.from({ length: 12 }, (_, i) => ({
+      name: `tool_${String(i)}`,
+      description: `tool ${String(i)}`,
+      input_schema: { type: 'object', properties: {} },
+    })),
+    system: [text(`billing ${tag}`), text(`identity ${tag}`, MARK), text(`rules ${tag}`, MARK)],
+    messages: [
+      { role: 'user', content: [text(`ask ${tag}`)] },
+      { role: 'system', content: [text(`reminder ${tag}`, MARK)] },
+    ],
+  });
+
+  /** Reads the markers of a submitted item and the lifetime its job recorded. */
+  const seenOf = (sent: { item: Record<string, unknown>; job: BatchJobRow }) => ({
+    markers: markersOf(sent.item),
+    cacheTtl: sent.job.cacheTtl,
+  });
+
+  // (1) "Plain markers on a one-hour tier are left as sent".
+  it('leaves plain markers as sent on a one-hour tier when the request says keep, and upgrades the same request without it', async () => {
+    const { t, tier } = await setup('kp-plain');
+    const body = allMarked(tier.tier, 'kept plain', MARK);
+    const sync = await synchronous(t, tier.model, body);
+    const kept = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(JSON.stringify(kept.value.item)).toBe(JSON.stringify(sync));
+    expect(markersOf(kept.value.item)).toEqual([MARK, MARK, MARK, MARK]);
+    expect(JSON.stringify(kept.value.item)).not.toContain('"ttl"');
+    expect(kept.value.job.cacheTtl).toBe('5m');
+    expect(kept.outcomes).toEqual({ kept_by_request: 1 });
+
+    // Its claim released, the same wire body is new work: without the header it is upgraded.
+    await release(t, kept.value.id);
+    const upgraded = await counted(() => submit(t, body));
+    expect(markersOf(upgraded.value.item)).toEqual([HOUR, HOUR, HOUR, HOUR]);
+    expect(upgraded.value.item).toEqual(withHour(sync));
+    expect(upgraded.value.job.cacheTtl).toBe('1h');
+    expect(upgraded.outcomes).toEqual({ applied: 1 });
+  });
+
+  // (2) "The header never shortens a client's own hour".
+  it('never shortens a client’s own hour: the header leaves ttl "1h" as sent', async () => {
+    const { t, tier } = await setup('kp-hour');
+    const body = allMarked(tier.tier, 'own hour', HOUR);
+    const sync = await synchronous(t, tier.model, body);
+    const kept = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(JSON.stringify(kept.value.item)).toBe(JSON.stringify(sync));
+    expect(markersOf(kept.value.item)).toEqual([HOUR, HOUR, HOUR, HOUR]);
+    expect(kept.value.job.cacheTtl).toBe('1h');
+    expect(kept.outcomes).toEqual({ kept_by_request: 1 });
+  });
+
+  // (3) "Claude Code's five-minute settings stay five minutes".
+  it('keeps Claude Code’s five-minute settings five minutes: its three markers with no ttl reach the wire as sent', async () => {
+    const { t, tier } = await setup('kp-cc');
+    const body = claudeCode(tier.tier, 'cc');
+    const sync = await synchronous(t, tier.model, body);
+    expect(markersOf(sync)).toEqual([MARK, MARK, MARK]);
+    const kept = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(markersOf(kept.value.item)).toEqual([MARK, MARK, MARK]);
+    expect(JSON.stringify(kept.value.item)).not.toContain('"ttl"');
+    expect(JSON.stringify(kept.value.item)).toBe(JSON.stringify(sync));
+    // The third marker is on the system-role message that ends `messages`, as the client sent it.
+    expect((kept.value.item['messages'] as Array<{ role: string }>).map((m) => m.role)).toEqual([
+      'user',
+      'system',
+    ]);
+    expect(kept.value.job.cacheTtl).toBe('5m');
+    expect(kept.outcomes).toEqual({ kept_by_request: 1 });
+  });
+
+  // (4) "Any other value reads as absent"; "A repeated header reads as absent".
+  it.each<[string, string | string[]]>([
+    ['1h', '1h'],
+    ['5m', '5m'],
+    ['true', 'true'],
+    ['keeps', 'keeps'],
+    ['keep;x', 'keep;x'],
+    ['an empty value', ''],
+    ['a header sent twice', ['keep', 'keep']],
+  ])(
+    'serves a request whose header is %s as one without it: upgraded, counted applied, never refused or warned about',
+    async (_label, value) => {
+      const logs = captureLogs();
+      const { t, tier } = await setup(uniq('kp-other'));
+      const body = turn(tier.tier, [text('other value', MARK)]);
+      const sent = await counted(() => submit(t, body, 'anthropic', { [KEEP_HEADER]: value }));
+      expect(seenOf(sent.value)).toEqual({ markers: [HOUR], cacheTtl: '1h' });
+      expect(sent.outcomes).toEqual({ applied: 1 });
+      // Nothing about it reached a log line, at any level.
+      expect(logs.lines.filter((l) => l.toLowerCase().includes(KEEP_HEADER))).toEqual([]);
+    },
+  );
+
+  // (5) "The value keep is accepted in any case and with surrounding whitespace".
+  it.each(['Keep', 'KEEP', ' keep '])('reads %j as keep', async (value) => {
+    const { t, tier } = await setup(uniq('kp-case'));
+    const body = turn(tier.tier, [text('any case', MARK)]);
+    const sent = await counted(() => submit(t, body, 'anthropic', { [KEEP_HEADER]: value }));
+    expect(seenOf(sent.value)).toEqual({ markers: [MARK], cacheTtl: '5m' });
+    expect(sent.outcomes).toEqual({ kept_by_request: 1 });
+  });
+
+  // (6) "The header is judged before the rate gate and the minimum".
+  it('judges the header before the rate gate: an unknown 1-hour rate is kept with it and degraded without', async () => {
+    // Priced by the listed twin: a snapshot with no 1-hour rate.
+    const { t, tier } = await setup('kp-norate', { row: null });
+    const body = allMarked(tier.tier, 'kept no rate', MARK);
+    const sync = await synchronous(t, tier.model, body);
+    const kept = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(JSON.stringify(kept.value.item)).toBe(JSON.stringify(sync));
+    expect(kept.value.job).toMatchObject({ cacheTtl: '5m', cacheWrite1hPriceSnapshot: null });
+    expect(kept.outcomes).toEqual({ kept_by_request: 1 });
+
+    await release(t, kept.value.id);
+    const plain = await counted(() => submit(t, body));
+    expect(JSON.stringify(plain.value.item)).toBe(JSON.stringify(sync));
+    expect(plain.outcomes).toEqual({ degraded_no_rate: 1 });
+  });
+
+  it('judges the header before the minimum: a short prompt is kept with it and classified below_minimum without', async () => {
+    // An id under `claude-sonnet-5-5` (minimum 512), with a catalog row of this run's own.
+    const { t, tier } = await setup('kp-min', { model: `claude-sonnet-5-5-cp-${RUN}-kp` });
+    const body = turn(tier.tier, [text('short', MARK)]);
+    const kept = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(seenOf(kept.value)).toEqual({ markers: [MARK], cacheTtl: '5m' });
+    expect(kept.outcomes).toEqual({ kept_by_request: 1 });
+
+    await release(t, kept.value.id);
+    const plain = await counted(() => submit(t, body));
+    expect(seenOf(plain.value)).toEqual({ markers: [HOUR], cacheTtl: '1h' });
+    expect(plain.outcomes).toEqual({ below_minimum: 1 });
+  });
+
+  // (7) "A keep tier ignores the header".
+  it('ignores the header on a keep tier: the same item and the same silence as without it', async () => {
+    const { t, tier } = await setup('kp-keeptier', { ttl: 'keep' });
+    const body = allMarked(tier.tier, 'keep tier', MARK);
+    const sync = await synchronous(t, tier.model, body);
+    const headed = await counted(() => submit(t, body, 'anthropic', KEEP));
+    expect(JSON.stringify(headed.value.item)).toBe(JSON.stringify(sync));
+    expect(headed.value.job.cacheTtl).toBe('5m');
+    expect(headed.outcomes).toEqual({});
+
+    await release(t, headed.value.id);
+    const bare = await counted(() => submit(t, body));
+    expect(bare.value.item).toEqual(headed.value.item);
+    expect(bare.value.job.cacheTtl).toBe('5m');
+    expect(bare.outcomes).toEqual({});
+
+    const own = await counted(() =>
+      submit(t, turn(tier.tier, [text('own hour', HOUR)]), 'anthropic', KEEP),
+    );
+    expect(seenOf(own.value)).toEqual({ markers: [HOUR], cacheTtl: '1h' });
+    expect(own.outcomes).toEqual({});
+  });
+
+  // (7) "A seam without the lifetime lever is still not offered".
+  it.each(['oai', 'or'] as const)(
+    'counts the same not_offered on the %s shape with the header as without it, and offers nothing',
+    async (shape) => {
+      const { t, tier } = await setup(uniq(`kp-seam-${shape}`), { shape, row: null });
+      // Five breakpoints: refused on an Anthropic entry, dropped by this wire.
+      const body = turn(tier.tier, five(shape));
+      const sync = await synchronous(t, tier.model, body);
+      const headed = await counted(() => submit(t, body, 'anthropic', KEEP));
+      expect(headed.outcomes).toEqual({ not_offered: 1 });
+      expect(seenOf(headed.value)).toEqual({ markers: [], cacheTtl: null });
+      expect(headed.value.item['messages']).toEqual(sync['messages']);
+
+      await release(t, headed.value.id);
+      const bare = await counted(() => submit(t, body));
+      expect(bare.outcomes).toEqual({ not_offered: 1 });
+      expect(bare.value.item).toEqual(headed.value.item);
+    },
+  );
+
+  // (7) "A /v1/batches item, the synchronous path, an attach and a redelivery never read it".
+  it('writes a /v1/batches item as sent when it carries the header, with no check, outcome or lifetime', async () => {
+    const { t, tier } = await setup('kp-api');
+    const body = allMarked(tier.tier, 'kept api', MARK);
+    const sync = await synchronous(t, tier.model, body);
+    const { value: job, outcomes } = await counted(() =>
+      // The second item's layout is one the provider would reject: accepted as before.
+      apiBatch(t, tier.tier, [body, turn(tier.tier, five('kept api'))], KEEP),
+    );
+    expect(outcomes).toEqual({});
+    expect(job).toMatchObject({ origin: 'api', cacheTtl: null });
+    const [first, second] = (await stubOf(h, t, job.id)).requests;
+    expect(first!.body).toEqual(sync);
+    expect(markersOf(first!.body)).toEqual([MARK, MARK, MARK, MARK]);
+    expect(markersOf(second!.body)).toEqual([MARK, MARK, MARK, MARK, MARK]);
+  });
+
+  it('serves a synchronous request that carries the header exactly as one without it, counting nothing', async () => {
+    const { t, tier } = await setup('kp-sync');
+    const body = allMarked(tier.tier, 'kept sync', MARK);
+    const bare = await synchronous(t, tier.model, body);
+    const headed = await counted(() => synchronous(t, tier.model, body, 'anthropic', { ...KEEP }));
+    expect(JSON.stringify(headed.value)).toBe(JSON.stringify(bare));
+    expect(markersOf(headed.value)).toEqual([MARK, MARK, MARK, MARK]);
+    expect(headed.outcomes).toEqual({});
+    expect(await jobsOf(h, t)).toHaveLength(0);
+  });
+
+  it('answers a retry that attaches and a redelivery that carry the header from the job as submitted, counting nothing', async () => {
+    const { t, tier } = await setup('kp-attach');
+    const body = turn(tier.tier, [text('attach and deliver', MARK)]);
+    const made = await submit(t, body, 'anthropic', KEEP);
+    expect(seenOf(made)).toEqual({ markers: [MARK], cacheTtl: '5m' });
+
+    const reservations = jest.spyOn(h.app.get(BudgetService), 'reserveForBatch');
+    const step = jest.spyOn(cacheStep, 'runCacheStep');
+    const jobs = (await jobsOf(h, t)).length;
+    const creates = h.stub.batches.size;
+    const { outcomes } = await counted(async () => {
+      const retry = await send(t, 'anthropic', body, KEEP);
+      expect(retry.status).toBe(429);
+      expect(idOf(retry)).toBe(made.id);
+      await settle(h, t, made.id);
+      const delivered = await send(t, 'anthropic', body, KEEP);
+      expect(delivered.status).toBe(200);
+      expect(idOf(delivered)).toBe(made.id);
+    });
+    expect(outcomes).toEqual({});
+    expect(step).not.toHaveBeenCalled();
+    expect(reservations).not.toHaveBeenCalled();
+    expect(await jobsOf(h, t)).toHaveLength(jobs);
+    expect(h.stub.batches.size).toBe(creates);
+    expect((await jobOf(h, t, made.id)).cacheTtl).toBe('5m');
+    expect((await stubOf(h, t, made.id)).requests[0]!.body).toEqual(made.item);
+  });
+
+  // (8) "A kept request reserves at the five-minute write rate and a client's own hour at twice
+  // the input rate".
+  it('reserves a kept plain-marker request below the upgraded one, and a client’s own hour at the 1-hour rate', async () => {
+    const { t, tier } = await setup('kp-budget', { budget: { amount: 100 } });
+    const pendingOf = async (): Promise<number> =>
+      (
+        await h.counter.readWithPending([
+          h.counter.key(
+            t.userId,
+            'global',
+            'global',
+            'month',
+            periodInfo('month', new Date()).periodId,
+            'notional',
+          ),
+        ])
+      )[0]!.pending;
+    // Under the harness's 2 KiB proxy body limit, and long enough for the rates to tell apart.
+    const long = 'x'.repeat(1_200);
+    const plain = turn(tier.tier, [text(long, MARK)]);
+
+    const reserved = async (
+      body: Record<string, unknown>,
+      headers: Record<string, string>,
+    ): Promise<{ job: BatchJobRow; id: string; pendingBy: number }> => {
+      const before = await pendingOf();
+      const sent = await submit(t, body, 'anthropic', headers);
+      return { job: sent.job, id: sent.id, pendingBy: (await pendingOf()) - before };
+    };
+    /** `input` is the larger of the batch input rate and the snapshot's 5-minute write rate. */
+    const inputRate = (job: BatchJobRow): number => Math.max(1, job.cacheWritePriceSnapshot ?? 0);
+
+    const kept = await reserved(plain, { ...KEEP });
+    expect(kept.job.cacheTtl).toBe('5m');
+    expect(kept.job.reservedCeilingMicros).toBe(
+      Math.ceil(kept.job.estimatedInputTokens * inputRate(kept.job) + 64 * 5),
+    );
+    expect(kept.pendingBy).toBe(kept.job.reservedCeilingMicros);
+
+    // The same request without the header is upgraded and reserves at the 1-hour rate.
+    await release(t, kept.id);
+    const upgraded = await reserved(plain, {});
+    expect(upgraded.job.cacheTtl).toBe('1h');
+    expect(upgraded.job.reservedCeilingMicros).toBe(
+      Math.ceil(upgraded.job.estimatedInputTokens * 2 + 64 * 5),
+    );
+    expect(kept.job.reservedCeilingMicros!).toBeLessThan(upgraded.job.reservedCeilingMicros!);
+    expect(upgraded.pendingBy).toBe(upgraded.job.reservedCeilingMicros);
+
+    // A client's own hour, kept, reserves at the 1-hour rate: twice the batch input rate.
+    const own = await reserved(turn(tier.tier, [text(long, HOUR)]), { ...KEEP });
+    expect(own.job.cacheTtl).toBe('1h');
+    expect(own.job.reservedCeilingMicros).toBe(
+      Math.ceil(own.job.estimatedInputTokens * 2 + 64 * 5),
+    );
+    expect(own.pendingBy).toBe(own.job.reservedCeilingMicros);
+  });
+
+  // ---- task 13.10: claim identity, the walk and the series
+
+  // "A retry that flips the header attaches to the job as submitted"; "The same wire body has the
+  // same key with and without the header" (e2e half).
+  it('attaches a retry that flips the header to the job as submitted, and keys a wire body the same with and without it', async () => {
+    const { t, tier } = await setup('fl');
+    const keyOf = async (id: string): Promise<string | null> =>
+      (
+        await h.pool.query<{ bridge_key: string | null }>(
+          'SELECT bridge_key FROM batch_job WHERE id = $1',
+          [id],
+        )
+      ).rows[0]!.bridge_key;
+    const reservations = jest.spyOn(h.app.get(BudgetService), 'reserveForBatch');
+
+    /** A retry while the turn is pending: attached, with nothing new made, reserved or counted. */
+    async function attaches(
+      sent: Awaited<ReturnType<typeof submit>>,
+      body: Record<string, unknown>,
+      headers: Record<string, string>,
+    ): Promise<void> {
+      const jobs = (await jobsOf(h, t)).length;
+      const creates = h.stub.batches.size;
+      reservations.mockClear();
+      const { outcomes } = await counted(async () => {
+        const retry = await send(t, 'anthropic', body, headers);
+        expect(retry.status).toBe(429);
+        expect(idOf(retry)).toBe(sent.id);
+      });
+      expect(outcomes).toEqual({});
+      expect(await jobsOf(h, t)).toHaveLength(jobs);
+      expect(h.stub.batches.size).toBe(creates);
+      expect(reservations).not.toHaveBeenCalled();
+      expect((await jobOf(h, t, sent.id)).cacheTtl).toBe(sent.job.cacheTtl);
+      expect((await stubOf(h, t, sent.id)).requests[0]!.body).toEqual(sent.item);
+    }
+
+    // Sent without the header, so upgraded; retried with it.
+    const first = turn(tier.tier, [text('flip one', MARK)]);
+    const upgraded = await submit(t, first);
+    expect(seenOf(upgraded)).toEqual({ markers: [HOUR], cacheTtl: '1h' });
+    await attaches(upgraded, first, { ...KEEP });
+
+    // Sent with the header, so kept; retried without it.
+    const second = turn(tier.tier, [text('flip two', MARK)]);
+    const kept = await submit(t, second, 'anthropic', KEEP);
+    expect(seenOf(kept)).toEqual({ markers: [MARK], cacheTtl: '5m' });
+    await attaches(kept, second, {});
+
+    // One wire body, claimed once with and once without: the same key.
+    const third = turn(tier.tier, [text('flip three', MARK)]);
+    const headed = await submit(t, third, 'anthropic', KEEP);
+    await release(t, headed.id);
+    const bare = await submit(t, third);
+    expect(await keyOf(bare.id)).toMatch(/^[0-9a-f]{64}$/);
+    expect(await keyOf(bare.id)).toBe(await keyOf(headed.id));
+    expect([headed.job.cacheTtl, bare.job.cacheTtl]).toEqual(['5m', '1h']);
+  });
+
+  /** A one-hour tier that walks two reserved Anthropic entries, each with a catalog row, so each
+   * attempt has a 1-hour rate. `firstSuffix` is a stub behaviour marker on the first model. */
+  async function hopTier(
+    label: string,
+    firstSuffix = '',
+  ): Promise<{ t: Tenant; tier: string; b: BridgedTier }> {
+    const t = await bridgeTenant(h, userIds, `cp-${label}`);
+    const a = await addTier(h, t, {
+      tier: `cp-${label}`,
+      shape: 'ant',
+      model: `cp-${RUN}-${label}-a${firstSuffix}`,
+      anthropicRow: RATE,
+      cacheTtl: '1h',
+    });
+    const b = await addTier(h, t, {
+      tier: `cp-${label}-b`,
+      shape: 'ant',
+      model: `cp-${RUN}-${label}-b`,
+      anthropicRow: RATE,
+    });
+    const row = (await h.port.tiers.list(t.principal)).find((x) => x.key === a.tier)!;
+    await h.port.routingEntries.replaceForTier(
+      t.principal,
+      row.id,
+      [a, b].map((e) => ({ modelId: e.modelId, mode: 'batch' as const })),
+    );
+    return { t, tier: a.tier, b };
+  }
+
+  // "A fallback hop reuses the decision of the request that drives it".
+  it('hops with the header of the request that holds the turn: the hop keeps the client’s markers and each attempt records its own lifetime', async () => {
+    const { t, tier, b } = await hopTier('hk', '-create529');
+    const body = turn(tier, [text('hop kept', MARK)]);
+    const sync = await synchronous(t, b.model, body);
+
+    const { value: attempts, outcomes } = await counted(async () => {
+      const call = rawCall(server, t, 'anthropic', body, {
+        'x-polyrouter-bridge-hold': '120',
+        ...KEEP,
+      });
+      open.push(call);
+      // The first entry's create is rejected, so the waiter that holds the request hops.
+      const hop = await attemptNo(h, t, 2);
+      await succeed(h, t, hop.id);
+      expect((await call.done).status).toBe(200);
+      const first = (await jobsOf(h, t)).find((j) => (j.bridgeAttempt ?? 1) === 1)!;
+      return { first, hop };
+    });
+
+    expect(attempts.first).toMatchObject({
+      status: 'failed',
+      errorKind: 'unavailable',
+      upstreamBatchId: null,
+      cacheTtl: '5m',
+    });
+    const item = (await stubOf(h, t, attempts.hop.id)).requests[0]!.body;
+    expect(JSON.stringify(item)).toBe(JSON.stringify(sync));
+    expect(markersOf(item)).toEqual([MARK]);
+    expect((await jobOf(h, t, attempts.hop.id)).cacheTtl).toBe('5m');
+    // One decision per attempt, both the header's.
+    expect(outcomes).toEqual({ kept_by_request: 2 });
+  }, 60_000);
+
+  // "A hop driven by a request without the header applies the tier's setting".
+  it('shapes a hop driven by a request without the header by the tier’s setting, and leaves the first attempt as recorded', async () => {
+    const { t, tier } = await hopTier('hr');
+    const body = turn(tier, [text('hop reverse', MARK)]);
+
+    const { value: attempts, outcomes } = await counted(async () => {
+      // The first attempt is submitted with the header, and its client goes away.
+      const left = await send(t, 'anthropic', body, KEEP);
+      expect(left.status).toBe(429);
+      const first = await attemptNo(h, t, 1);
+      const firstItem = (await stubOf(h, t, first.id)).requests[0]!.body;
+      const due = await failItem(h, t, first.id, 429);
+      expect(due.bridgeHopDueAt).not.toBeNull();
+      // The retry that comes back carries no header and drives the hop.
+      const call = rawCall(server, t, 'anthropic', body, { 'x-polyrouter-bridge-hold': '120' });
+      open.push(call);
+      const hop = await attemptNo(h, t, 2);
+      await succeed(h, t, hop.id);
+      expect((await call.done).status).toBe(200);
+      return { first, firstItem, hop };
+    });
+
+    expect(markersOf(attempts.firstItem)).toEqual([MARK]);
+    expect(markersOf((await stubOf(h, t, attempts.hop.id)).requests[0]!.body)).toEqual([HOUR]);
+    expect((await jobOf(h, t, attempts.hop.id)).cacheTtl).toBe('1h');
+    // The first attempt's record, and the item it sent, are as submitted.
+    expect((await jobOf(h, t, attempts.first.id)).cacheTtl).toBe('5m');
+    expect((await stubOf(h, t, attempts.first.id)).requests[0]!.body).toEqual(attempts.firstItem);
+    expect(outcomes).toEqual({ kept_by_request: 1, applied: 1 });
+  }, 60_000);
+
+  // "Each decision of a one-hour tier is counted once"; "A request kept by the header is
+  // counted once and by its own label".
+  it('counts each decision of a one-hour tier once, the header’s request under its own label, and a keep tier none', async () => {
+    const ant = await setup('sr-ant');
+    const norate = await setup('sr-norate', { row: null });
+    const small = await setup('sr-min', { model: `claude-sonnet-5-5-cp-${RUN}-sr` });
+    const oai = await setup('sr-oai', { shape: 'oai', row: null });
+    const one = (who: { t: Tenant; tier: BridgedTier }, content: readonly object[], keep = false) =>
+      submit(who.t, turn(who.tier.tier, content), 'anthropic', keep ? { ...KEEP } : {});
+
+    // Seven submissions, one per outcome of a one-hour tier: each raises its own and nothing else.
+    const decisions: Array<[string, () => Promise<unknown>]> = [
+      ['applied', () => one(ant, [text('series applied', MARK)])],
+      ['unchanged', () => one(ant, [text('series unchanged', FIVE)])],
+      ['no_markers', () => one(ant, [text('series none')])],
+      ['degraded_no_rate', () => one(norate, [text('series no rate', MARK)])],
+      ['below_minimum', () => one(small, [text('short', MARK)])],
+      ['not_offered', () => one(oai, [text('series seam', MARK)])],
+      ['kept_by_request', () => one(ant, [text('series kept', MARK)], true)],
+    ];
+    const counts: Record<string, number> = {};
+    for (const [name, run] of decisions) {
+      const { outcomes } = await counted(run);
+      expect(outcomes).toEqual({ [name]: 1 });
+      counts[name] = outcomes[name]!;
+    }
+    expect(Object.keys(counts).sort()).toEqual([
+      'applied',
+      'below_minimum',
+      'degraded_no_rate',
+      'kept_by_request',
+      'no_markers',
+      'not_offered',
+      'unchanged',
+    ]);
+
+    // The header on a plain, a one-hour and a markerless request: its own label for each.
+    const headed = await counted(async () => {
+      await one(ant, [text('series header plain', MARK)], true);
+      await one(ant, [text('series header hour', HOUR)], true);
+      await one(ant, [text('series header none')], true);
+    });
+    expect(headed.outcomes).toEqual({ kept_by_request: 3 });
+
+    // A keep tier raises none, with the header or without, bar its layout refusal.
+    const keepTier = await setup('sr-keep', { ttl: 'keep' });
+    const silent = await counted(async () => {
+      await one(keepTier, [text('series keep plain', MARK)]);
+      await one(keepTier, [text('series keep header', MARK)], true);
+      const refused = await send(
+        keepTier.t,
+        'anthropic',
+        turn(keepTier.tier.tier, five('series keep refused')),
+        KEEP,
+      );
+      expect(refused.status).toBe(400);
+    });
+    expect(silent.outcomes).toEqual({ refused_layout: 1 });
+  }, 60_000);
+
+  // "The series carry no identifier".
+  it('exposes the two cache series with no label but outcome and kind, and the header’s value on none', async () => {
+    const a = await setup('mt-a');
+    const b = await setup('mt-b', { shape: 'oai', row: null });
+    // A value that reads as keep and cannot be mistaken for any other word.
+    const NEEDLE = 'KeEp';
+    const sent = await submit(a.t, turn(a.tier.tier, [text('metrics a', MARK)]), 'anthropic', {
+      [KEEP_HEADER]: NEEDLE,
+    });
+    expect(sent.job.cacheTtl).toBe('5m');
+    await submit(b.t, turn(b.tier.tier, [text('metrics b', MARK)]));
+    await settleOneHour(a.t, sent.id);
+
+    const scrape = await h.metrics.metricsText();
+    const samples = scrape
+      .split('\n')
+      .filter((l) => /^polyrouter_bridge_cache_(policy|tokens)_total/.test(l));
+    const policy = samples.filter((l) => l.startsWith('polyrouter_bridge_cache_policy_total'));
+    const tokens = samples.filter((l) => l.startsWith('polyrouter_bridge_cache_tokens_total'));
+    expect(policy.length).toBeGreaterThan(0);
+    expect(tokens.length).toBeGreaterThan(0);
+    for (const line of policy) {
+      const found = /^polyrouter_bridge_cache_policy_total\{outcome="([a-z_]+)"\} \d+$/.exec(line);
+      expect(found).not.toBeNull();
+      expect(BRIDGE_CACHE_POLICY_OUTCOMES).toContain(found![1]);
+    }
+    for (const line of tokens) {
+      expect(line).toMatch(
+        /^polyrouter_bridge_cache_tokens_total\{kind="(read|write_5m|write_1h|fresh)"\} \d+$/,
+      );
+    }
+    expect(policy.some((l) => l.includes('outcome="kept_by_request"'))).toBe(true);
+
+    // The header's value is on no label of any series on the page.
+    expect(scrape).not.toContain(NEEDLE);
+    // No tenant, agent, tier, model or job identifier on the two cache series (other series carry
+    // a provider, and so a tenant's own provider name, by their own contract).
+    const cacheSeries = scrape
+      .split('\n')
+      .filter((l) => /polyrouter_bridge_cache_(policy|tokens)_total/.test(l))
+      .join('\n');
+    expect(cacheSeries).toContain('kept_by_request');
+    for (const identifier of [
+      a.t.userId,
+      a.t.agentId,
+      a.tier.tier,
+      a.tier.model,
+      b.t.userId,
+      b.tier.tier,
+      sent.id,
+    ]) {
+      expect(cacheSeries).not.toContain(identifier);
+    }
   });
 });

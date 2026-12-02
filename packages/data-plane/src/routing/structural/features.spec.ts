@@ -227,6 +227,70 @@ describe('canonicalizeSystem', () => {
   });
 });
 
+// BR-8, design D18 R6: a `role: "system"` entry inside an Anthropic client's `messages` was
+// already in the IR before the role existed (through a cast), so the structural features read
+// it as they did. These cases make that a recorded decision, not an accident: the entry is a
+// message like any other, and the per-agent system fingerprint never sees it. IRs are built
+// by the real Anthropic `requestIn`.
+describe('a system message inside the conversation (BR-8, D18 R6)', () => {
+  const wire = (reminder: string, topSystem = 'You are a code reviewer.'): unknown => ({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 64,
+    system: [{ type: 'text', text: topSystem }],
+    messages: [
+      { role: 'user', content: 'Review the diff.' },
+      { role: 'system', content: [{ type: 'text', text: reminder }] },
+    ],
+  });
+
+  it('is counted in conversationDepth, like any message', () => {
+    const ir = anthropicAdapter.requestIn(wire('Monday: the tree is clean.'));
+    expect(ir.messages.map((m) => m.role)).toEqual(['user', 'system']);
+    const f = extractStructuralFeatures(ir);
+    expect(f.conversationDepth).toBe(2);
+    // read like any message: its text is part of the measured conversation, and the
+    // top-level system prompt is not
+    expect(f.effectiveInputChars).toBe(
+      'Review the diff.'.length + 'Monday: the tree is clean.'.length,
+    );
+  });
+
+  it('is not part of the per-agent system fingerprint, which reads the top-level system only', () => {
+    const monday = canonicalizeSystem(
+      anthropicAdapter.requestIn(wire('Monday: the tree is clean.')),
+    );
+    const tuesday = canonicalizeSystem(
+      anthropicAdapter.requestIn(wire('Tuesday: two files changed.')),
+    );
+    // a reminder that changes each turn leaves the fingerprint input alone
+    expect(monday).toBe(tuesday);
+    // it is exactly the fingerprint input of the top-level prompt alone
+    expect(monday).toBe(
+      canonicalizeSystem(req({ system: [{ type: 'text', text: 'You are a code reviewer.' }] })),
+    );
+    expect(monday).not.toContain('Monday');
+    // the top-level prompt is what moves it
+    expect(
+      canonicalizeSystem(
+        anthropicAdapter.requestIn(wire('Monday: the tree is clean.', 'Another.')),
+      ),
+    ).not.toBe(monday);
+  });
+
+  it('is not in the fingerprint of an IR whose only system text is the entry', () => {
+    const ir = anthropicAdapter.requestIn({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 64,
+      messages: [
+        { role: 'user', content: 'Review the diff.' },
+        { role: 'system', content: 'Only a reminder.' },
+      ],
+    });
+    expect(ir.system).toBeUndefined();
+    expect(canonicalizeSystem(ir)).toBe('');
+  });
+});
+
 // fix-tool-schema-null-keywords: ingress normalization removes null keywords, so a tool
 // whose only top-level keys were strippable nulls now declares no schema. IRs are built by
 // the real client requestIn functions.

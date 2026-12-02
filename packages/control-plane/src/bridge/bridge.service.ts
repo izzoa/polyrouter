@@ -62,6 +62,7 @@ import { deliverTerminal, type DeliveryDeps } from './bridge-delivery';
 import { promptCacheKeyFor } from './cache-key';
 import { isDeadlineCut, turnDeadlineOf } from './deadline-rule';
 import { BridgeWaiterRegistry } from './bridge-waiter.registry';
+import { declaresCacheKeep } from './client-signals';
 import { bridgeKeys, canonicalWireBody } from './fingerprint';
 import { chooseHold, type HoldDecision, type HoldKind } from './hold-rule';
 import { decideOnMatch, markerOf } from './retry-rule';
@@ -79,6 +80,7 @@ import type {
   BridgeLookupInput,
   BridgeLookupResult,
   BridgeRequestContext,
+  BridgeRequestHeaders,
   HoldControl,
 } from './bridge.types';
 
@@ -994,7 +996,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       turnStart: plan.turnStart,
       identicalSlots: this.rt.identicalSlots,
       walk: this.walkKnobs(plan.tier),
-      cache: this.cacheInputs(plan.tier, ctx.principal),
+      cache: this.cacheInputs(plan.tier, ctx.principal, ctx.headers),
       drainHintTailMs: this.rt.claimTtlMs + this.rt.redeliveryGraceMs,
       retryAfterS: this.rt.retryAfterS,
       turnEnd: this.turnEnd,
@@ -1125,7 +1127,7 @@ export class BridgeService implements BeforeApplicationShutdown {
       bridgeSlot: slot,
       requestedMaxTokens: canonicalWireBody(handoff.wireBody).requestedMaxTokens,
       walk: this.walkKnobs(handoff.tier),
-      cache: this.cacheInputs(handoff.tier, ctx.principal),
+      cache: this.cacheInputs(handoff.tier, ctx.principal, ctx.headers),
       limits: {
         maxOpenPerAgent: this.rt.maxOpenPerAgent,
         maxResubmits: this.rt.maxResubmits,
@@ -1179,11 +1181,16 @@ export class BridgeService implements BeforeApplicationShutdown {
 
   /** What one attempt's item is shaped with (add-bridge-cache-policy D5, D8, D9): the tier's
    * cache setting as read for this attempt, the owner's pseudonymous cache key while the knob is
-   * on, the configured beta values, and the series the policy's decision is counted in. All of
-   * it is read from the tier and from configuration: nothing from the client's headers or body. */
+   * on, the configured beta values, and the series the policy's decision is counted in. It is
+   * read from the tier and from configuration, and from the submitting waiter's headers only one
+   * boolean: whether the request declared `x-polyrouter-cache-ttl: keep`
+   * (add-batch-admission-limits D17). The header's value never leaves this method, and nothing
+   * from the client's body is read. A claim passes its claimer's headers, a hop the headers of
+   * the waiter that drives it, so each attempt reads the request that submits it. */
   private cacheInputs(
     tier: Pick<RouteTier, 'bridgeCacheTtl'>,
     principal: Principal,
+    headers: BridgeRequestHeaders,
   ): BridgeCacheInputs {
     return {
       ttl: tier.bridgeCacheTtl,
@@ -1192,6 +1199,7 @@ export class BridgeService implements BeforeApplicationShutdown {
         : null,
       betaHeaders: this.cacheRt.anthropicBeta,
       onOutcome: (outcome) => this.metrics?.recordBridgeCachePolicy(outcome),
+      requestKeep: declaresCacheKeep(headers),
     };
   }
 

@@ -18,7 +18,13 @@
 // the taxonomy rather than a drifting duplicate (fix-4xx-error-taxonomy).
 import type { ProviderErrorKind } from '../../providers/errors';
 
-export type Role = 'user' | 'assistant' | 'tool';
+/** A message's role. `'system'` is a system message the client placed INSIDE its
+ * conversation (Anthropic's mid-conversation system message): it keeps its place, its
+ * text and its cache marker. The system prompt stays the top-level
+ * `NormalizedRequest.system`, never a message, and only the Anthropic `requestIn`
+ * produces this role (an OpenAI client's system/developer messages are merged into
+ * `system`, wherever they sit). Only text is meaningful on any wire. */
+export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
 export type ImageDetail = 'auto' | 'low' | 'high';
 

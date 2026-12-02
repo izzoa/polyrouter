@@ -35,6 +35,9 @@ export interface CacheStepInput {
   /** The wire body's length, for the advisory `chars/4` classification. */
   readonly chars: number;
   readonly externalModelId: string;
+  /** The request declared `x-polyrouter-cache-ttl: keep` (add-batch-admission-limits D17): a
+   * boolean, never the header's value. Read only on a `1h` tier, after the seam's lever. */
+  readonly requestKeep: boolean;
 }
 
 /** What a `1h` tier's policy did. A layout refusal is the step's other result. */
@@ -66,6 +69,10 @@ interface Decided {
 function oneHour(input: CacheStepInput, deps: CacheStepDeps): Decided {
   const { request, levers, rate1h } = input;
   if (!levers.ttl) return { request, outcome: 'not_offered' };
+  // A request that declined the rewrite (`x-polyrouter-cache-ttl: keep`) keeps its markers
+  // exactly as it sent them and is judged on nothing else: no rate gate, no minimum
+  // classification (D17, H-F2). The client's own layout was judged before this, on every tier.
+  if (input.requestKeep) return { request, outcome: 'kept_by_request' };
   // The rate is judged again here, whatever the tier's gate saw when it was set: with none, the
   // client's own lifetimes go through, so no 1-hour write the policy made is left unpriced.
   if (rate1h === null || !Number.isFinite(rate1h) || rate1h <= 0) {

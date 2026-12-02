@@ -84,6 +84,31 @@ describe('golden cache-policy (add-bridge-cache-policy)', () => {
     }
   });
 
+  // BR-8: the shape Claude Code 2.1.333 sends (probe P-K1): three plain markers, the third on
+  // the text block of a trailing system-role message. The per-case checks run it with no new
+  // code; this one states the shape, so an edit to the fixture cannot quietly turn it into
+  // something else.
+  it('system-role-message-marker-upgraded is the Claude Code shape and stays a system message', () => {
+    const c = cases.find((x) => x.name === 'system-role-message-marker-upgraded');
+    if (c === undefined) throw new Error('the system-role cache-policy case is missing');
+    expect([c.tier, c.outcome]).toStrictEqual(['1h', 'applied']);
+    const requestMessages = c.request['messages'] as Obj[];
+    expect(requestMessages.at(-1)?.['role']).toBe('system');
+    expect((c.request['system'] as Obj[]).map((b) => 'cache_control' in b)).toStrictEqual([
+      false,
+      true,
+      true,
+    ]);
+    const lifetime = { type: 'ephemeral', ttl: '1h' };
+    expect(readWireMarkers(c.request)).toHaveLength(3);
+    expect(readWireMarkers(c.wire)).toStrictEqual([lifetime, lifetime, lifetime]);
+    expect(cacheMarkersOf(c.applied)).toStrictEqual([lifetime, lifetime, lifetime]);
+    expect(c.wire.messages.map((m) => m.role)).toStrictEqual(['user', 'system']);
+    expect(
+      (c.openai as { messages: { role: string }[] }).messages.map((m) => m.role),
+    ).toStrictEqual(['system', 'user', 'system']);
+  });
+
   it.each(named)('%s: the transform and the serializer give the recorded output', (_name, c) => {
     const { request, report } = applyTo(c);
     expect(request).toStrictEqual(c.applied);

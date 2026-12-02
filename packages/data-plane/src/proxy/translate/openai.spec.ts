@@ -1,4 +1,5 @@
 import { openaiAdapter } from './openai';
+import { anthropicAdapter } from './anthropic';
 import { canonRequest, canonResponse } from './canon';
 import type { NormalizedResponse, ToolUseBlock } from './ir';
 import plain from './golden/openai/plain.json';
@@ -6,6 +7,7 @@ import tools from './golden/openai/tools-multiturn.json';
 import multimodal from './golden/openai/multimodal.json';
 import malformed from './golden/openai/malformed-tool.json';
 import cacheWrite from './golden/openai/cache-write.json';
+import midSystem from './golden/openai/mid-conversation-system.json';
 
 const a = openaiAdapter;
 
@@ -139,5 +141,143 @@ describe('OpenAI adapter — created serialization policy', () => {
     expect(
       (a.responseOut(irNoCreated, { created: 1700000000 }) as { created: number }).created,
     ).toBe(1700000000);
+  });
+});
+
+// ---------- BR-8: a system message inside an Anthropic conversation, served by OpenAI Chat ----------
+
+describe('OpenAI adapter — requestOut of a system entry from an Anthropic client (BR-8)', () => {
+  type OutMessage = { role: string; content: unknown };
+  const marker = { type: 'ephemeral' };
+  const antWire = (messages: unknown[]): unknown => ({
+    model: 'claude-sonnet-4-5',
+    max_tokens: 64,
+    messages,
+  });
+  const outMessages = (wire: unknown): OutMessage[] =>
+    (a.requestOut(anthropicAdapter.requestIn(wire)) as { messages: OutMessage[] }).messages;
+
+  it('a system entry in the middle stays a system message in that position, marker dropped', () => {
+    const messages = outMessages(
+      antWire([
+        { role: 'user', content: 'first' },
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'remember the date', cache_control: marker }],
+        },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'second' },
+      ]),
+    );
+    expect(messages.map((m) => m.role)).toEqual(['user', 'system', 'assistant', 'user']);
+    expect(messages[1]?.content).toBe('remember the date');
+    expect(JSON.stringify(messages)).not.toContain('cache_control');
+    expect(JSON.stringify(messages)).not.toContain('ephemeral');
+  });
+
+  it('no user message stands in for it', () => {
+    const messages = outMessages(
+      antWire([
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: [{ type: 'text', text: 'ctx', cache_control: marker }] },
+      ]),
+    );
+    expect(messages).toEqual([
+      { role: 'user', content: 'hi' },
+      { role: 'system', content: 'ctx' },
+    ]);
+    expect(messages.filter((m) => m.role === 'user')).toHaveLength(1);
+  });
+
+  it('several text blocks stay a parts array (nothing is fused) and an image block is not carried', () => {
+    const messages = outMessages(
+      antWire([
+        { role: 'user', content: 'hi' },
+        {
+          role: 'system',
+          content: [
+            { type: 'text', text: 'one' },
+            { type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } },
+            { type: 'text', text: 'two' },
+          ],
+        },
+      ]),
+    );
+    expect(messages[1]).toEqual({
+      role: 'system',
+      content: [
+        { type: 'text', text: 'one' },
+        { type: 'text', text: 'two' },
+      ],
+    });
+  });
+
+  it('an entry with no text block (image-only, tool-only) is omitted and nothing is fabricated', () => {
+    for (const content of [
+      [{ type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } }],
+      [{ type: 'tool_use', id: 't1', name: 'Read', input: { path: 'a' } }],
+    ]) {
+      const messages = outMessages(
+        antWire([
+          { role: 'user', content: 'hi' },
+          { role: 'system', content },
+          { role: 'assistant', content: 'ok' },
+        ]),
+      );
+      expect(messages.map((m) => m.role)).toEqual(['user', 'assistant']);
+    }
+  });
+
+  it('the OpenAI requestIn is unchanged: a system or developer message is still hoisted', () => {
+    const ir = a.requestIn({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: 'late' },
+        { role: 'developer', content: 'later' },
+      ],
+    });
+    expect(ir.messages.map((m) => m.role)).toEqual(['user']);
+    expect(ir.system).toEqual([
+      { type: 'text', text: 'late' },
+      { type: 'text', text: 'later' },
+    ]);
+  });
+});
+
+// BR-8, design D18 T-F5: an OpenAI client's `system` and `developer` messages are merged into
+// the top-level system prompt wherever they sit, so its position is NOT preserved, while an
+// Anthropic client's mid-conversation system message keeps its place (anthropic.spec.ts). The
+// fixture is committed as `{ request, normalized }` like `tool-schema-nulls`, because the
+// translator deliberately changes the request on the way in: `normalized` is the same
+// conversation with those messages already at the top, and `canon` is not taught to hide it.
+describe('OpenAI adapter — the mid-conversation system golden (BR-8)', () => {
+  const { request, normalized } = midSystem;
+
+  it('the raw request really carries a non-leading system and a developer message', () => {
+    const roles = request.messages.map((m) => m.role);
+    expect(roles).toEqual(['system', 'user', 'assistant', 'system', 'developer', 'user']);
+    expect(normalized.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+  });
+
+  it('In(request) equals In(normalized), and Out(In(request)) is the normalized wire', () => {
+    expect(a.requestIn(request)).toEqual(a.requestIn(normalized));
+    expect(canonRequest('openai', a.requestOut(a.requestIn(request)))).toEqual(
+      canonRequest('openai', normalized),
+    );
+  });
+
+  it('both late messages join the top-level system in order, and no message stands for either', () => {
+    const ir = a.requestIn(request);
+    expect(ir.system).toEqual([
+      { type: 'text', text: 'You are a terse assistant.' },
+      { type: 'text', text: 'Reminder: answer in one word.' },
+      { type: 'text', text: 'Never use markdown.' },
+    ]);
+    expect(ir.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+  });
+
+  it('the normalized wire is a fixed point of the ordinary round trip', () => {
+    roundTripRequest(normalized);
   });
 });

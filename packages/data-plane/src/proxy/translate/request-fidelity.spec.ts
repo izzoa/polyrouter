@@ -6,6 +6,7 @@ import { createResponsesAdapter } from './responses';
 import { canonRequest } from './canon';
 import type { AntRequest } from './wire/anthropic';
 import type { OaiRequest } from './wire/openai';
+import midSystem from './golden/openai/mid-conversation-system.json';
 
 const oai = openaiAdapter;
 const ant = anthropicAdapter;
@@ -502,5 +503,102 @@ describe('fix-tool-schema-null-keywords: tool schema nulls never reach an upstre
       expect(Object.hasOwn(anyOf[1]!, 'required')).toBe(false);
       expect(anyOf[0]).toBe(anyOf0);
     });
+  });
+});
+
+// BR-8, design D18 T-F5: the asymmetry between the two client protocols. An OpenAI client's
+// `system` and `developer` messages are merged into the system prompt wherever they sit, so
+// they reach an Anthropic upstream in the top-level `system` and never among its `messages`
+// (golden/openai/mid-conversation-system.json; the In/Out half is in openai.spec.ts).
+describe('BR-8 — an OpenAI client mid-conversation system or developer message is hoisted', () => {
+  it('serialized to an Anthropic upstream, both sit in the top-level system array, in order', () => {
+    const out = ant.requestOut(oai.requestIn(midSystem.request)) as AntRequest;
+    expect(out.system).toEqual([
+      { type: 'text', text: 'You are a terse assistant.' },
+      { type: 'text', text: 'Reminder: answer in one word.' },
+      { type: 'text', text: 'Never use markdown.' },
+    ]);
+    expect(out.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(JSON.stringify(out.messages)).not.toContain('Reminder: answer in one word.');
+    expect(JSON.stringify(out.messages)).not.toContain('Never use markdown.');
+  });
+});
+
+describe('BR-8 mid-conversation system messages', () => {
+  const marker = { type: 'ephemeral' };
+  const responses = createResponsesAdapter();
+
+  // An Anthropic client's request with a system-role entry in the middle, its text block
+  // carrying a marker: the one IR every serializer below reads.
+  const wire = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 64,
+    system: [{ type: 'text', text: 'You are a code reviewer.', cache_control: marker }],
+    messages: [
+      { role: 'user', content: 'Review the diff.' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'The working tree is clean.', cache_control: marker }],
+      },
+      { role: 'assistant', content: 'Which diff?' },
+      { role: 'user', content: 'The last one.' },
+    ],
+  };
+  const ir = ant.requestIn(wire);
+
+  it('is role system on the Anthropic wire, in place, with its text and marker', () => {
+    const out = ant.requestOut(ir) as AntRequest;
+    expect(out.messages.map((m) => m.role)).toEqual(['user', 'system', 'assistant', 'user']);
+    expect(out.messages[1]).toEqual({
+      role: 'system',
+      content: [{ type: 'text', text: 'The working tree is clean.', cache_control: marker }],
+    });
+  });
+
+  it('is a system message on OpenAI Chat, in place, with its text and no marker', () => {
+    const out = oai.requestOut(ir) as OaiRequest;
+    expect(out.messages.map((m) => m.role)).toEqual([
+      'system',
+      'user',
+      'system',
+      'assistant',
+      'user',
+    ]);
+    expect(out.messages[2]).toEqual({ role: 'system', content: 'The working tree is clean.' });
+    expect(JSON.stringify(out)).not.toContain('cache_control');
+  });
+
+  it('is a developer item on the Responses protocol, in place, with input_text parts', () => {
+    const { input } = responses.requestOut(ir) as { input: Record<string, unknown>[] };
+    expect(input.map((item) => item['role'])).toEqual(['user', 'developer', 'assistant', 'user']);
+    expect(input[1]).toEqual({
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'The working tree is clean.' }],
+    });
+  });
+
+  it('no serializer turns the entry into a user or assistant turn that was not in the request', () => {
+    const ants = (ant.requestOut(ir) as AntRequest).messages.map((m) => m.role);
+    expect(ants.filter((r) => r === 'assistant')).toHaveLength(1);
+    expect(ants.filter((r) => r === 'user')).toHaveLength(2);
+    const chat = (oai.requestOut(ir) as OaiRequest).messages.map((m) => m.role);
+    expect(chat.filter((r) => r === 'user')).toHaveLength(2);
+  });
+
+  // A batch item is built by `requestOut({ ...ir, model, stream: false })`, the synchronous
+  // serializer with the one field a batch fixes: the same code, never a second path.
+  it('the batch serialization is the synchronous one, with stream false the one difference', () => {
+    for (const adapter of [ant, oai]) {
+      const synchronous = adapter.requestOut(ir) as { stream?: boolean };
+      const batch = adapter.requestOut({ ...ir, stream: false }) as { stream?: boolean };
+      expect(synchronous.stream).toBeUndefined();
+      expect(batch).toEqual({ ...synchronous, stream: false });
+      expect((batch as { messages: unknown }).messages).toEqual(
+        (synchronous as { messages: unknown }).messages,
+      );
+    }
+    const streamed = ant.requestOut({ ...ir, stream: true }) as AntRequest;
+    expect(streamed.messages).toEqual((ant.requestOut(ir) as AntRequest).messages);
   });
 });

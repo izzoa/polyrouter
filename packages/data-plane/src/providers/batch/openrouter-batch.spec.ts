@@ -2,7 +2,13 @@
 // batch adapter against a stub upstream — what polyrouter sends (envelope, key
 // order, per-item wire bodies) and how it reads the batch object, the inlined
 // results, the list, and a rejection.
-import { canonRequest, canonResponse, openaiAdapter } from '../../proxy/translate';
+import {
+  anthropicAdapter,
+  canonRequest,
+  canonResponse,
+  createOpenaiAdapter,
+  openaiAdapter,
+} from '../../proxy/translate';
 import type { NormalizedRequest } from '../../proxy/translate';
 import { BatchUpstreamNotFoundError } from '../batch';
 import { POLYROUTER_USER_AGENT } from '@polyrouter/shared/server';
@@ -158,6 +164,32 @@ describe('OpenRouter batch adapter — beta header values (add-bridge-cache-poli
 
     expect(withBeta.calls[0]!.init.headers).toEqual(plain.calls[0]!.init.headers);
     expect(await drain(withBeta.calls[0]!.init.body)).toBe(await drain(plain.calls[0]!.init.body));
+  });
+});
+
+describe('OpenRouter batch adapter — the OpenAI file-plane hints (add-batch-admission-limits)', () => {
+  it('ignores all four: the create is byte for byte what it was, and no file call exists', async () => {
+    const input = { items, model: 'openai/gpt-4o', jobId: 'job-1' };
+    const plain = build(() => jsonResponse(submit.response, 202));
+    await plain.batch.submit(input);
+    const withHints = build(() => jsonResponse(submit.response, 202));
+    const failures: string[] = [];
+    await withHints.batch.submit({
+      ...input,
+      inputExpiresAfterS: 172_800,
+      outputExpiresAfterS: 172_800,
+      rejectedDeleteTimeoutMs: 5_000,
+      onInputDeleteFailure: (c) => failures.push(c),
+    });
+
+    expect(withHints.calls.map((c) => c.url)).toEqual([BATCHES]);
+    expect(withHints.calls[0]!.init.headers).toEqual(plain.calls[0]!.init.headers);
+    expect(await drain(withHints.calls[0]!.init.body)).toBe(await drain(plain.calls[0]!.init.body));
+    expect(failures).toEqual([]);
+  });
+
+  it('declares no deleteInput: the seam has no file plane', () => {
+    expect('deleteInput' in build(() => jsonResponse(submit.response, 202)).batch).toBe(false);
   });
 });
 
@@ -439,5 +471,57 @@ describe('OpenRouter batch adapter — User-Agent (outbound-user-agent)', () => 
     }
     expect(calls[0]!.init.headers['Content-Type']).toBe('application/json');
     expect(calls[0]!.init.headers['Idempotency-Key']).toBe('job-1');
+  });
+});
+
+describe('OpenRouter batch adapter — a system message inside the conversation (BR-8)', () => {
+  // An Anthropic client's request with a system-role entry in the middle and a trailing one,
+  // each text block carrying a marker: the shape Claude Code sends (probe P-K1) plus a
+  // mid-conversation entry. Only an Anthropic client's request can hold such an entry.
+  const marker = { type: 'ephemeral' };
+  const wire = {
+    model: 'ignored-by-batch',
+    max_tokens: 64,
+    system: [{ type: 'text', text: 'You are a code reviewer.' }],
+    messages: [
+      { role: 'user', content: 'Review the diff.' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'The working tree is clean.', cache_control: marker }],
+      },
+      { role: 'assistant', content: 'Which diff?' },
+      { role: 'user', content: 'The last one.' },
+      { role: 'system', content: [{ type: 'text', text: 'Be brief.', cache_control: marker }] },
+    ],
+  };
+  const request = anthropicAdapter.requestIn(wire);
+
+  it('carries the entry onto the item as a system message with no marker, as the synchronous path does', async () => {
+    const { batch, calls } = build(() => jsonResponse(submit.response, 202));
+    await batch.submit({
+      items: [{ customId: 'req-1', request }],
+      model: 'openai/gpt-4o',
+      jobId: 'job-1',
+    });
+    const sent = JSON.parse(await drain(calls[0]!.init.body)) as {
+      requests: Array<{ custom_id: string; body: { messages: unknown[] } }>;
+    };
+    const body = sent.requests[0]!.body;
+    // The item's messages are the synchronous serialization of the same request...
+    const sync = createOpenaiAdapter(config.quirks).requestOut({
+      ...request,
+      model: 'openai/gpt-4o',
+    }) as { messages: unknown[] };
+    expect(body.messages).toEqual(sync.messages);
+    // ...stated literally too: a system message in each place, no user turn standing in.
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'You are a code reviewer.' },
+      { role: 'user', content: 'Review the diff.' },
+      { role: 'system', content: 'The working tree is clean.' },
+      { role: 'assistant', content: 'Which diff?' },
+      { role: 'user', content: 'The last one.' },
+      { role: 'system', content: 'Be brief.' },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('cache_control');
   });
 });

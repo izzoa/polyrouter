@@ -9,6 +9,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo, Socket } from 'node:net';
 
 export interface StubRequestRecord {
+  /** The HTTP method (add-batch-admission-limits: a delete is told from a read by it). */
+  method: string;
   path: string;
   auth: string | undefined;
   xApiKey: string | undefined;
@@ -42,6 +44,34 @@ export interface StubUpstream {
    * are waiting, `release()` lets every parked create answer. The job already EXISTS upstream
    * while its create is parked, as it does for a slow real create. */
   readonly heldCreates: { count(): number; release(): void };
+  /** The OpenAI file plane's upload, create and delete faults and records
+   * (add-batch-admission-limits). Everything below is additive: with none of it set the stub
+   * answers exactly as before, so no other suite is affected. */
+  /** How the next `DELETE /oai/files/:id` is answered; `hang` parks the answer until
+   * `heldDeletes.release()` (a provider whose delete never returns). */
+  fileDelete: StubFileDeleteMode;
+  /** Every `DELETE /oai/files/:id` the stub received, in order, with how it was answered. */
+  readonly fileDeletes: StubFileDelete[];
+  /** The deletes parked by `fileDelete = 'hang'`: `count()` are waiting, `release()` answers each. */
+  readonly heldDeletes: { count(): number; release(): void };
+  /** Every successful `POST /oai/files` upload: its text parts, in order, and its file name. */
+  readonly uploads: StubOpenAiUpload[];
+  /** Every batch create (any of the three shapes), as the stub parsed it, whatever its answer was. */
+  readonly creates: StubBatchCreate[];
+  /** True: `POST /oai/files` answers `500` and stores nothing. */
+  uploadFail: boolean;
+  /** Makes `GET /oai/batches/:id` (the status read, and the read a delete starts with) answer a
+   * fault instead: a status code, `'malformed'` (a 200 that is no batch) or `'hang'` (no answer). */
+  statusFault: StubFault;
+  /** The same, for `GET /oai/files/:id/content` (the results read). */
+  resultsFault: StubFault;
+  /** The same, for `POST /oai/batches/:id/cancel`. */
+  cancelFault: StubFault;
+  /** The same, for `GET /oai/batches` (the listing a lost submission is reconciled by). */
+  listFault: StubFault;
+  /** When set, every OpenAI batch object names this as its input file, instead of the file its
+   * create referenced: a provider returning a hostile id (`../batches/b_1`). */
+  hostileInputFileId: string | null;
   /** SSE frames fully handed to the socket by the `bigframes` model. The writer
    * is drain-aware (awaits `res.write() === false` → `'drain'`), so this counter
    * is a sound observable of end-to-end backpressure: it stalls when the proxy
@@ -52,6 +82,46 @@ export interface StubUpstream {
   resultLinesSent(): number;
   framesSent(): number;
   close(): Promise<void>;
+}
+
+/** How the stub answers an OpenAI file delete. */
+export type StubFileDeleteMode = 'ok' | 'gone' | 'fail' | 'hang';
+
+/** A fault one OpenAI batch route answers instead of its own answer: an HTTP status, a 200 that
+ * is not a batch object, or no answer at all; null is none. */
+export type StubFault = number | 'malformed' | 'hang' | null;
+
+/** One OpenAI file delete the stub received. */
+export interface StubFileDelete {
+  /** The id the path carried, decoded: a hostile id arrives here as the provider sent it. */
+  id: string;
+  /** The request path as it arrived on the wire, never decoded. */
+  rawPath: string;
+  /** How it was answered (`hang` is the mode it was parked under, answered `ok` once released). */
+  mode: StubFileDeleteMode;
+}
+
+/** One successful OpenAI file upload, as the stub read its multipart body. */
+export interface StubOpenAiUpload {
+  /** The file id the stub answered. */
+  fileId: string;
+  /** The name of every part of the form, in the order it was sent (the file part last). */
+  partNames: string[];
+  /** The text parts' values by name, e.g. `purpose` and `expires_after[seconds]`. */
+  fields: Record<string, string>;
+  /** The file part's filename, `polyrouter-<jobId>.jsonl`, which names the job it belongs to. */
+  filename: string | null;
+}
+
+/** One batch create the stub received, of whichever shape. */
+export interface StubBatchCreate {
+  /** The route's shape: OpenAI's file plane, OpenRouter's or Anthropic's inline array. */
+  shape: 'openai' | 'openrouter' | 'anthropic';
+  /** The parsed JSON body. OpenAI's: `input_file_id`, `endpoint`, `metadata`, any
+   * `output_expires_after`. */
+  body: Record<string, unknown>;
+  /** The body as it was sent, so a test can compare bytes and key order. */
+  raw: string;
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -317,6 +387,9 @@ export interface StubBatch {
   /** The upstream no longer knows this job (add-batch-bridge): every lookup by id (status,
    * cancel, results, files) is a 404 and the listing omits it. */
   gone?: boolean;
+  /** OpenAI file plane: the input file the create referenced, so the batch object names it as a
+   * real provider's does (add-batch-admission-limits). Absent for the other shapes. */
+  inputFileId?: string;
 }
 
 export interface StubBatchResult {
@@ -456,6 +529,49 @@ function jsonlFromMultipart(body: string): string {
   return (end === -1 ? rest : rest.slice(0, end)).trim();
 }
 
+/** The text parts of a multipart body, and the file part's name, in the order they were sent
+ * (add-batch-admission-limits): the stub's half of "the upload carried the expiry". Only the
+ * header lines of each part are read, never a JSONL line, and a part without a `filename` is text. */
+function partsFromMultipart(body: string): {
+  partNames: string[];
+  fields: Record<string, string>;
+  filename: string | null;
+} {
+  const partNames: string[] = [];
+  const fields: Record<string, string> = {};
+  let filename: string | null = null;
+  const boundary = /^--([^\r\n]+)\r\n/.exec(body)?.[1];
+  if (boundary === undefined) return { partNames, fields, filename };
+  for (const part of body.split(`--${boundary}`).slice(1)) {
+    const head =
+      /^\r\nContent-Disposition: form-data; name="([^"]*)"(?:; filename="([^"]*)")?/.exec(part);
+    if (head === null) continue;
+    partNames.push(head[1]!);
+    if (head[2] !== undefined) {
+      filename = head[2];
+      continue;
+    }
+    // A text part is `\r\n<headers>\r\n\r\n<value>\r\n`.
+    const at = part.indexOf('\r\n\r\n');
+    if (at !== -1) fields[head[1]!] = part.slice(at + 4).replace(/\r\n$/, '');
+  }
+  return { partNames, fields, filename };
+}
+
+/** The mutable state and records the OpenAI routes share with `startStubUpstream`. */
+interface OpenAiStubState {
+  fileDelete: StubFileDeleteMode;
+  uploadFail: boolean;
+  statusFault: StubFault;
+  resultsFault: StubFault;
+  cancelFault: StubFault;
+  listFault: StubFault;
+  hostileInputFileId: string | null;
+  readonly fileDeletes: StubFileDelete[];
+  readonly uploads: StubOpenAiUpload[];
+  readonly creates: StubBatchCreate[];
+}
+
 /**
  * OpenAI's files + batches shape (Phase C). Returns true when it handled the
  * request. `*batchreject*` in a model refuses the CREATE; a batch whose id
@@ -471,11 +587,22 @@ async function serveOpenAiBatch(
     files: Map<string, string>;
     nextId: () => number;
     hold: () => Promise<void>;
+    holdDelete: () => Promise<void>;
+    state: OpenAiStubState;
   },
 ): Promise<boolean> {
   const json = (status: number, payload: unknown): true => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload));
+    return true;
+  };
+  /** Answers a route's fault instead of its own answer; false when there is none. */
+  const faulted = (fault: StubFault): boolean => {
+    if (fault === null) return false;
+    // Nothing on the wire: only the caller's own bound ends it (headers are buffered, not sent).
+    if (fault === 'hang') return true;
+    if (fault === 'malformed') return json(200, { object: 'batch' });
+    json(fault, { error: { message: 'stub fault', type: 'server_error' } });
     return true;
   };
   const object = (b: StubBatch): Record<string, unknown> => {
@@ -485,7 +612,9 @@ async function serveOpenAiBatch(
       id: b.id,
       object: 'batch',
       endpoint: b.endpoint,
-      input_file_id: `file-in-${b.id}`,
+      // The file the create referenced, as a real provider names it; the old stub's
+      // `file-in-<batchId>` never matched the uploaded id. A hostile id replaces it when set.
+      input_file_id: ctx.state.hostileInputFileId ?? b.inputFileId ?? `file-in-${b.id}`,
       completion_window: '24h',
       status: b.status,
       output_file_id: b.status === 'completed' ? `file-out-${b.id}` : null,
@@ -497,10 +626,34 @@ async function serveOpenAiBatch(
   };
 
   if (pathOnly === '/oai/files' && method === 'POST') {
+    // `stub.uploadFail` → the upload itself is refused: no file exists, so there is none to delete.
+    if (ctx.state.uploadFail) {
+      return json(500, { error: { message: 'stub upload failure', type: 'server_error' } });
+    }
     const jsonl = jsonlFromMultipart(raw);
     const id = `file-in-${String(ctx.nextId())}`;
     ctx.files.set(id, jsonl);
+    ctx.state.uploads.push({ fileId: id, ...partsFromMultipart(raw) });
     return json(200, { id, object: 'file', bytes: jsonl.length, purpose: 'batch' });
+  }
+  // The delete of a file (add-batch-admission-limits). Every attempt is recorded before it is
+  // answered, so a parked one is visible; `ok` answers a real provider's `deleted: true` for any
+  // id (a hostile one included), and forgets the file when the stub holds it.
+  const fileDelete = /^\/oai\/files\/([^/]+)$/.exec(pathOnly);
+  if (fileDelete !== null && method === 'DELETE') {
+    const id = decodeURIComponent(fileDelete[1]!);
+    const mode = ctx.state.fileDelete;
+    ctx.state.fileDeletes.push({ id, rawPath: pathOnly, mode });
+    if (mode === 'gone') return json(404, { error: { message: 'no such file' } });
+    if (mode === 'fail') {
+      return json(500, { error: { message: 'stub delete failure', type: 'server_error' } });
+    }
+    if (mode === 'hang') {
+      await ctx.holdDelete();
+      if (res.destroyed) return true;
+    }
+    ctx.files.delete(id);
+    return json(200, { id, object: 'file', deleted: true });
   }
   if (pathOnly === '/oai/batches' && method === 'POST') {
     const doc = raw
@@ -510,6 +663,11 @@ async function serveOpenAiBatch(
           metadata?: Record<string, string>;
         })
       : {};
+    ctx.state.creates.push({
+      shape: 'openai',
+      body: raw ? (JSON.parse(raw) as Record<string, unknown>) : {},
+      raw,
+    });
     const jsonl = ctx.files.get(doc.input_file_id ?? '') ?? '';
     const requests = jsonl
       .split('\n')
@@ -549,6 +707,7 @@ async function serveOpenAiBatch(
       results: null,
       cancel_initiated: false,
       jobId: doc.metadata?.['polyrouter_job_id'] ?? null,
+      ...(doc.input_file_id !== undefined ? { inputFileId: doc.input_file_id } : {}),
     };
     ctx.batches.set(b.id, b);
     // `*createdrop*` → the upstream ACCEPTED the create, then the connection dies before the
@@ -562,6 +721,7 @@ async function serveOpenAiBatch(
     return json(200, object(b));
   }
   if (pathOnly === '/oai/batches' && method === 'GET') {
+    if (faulted(ctx.state.listFault)) return true;
     return json(200, {
       object: 'list',
       data: [...ctx.batches.values()]
@@ -575,6 +735,7 @@ async function serveOpenAiBatch(
   }
   const file = /^\/oai\/files\/(file-(?:out|err)-[^/]+)\/content$/.exec(pathOnly);
   if (file !== null && method === 'GET') {
+    if (faulted(ctx.state.resultsFault)) return true;
     const id = file[1]!;
     const wantErrors = id.startsWith('file-err-');
     const b = ctx.batches.get(id.replace(/^file-(?:out|err)-/, ''));
@@ -618,11 +779,13 @@ async function serveOpenAiBatch(
     if (b === undefined || b.gone === true)
       return json(404, { error: { message: 'batch not found' } });
     if (one[2] === 'cancel' && method === 'POST') {
+      if (faulted(ctx.state.cancelFault)) return true;
       b.cancel_initiated = true;
       if (!['completed', 'failed', 'expired', 'cancelled'].includes(b.status))
         b.status = 'cancelling';
       return json(200, object(b));
     }
+    if (faulted(ctx.state.statusFault)) return true;
     return json(200, object(b));
   }
   return false;
@@ -636,6 +799,25 @@ export async function startStubUpstream(): Promise<StubUpstream> {
   const holdCreate = (): Promise<void> => new Promise<void>((resolve) => parked.push(resolve));
   const releaseCreates = (): void => {
     for (const resolve of parked.splice(0)) resolve();
+  };
+  const parkedDeletes: (() => void)[] = [];
+  const holdDelete = (): Promise<void> =>
+    new Promise<void>((resolve) => parkedDeletes.push(resolve));
+  const releaseDeletes = (): void => {
+    for (const resolve of parkedDeletes.splice(0)) resolve();
+  };
+  // The OpenAI routes' faults and records, shared with the object this function returns.
+  const openAi: OpenAiStubState = {
+    fileDelete: 'ok',
+    uploadFail: false,
+    statusFault: null,
+    resultsFault: null,
+    cancelFault: null,
+    listFault: null,
+    hostileInputFileId: null,
+    fileDeletes: [],
+    uploads: [],
+    creates: [],
   };
   let batchSeq = 0;
   let resultLinesSent = 0;
@@ -667,6 +849,7 @@ export async function startStubUpstream(): Promise<StubUpstream> {
         i % 2 === 0 && name.toLowerCase() === 'anthropic-beta' ? [req.rawHeaders[i + 1]!] : [],
       );
       const record: StubRequestRecord = {
+        method: req.method ?? 'GET',
         path,
         ...(betas.length > 0 ? { anthropicBeta: betas } : {}),
         auth: req.headers.authorization,
@@ -692,6 +875,8 @@ export async function startStubUpstream(): Promise<StubUpstream> {
             return batchSeq;
           },
           hold: holdCreate,
+          holdDelete,
+          state: openAi,
         });
         if (handled) return;
       }
@@ -713,6 +898,11 @@ export async function startStubUpstream(): Promise<StubUpstream> {
         const id = m[1];
         const action = m[2];
         if (req.method === 'POST' && id === undefined) {
+          openAi.creates.push({
+            shape: isAnthropic ? 'anthropic' : 'openrouter',
+            body: parsedBody !== undefined ? (parsedBody as Record<string, unknown>) : {},
+            raw,
+          });
           const doc = body as {
             endpoint?: string;
             model?: string;
@@ -1045,11 +1235,58 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     requests,
     batches,
     heldCreates: { count: () => parked.length, release: releaseCreates },
+    heldDeletes: { count: () => parkedDeletes.length, release: releaseDeletes },
+    fileDeletes: openAi.fileDeletes,
+    uploads: openAi.uploads,
+    creates: openAi.creates,
+    get fileDelete() {
+      return openAi.fileDelete;
+    },
+    set fileDelete(mode: StubFileDeleteMode) {
+      openAi.fileDelete = mode;
+    },
+    get uploadFail() {
+      return openAi.uploadFail;
+    },
+    set uploadFail(on: boolean) {
+      openAi.uploadFail = on;
+    },
+    get statusFault() {
+      return openAi.statusFault;
+    },
+    set statusFault(fault: StubFault) {
+      openAi.statusFault = fault;
+    },
+    get resultsFault() {
+      return openAi.resultsFault;
+    },
+    set resultsFault(fault: StubFault) {
+      openAi.resultsFault = fault;
+    },
+    get cancelFault() {
+      return openAi.cancelFault;
+    },
+    set cancelFault(fault: StubFault) {
+      openAi.cancelFault = fault;
+    },
+    get listFault() {
+      return openAi.listFault;
+    },
+    set listFault(fault: StubFault) {
+      openAi.listFault = fault;
+    },
+    get hostileInputFileId() {
+      return openAi.hostileInputFileId;
+    },
+    set hostileInputFileId(id: string | null) {
+      openAi.hostileInputFileId = id;
+    },
     resultLinesSent: () => resultLinesSent,
     framesSent: () => bigFramesSent,
     close: () =>
       new Promise((resolve) => {
         releaseCreates();
+        releaseDeletes();
         server.close(() => resolve());
         for (const socket of sockets) socket.destroy();
       }),

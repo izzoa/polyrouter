@@ -7,6 +7,7 @@
 import 'reflect-metadata';
 import {
   ProviderError,
+  cacheTtlOf,
   getAdapter,
   type BatchItemOutcome,
   type BatchSubmitInput,
@@ -24,6 +25,7 @@ import { BatchService, type BridgeHopSubmission } from '../batch/batch.service';
 import type { BatchRuntime } from '../batch/batch.config';
 import { InProcessBridgeWakeBus, type BridgeWakeEvent } from '../batch/bridge-wake.bus';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
+import { ProxyMetrics } from '../observability/proxy-metrics';
 import { BridgeRequired, ProxyError, renderProxyError } from '../proxy/proxy-errors';
 import type { BridgeAttempt } from './bridge-attempt';
 import {
@@ -77,6 +79,10 @@ interface RigOptions {
   cacheTtl?: 'keep' | '1h';
   /** The cache policy's knobs; left out, the service's own defaults apply. */
   cacheRt?: BridgeCacheRuntime;
+  /** The metrics registry the service counts the cache policy's decisions in; left out, none. */
+  metrics?: ProxyMetrics;
+  /** The batch 1-hour write rate every entry's price states; left out, none is known. */
+  rate1h?: number;
 }
 
 /** The row a hop leaves from: attempt 1 on position 0, ended and hop-due. */
@@ -337,7 +343,7 @@ function rig(opts: RigOptions = {}) {
           outputPricePer1m: 8,
           cacheReadPricePer1m: null,
           cacheWritePricePer1m: null,
-          cacheWrite1hPricePer1m: null,
+          cacheWrite1hPricePer1m: opts.rate1h ?? null,
           cacheWrite1hBasis: null,
           isFree: false,
           source: 'catalog',
@@ -420,7 +426,7 @@ function rig(opts: RigOptions = {}) {
     registry,
     bus,
     undefined,
-    undefined,
+    opts.metrics,
     undefined,
     opts.cacheRt,
   );
@@ -456,12 +462,15 @@ const IR: NormalizedRequest = {
   }),
 };
 
-const ctx = (protocol: 'openai' | 'anthropic' = 'openai'): BridgeRequestContext => ({
+const ctx = (
+  protocol: 'openai' | 'anthropic' = 'openai',
+  headers: BridgeRequestContext['headers'] = {},
+): BridgeRequestContext => ({
   principal: P,
   agentId: AGENT,
   bridgeReady: false,
   protocol,
-  headers: {},
+  headers,
   wireBody: { model: 'night' },
   signal: new AbortController().signal,
   arrivedAt: new Date(),
@@ -551,10 +560,14 @@ afterAll(() => {
 });
 
 /** Hops once from `from` and waits for the submission, if one started. */
-async function hopFrom(r: Rig, from: BatchJobRow = head()) {
+async function hopFrom(
+  r: Rig,
+  from: BatchJobRow = head(),
+  headers: BridgeRequestContext['headers'] = {},
+) {
   r.rows.set(from.id, from);
   const w = waiter(r, from);
-  const step = await r.svc['hop'](w.attempt, from, ctx(), trace());
+  const step = await r.svc['hop'](w.attempt, from, ctx('openai', headers), trace());
   const sub = step.kind === 'wait' ? await settled(w.attempt) : undefined;
   return { ...w, step, sub };
 }
@@ -1277,5 +1290,213 @@ describe('a hop carries the cache policy’s inputs (add-bridge-cache-policy D5,
       cacheKey: promptCacheKeyFor('d'.repeat(64), 'owner-1'),
       betaHeaders: ['beta-a'],
     });
+  });
+});
+
+// add-batch-admission-limits task 13.6 (design D17 "The walk", H-F3): each attempt reads the
+// header of the request that submits it. A claim reads its claimer's, a hop the waiter's that
+// drives it, and a hop never inherits what the first attempt decided.
+describe('each attempt reads its own request’s cache header (add-batch-admission-limits D17)', () => {
+  const HEADER = 'x-polyrouter-cache-ttl';
+  const KEEP = { [HEADER]: 'keep' };
+
+  /** A Messages request with one plain marker: what a `1h` tier would upgrade. */
+  const MARKED: NormalizedRequest = getAdapter('anthropic').requestIn({
+    model: 'night',
+    max_tokens: 40,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }],
+      },
+    ],
+  });
+
+  /** A `1h` tier whose two entries both declare the lifetime lever; the first create is
+   * rejected, so the turn is hop-due once the claim is driven. */
+  const turnRig = () => {
+    const metrics = new ProxyMetrics();
+    const r = rig({
+      entries: { a: { create: 'unavailable', ttlLever: true }, b: { ttlLever: true } },
+      cacheTtl: '1h',
+      rate1h: 4,
+      metrics,
+    });
+    const submit = jest.spyOn(r.batch, 'submitOne');
+    return { r, metrics, submit };
+  };
+
+  /** The claimer's first attempt, driven as `admitNew` drives it, carrying these headers. */
+  const claimWith = async (r: Rig, headers: BridgeRequestContext['headers']) => {
+    const hold = holdControl();
+    const attempt = r.svc['begin'](hold.control)!;
+    attempt.arm({
+      signal: new AbortController().signal,
+      wakePollMs: r.rt.wakePollMs,
+      boundAt: new Date(Date.now() + 60_000),
+    });
+    attempt.held = { tierKey: 'night', request: MARKED, chars: 400 };
+    attempt.beginSubmission();
+    const sub = await r.svc['driveClaim'](
+      {
+        kind: 'claim',
+        tier: {
+          id: 't-night',
+          key: 'night',
+          interactiveMode: 'bridge',
+          bridgeDrainUntil: null,
+          bridgeAttemptDeadlineMs: 3 * HOUR,
+          bridgeCacheTtl: '1h',
+        },
+        entries: r.chain,
+        protocol: 'anthropic',
+        wireBody: { model: 'night' },
+        request: MARKED,
+        chars: 400,
+        slot: 0,
+      },
+      ctx('anthropic', headers),
+      attempt,
+      0,
+    );
+    attempt.settle(sub);
+    const id = r.registry.jobOf(attempt.waiter)!;
+    return { attempt, id, row: () => r.rows.get(id)! };
+  };
+
+  /** The hop from the claimer's ended attempt, driven by a waiter carrying `headers`. */
+  const hopWith = async (
+    r: Rig,
+    first: Awaited<ReturnType<typeof claimWith>>,
+    headers: BridgeRequestContext['headers'],
+  ) => {
+    const step = await r.svc['hop'](first.attempt, first.row(), ctx('anthropic', headers), trace());
+    expect(step).toEqual({ kind: 'wait' });
+    expect(await settled(first.attempt)).toEqual({ kind: 'committed' });
+  };
+
+  /** The cache-policy series' samples, in a fixed order whatever the order they were first counted. */
+  const counted = async (metrics: ProxyMetrics) =>
+    (await metrics.metricsText())
+      .split('\n')
+      .filter((line) => line.startsWith('polyrouter_bridge_cache_policy_total{'))
+      .sort();
+
+  /** The markers' lifetime the item of the `i`th create carried. */
+  const itemTtl = (r: Rig, i: number) => cacheTtlOf(r.submitted[i]!.input.items[0]!.request);
+
+  /** The `cache` the one hop a rig submits was handed, whoever drove it. */
+  async function hopCacheFor(headers: BridgeRequestContext['headers'], cacheTtl: 'keep' | '1h') {
+    const r = rig({ cacheTtl });
+    const submit = jest.spyOn(r.batch, 'submitOne');
+    await hopFrom(r, head(), headers);
+    const [call] = submit.mock.calls;
+    return (call![3] as unknown as { hop: BridgeHopSubmission }).hop.cache;
+  }
+
+  it.each<[string, string | string[]]>([
+    ['keep', 'keep'],
+    ['Keep', 'Keep'],
+    [' keep ', ' keep '],
+    ['an array holding keep', ['keep']],
+  ])('a hop reads %s from the waiter that drives it', async (_label, value) => {
+    for (const tier of ['1h', 'keep'] as const) {
+      expect((await hopCacheFor({ [HEADER]: value }, tier)).requestKeep).toBe(true);
+    }
+  });
+
+  it.each<[string, string | string[] | undefined]>([
+    ['no header', undefined],
+    ['an empty value', ''],
+    ['1h', '1h'],
+    ['5m', '5m'],
+    ['true', 'true'],
+    ['a repeated header, joined', 'keep,keep'],
+    ['a repeated header, as an array', ['keep', 'keep']],
+  ])('a hop reads %s as absent', async (_label, value) => {
+    const headers = value === undefined ? {} : { [HEADER]: value };
+    expect((await hopCacheFor(headers, '1h')).requestKeep).toBe(false);
+  });
+
+  it('a hop carries a boolean and nothing of the header: its cache has exactly the five fields', async () => {
+    for (const headers of [KEEP, { [HEADER]: 'secret-looking-value-1h' }, {}]) {
+      const cache = await hopCacheFor(headers, '1h');
+      expect(Object.keys(cache).sort()).toEqual(
+        ['betaHeaders', 'cacheKey', 'onOutcome', 'requestKeep', 'ttl'].sort(),
+      );
+      expect(typeof cache.requestKeep).toBe('boolean');
+      expect(JSON.stringify(cache)).not.toContain('secret-looking-value');
+    }
+  });
+
+  it('a first attempt that kept and a hopper with no header: the hop is shaped by the tier’s 1h setting', async () => {
+    const { r, metrics, submit } = turnRig();
+    const first = await claimWith(r, KEEP);
+    // What the first job recorded about its item and its reservation; the hop closes its claim
+    // and nothing else of it.
+    const recorded = () => {
+      const { cacheTtl, reservedCeilingMicros, estimatedInputTokens, cacheWrite1hPriceSnapshot } =
+        first.row();
+      return { cacheTtl, reservedCeilingMicros, estimatedInputTokens, cacheWrite1hPriceSnapshot };
+    };
+    const firstRow = recorded();
+    await hopWith(r, first, {});
+
+    const claimCache = (submit.mock.calls[0]![3] as unknown as { claim: { cache: unknown } }).claim
+      .cache;
+    const hopCache = (submit.mock.calls[1]![3] as unknown as { hop: BridgeHopSubmission }).hop
+      .cache;
+    expect(claimCache).toMatchObject({ ttl: '1h', requestKeep: true });
+    expect(hopCache).toMatchObject({ ttl: '1h', requestKeep: false });
+    // The first attempt's `cache` is never reused.
+    expect(hopCache).not.toBe(claimCache);
+
+    // The claim kept its markers (5m); the hop was upgraded (1h); each recorded its own.
+    expect(itemTtl(r, 0)).toBe('5m');
+    expect(itemTtl(r, 1)).toBe('1h');
+    expect(r.hops[0]!.job).toMatchObject({ cacheTtl: '1h' });
+    expect(first.row()).toMatchObject({ cacheTtl: '5m' });
+    // The earlier job's record is as it was submitted: the hop rewrote none of it.
+    expect(recorded()).toEqual(firstRow);
+    expect(await counted(metrics)).toEqual([
+      'polyrouter_bridge_cache_policy_total{outcome="applied"} 1',
+      'polyrouter_bridge_cache_policy_total{outcome="kept_by_request"} 1',
+    ]);
+  });
+
+  it('a first attempt that was upgraded and a hopper that carries the header: the hop keeps its markers', async () => {
+    const { r, metrics, submit } = turnRig();
+    const first = await claimWith(r, {});
+    await hopWith(r, first, KEEP);
+
+    const claimCache = (submit.mock.calls[0]![3] as unknown as { claim: { cache: unknown } }).claim
+      .cache;
+    const hopCache = (submit.mock.calls[1]![3] as unknown as { hop: BridgeHopSubmission }).hop
+      .cache;
+    expect(claimCache).toMatchObject({ requestKeep: false });
+    expect(hopCache).toMatchObject({ requestKeep: true });
+    expect(hopCache).not.toBe(claimCache);
+
+    expect(itemTtl(r, 0)).toBe('1h');
+    expect(itemTtl(r, 1)).toBe('5m');
+    expect(r.hops[0]!.job).toMatchObject({ cacheTtl: '5m' });
+    expect(first.row()).toMatchObject({ cacheTtl: '1h' });
+    expect(await counted(metrics)).toEqual([
+      'polyrouter_bridge_cache_policy_total{outcome="applied"} 1',
+      'polyrouter_bridge_cache_policy_total{outcome="kept_by_request"} 1',
+    ]);
+  });
+
+  it('a claim and the hop it drives, both carrying the header, each count kept_by_request once and record 5m', async () => {
+    const { r, metrics } = turnRig();
+    const first = await claimWith(r, KEEP);
+    await hopWith(r, first, KEEP);
+
+    expect([itemTtl(r, 0), itemTtl(r, 1)]).toEqual(['5m', '5m']);
+    expect(first.row()).toMatchObject({ cacheTtl: '5m' });
+    expect(r.hops[0]!.job).toMatchObject({ cacheTtl: '5m' });
+    expect(await counted(metrics)).toEqual([
+      'polyrouter_bridge_cache_policy_total{outcome="kept_by_request"} 2',
+    ]);
   });
 });

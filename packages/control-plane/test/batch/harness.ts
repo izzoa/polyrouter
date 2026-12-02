@@ -57,6 +57,10 @@ import {
   resolveBatchConfig,
   type BatchAdapterFactory,
 } from '../../src/batch/batch.config';
+import {
+  BATCH_UPSTREAM_RUNTIME,
+  resolveBatchUpstreamRuntime,
+} from '../../src/batch/upstream.config';
 import { BRIDGE_RUNTIME, loadBridgeRuntime } from '../../src/bridge/bridge.config';
 import {
   BRIDGE_CACHE_RUNTIME,
@@ -454,6 +458,14 @@ export async function createBatchHarness(
      * service over the same persistence, behind `TestSessionGuard` like every `/api` route.
      */
     withAnalytics?: boolean;
+    /**
+     * Provide `BATCH_UPSTREAM_RUNTIME` (add-batch-admission-limits): the OpenAI input-file expiry,
+     * the bridged output-file expiry and the two deletes, resolved from `process.env` as a boot
+     * resolves them, so a suite sets its variables before booting. Left out, the service and the
+     * poller are built without it (the arguments are optional), so every existing suite keeps
+     * today's bytes and request counts.
+     */
+    withUpstream?: boolean;
   } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
@@ -599,6 +611,9 @@ export async function createBatchHarness(
           ]
         : []),
       ...(opts.withBridge === true ? [BridgeWaiterRegistry, BridgeService, InflightRegistry] : []),
+      ...(opts.withUpstream === true
+        ? [{ provide: BATCH_UPSTREAM_RUNTIME, useFactory: resolveBatchUpstreamRuntime }]
+        : []),
       ...(opts.withAnalytics === true
         ? [
             AnalyticsService,

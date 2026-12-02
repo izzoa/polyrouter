@@ -39,8 +39,11 @@ export interface SerializationContext {
   readonly includeUsage?: boolean;
 }
 
-/** Raised only for preconditions on OUR outbound serialization (e.g. a missing
- * Anthropic `max_tokens` with no default) — never for untrusted model output. */
+/** Raised for preconditions on OUR outbound serialization (e.g. a missing
+ * Anthropic `max_tokens` with no default) and for a client request the inbound adapter
+ * refuses as malformed (an Anthropic message role that is none of user, assistant and
+ * system) — never for untrusted model output. A caller answers a generic 400 and does
+ * not relay the message. */
 export class SerializationError extends Error {
   constructor(message: string) {
     super(message);

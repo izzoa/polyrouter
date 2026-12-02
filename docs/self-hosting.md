@@ -216,6 +216,7 @@ healthcheck:
 | `BRIDGE_*` (13 variables) / `BATCH_BRIDGE_POLL_INTERVAL_MS`                                               | see [Batch bridge](#batch-bridge)     | Sizing and bounds for the opt-in batch bridge: the hold and retry delay, the claim windows, the resubmission, open-job, held-connection and slot caps, the bridged poll lane, and the total time of a turn that falls back across a tier's entries with the least of it a further attempt needs. They change nothing until an owner turns the bridge on for a tier.                                                                                                                                                                                                                                                    |
 | `BRIDGE_CACHE_ALERT_ENABLED` / `BRIDGE_CACHE_ALERT_MIN_TURNS`                                             | `true` / `20`                         | The batch bridge's break-even cache alert, and the turns in a day it waits for. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `BRIDGE_ANTHROPIC_BETA` / `BRIDGE_OPENAI_CACHE_KEY`                                                       | unset / `off`                         | An optional `anthropic-beta` header on a bridged 1-hour create, and an optional OpenAI cache key. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `BATCH_OPENAI_*` (2) / `BRIDGE_OPENAI_OUTPUT_EXPIRES_S` / `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS`             | see below                             | What polyrouter asks OpenAI to keep of a batch job's files: whether the uploaded prompt file is deleted once its job is over or its create was rejected, how long that file lives (`BATCH_OPENAI_DELETE_INPUT_FILE`, `BATCH_OPENAI_INPUT_EXPIRES_S`), how long a bridged job's result file lives (`BRIDGE_OPENAI_OUTPUT_EXPIRES_S`), and the most one delete may take (`BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS`). They change what OpenAI keeps, not what polyrouter stores. Bounds in [Batch upstream retention](#batch-upstream-retention)                                                                                |
 | `SEMANTIC_MODEL_PATH`                                                                                     | unset                                 | Opt-in **Layer 2 semantic embedder**: path to a local model bundle (see the semantic-layer section) — pair it with `semantic` in `ROUTING_AUTO_LAYERS`. Also enables the semantic **workload** source (`research` / `writing`). Unset = the module is absent entirely; a set-but-broken path fails boot loudly                                                                                                                                                                                                                                                                                                         |
 | `EVENTS_ENABLED`                                                                                          | `true`                                | Dashboard live event stream (`GET /api/events`). `false` turns it off entirely and the dashboard stays on its normal polling refresh — no feature is lost, only push                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `EVENTS_HEARTBEAT_MS`                                                                                     | `25000`                               | Keep-alive interval; must stay under your proxy's idle-reap window (boot fails if ≥ 60s). Also bounds how fast a revoked session's open stream is closed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -357,10 +358,11 @@ above. Which lifetime a tier asks for is again a tier setting, not a variable. S
 | `BRIDGE_OPENAI_CACHE_KEY`      | `off`   | `on` or `off`                                                               | A per-owner pseudonymous `prompt_cache_key` on bridged OpenAI items. Whether a batch item honours it is not yet verified.                                                                        |
 
 > **Compose pass-through.** The repo's `docker-compose.yml` forwards only the keys on its app
-> service's `environment:` allowlist, as described above, and neither the fourteen bridge settings
-> nor the four cache settings are on it. A value in `.env` is silently ignored by a checkout or
-> installer install until you add the key there (a bare `BRIDGE_MAX_HELD:` or
-> `BRIDGE_OPENAI_CACHE_KEY:` line passes it through). The prebuilt-image example passes every
+> service's `environment:` allowlist, as described above, and none of the fourteen bridge settings,
+> the four cache settings or the four [upstream-retention settings](#batch-upstream-retention) is
+> on it. A value in `.env` is silently ignored by a checkout or installer install until you add
+> the key there (a bare `BRIDGE_MAX_HELD:`, `BRIDGE_OPENAI_CACHE_KEY:` or
+> `BATCH_OPENAI_INPUT_EXPIRES_S:` line passes it through). The prebuilt-image example passes every
 > variable in `.env` through.
 
 - **Upgrade:** two additive migrations run on boot: every existing tier stays at `refuse` with the
@@ -421,6 +423,64 @@ above. Which lifetime a tier asks for is again a tier setting, not a variable. S
   stored `1h` behaves as `keep`, and jobs and ledger rows keep their recorded `cache_ttl`, basis
   and URL. No recorded cost changes. A row the older image writes carries no basis, and the Redis
   counters expire by themselves within seven days.
+
+### Batch upstream retention
+
+OpenAI is the one batch provider that stores a job's prompt as a **file**: polyrouter uploads the
+batch's JSONL input, and OpenAI writes the results to an output file and an error file. Before this
+release polyrouter set no expiry on any of them, and a create OpenAI rejected left its uploaded
+prompt behind, so every file lived OpenAI's own 30-day default. The four settings below bound that,
+for jobs from `/v1/batches` and from the [batch bridge](./batch-bridge.md) alike. **Each changes
+what OpenAI keeps, not what polyrouter stores:** polyrouter stores nothing new and no row, price or
+recorded cost changes. Each is validated at boot, and a value out of bounds fails boot with an error
+that names the variable and never its value.
+
+| Variable                            | Default  | Bound                                                                                                                                                                                              | Purpose                                                                                                                                                                                                                                                                                           |
+| ----------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BATCH_OPENAI_DELETE_INPUT_FILE`    | `true`   | only the word `false` turns it off                                                                                                                                                                 | Whether polyrouter deletes the OpenAI input file, which holds the prompt, when OpenAI rejects a create and when a job is over. An unset or any other value leaves it on, so a mistyped value never keeps a prompt at OpenAI. Its effect is on what OpenAI keeps, not on what polyrouter stores.   |
+| `BATCH_OPENAI_INPUT_EXPIRES_S`      | `172800` | `0`, or 3600 to 2592000 and at least the 24-hour completion window plus `BATCH_WINDOW_MARGIN_MS` plus one hour (93600 at the defaults)                                                             | How long OpenAI keeps an uploaded input file, counted from its creation, for every OpenAI batch. It is the backstop under both deletes and bounds every orphan one misses. `0` sends none, so OpenAI's 30-day default applies. Its effect is on what OpenAI keeps, not on what polyrouter stores. |
+| `BRIDGE_OPENAI_OUTPUT_EXPIRES_S`    | `172800` | `0`, or 3600 to 2592000 and at least one hour more than the longer of `BRIDGE_CLAIM_TTL_MS` plus `BRIDGE_REDELIVERY_GRACE_MS` and `BRIDGE_TURN_TOTAL_MS`, in whole seconds (90900 at the defaults) | How long OpenAI keeps the result file of a **bridged** job, counted from when the batch finishes and the file is written. `0` sends none, so OpenAI's 30-day default applies, and the minimum is not checked. Its effect is on what OpenAI keeps, not on what polyrouter stores.                  |
+| `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS` | `5000`   | 500 to 30000                                                                                                                                                                                       | The most one delete call may take, whether after a rejected create or after a job is over, so a slow OpenAI cannot hold the poller's lane. A delete that outruns it is abandoned and the file is left to its expiry, so its effect is on what OpenAI keeps, not on what polyrouter stores.        |
+
+What OpenAI keeps, at the defaults:
+
+- **The prompt.** An input file expires 48 hours after it is uploaded at worst, and is deleted
+  within seconds of the poller recording its job as over (completed, failed, expired or
+  cancelled), after the job is settled and any waiting bridged request has been woken. A create
+  OpenAI rejects deletes the file it uploaded at once, and a create that ended with no answer (a
+  timeout, a network fault or an abort) deletes nothing, because the batch may exist and use the
+  file, so the 48-hour expiry bounds it. A job whose provider batch id was adopted by matching a
+  provider's list and never confirmed, a job with no provider id, and a job whose provider has been
+  removed are not deleted either, because no file is provably this job's own, and the file is left
+  to its expiry. A job that was already over before an upgrade is not revisited, so its files keep
+  OpenAI's own default.
+- **The result.** A bridged job's output file expires 48 hours after it is written, not after 30
+  days, and a `/v1/batches` job's result keeps the 30-day default, because a `/v1/batches` caller
+  expects it for as long as the provider keeps it. The output expiry must outlast every answer a
+  claim can still give from that file, so boot fails naming `BRIDGE_OPENAI_OUTPUT_EXPIRES_S` when
+  it is below the minimum in the table. If you raise `BRIDGE_CLAIM_TTL_MS`,
+  `BRIDGE_REDELIVERY_GRACE_MS` or `BRIDGE_TURN_TOTAL_MS`, raise this setting with them.
+- **What is never deleted.** polyrouter never deletes an output or error file: a bridged delivery
+  reads its result from OpenAI again each time and `/v1/batches` streams it on request, so those
+  files leave OpenAI by their expiry alone.
+- **Other providers.** Anthropic and OpenRouter take a batch's items inline, so polyrouter uploads
+  no file to them, sends no expiry and deletes nothing. It does not delete what either keeps of a
+  job.
+- **A failed delete changes nothing.** The job, its cost and its reservation are untouched, no
+  notification is sent, and the log line names `batch <id>` and the error class only. It is
+  counted as `failed` in `polyrouter_batch_upstream_cleanup_total`
+  ([Observability](./batch-bridge.md#observability)).
+
+Like the bridge settings, none of these four is on the compose allowlist: add a bare key such as
+`BATCH_OPENAI_INPUT_EXPIRES_S:` to the app service's `environment:` block, as the Compose
+pass-through note under the bridge settings above describes.
+
+- **Upgrade:** no migration and no stored or recorded value changes. From the first boot every
+  new OpenAI upload carries the 48-hour expiry, a bridged create carries the output expiry, and a
+  finished job's input file is deleted. Set `BATCH_OPENAI_DELETE_INPUT_FILE=false` and the two
+  expiries to `0` to keep OpenAI's own behaviour.
+- **Rollback:** nothing to run. An older image sends no expiry and deletes nothing, and the files
+  of jobs it handles keep OpenAI's 30-day default.
 
 ### The Batches page
 

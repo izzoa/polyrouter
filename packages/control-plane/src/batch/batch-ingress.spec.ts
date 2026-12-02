@@ -431,3 +431,131 @@ describe('parseBatchSubmission — cache markers are not judged', () => {
     ).toEqual(content.map((b) => b.cache_control));
   });
 });
+
+// add-batch-admission-limits task 14.13 (design D18 "Context", T-F4): an Anthropic-protocol item
+// goes through the same `requestIn` as a synchronous request, so a `role: "system"` entry inside
+// its `messages` is carried in place and an unknown role is refused as an invalid item, where the
+// old translator re-roled either to `assistant`. Nothing is returned for a refused item, so
+// nothing can reach an upstream.
+describe('parseBatchSubmission — a system message inside the conversation (D18)', () => {
+  const anthropicDoc = (...items: unknown[]): string =>
+    JSON.stringify({ endpoint: '/v1/messages', model: 'claude-x', requests: items });
+  const anthropicItem = (id: string, messages: unknown[], over: Record<string, unknown> = {}) => ({
+    custom_id: id,
+    body: { max_tokens: 5, messages, ...over },
+  });
+  const marker = { type: 'ephemeral' };
+  const claudeCode = (id: string) =>
+    anthropicItem(
+      id,
+      [
+        { role: 'user', content: 'Review the diff.' },
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'Reminder: the tree is clean.', cache_control: marker }],
+        },
+      ],
+      { system: 'You are a code reviewer.' },
+    );
+
+  it('accepts a system-role entry and keeps it in place with its text and marker', async () => {
+    const parsed = await parseBatchSubmission(chunks(anthropicDoc(claudeCode('cc'))), BOUNDS);
+    const request = parsed.items[0]!.request;
+    expect(request.messages.map((m) => m.role)).toEqual(['user', 'system']);
+    expect(request.messages[1]!.content).toEqual([
+      { type: 'text', text: 'Reminder: the tree is clean.', cacheControl: marker },
+    ]);
+    // The top-level prompt is still the request's `system`, not a message.
+    expect(request.system).toEqual([{ type: 'text', text: 'You are a code reviewer.' }]);
+  });
+
+  it('keeps a system-role entry in the middle of the conversation between its neighbours', async () => {
+    const text = anthropicDoc(
+      anthropicItem('mid', [
+        { role: 'user', content: 'one' },
+        { role: 'system', content: 'The reviewer is on call.' },
+        { role: 'assistant', content: 'two' },
+        { role: 'user', content: 'three' },
+      ]),
+    );
+    const parsed = await parseBatchSubmission(chunks(text), BOUNDS);
+    expect(parsed.items[0]!.request.messages.map((m) => m.role)).toEqual([
+      'user',
+      'system',
+      'assistant',
+      'user',
+    ]);
+    expect(parsed.items[0]!.request.messages[1]!.content).toEqual([
+      { type: 'text', text: 'The reviewer is on call.' },
+    ]);
+  });
+
+  it('skips a system-role entry that holds nothing the IR can carry, and keeps the others in order', async () => {
+    const text = anthropicDoc(
+      anthropicItem('empty', [
+        { role: 'user', content: 'one' },
+        { role: 'system', content: [] },
+        { role: 'assistant', content: 'two' },
+        { role: 'user', content: 'three' },
+      ]),
+    );
+    const parsed = await parseBatchSubmission(chunks(text), BOUNDS);
+    expect(parsed.items[0]!.request.messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'user',
+    ]);
+  });
+
+  it.each([
+    ['developer', 'developer'],
+    ['tool', 'tool'],
+    ['function', 'function'],
+    ['empty', ''],
+    ['an upper-case System', 'System'],
+  ])(
+    'refuses an item whose message role is %s as an invalid item, naming the item, and returns nothing',
+    async (_label, role) => {
+      const text = anthropicDoc(
+        anthropicItem('fine', [{ role: 'user', content: 'ok' }]),
+        anthropicItem('odd', [
+          { role: 'user', content: 'one' },
+          { role, content: 'a message with a role the wire does not define' },
+          { role: 'user', content: 'two' },
+        ]),
+        anthropicItem('never-read', [{ role: 'user', content: 'x' }]),
+      );
+      const err = await failure(text);
+      expect(err.protocol).toBe('anthropic');
+      expect(err.proxyError.status).toBe(400);
+      expect(err.proxyError.code).toBe('batch_item_invalid');
+      expect(err.proxyError.publicMessage).toContain('"odd"');
+      expect(err.proxyError.publicMessage).toMatch(/invalid body/);
+      // The role is untrusted client text: the message names the item, never the role.
+      if (role.length > 0) expect(err.proxyError.publicMessage).not.toContain(role);
+      expect(err.proxyError.publicMessage).not.toContain('never-read');
+    },
+  );
+
+  it('an OpenAI-endpoint item keeps merging a late system or developer message into the system prompt', async () => {
+    // The asymmetry the golden pins (D18 T-F5): only an Anthropic client's position is kept.
+    const text = doc(
+      {},
+      item('o', {
+        messages: [
+          { role: 'user', content: 'one' },
+          { role: 'system', content: 'Reminder: answer in one word.' },
+          { role: 'developer', content: 'Never use markdown.' },
+          { role: 'user', content: 'two' },
+        ],
+      }),
+    );
+    const parsed = await parseBatchSubmission(chunks(text), BOUNDS);
+    const request = parsed.items[0]!.request;
+    expect(request.messages.map((m) => m.role)).toEqual(['user', 'user']);
+    expect(request.system?.map((b) => (b.type === 'text' ? b.text : ''))).toEqual([
+      'Reminder: answer in one word.',
+      'Never use markdown.',
+    ]);
+  });
+});

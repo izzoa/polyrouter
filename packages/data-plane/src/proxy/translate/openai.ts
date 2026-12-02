@@ -274,6 +274,16 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
       });
       continue;
     }
+    if (msg.role === 'system') {
+      // A system message the client placed inside its (Anthropic) conversation stays a
+      // `system` message in its place: the module's own top prompt is `system`, so this is
+      // the same role, never `developer` and never a `user` message standing in for it.
+      // Text only; `cache_control` has no wire here (a documented drop, golden README), and
+      // an entry with no text is omitted rather than fabricated.
+      const content = blocksToContent(msg.content.filter((b) => b.type === 'text'));
+      if (content !== null) messages.push({ role: 'system', content });
+      continue;
+    }
     messages.push({ role: 'user', content: blocksToContent(msg.content) });
   }
 

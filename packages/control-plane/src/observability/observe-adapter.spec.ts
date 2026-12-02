@@ -6,14 +6,16 @@ import { SpanStatusCode } from '@opentelemetry/api';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
+  CallCancelledError,
   ProviderError,
+  type BatchAdapter,
   type NormalizedRequest,
   type NormalizedResponse,
   type NormalizedStreamEvent,
   type ProviderAdapter,
 } from '@polyrouter/data-plane';
-import { observeAdapter } from './observe-adapter';
-import { ProxyMetrics } from './proxy-metrics';
+import { observeAdapter, observeBatch } from './observe-adapter';
+import { ProxyMetrics, type BatchSeamOp } from './proxy-metrics';
 
 const exporter = new InMemorySpanExporter();
 const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
@@ -240,5 +242,233 @@ describe('observeAdapter forwards the batch seam (add-batch-inference D4)', () =
     // No request metric was fed: batch calls are not requests (D10).
     const { metrics } = wrap(fakeAdapter({ batch }));
     expect(await metrics.metricsText()).not.toMatch(/polyrouter_upstream_requests_total\{/);
+  });
+});
+
+// add-batch-admission-limits task 3.3 (design D15, D16): the refusal sink, and the optional
+// `deleteInput` the decorator must forward by name.
+describe('observeBatch counts a provider rate limit at the batch seam (add-batch-admission-limits D15)', () => {
+  const batchSpans = () => exporter.getFinishedSpans().filter((s) => s.name === 'upstream.batch');
+  const LIMITS = {
+    maxItems: null,
+    maxBytes: null,
+    customIdPattern: null,
+    completionWindowMs: 86_400_000,
+    textOnly: false,
+    echoesJobId: false,
+    cacheLevers: { ttl: false, cacheKey: false },
+  };
+  const INPUT = { items: [], model: 'm', jobId: 'j' };
+  const OK_STATUS = { status: 'in_progress' as const, counts: null, resultsExpireAt: null };
+
+  /** A seam whose every method fails with `err`; `results` fails on its FIRST iteration. */
+  const failing = (err: Error, extra: Partial<BatchAdapter> = {}): BatchAdapter => ({
+    limits: LIMITS,
+    submit: () => Promise.reject(err),
+    status: () => Promise.reject(err),
+    list: () => Promise.reject(err),
+    cancel: () => Promise.reject(err),
+    // eslint-disable-next-line @typescript-eslint/require-await, require-yield -- throws on first pull
+    results: async function* () {
+      throw err;
+    },
+    ...extra,
+  });
+
+  /** Drives every seam method once, in a fixed order, swallowing each failure. */
+  const driveAll = async (seam: BatchAdapter): Promise<void> => {
+    await seam.submit(INPUT).catch(() => undefined);
+    await seam.status('up').catch(() => undefined);
+    await seam.list().catch(() => undefined);
+    await seam.cancel('up').catch(() => undefined);
+    try {
+      for await (const item of seam.results('up')) void item;
+    } catch {
+      /* the failure is the point */
+    }
+  };
+
+  const observed = (seam: BatchAdapter, onRefusal?: (op: BatchSeamOp) => void): BatchAdapter =>
+    observeBatch(seam, {
+      provider: 'prov',
+      clientAborted: () => false,
+      ...(onRefusal !== undefined ? { onRefusal } : {}),
+    });
+
+  const refusal = (): ProviderError =>
+    new ProviderError('rate_limit', 'rate limited', { status: 429 });
+
+  it("raises the sink once per method, under that method's own op", async () => {
+    const seen: BatchSeamOp[] = [];
+    await driveAll(observed(failing(refusal()), (op) => seen.push(op)));
+    expect(seen).toEqual(['submit', 'status', 'list', 'cancel', 'results']);
+  });
+
+  it('feeds the refusal series under the provider and the op, and nothing else', async () => {
+    const metrics = new ProxyMetrics();
+    await driveAll(
+      observed(failing(refusal()), (op) => metrics.recordBatchProviderRefusal('prov', op)),
+    );
+    const text = await metrics.metricsText();
+    for (const op of ['submit', 'status', 'list', 'cancel', 'results']) {
+      expect(text).toContain(
+        `polyrouter_batch_provider_refusals_total{provider="prov",op="${op}"} 1`,
+      );
+    }
+    // A refusal is not a request: the synchronous series are untouched.
+    expect(text).not.toMatch(/polyrouter_requests_total\{|polyrouter_upstream_requests_total\{/);
+  });
+
+  it('counts only a rate limit: no other failure raises the sink', async () => {
+    const others: Error[] = [
+      new ProviderError('auth', 'unauthenticated', { status: 401 }),
+      new ProviderError('unavailable', 'server error', { status: 500 }),
+      new ProviderError('unavailable', 'provider returned a malformed batch'),
+      new ProviderError('quota_exhausted', 'quota', { status: 429 }),
+      new ProviderError('insufficient_funds', 'funds', { status: 402 }),
+      new ProviderError('bad_request', 'bad', { status: 400 }),
+      new CallCancelledError(),
+      new Error('first-byte timeout'),
+      // Looks like a rate limit and is not a ProviderError: never counted.
+      Object.assign(new Error('x'), { kind: 'rate_limit' }),
+    ];
+    for (const err of others) {
+      const seen: BatchSeamOp[] = [];
+      await driveAll(observed(failing(err), (op) => seen.push(op)));
+      expect(seen).toEqual([]);
+    }
+  });
+
+  it('counts a rate limit whatever its status, because the seam classifies by kind', async () => {
+    const seen: BatchSeamOp[] = [];
+    await driveAll(
+      observed(failing(new ProviderError('rate_limit', 'no status')), (op) => seen.push(op)),
+    );
+    expect(seen).toHaveLength(5);
+  });
+
+  it('counts a refusal inside results at the first iteration, and a never-iterated stream nothing', async () => {
+    const seen: BatchSeamOp[] = [];
+    const seam = observed(failing(refusal()), (op) => seen.push(op));
+    const stream = seam.results('up')[Symbol.asyncIterator]();
+    expect(seen).toEqual([]);
+    await expect(stream.next()).rejects.toThrow('rate limited');
+    expect(seen).toEqual(['results']);
+    // A stream that yields first and fails later counts once, when it fails.
+    const later: BatchSeamOp[] = [];
+    const partial = observed(
+      failing(refusal(), {
+        // eslint-disable-next-line @typescript-eslint/require-await -- async iterable by contract
+        results: async function* () {
+          yield { customId: 'a', ok: true as const, statusCode: 200, response: RESPONSE };
+          throw refusal();
+        },
+      }),
+      (op) => later.push(op),
+    );
+    const pulled: unknown[] = [];
+    await expect(
+      (async () => {
+        for await (const item of partial.results('up')) pulled.push(item);
+      })(),
+    ).rejects.toThrow('rate limited');
+    expect(pulled).toHaveLength(1);
+    expect(later).toEqual(['results']);
+    // And one that never starts opens no span and counts nothing.
+    const idle: BatchSeamOp[] = [];
+    exporter.reset();
+    observed(failing(refusal()), (op) => idle.push(op)).results('up');
+    expect(idle).toEqual([]);
+    expect(batchSpans()).toHaveLength(0);
+  });
+
+  it('never changes the call: a sink that throws leaves the thrown error and the span as they were', async () => {
+    const err = refusal();
+    const seam = observed(failing(err), () => {
+      throw new Error('sink exploded');
+    });
+    await expect(seam.submit(INPUT)).rejects.toBe(err);
+    await expect(seam.status('up')).rejects.toBe(err);
+    await expect(seam.list()).rejects.toBe(err);
+    await expect(seam.cancel('up')).rejects.toBe(err);
+    await expect(seam.results('up')[Symbol.asyncIterator]().next()).rejects.toBe(err);
+    const outcomes = batchSpans().map((s) => s.attributes['polyrouter.outcome']);
+    expect(outcomes).toEqual(['error', 'error', 'error', 'error', 'error']);
+  });
+
+  it('counts nothing when no sink is given, and a success never raises it', async () => {
+    await expect(observed(failing(refusal())).submit(INPUT)).rejects.toThrow('rate limited');
+    const seen: BatchSeamOp[] = [];
+    const ok = observed(
+      failing(refusal(), {
+        submit: () =>
+          Promise.resolve({
+            upstreamId: 'up',
+            status: 'validating' as const,
+            completionWindowMs: 1,
+            resultsExpireAt: null,
+          }),
+        status: () => Promise.resolve(OK_STATUS),
+      }),
+      (op) => seen.push(op),
+    );
+    await ok.submit(INPUT);
+    await ok.status('up');
+    expect(seen).toEqual([]);
+  });
+
+  describe('deleteInput survives decoration', () => {
+    /** A class seam, so an unbound `deleteInput` would lose its `this`. */
+    class DeletingSeam {
+      readonly limits = LIMITS;
+      readonly calls: Array<[string, unknown]> = [];
+      private readonly outcome: 'deleted' | 'already_gone' = 'deleted';
+      submit = (): Promise<never> => Promise.reject(new Error('unused'));
+      status = (): Promise<never> => Promise.reject(new Error('unused'));
+      list = (): Promise<never> => Promise.reject(new Error('unused'));
+      cancel = (): Promise<never> => Promise.reject(new Error('unused'));
+      // eslint-disable-next-line @typescript-eslint/require-await, require-yield -- unused
+      async *results(): AsyncGenerator<never> {
+        throw new Error('unused');
+      }
+      deleteInput(id: string, ctx?: unknown): Promise<'deleted' | 'already_gone'> {
+        this.calls.push([id, ctx]);
+        return Promise.resolve(this.outcome);
+      }
+    }
+
+    it('is present when the wrapped seam has it, and absent when it has not', () => {
+      const inner = new DeletingSeam() as unknown as BatchAdapter;
+      expect('deleteInput' in observed(inner)).toBe(true);
+      expect('deleteInput' in observed(failing(refusal()))).toBe(false);
+      // The same through the adapter decorator, which the synchronous path builds.
+      const { wrapped } = wrap(fakeAdapter({ batch: inner }));
+      expect(wrapped.batch !== undefined && 'deleteInput' in wrapped.batch).toBe(true);
+      const { wrapped: bare } = wrap(fakeAdapter({ batch: failing(refusal()) }));
+      expect(bare.batch !== undefined && 'deleteInput' in bare.batch).toBe(false);
+    });
+
+    it('is an upstream.batch span with op delete_input, bound to its seam, and passes its arguments', async () => {
+      const inner = new DeletingSeam();
+      const seam = observed(inner as unknown as BatchAdapter);
+      const ctx = { traceId: 't' };
+      await expect(seam.deleteInput!('up-1', ctx)).resolves.toBe('deleted');
+      expect(inner.calls).toEqual([['up-1', ctx]]);
+      const span = batchSpans().find((s) => s.attributes['polyrouter.batch.op'] === 'delete_input');
+      expect(span?.attributes['polyrouter.outcome']).toBe('success');
+      expect(span?.attributes['polyrouter.provider']).toBe('prov');
+    });
+
+    it('never feeds the refusal series, even when the provider rate-limits the delete', async () => {
+      const seen: BatchSeamOp[] = [];
+      const seam = observed(
+        failing(refusal(), { deleteInput: () => Promise.reject(refusal()) }),
+        (op) => seen.push(op),
+      );
+      await expect(seam.deleteInput!('up-1')).rejects.toThrow('rate limited');
+      expect(seen).toEqual([]);
+      const span = batchSpans().find((s) => s.attributes['polyrouter.batch.op'] === 'delete_input');
+      expect(span?.attributes['polyrouter.outcome']).toBe('error');
+    });
   });
 });

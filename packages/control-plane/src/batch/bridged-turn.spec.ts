@@ -490,10 +490,13 @@ describe("the lane's finish records a turn only when it ends (add-bridge-fallbac
       count: jest.fn(),
     } satisfies TurnEndEffects;
     const settled: Array<Record<string, unknown>> = [];
+    // `finish()` reads the real clock against the turn's deadline (`bridgeRt.turnTotalMs`), so the
+    // job is submitted a minute ago: a fixed date would pass its deadline a day after it is written.
     const job = attempt(1, {
       status: 'in_progress',
       terminalAt: null,
       reservedCeilingMicros: null,
+      submittedAt: new Date(Date.now() - 60_000),
     });
     const poller = Object.create(BatchPoller.prototype) as object;
     Object.assign(poller, {
@@ -514,7 +517,13 @@ describe("the lane's finish records a turn only when it ends (add-bridge-fallbac
         models: { listForPrincipal: () => Promise.resolve([]) },
       },
       budgets: { releaseForBatch: () => Promise.resolve() },
-      metrics: { recordBatch: () => undefined, observeBridgeTurnaround: () => undefined },
+      metrics: {
+        recordBatch: () => undefined,
+        observeBridgeTurnaround: () => undefined,
+        // The terminal job's input cleanup counts its outcome (add-batch-admission-limits D15);
+        // this lane has no upstream runtime, so it is always `skipped`.
+        recordBatchUpstreamCleanup: () => undefined,
+      },
       events: { publishToOwner: () => undefined },
       settlement: { insertItemRows: () => Promise.resolve(1) },
       wake: { publish: () => undefined },

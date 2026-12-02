@@ -1,7 +1,9 @@
 // The header readers the hold rule and the retry rule share (add-batch-bridge, design D6, D11).
 // A malformed value is absent, never an error (U5 A5).
 import {
+  BRIDGE_CACHE_TTL_HEADER,
   declaredMs,
+  declaresCacheKeep,
   declaresFresh,
   isClaudeCode,
   stainlessRetryCount,
@@ -98,5 +100,47 @@ describe('stainlessRetryCount and declaresFresh', () => {
       expect(declaresFresh({ 'x-polyrouter-bridge-fresh': off })).toBe(false);
     }
     expect(declaresFresh({})).toBe(false);
+  });
+});
+
+describe('declaresCacheKeep: the one value keep, and nothing else (add-batch-admission-limits D17)', () => {
+  const read = (value: string | readonly string[] | undefined): boolean =>
+    declaresCacheKeep({ 'x-polyrouter-cache-ttl': value });
+
+  it('names the header exactly as Node delivers it: lower-case', () => {
+    expect(BRIDGE_CACHE_TTL_HEADER).toBe('x-polyrouter-cache-ttl');
+  });
+
+  it.each([['keep'], ['Keep'], ['KEEP'], [' keep '], ['\tkeep\t'], [['keep']]])(
+    'reads %j as the declaration to keep',
+    (value) => {
+      expect(read(value)).toBe(true);
+    },
+  );
+
+  it.each([
+    [undefined],
+    [''],
+    ['   '],
+    ['1h'],
+    ['5m'],
+    ['true'],
+    ['yes'],
+    ['1'],
+    ['keeps'],
+    ['keep;x'],
+    ['kee p'],
+    ['keep,keep'],
+    [['keep', 'keep']],
+    [['keep', '1h']],
+    [[]],
+  ])('reads %j as absent', (value) => {
+    expect(read(value)).toBe(false);
+  });
+
+  it('reads a missing header as absent, and reads no other header', () => {
+    expect(declaresCacheKeep({})).toBe(false);
+    expect(declaresCacheKeep({ 'x-polyrouter-bridge-fresh': 'keep' })).toBe(false);
+    expect(declaresCacheKeep({ 'x-polyrouter-bridge-hold': 'keep' })).toBe(false);
   });
 });

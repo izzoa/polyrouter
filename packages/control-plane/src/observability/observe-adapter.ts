@@ -1,14 +1,15 @@
 import { SpanStatusCode, context, trace, type Span } from '@opentelemetry/api';
-import type {
-  BatchAdapter,
-  BatchItemOutcome,
-  CallContext,
-  NormalizedRequest,
-  NormalizedResponse,
-  NormalizedStreamEvent,
-  ProviderAdapter,
+import {
+  ProviderError,
+  type BatchAdapter,
+  type BatchItemOutcome,
+  type CallContext,
+  type NormalizedRequest,
+  type NormalizedResponse,
+  type NormalizedStreamEvent,
+  type ProviderAdapter,
 } from '@polyrouter/data-plane';
-import type { ProxyMetrics, UpstreamOutcome } from './proxy-metrics';
+import type { BatchSeamOp, ProxyMetrics, UpstreamOutcome } from './proxy-metrics';
 import { TRACER_NAME } from './tracing';
 
 export interface ObserveAdapterOptions {
@@ -73,7 +74,33 @@ export function observeAdapter(
 }
 
 /** What the batch seam's spans read: the attribution label and whether the caller left. */
-export type ObserveBatchOptions = Pick<ObserveAdapterOptions, 'provider' | 'clientAborted'>;
+export interface ObserveBatchOptions extends Pick<
+  ObserveAdapterOptions,
+  'provider' | 'clientAborted'
+> {
+  /**
+   * Called once for each seam call the provider answers with a rate limit (a `ProviderError` of
+   * kind `rate_limit`), of any cause, by the seam method's own name (add-batch-admission-limits
+   * D15). Only the five seam methods feed it: a `deleteInput` span never does. A throwing sink
+   * never changes the call or the error it raised.
+   */
+  readonly onRefusal?: (op: BatchSeamOp) => void;
+}
+
+/** A span's `polyrouter.batch.op`: a seam method, or the cleanup delete, which is a span only. */
+type SpanOp = BatchSeamOp | 'delete_input';
+
+/** Tells the sink about a rate-limit answer; any other failure, and a sink that throws, change
+ * nothing. */
+function reportRefusal(opts: ObserveBatchOptions, op: SpanOp, err: unknown): void {
+  if (opts.onRefusal === undefined || op === 'delete_input') return;
+  if (!(err instanceof ProviderError) || err.kind !== 'rate_limit') return;
+  try {
+    opts.onRefusal(op);
+  } catch {
+    // A counter is not allowed to turn a refused call into a different failure.
+  }
+}
 
 /**
  * Wrap a batch seam so every call is an `upstream.batch` span (add-batch-inference D4). Exported
@@ -82,7 +109,7 @@ export type ObserveBatchOptions = Pick<ObserveAdapterOptions, 'provider' | 'clie
  * the trace of the request that made it. Batch calls carry no upstream metric (D10).
  */
 export function observeBatch(batch: BatchAdapter, opts: ObserveBatchOptions): BatchAdapter {
-  const spanned = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
+  const spanned = async <T>(op: SpanOp, fn: () => Promise<T>): Promise<T> => {
     const span = trace
       .getTracer(TRACER_NAME)
       .startSpan(
@@ -97,11 +124,16 @@ export function observeBatch(batch: BatchAdapter, opts: ObserveBatchOptions): Ba
     } catch (err) {
       span.setAttribute('polyrouter.outcome', opts.clientAborted() ? 'canceled' : 'error');
       span.setStatus({ code: SpanStatusCode.ERROR });
+      reportRefusal(opts, op, err);
       throw err;
     } finally {
       span.end();
     }
   };
+  // Built as a literal of the seam's methods, so an optional one must be forwarded by name: a
+  // decorator that dropped `deleteInput` would silently turn every terminal job's cleanup into
+  // `skipped` (add-batch-admission-limits D16). A seam built without it gains none.
+  const deleteInput = batch.deleteInput?.bind(batch);
   return {
     limits: batch.limits,
     submit: (input, ctx) => spanned('submit', () => batch.submit(input, ctx)),
@@ -109,6 +141,9 @@ export function observeBatch(batch: BatchAdapter, opts: ObserveBatchOptions): Ba
     list: (ctx) => spanned('list', () => batch.list(ctx)),
     cancel: (id, ctx) => spanned('cancel', () => batch.cancel(id, ctx)),
     results: (id, ctx) => observeResults(batch.results(id, ctx), opts),
+    ...(deleteInput !== undefined
+      ? { deleteInput: (id, ctx) => spanned('delete_input', () => deleteInput(id, ctx)) }
+      : {}),
   };
 }
 
@@ -136,6 +171,7 @@ async function* observeResults(
     completed = true;
   } catch (err) {
     span.setStatus({ code: SpanStatusCode.ERROR });
+    reportRefusal(opts, 'results', err);
     throw err;
   } finally {
     span.setAttribute('polyrouter.batch.items', items);

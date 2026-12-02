@@ -47,7 +47,7 @@ export function streamJsonDocument(
 }
 
 export interface BatchCallInit {
-  readonly method: 'GET' | 'POST';
+  readonly method: 'GET' | 'POST' | 'DELETE';
   readonly body?: HttpBody;
   /** polyrouter's job id, sent as `Idempotency-Key` on a create (D6). An upstream
    * that honours it collapses a retried create onto one job; one that ignores it

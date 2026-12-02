@@ -4,6 +4,7 @@
 // adapters force `stream: false` on the wire themselves), so it is pinned here.
 import 'reflect-metadata';
 import { Readable } from 'node:stream';
+import { Logger } from '@nestjs/common';
 import {
   CallCancelledError,
   ProviderError,
@@ -16,10 +17,12 @@ import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
 import type { BatchJobInsertInput } from '@polyrouter/shared/server';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { AdapterBuildError, type AdapterBuildFailure } from '../providers/adapter-builder';
+import { ProxyMetrics } from '../observability/proxy-metrics';
 import { ProxyError, bridgeError } from '../proxy/proxy-errors';
 import { TEXT_ONLY_RULE } from './batch-ingress';
 import * as cacheStep from './bridge-cache-step';
 import type { BatchConfig, BatchRuntime } from './batch.config';
+import type { BatchUpstreamRuntime } from './upstream.config';
 import {
   BatchService,
   type BridgeCacheInputs,
@@ -75,6 +78,12 @@ function rig(
     maxBodyBytes?: number;
     /** Overrides on the resolved batch snapshot. */
     price?: Record<string, unknown>;
+    /** The upstream retention runtime the service is built with (absent: built without it). */
+    upstream?: BatchUpstreamRuntime;
+    /** The metrics registry the service is built with (absent: built without it). */
+    metrics?: ProxyMetrics;
+    /** More methods on the batch seam, beside `limits` and `submit`. */
+    seamExtra?: Record<string, unknown>;
   } = {},
 ): Rig {
   const log: string[] = [];
@@ -102,6 +111,7 @@ function rig(
   ];
   const provider = {
     id: 'prov',
+    name: 'openai-test',
     kind: 'local',
     protocol: 'openai_compatible',
     baseUrl: 'http://127.0.0.1:1/or',
@@ -109,6 +119,7 @@ function rig(
     idleTimeoutMs: null,
   };
   const batch = {
+    ...over.seamExtra,
     limits,
     submit: (input: BatchSubmitInput, ctx?: CallContext) => {
       log.push('create');
@@ -203,6 +214,9 @@ function rig(
     pricing as never,
     budgets as never,
     {} as never,
+    undefined,
+    over.upstream,
+    over.metrics,
   );
   // The real builder decrypts credentials and resolves DNS; the seam under test starts
   // after it, so it is replaced with one that hands back a config.
@@ -596,6 +610,8 @@ interface WalkRigOptions {
   readonly budgetFault?: boolean;
   /** An owned model whose id is the tier key `night` (a mid-turn collision). */
   readonly collision?: boolean;
+  /** The upstream retention runtime the service is built with (absent: built without it). */
+  readonly upstream?: BatchUpstreamRuntime;
 }
 
 function walkRig(opts: WalkRigOptions) {
@@ -734,6 +750,8 @@ function walkRig(opts: WalkRigOptions) {
     pricing as never,
     budgets as never,
     {} as never,
+    undefined,
+    opts.upstream,
   );
   Object.assign(svc, {
     builder: {
@@ -760,6 +778,7 @@ const keepCache = (over: Partial<BridgeCacheInputs> = {}): BridgeCacheInputs => 
   cacheKey: null,
   betaHeaders: [],
   onOutcome: () => undefined,
+  requestKeep: false,
   ...over,
 });
 
@@ -1631,5 +1650,441 @@ describe('a bridged attempt goes through the cache policy (add-bridge-cache-poli
       undefined,
     ]);
     expect('betaHeaders' in r.submitted[4]!.input).toBe(false);
+  });
+
+  // add-batch-admission-limits task 13.5 (design D17 "Recorded", "Reservation"): a request that
+  // declared `x-polyrouter-cache-ttl: keep` reaches the service as `cache.requestKeep`, and what
+  // its item carries is what the job records, the ceiling reserves and the series counts.
+  describe('a request that kept its own lifetimes (add-batch-admission-limits D17)', () => {
+    /** Batch input 2, output 8; a 5-minute write at 3 and a 1-hour write at 5. */
+    const PRICED: ProviderFake = {
+      ...WITH_LEVER,
+      price: { cacheWritePricePer1m: 3, cacheWrite1hPricePer1m: 5, cacheWrite1hBasis: null },
+    };
+    const claim = (
+      r: ReturnType<typeof walkRig>,
+      cache: BridgeCacheInputs,
+      request: NormalizedRequest = messages(),
+    ) => r.svc.submitOne(PRINCIPAL, AGENT, attempt(request), { claim: claimFor(WALK, cache) });
+    const hop = (r: ReturnType<typeof walkRig>, cache: BridgeCacheInputs, position = 1) =>
+      r.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), position), { hop: hopFor(cache) });
+    /** 400 chars are 100 input tokens; the output cap of 40 at 8. */
+    const reserved = (recorded: Record<string, unknown> | undefined) =>
+      jobOfInput(recorded)['reservedCeilingMicros'];
+
+    it('records 5m and carries no ttl for plain markers, where the same request is upgraded', async () => {
+      const r = walkRig({ providers: { a: PRICED }, chain: [['a', 0]] });
+      const request = messages();
+      const kept = reporting({ requestKeep: true });
+      await claim(r, kept.cache, request);
+      const upgraded = reporting({ requestKeep: false });
+      await claim(r, upgraded.cache, request);
+
+      expect(kept.outcomes).toEqual(['kept_by_request']);
+      expect(itemTtls(r.submitted[0]!.input)).toEqual([null]);
+      expect(jobOfInput(r.claims[0]).cacheTtl).toBe('5m');
+      // The item is the synchronous serialization of the client's request, one-shot as every
+      // batch item is, and nothing more.
+      expect(getAdapter('anthropic').requestOut(r.submitted[0]!.input.items[0]!.request)).toEqual(
+        getAdapter('anthropic').requestOut({ ...request, stream: false }),
+      );
+      expect(upgraded.outcomes).toEqual(['applied']);
+      expect(itemTtls(r.submitted[1]!.input)).toEqual(['1h']);
+      expect(jobOfInput(r.claims[1]).cacheTtl).toBe('1h');
+    });
+
+    it('records 1h for a client’s own hour and reserves it at the 1-hour write rate', async () => {
+      const r = walkRig({ providers: { a: PRICED }, chain: [['a', 0]] });
+      const kept = reporting({ requestKeep: true });
+      await claim(r, kept.cache, messages([text('hi', HOUR)]));
+
+      expect(kept.outcomes).toEqual(['kept_by_request']);
+      expect(itemTtls(r.submitted[0]!.input)).toEqual(['1h']);
+      expect(jobOfInput(r.claims[0])).toMatchObject({
+        cacheTtl: '1h',
+        reservedCeilingMicros: 100 * 5 + 40 * 8,
+      });
+    });
+
+    it('reserves a client’s own hour at twice the batch input rate when the price states no 1-hour rate, and counts kept_by_request all the same', async () => {
+      const r = walkRig({
+        providers: { a: { ...WITH_LEVER, price: {} } },
+        chain: [['a', 0]],
+      });
+      const own = messages([text('hi', HOUR)]);
+      const kept = reporting({ requestKeep: true });
+      await claim(r, kept.cache, own);
+      const plain = reporting({ requestKeep: false });
+      await claim(r, plain.cache, own);
+
+      // Judged before the rate gate: the same inputs without the declaration still degrade.
+      expect(kept.outcomes).toEqual(['kept_by_request']);
+      expect(plain.outcomes).toEqual(['degraded_no_rate']);
+      expect(reserved(r.claims[0])).toBe(100 * (2 * 2) + 40 * 8);
+      expect(reserved(r.claims[1])).toBe(reserved(r.claims[0]));
+      expect(jobOfInput(r.claims[0])).toMatchObject({
+        cacheTtl: '1h',
+        cacheWrite1hPriceSnapshot: null,
+        cacheWrite1hBasis: null,
+      });
+    });
+
+    it('reserves plain markers at the larger of the batch input and the 5-minute write rate, below what the upgrade reserves', async () => {
+      const r = walkRig({ providers: { a: PRICED }, chain: [['a', 0]] });
+      await claim(r, reporting({ requestKeep: true }).cache);
+      await claim(r, reporting({ requestKeep: false }).cache);
+      // max(2, 3) per input token for the kept request; the upgrade writes at 5.
+      expect(reserved(r.claims[0])).toBe(100 * 3 + 40 * 8);
+      expect(reserved(r.claims[1])).toBe(100 * 5 + 40 * 8);
+      expect(reserved(r.claims[0])).toBeLessThan(reserved(r.claims[1]) as number);
+
+      // With no 5-minute write rate stated, the batch input rate stands.
+      const bare = walkRig({
+        providers: {
+          a: { ...WITH_LEVER, price: { cacheWrite1hPricePer1m: 5, cacheWrite1hBasis: null } },
+        },
+        chain: [['a', 0]],
+      });
+      await claim(bare, reporting({ requestKeep: true }).cache);
+      expect(reserved(bare.claims[0])).toBe(100 * 2 + 40 * 8);
+    });
+
+    it('counts kept_by_request exactly once per attempt, for a claim and for a hop', async () => {
+      const r = two(PRICED, PRICED);
+      const first = reporting({ requestKeep: true });
+      await claim(r, first.cache);
+      const second = reporting({ requestKeep: true });
+      await hop(r, second.cache);
+
+      expect(first.outcomes).toEqual(['kept_by_request']);
+      expect(second.outcomes).toEqual(['kept_by_request']);
+      expect(r.submitted.map((s) => itemTtls(s.input))).toEqual([[null], [null]]);
+      expect(jobOfInput(r.claims[0]).cacheTtl).toBe('5m');
+      expect(jobOfInput(r.hops[0]).cacheTtl).toBe('5m');
+    });
+
+    it('sends the configured beta values on a kept client hour and on no kept plain marker', async () => {
+      const betaHeaders = ['beta-a', 'beta-b'];
+      const r = walkRig({ providers: { a: PRICED }, chain: [['a', 0]] });
+      const kept = (request: NormalizedRequest) =>
+        claim(r, keepCache({ ttl: '1h', betaHeaders, requestKeep: true }), request);
+      await kept(messages());
+      await kept(messages([text('hi', HOUR)]));
+      // The existing rule: only an item that carries a 1-hour marker names the beta.
+      expect(r.submitted.map((s) => s.input.betaHeaders)).toEqual([undefined, betaHeaders]);
+      expect('betaHeaders' in r.submitted[0]!.input).toBe(false);
+    });
+
+    it('applies the tier’s 1h setting to a hop whose own request carries no header, and rewrites no earlier job', async () => {
+      const r = two(PRICED, PRICED);
+      await claim(r, reporting({ requestKeep: true }).cache);
+      const recorded = JSON.stringify(r.claims[0]);
+      const later = reporting({ requestKeep: false });
+      await hop(r, later.cache);
+
+      expect(later.outcomes).toEqual(['applied']);
+      expect(itemTtls(r.submitted[1]!.input)).toEqual(['1h']);
+      expect(jobOfInput(r.hops[0]).cacheTtl).toBe('1h');
+      // The first attempt's recorded lifetime and row are its own, whatever the hop carried.
+      expect(jobOfInput(r.claims[0]).cacheTtl).toBe('5m');
+      expect(JSON.stringify(r.claims[0])).toBe(recorded);
+    });
+
+    it('lets a hop keep what the first attempt did not: each attempt carries its own decision', async () => {
+      const r = two(PRICED, PRICED);
+      await claim(r, reporting({ requestKeep: false }).cache);
+      const later = reporting({ requestKeep: true });
+      await hop(r, later.cache);
+
+      expect(later.outcomes).toEqual(['kept_by_request']);
+      expect(itemTtls(r.submitted[1]!.input)).toEqual([null]);
+      expect(jobOfInput(r.hops[0]).cacheTtl).toBe('5m');
+      expect(jobOfInput(r.claims[0]).cacheTtl).toBe('1h');
+    });
+
+    it('changes nothing on a keep tier or on a seam with no lifetime lever', async () => {
+      const r = two(PRICED, WITHOUT_LEVER);
+      const keepTier = reporting({ ttl: 'keep', requestKeep: true });
+      await claim(r, keepTier.cache);
+      const noLever = reporting({ requestKeep: true });
+      await r.svc.submitOne(PRINCIPAL, AGENT, attempt(messages(), 1), {
+        claim: claimFor(WALK, noLever.cache),
+      });
+
+      // A keep tier counts nothing, and the item is as sent whatever the flag.
+      expect(keepTier.outcomes).toEqual([]);
+      expect(itemTtls(r.submitted[0]!.input)).toEqual([null]);
+      expect(jobOfInput(r.claims[0]).cacheTtl).toBe('5m');
+      // `not_offered` is judged first on a seam with no lever, flag or not.
+      expect(noLever.outcomes).toEqual(['not_offered']);
+      expect(itemTtls(r.submitted[1]!.input)).toEqual([null]);
+      expect(jobOfInput(r.claims[1]).cacheTtl).toBeNull();
+    });
+
+    it('hands the step a boolean on a claim and a hop, and a /v1/batches item or a plain submitOne never runs it', async () => {
+      const spy = jest.spyOn(cacheStep, 'runCacheStep');
+      try {
+        const r = walkRig({ providers: { a: PRICED }, chain: [['a', 0]] });
+        await claim(r, reporting({ requestKeep: true }).cache);
+        await hop(r, reporting({ requestKeep: false }).cache, 0);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(spy.mock.calls.map(([stepInput]) => stepInput.requestKeep)).toEqual([true, false]);
+
+        const post = (marker: object) =>
+          r.svc.submit(
+            PRINCIPAL,
+            AGENT,
+            Readable.from([
+              Buffer.from(
+                JSON.stringify({
+                  endpoint: '/v1/messages',
+                  model: 'night',
+                  requests: [
+                    {
+                      custom_id: 'c1',
+                      body: {
+                        max_tokens: 40,
+                        messages: [{ role: 'user', content: [text('hi', marker)] }],
+                      },
+                    },
+                  ],
+                }),
+              ),
+            ]),
+            { setProtocol: () => undefined },
+          );
+        await post(PLAIN);
+        await post(HOUR);
+        await r.svc.submitOne(
+          PRINCIPAL,
+          AGENT,
+          input({ modelField: 'night', request: messages() }),
+        );
+        // Still the two bridged attempts' calls, and the three others sent as written.
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(r.submitted.slice(2).map((s) => itemTtls(s.input))).toEqual([
+          [null],
+          ['1h'],
+          [null],
+        ]);
+        for (const values of r.inserted) expect(values).not.toHaveProperty('cacheTtl');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 3.2 (design D11, D12, D16): the numbers the create carries.
+// ---------------------------------------------------------------------------------------------
+
+describe('a create carries what polyrouter asks OpenAI to keep (add-batch-admission-limits D11, D12)', () => {
+  const RUNTIME: BatchUpstreamRuntime = {
+    deleteInputFile: true,
+    inputExpiresS: 172_800,
+    outputExpiresS: 172_800,
+    cleanupTimeoutMs: 5_000,
+  };
+  const FOUR = [
+    'inputExpiresAfterS',
+    'outputExpiresAfterS',
+    'rejectedDeleteTimeoutMs',
+    'onInputDeleteFailure',
+  ] as const;
+
+  /** `POST /v1/batches`, as the earlier walk tests send it. */
+  const v1Batches = (r: ReturnType<typeof walkRig>) =>
+    r.svc.submit(
+      PRINCIPAL,
+      AGENT,
+      Readable.from([
+        Buffer.from(
+          JSON.stringify({
+            endpoint: '/v1/chat/completions',
+            model: 'night',
+            requests: [
+              {
+                custom_id: 'c1',
+                body: { messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 },
+              },
+            ],
+          }),
+        ),
+      ]),
+      { setProtocol: () => undefined },
+    );
+  const bridgedOne = (r: ReturnType<typeof walkRig>) =>
+    r.svc.submitOne(PRINCIPAL, AGENT, bridged(0), { claim: claimFor() });
+  const rigWith = (upstream: Partial<BatchUpstreamRuntime> = {}) =>
+    walkRig({
+      providers: { a: {} },
+      chain: [['a', 0]],
+      upstream: { ...RUNTIME, ...upstream },
+    });
+  const sent = (r: ReturnType<typeof walkRig>): BatchSubmitInput => {
+    expect(r.submitted).toHaveLength(1);
+    return r.submitted[0]!.input;
+  };
+
+  it('a bridged submission carries all four members', async () => {
+    const r = rigWith();
+    await bridgedOne(r);
+    const input = sent(r);
+    expect(input.inputExpiresAfterS).toBe(172_800);
+    expect(input.outputExpiresAfterS).toBe(172_800);
+    expect(input.rejectedDeleteTimeoutMs).toBe(5_000);
+    expect(input.onInputDeleteFailure).toBeInstanceOf(Function);
+  });
+
+  it('carries the numbers it is configured with, not the defaults', async () => {
+    const r = rigWith({ inputExpiresS: 100_000, outputExpiresS: 120_000, cleanupTimeoutMs: 750 });
+    await bridgedOne(r);
+    const input = sent(r);
+    expect(input.inputExpiresAfterS).toBe(100_000);
+    expect(input.outputExpiresAfterS).toBe(120_000);
+    expect(input.rejectedDeleteTimeoutMs).toBe(750);
+  });
+
+  it('a /v1/batches submission carries the input expiry and the delete bound, and no output expiry', async () => {
+    const r = rigWith();
+    await v1Batches(r);
+    const input = sent(r);
+    expect(input.inputExpiresAfterS).toBe(172_800);
+    expect(input.rejectedDeleteTimeoutMs).toBe(5_000);
+    expect(input.onInputDeleteFailure).toBeInstanceOf(Function);
+    // A `/v1/batches` caller expects its results for as long as the provider keeps them.
+    expect('outputExpiresAfterS' in input).toBe(false);
+  });
+
+  it('omits an expiry configured as 0, each on its own', async () => {
+    const noInput = rigWith({ inputExpiresS: 0 });
+    await bridgedOne(noInput);
+    expect('inputExpiresAfterS' in sent(noInput)).toBe(false);
+    expect(sent(noInput).outputExpiresAfterS).toBe(172_800);
+    const noOutput = rigWith({ outputExpiresS: 0 });
+    await bridgedOne(noOutput);
+    expect('outputExpiresAfterS' in sent(noOutput)).toBe(false);
+    expect(sent(noOutput).inputExpiresAfterS).toBe(172_800);
+    const neither = rigWith({ inputExpiresS: 0, outputExpiresS: 0 });
+    await bridgedOne(neither);
+    expect('inputExpiresAfterS' in sent(neither)).toBe(false);
+    expect('outputExpiresAfterS' in sent(neither)).toBe(false);
+  });
+
+  it('with the delete off it omits the bound and the callback, and still sends both expiries', async () => {
+    // *The delete setting governs both deletes*, and the expiry of the upload is unaffected.
+    const r = rigWith({ deleteInputFile: false });
+    await bridgedOne(r);
+    const input = sent(r);
+    expect('rejectedDeleteTimeoutMs' in input).toBe(false);
+    expect('onInputDeleteFailure' in input).toBe(false);
+    expect(input.inputExpiresAfterS).toBe(172_800);
+    expect(input.outputExpiresAfterS).toBe(172_800);
+    const batches = rigWith({ deleteInputFile: false });
+    await v1Batches(batches);
+    expect('rejectedDeleteTimeoutMs' in sent(batches)).toBe(false);
+    expect(sent(batches).inputExpiresAfterS).toBe(172_800);
+  });
+
+  it('a service built without the runtime sends none of the four, so the bytes are what they were', async () => {
+    const without = walkRig({ providers: { a: {} }, chain: [['a', 0]] });
+    await bridgedOne(without);
+    for (const key of FOUR) expect(key in sent(without)).toBe(false);
+    const viaBatches = walkRig({ providers: { a: {} }, chain: [['a', 0]] });
+    await v1Batches(viaBatches);
+    for (const key of FOUR) expect(key in sent(viaBatches)).toBe(false);
+  });
+
+  it('logs a failed delete as the job id and the error class, and nothing else', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const r = rigWith();
+      await bridgedOne(r);
+      const input = sent(r);
+      input.onInputDeleteFailure!('InputDeleteTimeoutError');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        `batch ${input.jobId} uploaded input file not deleted (InputDeleteTimeoutError)`,
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 3.3 (design D15): the service hands the seam its refusal sink.
+// ---------------------------------------------------------------------------------------------
+
+describe('a provider rate limit at the seam is counted by the service (add-batch-admission-limits D15)', () => {
+  const REFUSALS = 'polyrouter_batch_provider_refusals_total';
+  const limited = (): ProviderError =>
+    new ProviderError('rate_limit', 'slow down', { status: 429 });
+  const lines = async (m: ProxyMetrics, name: string): Promise<string[]> =>
+    (await m.metricsText()).split('\n').filter((l) => l.startsWith(`${name}{`));
+
+  it('counts a refused create once, under the provider name and op submit, and fails the job as before', async () => {
+    const metrics = new ProxyMetrics();
+    const r = rig({ createError: limited(), metrics });
+    const err = await refusal(r.svc.submitOne(PRINCIPAL, AGENT, input()));
+    expect(err.status).toBe(429);
+    expect(await lines(metrics, REFUSALS)).toEqual([
+      `${REFUSALS}{provider="openai-test",op="submit"} 1`,
+    ]);
+    // The row failed and the reservation went back, exactly as without the counter.
+    expect(r.log).toEqual(['insert', 'reserve', 'create', 'fail', 'release']);
+    // A refusal is not a terminal job: no batch or item series moved.
+    expect(await lines(metrics, 'polyrouter_batches_total')).toEqual([]);
+    expect(await lines(metrics, 'polyrouter_batch_items_total')).toEqual([]);
+  });
+
+  it('counts nothing for any other failure of the create', async () => {
+    for (const createError of [
+      new ProviderError('auth', 'unauthenticated', { status: 401 }),
+      new ProviderError('unavailable', 'server error', { status: 500 }),
+      new ProviderError('bad_request', 'bad', { status: 400 }),
+      new CallCancelledError(),
+      new Error('first-byte timeout'),
+    ]) {
+      const metrics = new ProxyMetrics();
+      const r = rig({ createError, metrics });
+      await r.svc.submitOne(PRINCIPAL, AGENT, input()).catch(() => undefined);
+      expect(await lines(metrics, REFUSALS)).toEqual([]);
+    }
+  });
+
+  it("counts a rate limit on a call the poller makes through batchFor, under that call's op", async () => {
+    const metrics = new ProxyMetrics();
+    const reject = (): Promise<never> => Promise.reject(limited());
+    const r = rig({ metrics, seamExtra: { cancel: reject, status: reject, list: reject } });
+    const seam = await r.svc.batchFor(PRINCIPAL, { id: 'prov', name: 'openai-test' } as never);
+    await expect(seam.cancel('up')).rejects.toThrow('slow down');
+    await expect(seam.status('up')).rejects.toThrow('slow down');
+    await expect(seam.list()).rejects.toThrow('slow down');
+    expect((await lines(metrics, REFUSALS)).sort()).toEqual([
+      `${REFUSALS}{provider="openai-test",op="cancel"} 1`,
+      `${REFUSALS}{provider="openai-test",op="list"} 1`,
+      `${REFUSALS}{provider="openai-test",op="status"} 1`,
+    ]);
+  });
+
+  it('forwards deleteInput on a seam that has one, and adds none to a seam that has not', async () => {
+    const deleteInput = jest.fn(() => Promise.resolve('deleted' as const));
+    const withDelete = rig({ seamExtra: { deleteInput } });
+    const seam = await withDelete.svc.batchFor(PRINCIPAL, { id: 'prov', name: 'p' } as never);
+    expect('deleteInput' in seam).toBe(true);
+    await expect(seam.deleteInput!('up-1', { traceId: 't' })).resolves.toBe('deleted');
+    expect(deleteInput).toHaveBeenCalledWith('up-1', { traceId: 't' });
+    const without = rig();
+    const bare = await without.svc.batchFor(PRINCIPAL, { id: 'prov', name: 'p' } as never);
+    expect('deleteInput' in bare).toBe(false);
+  });
+
+  it('a service built without the registry still fails the create the same way, and counts nothing', async () => {
+    const r = rig({ createError: limited() });
+    const err = await refusal(r.svc.submitOne(PRINCIPAL, AGENT, input()));
+    expect(err.status).toBe(429);
+    expect(r.log).toEqual(['insert', 'reserve', 'create', 'fail', 'release']);
   });
 });

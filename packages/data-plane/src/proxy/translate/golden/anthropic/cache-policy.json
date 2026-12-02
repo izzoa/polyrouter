@@ -1352,5 +1352,185 @@
       "max_completion_tokens": 256
     },
     "outcome": "unchanged"
+  },
+  {
+    "name": "system-role-message-marker-upgraded",
+    "tier": "1h",
+    "request": {
+      "model": "claude-sonnet-5-5",
+      "max_tokens": 256,
+      "system": [
+        {
+          "type": "text",
+          "text": "x-billing: plan=pro"
+        },
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Answer in short sentences.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Review the diff."
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "Reminder: the working tree is clean.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "applied": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "x-billing: plan=pro"
+        },
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Answer in short sentences.",
+          "cacheControl": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "Reminder: the working tree is clean.",
+              "cacheControl": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "params": {
+        "maxOutputTokens": 256
+      }
+    },
+    "wire": {
+      "model": "claude-sonnet-5-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "x-billing: plan=pro"
+        },
+        {
+          "type": "text",
+          "text": "You are a code reviewer.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Answer in short sentences.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Review the diff."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "Reminder: the working tree is clean.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
+        }
+      ],
+      "max_tokens": 256
+    },
+    "openai": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "x-billing: plan=pro"
+            },
+            {
+              "type": "text",
+              "text": "You are a code reviewer."
+            },
+            {
+              "type": "text",
+              "text": "Answer in short sentences."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "Review the diff."
+        },
+        {
+          "role": "system",
+          "content": "Reminder: the working tree is clean."
+        }
+      ],
+      "max_completion_tokens": 256
+    },
+    "outcome": "applied"
   }
 ]

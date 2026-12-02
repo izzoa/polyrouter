@@ -1,0 +1,67 @@
+{
+  "request": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a terse assistant."
+      },
+      {
+        "role": "user",
+        "content": "What is the capital of France?"
+      },
+      {
+        "role": "assistant",
+        "content": "Paris."
+      },
+      {
+        "role": "system",
+        "content": "Reminder: answer in one word."
+      },
+      {
+        "role": "developer",
+        "content": "Never use markdown."
+      },
+      {
+        "role": "user",
+        "content": "And Spain?"
+      }
+    ],
+    "max_completion_tokens": 256
+  },
+  "normalized": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": [
+          {
+            "type": "text",
+            "text": "You are a terse assistant."
+          },
+          {
+            "type": "text",
+            "text": "Reminder: answer in one word."
+          },
+          {
+            "type": "text",
+            "text": "Never use markdown."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "What is the capital of France?"
+      },
+      {
+        "role": "assistant",
+        "content": "Paris."
+      },
+      {
+        "role": "user",
+        "content": "And Spain?"
+      }
+    ],
+    "max_completion_tokens": 256
+  }
+}

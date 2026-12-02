@@ -1,0 +1,46 @@
+{
+  "request": {
+    "model": "claude-sonnet-5-5",
+    "max_tokens": 256,
+    "system": [
+      {
+        "type": "text",
+        "text": "You are a code reviewer."
+      },
+      {
+        "type": "text",
+        "text": "Answer in short sentences."
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": "Review the diff."
+      },
+      {
+        "role": "system",
+        "content": "The reviewer is on call this week."
+      },
+      {
+        "role": "assistant",
+        "content": "Which diff?"
+      },
+      {
+        "role": "user",
+        "content": "The one in my last message."
+      },
+      {
+        "role": "system",
+        "content": [
+          {
+            "type": "text",
+            "text": "Reminder: the working tree is clean.",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

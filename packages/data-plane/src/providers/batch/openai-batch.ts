@@ -14,20 +14,31 @@ import { BATCH_COMPLETION_WINDOW_MS } from '@polyrouter/shared';
  *
  * Shapes pinned from the published OpenAPI document (2026-09): the status enum is
  * exactly polyrouter's vocabulary; `request_counts` is `{total, completed, failed}`;
- * the input file allows 50,000 requests or 200 MB; `completion_window` accepts only
- * `24h`; and an output file has NO expiry unless one is requested at create time,
- * so the retention deadline is honestly null.
+ * the input file allows 50,000 requests or 200 MB; and `completion_window` accepts only
+ * `24h`.
+ *
+ * Retention (add-batch-admission-limits; https://developers.openai.com/api/docs/guides/batch,
+ * retrieved 2026-11-26): OpenAI's output and error files expire 30 days after their creation
+ * by default, and the create accepts `output_expires_after` of 3,600 to 2,592,000 seconds
+ * counted from the FILE's creation, which is when the batch finishes. The retention deadline
+ * stays honestly null, because that anchor is not knowable at submission. The upload accepts
+ * the same creation-anchored `expires_after` (the 30-day default for `purpose=batch`). Both
+ * are sent only when the caller passes the number, so a request without them is the bytes sent
+ * before that change.
  */
 import type { CallContext, ProviderProtocol } from '../adapter';
 import {
+  BatchUpstreamNotFoundError,
   mapUpstreamStatus,
   type BatchCounts,
+  type BatchInputDeletion,
   type BatchItemOutcome,
   type BatchListEntry,
   type BatchStatusView,
   type BatchUpstreamStatus,
   type CacheLevers,
 } from '../batch';
+import { CallCancelledError, ProviderError } from '../errors';
 import { joinUrl } from '../http';
 import { bytesOf, readJsonLines } from './json-stream';
 import {
@@ -38,6 +49,7 @@ import {
   batchCall,
   kindForStatus,
   malformed,
+  type OpenedBatchCall,
 } from './support';
 import type { BatchFactory, BatchTransport } from './transport';
 
@@ -96,6 +108,8 @@ interface OpenAiBatchMeta {
   readonly counts: BatchCounts | null;
   readonly outputFileId: string | null;
   readonly errorFileId: string | null;
+  /** The uploaded JSONL input file the batch was created from, or null when the object names none. */
+  readonly inputFileId: string | null;
   readonly jobId: string | null;
   /** The batch's creation instant (`created_at`, Unix seconds), or null when absent/malformed. */
   readonly createdAt: Date | null;
@@ -117,6 +131,7 @@ export function parseOpenAiBatch(raw: unknown): OpenAiBatchMeta {
       total !== null && completed !== null && failed !== null ? { total, completed, failed } : null,
     outputFileId: asString(rec['output_file_id']),
     errorFileId: asString(rec['error_file_id']),
+    inputFileId: asString(rec['input_file_id']),
     jobId: metadata !== null ? asString(metadata[OPENAI_JOB_ID_KEY]) : null,
     createdAt: asEpochSeconds(rec['created_at']),
   };
@@ -133,11 +148,22 @@ export function multipartJsonl(
   purpose: string,
   filename: string,
   lines: Iterable<string>,
+  extraParts: readonly (readonly [name: string, value: string])[] = [],
 ): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
+  // Further plain text fields (add-batch-admission-limits: the file's expiry), written between
+  // `purpose` and the file, which the multipart form requires last. Names and values are the
+  // adapter's own constants and numbers, never client text.
+  const extras = extraParts
+    .map(
+      ([name, value]) =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+    )
+    .join('');
   const preamble =
     `--${boundary}\r\n` +
     `Content-Disposition: form-data; name="purpose"\r\n\r\n${purpose}\r\n` +
+    extras +
     `--${boundary}\r\n` +
     `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
     `Content-Type: application/jsonl\r\n\r\n`;
@@ -236,6 +262,37 @@ function toOutcome(t: BatchTransport, raw: unknown): BatchItemOutcome | null {
   };
 }
 
+/** The class a failed input-file delete is reported under when its own bound ended it. */
+class InputDeleteTimeoutError extends Error {
+  constructor() {
+    super('input file delete exceeded its bound');
+    this.name = 'InputDeleteTimeoutError';
+  }
+}
+
+/** The error CLASS of a failed delete, and nothing else: a message may quote a body, a header or
+ * a file id, so it never leaves this module. The one abort source on the delete's call is its own
+ * bound, so a cancelled call is the bound's, whichever of the two timers fired first. */
+function failureClass(err: unknown): string {
+  if (err instanceof CallCancelledError || err instanceof InputDeleteTimeoutError) {
+    return InputDeleteTimeoutError.name;
+  }
+  return err instanceof Error ? err.constructor.name : typeof err;
+}
+
+/** A failed input-file delete with nothing of the provider's answer on it. The transport's own
+ * error can carry a sanitized echo of the provider's message, and a 4xx message quotes a slice of
+ * the body, which could name the file; this one keeps the kind and the status and nothing else. A
+ * not-found answer, a caller abort and any other error type pass through unchanged. */
+function bareFailure(err: unknown): unknown {
+  if (!(err instanceof ProviderError)) return err;
+  return new ProviderError(
+    err.kind,
+    `provider could not delete the input file${err.status !== undefined ? ` (${String(err.status)})` : ''}`,
+    err.status !== undefined ? { status: err.status } : {},
+  );
+}
+
 export const createOpenAiBatchAdapter: BatchFactory = (t) => {
   // BESIDE the chat path on the same base, exactly as `chatPath` is: an
   // OpenAI-compatible `base_url` already carries its own version segment
@@ -256,6 +313,60 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       return parseOpenAiBatch(await res.json());
     } finally {
       dispose();
+    }
+  };
+
+  /** One `DELETE /files/{id}`, drained and disposed. A `404` or `410` is the provider saying it
+   * no longer has the file (`BatchUpstreamNotFoundError`); any other refusal is the transport's
+   * typed error, which `deleteInput` strips to its kind and status (`bareFailure`) and the
+   * rejected-create path never lets leave. The id is path-encoded, so a value the provider
+   * returned cannot address another route. */
+  const deleteFile = async (fileId: string, ctx: CallContext | undefined): Promise<void> => {
+    const { res, dispose } = await batchCall(
+      t,
+      `${files}/${encodeURIComponent(fileId)}`,
+      { method: 'DELETE', notFoundIsBatch: true },
+      ctx,
+    );
+    try {
+      await res.text();
+    } finally {
+      dispose();
+    }
+  };
+
+  /** The ONE best-effort delete of an input file whose batch create was rejected. It can never
+   * fail the caller or outlast `boundMs`: it holds its own `AbortSignal.timeout` and a race against
+   * the same bound, so the bound stands even for a transport that ignores the signal. Every error
+   * is swallowed, a failure other than "the file is already gone" is reported once by class only. */
+  const deleteRejectedInput = async (
+    fileId: string,
+    boundMs: number,
+    onFailure: ((errorClass: string) => void) | undefined,
+    ctx: CallContext | undefined,
+  ): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new InputDeleteTimeoutError()), boundMs);
+    });
+    try {
+      await Promise.race([
+        deleteFile(fileId, {
+          signal: AbortSignal.timeout(boundMs),
+          ...(ctx?.traceId !== undefined ? { traceId: ctx.traceId } : {}),
+        }),
+        bound,
+      ]);
+    } catch (err) {
+      if (!(err instanceof BatchUpstreamNotFoundError)) {
+        try {
+          onFailure?.(failureClass(err));
+        } catch {
+          // The caller's logging hook is not allowed to turn a cleanup into a failure.
+        }
+      }
+    } finally {
+      clearTimeout(timer);
     }
   };
 
@@ -311,7 +422,21 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
         files,
         {
           method: 'POST',
-          body: multipartJsonl(boundary, 'batch', `polyrouter-${input.jobId}.jsonl`, lines),
+          body: multipartJsonl(
+            boundary,
+            'batch',
+            `polyrouter-${input.jobId}.jsonl`,
+            lines,
+            // The creation-anchored expiry, in the form of OpenAI's own `curl` example for
+            // `POST /v1/files`. Sent only when the caller asked for one: a request without
+            // it is the bytes sent before this change. The range is the caller's to validate.
+            input.inputExpiresAfterS !== undefined
+              ? [
+                  ['expires_after[anchor]', 'created_at'],
+                  ['expires_after[seconds]', String(input.inputExpiresAfterS)],
+                ]
+              : [],
+          ),
           contentType: `multipart/form-data; boundary=${boundary}`,
           notFoundIsBatch: false,
         },
@@ -327,34 +452,65 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
         upload.dispose();
       }
 
-      const { res, dispose } = await batchCall(
-        t,
-        batches,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            input_file_id: inputFileId,
-            endpoint,
-            completion_window: '24h',
-            // The job id echoed back on every read and every list entry, which is
-            // what lets reconciliation match a job by id rather than wait out its
-            // window (D6). An opaque id — never anything a client authored.
-            metadata: { [OPENAI_JOB_ID_KEY]: input.jobId },
-          }),
-          notFoundIsBatch: false,
-          idempotencyKey: input.jobId,
-        },
-        ctx,
-      );
+      const createBody = JSON.stringify({
+        input_file_id: inputFileId,
+        endpoint,
+        completion_window: '24h',
+        // The job id echoed back on every read and every list entry, which is
+        // what lets reconciliation match a job by id rather than wait out its
+        // window (D6). An opaque id — never anything a client authored.
+        metadata: { [OPENAI_JOB_ID_KEY]: input.jobId },
+        // The output file's lifetime, anchored at ITS creation (the moment the batch
+        // finishes). Sent only when the caller asked for one, the same conditional-spread
+        // shape as the Anthropic seam's beta headers; the range is the caller's to validate.
+        ...(input.outputExpiresAfterS !== undefined
+          ? { output_expires_after: { anchor: 'created_at', seconds: input.outputExpiresAfterS } }
+          : {}),
+      });
+      let created: OpenedBatchCall;
+      try {
+        created = await batchCall(
+          t,
+          batches,
+          {
+            method: 'POST',
+            body: createBody,
+            notFoundIsBatch: false,
+            idempotencyKey: input.jobId,
+          },
+          ctx,
+        );
+      } catch (err) {
+        // The upstream ANSWERED with a rejection (a status), so no batch exists that could
+        // reference the uploaded file: delete it, once, best-effort and bounded, then rethrow
+        // the ORIGINAL error. A create that ended without an answer (a timeout, a network fault,
+        // a caller abort) may have made a batch that does reference it, so nothing is deleted
+        // and the upload's own expiry bounds the orphan. A caller that sets no bound deletes
+        // nothing at all.
+        if (
+          input.rejectedDeleteTimeoutMs !== undefined &&
+          err instanceof ProviderError &&
+          err.status !== undefined
+        ) {
+          await deleteRejectedInput(
+            inputFileId,
+            input.rejectedDeleteTimeoutMs,
+            input.onInputDeleteFailure,
+            ctx,
+          );
+        }
+        throw err;
+      }
+      const { res, dispose } = created;
       try {
         const meta = parseOpenAiBatch(await res.json());
         return {
           upstreamId: meta.id,
           status: meta.status,
           completionWindowMs: COMPLETION_WINDOW_MS,
-          // An output file has no expiry unless one was requested at create time,
-          // and polyrouter requests none: the deadline is honestly unknown rather
-          // than invented (D23).
+          // Null whether or not `output_expires_after` was sent: its anchor is the output
+          // file's creation, which is not knowable at submission, so the deadline is
+          // honestly unknown rather than invented (D23; add-batch-admission-limits F2).
           resultsExpireAt: null,
         };
       } finally {
@@ -417,6 +573,25 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
         await res.text();
       } finally {
         dispose();
+      }
+    },
+
+    /** Delete a finished job's INPUT file (add-batch-admission-limits). The id comes from the
+     * batch object, which this job's row provably owns, and is path-encoded, so what the provider
+     * returned can only ever address `/files/<id>`. Output and error files are never read or
+     * deleted here: a bridged delivery re-reads its result, and `/v1/batches` re-streams it. */
+    async deleteInput(id, ctx): Promise<BatchInputDeletion> {
+      try {
+        const meta = await readBatch(id, ctx);
+        // A batch object that names no input file leaves nothing to delete.
+        if (meta.inputFileId === null) return 'already_gone';
+        await deleteFile(meta.inputFileId, ctx);
+        return 'deleted';
+      } catch (err) {
+        // The provider no longer has the batch or the file (a 404 or 410): gone, not a failure.
+        // The status of a missing file is not documented, so both are read as gone (probe P-A2).
+        if (err instanceof BatchUpstreamNotFoundError) return 'already_gone';
+        throw bareFailure(err);
       }
     },
   };

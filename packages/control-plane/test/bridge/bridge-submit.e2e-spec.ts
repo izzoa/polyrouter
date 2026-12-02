@@ -511,6 +511,7 @@ describe('bridged submission (add-batch-bridge task 6.1)', () => {
       cacheKey: null,
       betaHeaders: [],
       onOutcome: () => undefined,
+      requestKeep: false,
     };
     // Neither claim ends its turn here.
     const turnEnd = {

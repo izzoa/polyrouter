@@ -289,7 +289,7 @@ export const BATCH_UNBOUNDED_MESSAGE =
 
 /**
  * Every kind a batch-bridged `/v1/chat/completions` or `/v1/messages` request can fail with that
- * is not already a resolver, provider or budget kind. Five are the bridge's own; the rest are
+ * is not already a resolver, provider or budget kind. Six are the bridge's own; the rest are
  * the bridge's wording of kinds the `/v1/batches` taxonomy already has, where one kind carries
  * two messages (`batch_not_supported`, `batch_item_invalid`) so each gets its own key. The
  * `code` an OpenAI client sees is the entry's `code`, which for a reused kind is the batch
@@ -301,6 +301,7 @@ export const BATCH_UNBOUNDED_MESSAGE =
 export const BRIDGE_ERROR_KINDS = [
   'batch_pending',
   'bridge_capacity',
+  'batch_provider_limit',
   'batch_failed',
   'batch_expired',
   'bridge_client_unconfigured',
@@ -354,6 +355,18 @@ export const BRIDGE_MAP: Readonly<Record<BridgeErrorKind, BridgeMapped>> = {
       'too many batch-bridged requests are open or were recently retried for this agent; retry after the indicated delay',
     type: 'rate_limit_error',
     code: 'bridge_capacity',
+  },
+  // add-batch-admission-limits D7: provider admission refused NEW work before any job exists, so
+  // it is told apart from `batch_pending` (a job exists) and `bridge_capacity` (an agent's cap)
+  // by status and fixed message in both envelopes. The message names no provider, model, tier,
+  // dimension, figure or upstream text; which provider and which dimension are in the metrics and
+  // the log, never on the wire. `Retry-After` is built by {@link batchProviderLimit}.
+  batch_provider_limit: {
+    status: 429,
+    message:
+      "the provider's batch capacity for this request is not available right now; retry after the indicated delay",
+    type: 'rate_limit_error',
+    code: 'batch_provider_limit',
   },
   batch_failed: {
     status: 502,
@@ -435,10 +448,10 @@ export const BRIDGE_MAP: Readonly<Record<BridgeErrorKind, BridgeMapped>> = {
 };
 
 /** The bridge kinds whose headers are fixed (no runtime `Retry-After`): built by
- * {@link bridgeError}. The other four have their own constructors. */
+ * {@link bridgeError}. The other five have their own constructors. */
 export type BridgeFixedKind = Exclude<
   BridgeErrorKind,
-  'batch_pending' | 'bridge_capacity' | 'batch_failed' | 'batch_expired'
+  'batch_pending' | 'bridge_capacity' | 'batch_provider_limit' | 'batch_failed' | 'batch_expired'
 >;
 
 const BRIDGE_MESSAGES: ReadonlySet<string> = new Set(
@@ -483,6 +496,20 @@ export const bridgePending = (retryAfterS: number): ProxyError =>
 /** New bridged work was refused by a cap (per agent, per fingerprint, slots or held). */
 export const bridgeCapacity = (retryAfterS: number): ProxyError =>
   bridgeOf('bridge_capacity', {
+    'retry-after': retryAfterValue(retryAfterS),
+    'x-should-retry': 'true',
+  });
+
+/**
+ * Provider admission refused NEW work (add-batch-admission-limits D7): the provider's batch
+ * capacity for this request is not available right now. `Retry-After` is the counter's own,
+ * server-derived delay in whole seconds (a window's remaining time, or a gauge's fixed one),
+ * clamped to 1..60 and never the provider's; `x-should-retry: true` because a retry CAN succeed (a
+ * window ages out, a gauge empties, and a request that could never fit is admitted instead).
+ * There is no `x-polyrouter-batch-id` here: no job exists, and no constructor sets one.
+ */
+export const batchProviderLimit = (retryAfterS: number): ProxyError =>
+  bridgeOf('batch_provider_limit', {
     'retry-after': retryAfterValue(retryAfterS),
     'x-should-retry': 'true',
   });

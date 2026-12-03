@@ -9,6 +9,7 @@
  */
 import type { NormalizedRequest } from '../proxy/translate';
 import { violatesBatchLimits, type BatchLimits } from './batch';
+import { OPENAI_ADMISSION_PROFILE } from './batch/admission-profiles';
 
 const limits = (textOnly: boolean): BatchLimits => ({
   maxItems: null,
@@ -18,6 +19,7 @@ const limits = (textOnly: boolean): BatchLimits => ({
   textOnly,
   echoesJobId: false,
   cacheLevers: { ttl: false, cacheKey: false },
+  admission: OPENAI_ADMISSION_PROFILE,
 });
 
 const TEXT_ONLY = limits(true);
@@ -48,8 +50,25 @@ describe('BatchLimits — every seam states its cache levers (add-bridge-cache-p
       completionWindowMs: 86_400_000,
       textOnly: false,
       echoesJobId: false,
+      admission: OPENAI_ADMISSION_PROFILE,
     };
     expect(missing.cacheLevers).toBeUndefined();
+  });
+});
+
+describe('BatchLimits — every seam states its admission profile (add-batch-admission-limits)', () => {
+  it('cannot be written without the declaration', () => {
+    // @ts-expect-error `admission` is REQUIRED, so a new factory states it at compile time.
+    const missing: BatchLimits = {
+      maxItems: null,
+      maxBytes: null,
+      customIdPattern: null,
+      completionWindowMs: 86_400_000,
+      textOnly: false,
+      echoesJobId: false,
+      cacheLevers: { ttl: false, cacheKey: false },
+    };
+    expect(missing.admission).toBeUndefined();
   });
 });
 

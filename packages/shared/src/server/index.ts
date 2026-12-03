@@ -78,6 +78,7 @@ export type {
   ModelVariantDeriveInput,
   PersistenceMaintenance,
   BatchJobMaintenance,
+  BatchAdmissionHoldRow,
   ReservationMaintenance,
   BatchJobAccessor,
   BatchJobInsertInput,

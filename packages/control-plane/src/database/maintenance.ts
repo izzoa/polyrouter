@@ -107,6 +107,28 @@ function createBatchJobMaintenance(db: Db): BatchJobMaintenance {
         .limit(Math.max(0, limit));
     },
 
+    // add-batch-admission-limits (design D5): the admission heal's read of other owners' rows. The
+    // predicate and the order are `batch_job_active_idx`'s (non-terminal, `updated_at`, with `id`
+    // making the order total), so it reads the small live set and never the terminal history. The
+    // projection IS the contract: six ids and integers, spelled out one by one so that no column
+    // added to the table later can ride along, and no digest, upstream id, price or tier key is
+    // ever selected. It returns plain objects, never a `BatchJobRow`.
+    async admissionHolds(limit) {
+      return db
+        .select({
+          ownerUserId: batchJobs.ownerUserId,
+          providerId: batchJobs.providerId,
+          modelId: batchJobs.modelId,
+          id: batchJobs.id,
+          itemCount: batchJobs.itemCount,
+          estimatedInputTokens: batchJobs.estimatedInputTokens,
+        })
+        .from(batchJobs)
+        .where(notTerminal())
+        .orderBy(asc(batchJobs.updatedAt), asc(batchJobs.id))
+        .limit(Math.max(0, limit));
+    },
+
     // Design D6, *Windows*: a terminal claim answers until `bridge_delivered_at + grace`, or
     // `terminal_at + ttl` if it was never delivered, either capped at `results_expire_at`.
     // Measured against the caller's `now`, so one sweep and its test share a clock.

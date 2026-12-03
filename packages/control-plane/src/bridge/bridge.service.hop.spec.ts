@@ -5,6 +5,8 @@
 // in one transaction, the slots, the single winner) are proven in
 // `test/bridge/bridge-hop-store.e2e-spec.ts`.
 import 'reflect-metadata';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
   ProviderError,
   cacheTtlOf,
@@ -21,6 +23,7 @@ import {
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
+import type { AdmitInput, AdmitResult, BatchAdmission } from '../admission/batch-admission.service';
 import { BatchService, type BridgeHopSubmission } from '../batch/batch.service';
 import type { BatchRuntime } from '../batch/batch.config';
 import { InProcessBridgeWakeBus, type BridgeWakeEvent } from '../batch/bridge-wake.bus';
@@ -83,6 +86,8 @@ interface RigOptions {
   metrics?: ProxyMetrics;
   /** The batch 1-hour write rate every entry's price states; left out, none is known. */
   rate1h?: number;
+  /** The provider admission gate the batch service is built with; left out, none. */
+  admission?: BatchAdmission;
 }
 
 /** The row a hop leaves from: attempt 1 on position 0, ended and hop-due. */
@@ -359,6 +364,7 @@ function rig(opts: RigOptions = {}) {
           ? undefined
           : {
               limits: {
+                admission: { family: 'openai', dimensions: [], countsEveryCall: false },
                 maxItems: null,
                 maxBytes: null,
                 customIdPattern: null,
@@ -410,6 +416,9 @@ function rig(opts: RigOptions = {}) {
     budgets as never,
     {} as never,
     bus,
+    undefined,
+    undefined,
+    opts.admission,
   );
   Object.assign(batch, {
     builder: {
@@ -1498,5 +1507,103 @@ describe('each attempt reads its own request’s cache header (add-batch-admissi
     expect(await counted(metrics)).toEqual([
       'polyrouter_bridge_cache_policy_total{outcome="kept_by_request"} 2',
     ]);
+  });
+});
+
+// add-batch-admission-limits task 9.2 (design D9, OQ6): provider admission refuses a hop with a
+// thrown `429`, and a thrown 4xx is what the walk reads as "this entry no longer serves, try a
+// later one". A cap is not a verdict on the entry, so it must never be passed over.
+describe('a hop refused by provider admission is not a refusal of the entry (add-batch-admission-limits D9, OQ6)', () => {
+  // This file is its own module registry, so the provider does not leak into other specs.
+  const exporter = new InMemorySpanExporter();
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  beforeAll(() => tracer.register());
+  afterAll(() => tracer.shutdown());
+  beforeEach(() => exporter.reset());
+  const hopSpans = () => exporter.getFinishedSpans().filter((s) => s.name === 'bridge.hop');
+
+  /** A gate that refuses every hop until told otherwise, recording whom it was asked about. */
+  const limitedGate = () => {
+    const asked: string[] = [];
+    const mode = { refuse: true };
+    const admission = {
+      // The service composes the call counter over every seam it builds (task 9.5): a gate that
+      // counts nothing hands the seam back as it is.
+      countCalls: (batch: unknown) => batch,
+      admit: (input: AdmitInput): Promise<AdmitResult> => {
+        asked.push(input.providerId);
+        if (mode.refuse) {
+          return Promise.resolve({ kind: 'refused', dimension: 'creates', retryAfterS: 42 });
+        }
+        return Promise.resolve({
+          kind: 'admitted',
+          hold: { jobId: input.jobId, inert: true, release: () => Promise.resolve() },
+        });
+      },
+    } as unknown as BatchAdmission;
+    return { admission, asked, mode };
+  };
+
+  it('leaves the entry unpassed and the head hop-due, writes nothing, and tells the waiter', async () => {
+    const gate = limitedGate();
+    const r = rig({ entries: { a: {}, b: {}, c: {} }, admission: gate.admission });
+    const w = await hopFrom(r);
+    // The hop was never made: no claim move, no reservation, no create.
+    expect(r.log).toEqual([]);
+    expect(r.hops).toEqual([]);
+    expect(r.submitted).toEqual([]);
+    expect(gate.asked).toEqual(['b']);
+    // The walk did NOT go to a later entry because of a cap.
+    expect([...w.attempt.passedOver]).toEqual([]);
+    expect(r.rows.get('job-1')!.bridgeHopDueAt).not.toBeNull();
+    expect(r.rows.get('job-1')!.bridgeClosedAt).toBeNull();
+    // The waiter is answered with the refusal itself and its delay, retryable.
+    expect(w.sub).toMatchObject({ kind: 'failed' });
+    const failed = (w.sub as { error: unknown }).error;
+    expect(failed).toBeInstanceOf(ProxyError);
+    expect(failed).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+    expect((failed as ProxyError).headers).toMatchObject({
+      'retry-after': '42',
+      'x-should-retry': 'true',
+    });
+    w.end();
+  });
+
+  it('a retry tries the SAME entry again, and goes through once the gate admits', async () => {
+    const gate = limitedGate();
+    const r = rig({ entries: { a: {}, b: {}, c: {} }, admission: gate.admission });
+    r.rows.set('job-1', head());
+    const w = waiter(r, head());
+    await r.svc['hop'](w.attempt, head(), ctx(), trace());
+    await settled(w.attempt);
+    expect([...w.attempt.passedOver]).toEqual([]);
+
+    gate.mode.refuse = false;
+    w.attempt.sub = undefined;
+    const step = await r.svc['hop'](w.attempt, head(), ctx(), trace());
+    expect(step.kind).toBe('wait');
+    await expect(settled(w.attempt)).resolves.toEqual({ kind: 'committed' });
+    // Both hops were asked about entry B; C was never reached.
+    expect(gate.asked).toEqual(['b', 'b']);
+    expect(r.submitted.map((s) => s.provider)).toEqual(['b']);
+    w.end();
+  });
+
+  it('counts a refused hop once as capacity, never as refused', async () => {
+    const metrics = new ProxyMetrics();
+    const gate = limitedGate();
+    const r = rig({ admission: gate.admission, metrics });
+    const w = await hopFrom(r);
+    expect(w.sub).toMatchObject({ kind: 'failed' });
+    const lines = (await metrics.metricsText())
+      .split('\n')
+      .filter((l) => l.startsWith('polyrouter_bridge_requests_total{'));
+    expect(lines).toEqual(['polyrouter_bridge_requests_total{outcome="capacity"} 1']);
+    // The hop's span names the outcome `capacity` too, not `skipped` (an entry passed over) or
+    // `error`, and carries nothing that names a job, a tier or a provider.
+    expect(hopSpans().map((s) => s.attributes['polyrouter.bridge.hop_outcome'])).toEqual([
+      'capacity',
+    ]);
+    w.end();
   });
 });

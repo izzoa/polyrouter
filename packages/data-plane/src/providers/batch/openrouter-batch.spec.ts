@@ -11,6 +11,7 @@ import {
 } from '../../proxy/translate';
 import type { NormalizedRequest } from '../../proxy/translate';
 import { BatchUpstreamNotFoundError } from '../batch';
+import { OPENROUTER_ADMISSION_PROFILE } from './admission-profiles';
 import { POLYROUTER_USER_AGENT } from '@polyrouter/shared/server';
 import { ProviderError } from '../errors';
 import type { HttpInit, HttpResponse } from '../http';
@@ -434,6 +435,7 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
       // OpenRouter echoes nothing polyrouter attached.
       echoesJobId: false,
       cacheLevers: { ttl: false, cacheKey: false },
+      admission: OPENROUTER_ADMISSION_PROFILE,
     });
   });
 });

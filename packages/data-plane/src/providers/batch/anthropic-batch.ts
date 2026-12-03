@@ -18,6 +18,7 @@ import type {
 } from '../batch';
 import type { ProviderErrorKind } from '../errors';
 import { joinUrl } from '../http';
+import { ANTHROPIC_ADMISSION_PROFILE } from './admission-profiles';
 import { bytesOf, readJsonLines } from './json-stream';
 import {
   asDate,
@@ -226,6 +227,8 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
       // A Message Batch echoes nothing polyrouter attached: only a match can find a job.
       echoesJobId: false,
       cacheLevers: ANTHROPIC_CACHE_LEVERS,
+      // Every batch call, not only the create, counts against Anthropic's request limit.
+      admission: ANTHROPIC_ADMISSION_PROFILE,
     },
 
     async submit(input, ctx) {

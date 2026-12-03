@@ -6,7 +6,12 @@
 // per-outcome mechanics are the delivery, admission and hold suites' own.
 //
 // Every run is its own tenant, so no case can attach to another's job or meet its caps.
-import { ProviderError } from '@polyrouter/data-plane';
+//
+// add-batch-admission-limits (task 9.1): the sweep also raises `batch_provider_limit` over HTTP, by
+// the REAL admission gate: the OpenAI creates window is set to two an hour for this suite, and each
+// case fills its own owner's window before the request, so the refusal comes from the counter, not
+// from a stub.
+import { OPENAI_ADMISSION_PROFILE, ProviderError } from '@polyrouter/data-plane';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { BATCH_CONFIG, type BatchConfig } from '../../src/batch/batch.config';
@@ -116,6 +121,10 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
   const collected: Array<{ name: string; protocol: Protocol; stream: boolean; res: RawResponse }> =
     [];
   const saved = { nonstreamHoldMs: 0, wakePollMs: 0, maxOpenPerAgent: 0 };
+  /** The OpenAI creates window this suite sets, before the harness resolves its runtime. */
+  const CREATES_CAP = 2;
+  const CREATES_KNOB = 'BATCH_ADMISSION_OPENAI_CREATES_PER_HOUR';
+  const savedCreatesCap = process.env[CREATES_KNOB];
 
   const bridgeRt = (): Mutable<BridgeRuntime> =>
     h.app.get<BridgeRuntime>(BRIDGE_RUNTIME) as Mutable<BridgeRuntime>;
@@ -123,7 +132,8 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
     h.app.get<ProxyRuntime>(PROXY_RUNTIME) as Mutable<ProxyRuntime>;
 
   beforeAll(async () => {
-    h = await createBatchHarness({ withBridge: true, withPoller: true });
+    process.env[CREATES_KNOB] = String(CREATES_CAP);
+    h = await createBatchHarness({ withBridge: true, withPoller: true, withAdmission: true });
     await h.app.listen(0, '127.0.0.1');
     server = h.app.getHttpServer();
     saved.nonstreamHoldMs = bridgeRt().nonstreamHoldMs;
@@ -132,7 +142,19 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
   }, 90_000);
 
   afterAll(async () => {
+    // The shared Redis is never flushed: only the keys of this suite's own owners go. One pass over
+    // the admission keys (their owner is the first id inside the hash tag), not one scan per owner.
+    const owned = new Set(userIds);
+    let cursor = '0';
+    do {
+      const [next, keys] = await h.redis.scan(cursor, 'MATCH', 'batch:adm:{*', 'COUNT', 1000);
+      const mine = keys.filter((key) => owned.has(/^batch:adm:\{([^:}]+)/.exec(key)?.[1] ?? ''));
+      if (mine.length > 0) await h.redis.del(...mine);
+      cursor = next;
+    } while (cursor !== '0');
     await h.close(userIds);
+    if (savedCreatesCap === undefined) delete process.env[CREATES_KNOB];
+    else process.env[CREATES_KNOB] = savedCreatesCap;
   });
 
   beforeEach(async () => {
@@ -244,6 +266,24 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
           },
         ];
 
+  /** Fills the owner's OpenAI `creates` window, so the next new bridged request on the tenant's
+   * `oai` provider is refused by the real counter: it is admitted through the same service the
+   * submission path calls, with ids and integers only. */
+  async function fillCreatesWindow(t: Tenant): Promise<void> {
+    for (let i = 0; i < CREATES_CAP; i += 1) {
+      const res = await h.admission!.admit({
+        ownerUserId: t.userId,
+        providerId: t.providers!.oai,
+        modelId: 'model-fill',
+        jobId: `fill-${t.userId}-${String(i)}`,
+        itemCount: 1,
+        estimatedInputTokens: 1,
+        profile: OPENAI_ADMISSION_PROFILE,
+      });
+      expect(res.kind).toBe('admitted');
+    }
+  }
+
   /** A fresh request body per call, so no two calls share a fingerprint. */
   let nonce = 0;
   const fresh = (protocol: Protocol, tierKey: string, over: Record<string, unknown> = {}) =>
@@ -301,6 +341,29 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
         const tier = `t-${ctx.label}`;
         return {
           res: await ask(ctx, fresh(ctx.protocol, tier), REFUSAL_HOLD).done,
+          jobId: undefined,
+        };
+      },
+    },
+    {
+      // A window refusal's Retry-After is the time until its oldest event leaves, rounded up and
+      // clamped to 60: the window is an hour, so the clamp is what a client sees.
+      name: "batch_provider_limit: the provider's admission gate refuses new work",
+      expected: {
+        ...bridge('batch_provider_limit'),
+        shouldRetry: 'true',
+        retryAfterS: 60,
+        id: false,
+      },
+      async raise(ctx) {
+        const tier = await addTier(h, ctx.t, {
+          tier: `t-${ctx.label}`,
+          shape: 'oai',
+          model: `${ctx.label}-model`,
+        });
+        await fillCreatesWindow(ctx.t);
+        return {
+          res: await ask(ctx, fresh(ctx.protocol, tier.tier), REFUSAL_HOLD).done,
           jobId: undefined,
         };
       },
@@ -765,15 +828,54 @@ describe('every bridge kind over HTTP in both envelopes (add-batch-bridge task 1
   it('tells `batch_pending` apart from every provider rate-limit-shaped answer by its message, in the Anthropic envelope too', () => {
     const pending = BRIDGE_MAP.batch_pending;
     const capacity = BRIDGE_MAP.bridge_capacity;
+    const providerLimit = BRIDGE_MAP.batch_provider_limit;
     const others = (['rate_limit', 'quota_exhausted', 'risk_control'] as const).map(
       (k) => bridgedItemError({ kind: k }).publicMessage,
     );
-    expect(new Set([pending.message, capacity.message, ...others]).size).toBe(2 + others.length);
+    expect(
+      new Set([pending.message, capacity.message, providerLimit.message, ...others]).size,
+    ).toBe(3 + others.length);
     // Same status, same type: the message is the only thing telling them apart.
     expect(pending.status).toBe(capacity.status);
     expect(pending.type).toBe(capacity.type);
     expect(pending.message).not.toBe(capacity.message);
+    expect(providerLimit.status).toBe(pending.status);
+    expect(providerLimit.type).toBe(pending.type);
+    expect(providerLimit.message).not.toBe(pending.message);
+    expect(providerLimit.message).not.toBe(capacity.message);
   });
+
+  // add-batch-admission-limits (batch-admission › "The message names nothing"): which provider and
+  // which dimension refused are in the metrics and the log, never on the wire.
+  it.each(PROTOCOLS)(
+    'a provider-limit refusal names no provider, model, tier, dimension or figure (%s)',
+    async (protocol) => {
+      const t = await tenant(`names-${protocol}`);
+      await h.pool.query(`UPDATE provider SET name = 'OpenAI work' WHERE id = $1`, [
+        t.providers!.oai,
+      ]);
+      const tier = await addTier(h, t, {
+        tier: 'deep-batch',
+        shape: 'oai',
+        model: 'gpt-6.2-sol',
+      });
+      await fillCreatesWindow(t);
+      const res = await rawCall(server, t, protocol, fresh(protocol, tier.tier), REFUSAL_HOLD).done;
+      expect(res.status).toBe(429);
+      const body = JSON.parse(res.text) as { error: { message: string; code?: string } };
+      expect(body.error.message).toBe(BRIDGE_MAP.batch_provider_limit.message);
+      const everything = `${res.text}\n${JSON.stringify(res.headers)}`;
+      for (const named of ['OpenAI work', 'gpt-6.2-sol', 'deep-batch', 'openai work']) {
+        expect(everything).not.toContain(named);
+      }
+      // No dimension name, and no figure in the message (the delay is a header).
+      expect(body.error.message).not.toMatch(
+        /creates|requests|queued|concurrent|window|per hour|per minute/i,
+      );
+      expect(body.error.message).not.toMatch(/\d/);
+      expect(idOf(res)).toBeUndefined();
+    },
+  );
 
   it('an opted-in, wholly reserved tier named in model is not refused as batch_reserved_tier', async () => {
     const t = await tenant('optin');

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { createProviderAdapter } from '@polyrouter/data-plane';
+import { AdmissionModule } from '../admission/admission.module';
 import { AuthModule } from '../auth/auth.module';
 import { BudgetsModule } from '../budgets/budgets.module';
 import { DatabaseModule } from '../database/database.module';
@@ -41,6 +42,10 @@ import { BATCH_UPSTREAM_RUNTIME, resolveBatchUpstreamRuntime } from './upstream.
     // The refusal counter the service raises when a provider rate-limits a batch-seam call
     // (add-batch-admission-limits D15). It imports nothing, so it adds no cycle.
     ObservabilityModule,
+    // The provider admission gate (add-batch-admission-limits D2, D16): controller-free and
+    // importing no maintenance module, so a request-handling module may hold it. The service takes
+    // it as a trailing `@Optional()` argument, so a surface built without it never asks it.
+    AdmissionModule,
   ],
   controllers: [BatchController, BatchAdminController],
   providers: [

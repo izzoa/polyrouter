@@ -40,6 +40,7 @@ import {
 } from '../batch';
 import { CallCancelledError, ProviderError } from '../errors';
 import { joinUrl } from '../http';
+import { OPENAI_ADMISSION_PROFILE } from './admission-profiles';
 import { bytesOf, readJsonLines } from './json-stream';
 import {
   asEpochSeconds,
@@ -399,6 +400,8 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       // The create carries `metadata.polyrouter_job_id`, and the listing echoes it back.
       echoesJobId: true,
       cacheLevers: OPENAI_CACHE_LEVERS,
+      // The limits this family has, as a static profile; the control plane's knobs supply the caps.
+      admission: OPENAI_ADMISSION_PROFILE,
     },
 
     async submit(input, ctx) {

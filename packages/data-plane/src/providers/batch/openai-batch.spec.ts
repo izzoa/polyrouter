@@ -10,6 +10,7 @@ import {
   openaiAdapter,
 } from '../../proxy/translate';
 import { BatchUpstreamNotFoundError } from '../batch';
+import { OPENAI_ADMISSION_PROFILE } from './admission-profiles';
 import { POLYROUTER_USER_AGENT } from '@polyrouter/shared/server';
 import { CallCancelledError, ProviderError } from '../errors';
 import type { HttpInit, HttpResponse } from '../http';
@@ -187,6 +188,7 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       // The create carries `metadata.polyrouter_job_id` and the listing echoes it.
       echoesJobId: true,
       cacheLevers: { ttl: false, cacheKey: true },
+      admission: OPENAI_ADMISSION_PROFILE,
     });
   });
 
@@ -726,6 +728,7 @@ describe('OpenAI batch adapter — deleteInput (add-batch-admission-limits, D11 
       textOnly: false,
       echoesJobId: true,
       cacheLevers: { ttl: false, cacheKey: true },
+      admission: OPENAI_ADMISSION_PROFILE,
     });
   });
 

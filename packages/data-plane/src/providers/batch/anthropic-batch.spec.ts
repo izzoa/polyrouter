@@ -5,6 +5,7 @@
 import { anthropicAdapter, canonRequest, canonResponse } from '../../proxy/translate';
 import { createAnthropicProviderAdapter } from '../anthropic-adapter';
 import { BatchUpstreamNotFoundError } from '../batch';
+import { ANTHROPIC_ADMISSION_PROFILE } from './admission-profiles';
 import { POLYROUTER_USER_AGENT } from '@polyrouter/shared/server';
 import { ProviderError } from '../errors';
 import type { HttpInit, HttpResponse } from '../http';
@@ -174,6 +175,7 @@ describe('Anthropic batch adapter — create', () => {
       // A Message Batch echoes nothing polyrouter attached.
       echoesJobId: false,
       cacheLevers: { ttl: true, cacheKey: false },
+      admission: ANTHROPIC_ADMISSION_PROFILE,
     });
     expect(ANTHROPIC_CUSTOM_ID.test('req_2')).toBe(true);
     expect(ANTHROPIC_CUSTOM_ID.test('a'.repeat(64))).toBe(true);

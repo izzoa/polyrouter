@@ -1111,6 +1111,7 @@ describe('the maintenance token is a real module boundary (add-batch-inference, 
         'bridgeReleaseUnadopted',
         'bridgeEraseDigests',
         'upstreamIdHeld',
+        'admissionHolds',
       ] as const) {
         expect(typeof m.batchJobs[name]).toBe('function');
       }

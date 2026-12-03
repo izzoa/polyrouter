@@ -1,4 +1,5 @@
 import {
+  BATCH_ADMISSION_OUTCOMES,
   BATCH_CLEANUP_OUTCOMES,
   BATCH_SEAM_OPS,
   BRIDGE_CACHE_POLICY_OUTCOMES,
@@ -532,6 +533,142 @@ describe('ProxyMetrics (#21)', () => {
         m.recordBatchProviderRefusal('p', 'delete_input');
         // @ts-expect-error nor does an unknown outcome
         m.recordBatchUpstreamCleanup('p', 'retried');
+      };
+      expect(never).toBeInstanceOf(Function);
+    });
+  });
+
+  // add-batch-admission-limits design D15: the decisions (`unavailable` pulled forward by task 8.4,
+  // the rest by task 9.3), the refusals by dimension (task 9.3) and the heal's `used` gauge
+  // (task 8.5).
+  describe('the admission series (add-batch-admission-limits, design D15)', () => {
+    const DECISIONS = 'polyrouter_batch_admission_total';
+    const REFUSALS = 'polyrouter_batch_admission_refusals_total';
+    const USED = 'polyrouter_batch_admission_used';
+    const seriesOf = async (m: ProxyMetrics, name: string): Promise<string[]> =>
+      (await m.metricsText()).split('\n').filter((l) => l.startsWith(`${name}{`));
+
+    it("closes the outcome label to the spec's list", () => {
+      expect([...BATCH_ADMISSION_OUTCOMES]).toEqual(['admitted', 'refused', 'unavailable']);
+    });
+
+    it('counts a decision under the provider and its outcome, each outcome on its own series', async () => {
+      const m = new ProxyMetrics();
+      for (const outcome of BATCH_ADMISSION_OUTCOMES)
+        m.recordBatchAdmission('openai-main', outcome);
+      m.recordBatchAdmission('openai-main', 'unavailable');
+      m.recordBatchAdmission('anthropic-main', 'admitted');
+      const lines = await seriesOf(m, DECISIONS);
+      expect(lines).toHaveLength(BATCH_ADMISSION_OUTCOMES.length + 1);
+      expect(lines).toContain(`${DECISIONS}{provider="openai-main",outcome="unavailable"} 2`);
+      expect(lines).toContain(`${DECISIONS}{provider="openai-main",outcome="admitted"} 1`);
+      expect(lines).toContain(`${DECISIONS}{provider="openai-main",outcome="refused"} 1`);
+      expect(lines).toContain(`${DECISIONS}{provider="anthropic-main",outcome="admitted"} 1`);
+    });
+
+    it('counts a refusal under the provider and the dimension that could not admit, one series each', async () => {
+      const m = new ProxyMetrics();
+      m.recordBatchAdmissionRefusal('openai-main', 'creates');
+      m.recordBatchAdmissionRefusal('openai-main', 'creates');
+      m.recordBatchAdmissionRefusal('openai-main', 'queued_tokens');
+      m.recordBatchAdmissionRefusal('anthropic-main', 'queued_requests');
+      const lines = await seriesOf(m, REFUSALS);
+      expect(lines).toHaveLength(3);
+      expect(lines).toContain(`${REFUSALS}{provider="openai-main",dimension="creates"} 2`);
+      expect(lines).toContain(`${REFUSALS}{provider="openai-main",dimension="queued_tokens"} 1`);
+      expect(lines).toContain(
+        `${REFUSALS}{provider="anthropic-main",dimension="queued_requests"} 1`,
+      );
+      // It is its own series: a refusal by dimension does not move the decision counter.
+      expect(await seriesOf(m, DECISIONS)).toEqual([]);
+    });
+
+    it('names the five dimensions as the only values of the refusals series', async () => {
+      const m = new ProxyMetrics();
+      const ids = ['creates', 'requests', 'concurrent_jobs', 'queued_requests', 'queued_tokens'];
+      for (const id of ids) {
+        m.recordBatchAdmissionRefusal('p', id as 'creates');
+      }
+      const lines = await seriesOf(m, REFUSALS);
+      expect(lines.map((l) => /dimension="([^"]+)"/.exec(l)?.[1]).sort()).toEqual([...ids].sort());
+    });
+
+    it('sets the held amount per provider and dimension, and a later set replaces it', async () => {
+      const m = new ProxyMetrics();
+      m.setBatchAdmissionUsed('openai-main', 'concurrent_jobs', 7);
+      m.setBatchAdmissionUsed('openai-main', 'queued_tokens', 1_250_000);
+      m.setBatchAdmissionUsed('openai-main', 'concurrent_jobs', 3);
+      const lines = await seriesOf(m, USED);
+      expect(lines).toHaveLength(2);
+      expect(lines).toContain(`${USED}{provider="openai-main",dimension="concurrent_jobs"} 3`);
+      expect(lines).toContain(`${USED}{provider="openai-main",dimension="queued_tokens"} 1250000`);
+    });
+
+    it('never publishes a negative amount', async () => {
+      const m = new ProxyMetrics();
+      m.setBatchAdmissionUsed('p', 'queued_requests', -5);
+      expect(await seriesOf(m, USED)).toEqual([
+        `${USED}{provider="p",dimension="queued_requests"} 0`,
+      ]);
+    });
+
+    it('carries `provider` and `outcome` / `dimension` as the only label names, so no id can ride them', async () => {
+      const m = new ProxyMetrics();
+      m.recordBatchAdmission('p', 'refused');
+      m.recordBatchAdmissionRefusal('p', 'creates');
+      m.setBatchAdmissionUsed('p', 'queued_requests', 1);
+      const text = await m.metricsText();
+      const labelNames = (name: string): string[] =>
+        (text.split('\n').find((l) => l.startsWith(`${name}{`)) ?? '')
+          .replace(/^[^{]*\{|\}.*$/g, '')
+          .split(',')
+          .map((pair) => pair.split('=')[0]!);
+      expect(labelNames(DECISIONS)).toEqual(['provider', 'outcome']);
+      expect(labelNames(REFUSALS)).toEqual(['provider', 'dimension']);
+      expect(labelNames(USED)).toEqual(['provider', 'dimension']);
+    });
+
+    it('feeds neither the request counter nor the refusal series', async () => {
+      const m = new ProxyMetrics();
+      m.recordBatchAdmission('p', 'unavailable');
+      m.recordBatchAdmissionRefusal('p', 'creates');
+      m.setBatchAdmissionUsed('p', 'queued_requests', 1);
+      const text = await m.metricsText();
+      expect(text).not.toMatch(/^polyrouter_requests_total\{/m);
+      // And no bridge series: a refusal is a bridge `capacity` event only through the bridge itself.
+      expect(text).not.toMatch(/^polyrouter_bridge_requests_total\{/m);
+      expect(text).not.toMatch(/^polyrouter_batch_provider_refusals_total\{/m);
+    });
+
+    it('swallows a metric that throws instead of throwing into an admission or a heal', () => {
+      const m = new ProxyMetrics();
+      const counter = (m as unknown as { batchAdmission: { inc: () => void } }).batchAdmission;
+      counter.inc = () => {
+        throw new Error('exploded');
+      };
+      expect(() => m.recordBatchAdmission('p', 'admitted')).not.toThrow();
+      const refusals = (m as unknown as { batchAdmissionRefusals: { inc: () => void } })
+        .batchAdmissionRefusals;
+      refusals.inc = () => {
+        throw new Error('exploded');
+      };
+      expect(() => m.recordBatchAdmissionRefusal('p', 'creates')).not.toThrow();
+      const gauge = (m as unknown as { batchAdmissionUsed: { set: () => void } })
+        .batchAdmissionUsed;
+      gauge.set = () => {
+        throw new Error('exploded');
+      };
+      expect(() => m.setBatchAdmissionUsed('p', 'queued_requests', 1)).not.toThrow();
+    });
+
+    it('cannot express an outcome or a dimension outside the closed sets (a compile-time fact)', () => {
+      const never = (m: ProxyMetrics): void => {
+        // @ts-expect-error an unknown outcome does not type-check
+        m.recordBatchAdmission('p', 'queued');
+        // @ts-expect-error nor does an unknown dimension
+        m.setBatchAdmissionUsed('p', 'tokens', 1);
+        // @ts-expect-error nor does a refusal by one
+        m.recordBatchAdmissionRefusal('p', 'tokens');
       };
       expect(never).toBeInstanceOf(Function);
     });

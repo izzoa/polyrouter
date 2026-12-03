@@ -7,6 +7,7 @@ import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
   CallCancelledError,
+  OPENAI_ADMISSION_PROFILE,
   ProviderError,
   type BatchAdapter,
   type NormalizedRequest,
@@ -190,6 +191,7 @@ describe('observeAdapter forwards the batch seam (add-batch-inference D4)', () =
         textOnly: false,
         echoesJobId: false,
         cacheLevers: { ttl: false, cacheKey: false },
+        admission: OPENAI_ADMISSION_PROFILE,
       },
       submit: jest.fn(() =>
         Promise.resolve({
@@ -257,6 +259,7 @@ describe('observeBatch counts a provider rate limit at the batch seam (add-batch
     textOnly: false,
     echoesJobId: false,
     cacheLevers: { ttl: false, cacheKey: false },
+    admission: OPENAI_ADMISSION_PROFILE,
   };
   const INPUT = { items: [], model: 'm', jobId: 'j' };
   const OK_STATUS = { status: 'in_progress' as const, counts: null, resultsExpireAt: null };

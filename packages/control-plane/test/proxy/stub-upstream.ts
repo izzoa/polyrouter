@@ -63,6 +63,10 @@ export interface StubUpstream {
   /** Makes `GET /oai/batches/:id` (the status read, and the read a delete starts with) answer a
    * fault instead: a status code, `'malformed'` (a 200 that is no batch) or `'hang'` (no answer). */
   statusFault: StubFault;
+  /** The same for the status read of the Anthropic and OpenRouter shapes
+   * (`GET /v1/messages/batches/:id`, `GET /api/beta/batches/:id`): the OpenAI knob above never
+   * reaches them (add-batch-admission-limits task 10.2). Null is none, and nothing else changes. */
+  batchStatusFault: StubFault;
   /** The same, for `GET /oai/files/:id/content` (the results read). */
   resultsFault: StubFault;
   /** The same, for `POST /oai/batches/:id/cancel`. */
@@ -563,6 +567,7 @@ interface OpenAiStubState {
   fileDelete: StubFileDeleteMode;
   uploadFail: boolean;
   statusFault: StubFault;
+  batchStatusFault: StubFault;
   resultsFault: StubFault;
   cancelFault: StubFault;
   listFault: StubFault;
@@ -811,6 +816,7 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     fileDelete: 'ok',
     uploadFail: false,
     statusFault: null,
+    batchStatusFault: null,
     resultsFault: null,
     cancelFault: null,
     listFault: null,
@@ -999,6 +1005,18 @@ export async function startStubUpstream(): Promise<StubUpstream> {
             isAnthropic
               ? { type: 'error', error: { type: 'not_found_error', message: 'nope' } }
               : { error: { message: 'batch not found', code: 404 } },
+          );
+        }
+        // The status read of these two shapes answers `batchStatusFault` instead, when one is set.
+        if (action === undefined && req.method === 'GET' && openAi.batchStatusFault !== null) {
+          const fault = openAi.batchStatusFault;
+          if (fault === 'hang') return;
+          if (fault === 'malformed') return json(200, { id: b.id });
+          return json(
+            fault,
+            isAnthropic
+              ? { type: 'error', error: { type: 'rate_limit_error', message: 'stub rate limited' } }
+              : { error: { message: 'stub rate limited', code: fault } },
           );
         }
         if (action === 'cancel') {
@@ -1256,6 +1274,12 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     },
     set statusFault(fault: StubFault) {
       openAi.statusFault = fault;
+    },
+    get batchStatusFault() {
+      return openAi.batchStatusFault;
+    },
+    set batchStatusFault(fault: StubFault) {
+      openAi.batchStatusFault = fault;
     },
     get resultsFault() {
       return openAi.resultsFault;

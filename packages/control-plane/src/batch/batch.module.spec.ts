@@ -9,6 +9,9 @@
  * caught it, three minutes into the run. This catches it in milliseconds.
  */
 import 'reflect-metadata';
+import { BATCH_ADMISSION_RUNTIME } from '../admission/admission.config';
+import { AdmissionModule } from '../admission/admission.module';
+import { BatchAdmission } from '../admission/batch-admission.service';
 import { AppModule } from '../app.module';
 import { AuthModule } from '../auth/auth.module';
 import { BridgeCacheRuntimeModule } from '../bridge/bridge-cache-runtime.module';
@@ -18,6 +21,7 @@ import { BRIDGE_RUNTIME } from '../bridge/bridge.config';
 import { BridgeModule } from '../bridge/bridge.module';
 import { BridgeService } from '../bridge/bridge.service';
 import { DatabaseModule } from '../database/database.module';
+import { DatabaseMaintenanceModule } from '../database/maintenance.module';
 import { ObservabilityModule } from '../observability/observability.module';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { ProducersModule } from '../producers/producers.module';
@@ -101,6 +105,132 @@ describe('the batch module and the batch bridge (add-batch-bridge, design D3)', 
         (p as { provide?: unknown }).provide === BRIDGE_WAKE_BUS,
     ) as { useClass?: unknown };
     expect(entry.useClass).toBe(InProcessBridgeWakeBus);
+  });
+});
+
+describe('the batch module and the provider admission gate (add-batch-admission-limits D16)', () => {
+  it('imports the controller-free admission module, which exports the gate the service injects', () => {
+    expect(importsOf(BatchModule)).toContain(AdmissionModule);
+    expect(exportsOf(AdmissionModule)).toContain(BatchAdmission);
+    expect(Reflect.getMetadata('controllers', AdmissionModule) ?? []).toEqual([]);
+  });
+
+  it('gives BatchService the gate as a TRAILING OPTIONAL argument, so a hand-wired surface never needs it', () => {
+    // The hand-wired callers (the batch e2e harness, the poller specs, the bridge hop spec) list
+    // `BatchService`'s dependencies explicitly: an argument that was not trailing and optional
+    // would break every one of them, and one that is required would hang the proxy harness.
+    const types = Reflect.getMetadata('design:paramtypes', BatchService) as unknown[];
+    const optional = (Reflect.getMetadata('optional:paramtypes', BatchService) ?? []) as number[];
+    const at = types.indexOf(BatchAdmission);
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBe(types.length - 1);
+    expect(optional).toContain(at);
+  });
+});
+
+describe('the batch poller and the provider admission gate (add-batch-admission-limits D5, D16)', () => {
+  it('imports the controller-free admission module itself: BatchModule does not re-export it', () => {
+    // The poller releases a terminal job's holds and runs the heal, so it needs the gate. A module
+    // that imports another does not pass that module's exports on unless it lists them, and
+    // `BatchModule` exports only what the poller injects from it.
+    expect(importsOf(BatchPollerModule)).toContain(AdmissionModule);
+    expect(exportsOf(BatchModule)).not.toContain(BatchAdmission);
+    expect(exportsOf(BatchModule)).not.toContain(AdmissionModule);
+    // One singleton: both modules import the same controller-free module, which provides it once.
+    expect(importsOf(BatchModule)).toContain(AdmissionModule);
+    expect(Reflect.getMetadata('controllers', AdmissionModule) ?? []).toEqual([]);
+  });
+
+  it('gives BatchPoller the gate as a TRAILING OPTIONAL argument, so a hand-wired surface never needs it', () => {
+    const types = Reflect.getMetadata('design:paramtypes', BatchPoller) as unknown[];
+    const optional = (Reflect.getMetadata('optional:paramtypes', BatchPoller) ?? []) as number[];
+    const at = types.indexOf(BatchAdmission);
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBe(types.length - 1);
+    expect(optional).toContain(at);
+  });
+});
+
+describe('the real admission wiring (add-batch-admission-limits task 10.4)', () => {
+  // Every e2e harness hand-wires its providers, so none of them would notice a module that stopped
+  // importing the gate, a second provider of it, or an argument that lost its `@Optional()`. These
+  // read the real decorators; `prod-topology.e2e-spec.ts` boots the real compiled graph.
+  const providerTokens = (m: unknown): unknown[] =>
+    ((Reflect.getMetadata('providers', m as object) as unknown[] | undefined) ?? []).map((p) =>
+      typeof p === 'object' && p !== null && 'provide' in p
+        ? (p as { provide: unknown }).provide
+        : p,
+    );
+  const injectedTokens = (cls: unknown): Map<unknown, number> =>
+    new Map(
+      (
+        (Reflect.getMetadata('self:paramtypes', cls as object) as
+          { index: number; param: unknown }[] | undefined) ?? []
+      ).map((p) => [p.param, p.index]),
+    );
+  /** The indexes of the constructor's trailing run of `@Optional()` arguments. */
+  const trailingOptional = (cls: unknown): number[] => {
+    const types = (Reflect.getMetadata('design:paramtypes', cls as object) as unknown[]) ?? [];
+    const optional = (Reflect.getMetadata('optional:paramtypes', cls as object) ?? []) as number[];
+    const run: number[] = [];
+    for (let i = types.length - 1; i >= 0 && optional.includes(i); i -= 1) run.push(i);
+    return run;
+  };
+
+  it('has BatchModule and BatchPollerModule both import AdmissionModule, which alone provides the gate once', () => {
+    expect(importsOf(BatchModule)).toContain(AdmissionModule);
+    expect(importsOf(BatchPollerModule)).toContain(AdmissionModule);
+    const provided = providerTokens(AdmissionModule);
+    expect(provided.filter((p) => p === BatchAdmission)).toHaveLength(1);
+    expect(provided).toContain(BATCH_ADMISSION_RUNTIME);
+    expect(exportsOf(AdmissionModule)).toEqual(
+      expect.arrayContaining([BatchAdmission, BATCH_ADMISSION_RUNTIME]),
+    );
+    // Neither importer provides a second copy of the gate or of its runtime.
+    for (const importer of [BatchModule, BatchPollerModule]) {
+      expect(providerTokens(importer)).not.toContain(BatchAdmission);
+      expect(providerTokens(importer)).not.toContain(BATCH_ADMISSION_RUNTIME);
+    }
+  });
+
+  it.each([
+    ['BatchService', BatchService],
+    ['BatchPoller', BatchPoller],
+  ])(
+    'gives %s BatchAdmission and BATCH_UPSTREAM_RUNTIME as OPTIONAL arguments in the trailing run',
+    (_name, cls) => {
+      const types = (Reflect.getMetadata('design:paramtypes', cls) as unknown[]) ?? [];
+      const trailing = trailingOptional(cls);
+      const gate = types.indexOf(BatchAdmission);
+      const runtime = injectedTokens(cls).get(BATCH_UPSTREAM_RUNTIME);
+      expect(gate).toBeGreaterThan(-1);
+      expect(runtime).toBeDefined();
+      expect(trailing).toContain(gate);
+      expect(trailing).toContain(runtime);
+      // The gate is the last argument of both, so a hand-wired caller that stops before it
+      // compiles and behaves as before.
+      expect(gate).toBe(types.length - 1);
+    },
+  );
+
+  it('keeps AdmissionModule controller-free and importing no maintenance module', () => {
+    expect(Reflect.getMetadata('controllers', AdmissionModule) ?? []).toEqual([]);
+    // Redis (the client its connection is duplicated from) and the registry its series are
+    // published on: nothing that reads other owners' rows, and nothing that could import back.
+    expect(importsOf(AdmissionModule)).toEqual([RedisModule, ObservabilityModule]);
+    expect(importsOf(AdmissionModule)).not.toContain(DatabaseMaintenanceModule);
+    expect(importsOf(AdmissionModule)).not.toContain(DatabaseModule);
+    // The request-handling module holds the gate without holding the maintenance half either.
+    expect(importsOf(BatchModule)).not.toContain(DatabaseMaintenanceModule);
+    expect(importsOf(BatchPollerModule)).toContain(DatabaseMaintenanceModule);
+  });
+
+  it('still imports neither the proxy nor the bridge from the batch modules, with the gate in the graph', () => {
+    for (const module of [BatchModule, BatchPollerModule, AdmissionModule]) {
+      expect(importsOf(module)).not.toContain(ProxyModule);
+      expect(importsOf(module)).not.toContain(BridgeModule);
+    }
+    expect(importsOf(BridgeModule)).toContain(BatchModule);
   });
 });
 

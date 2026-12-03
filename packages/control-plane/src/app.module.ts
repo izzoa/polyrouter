@@ -15,6 +15,9 @@ import './bridge/bridge.config';
 // add-bridge-cache-policy: the same for the bridge's cache-policy knobs, which live in a schema
 // of their own.
 import './bridge/bridge-cache.config';
+// add-batch-admission-limits (Phase B): the same for the admission gate's knobs, so an out-of-bound
+// BATCH_ADMISSION_* value fails boot by name whether or not a module that reads them is wired in.
+import './admission/admission.config';
 import { BatchPollerModule } from './batch/batch-poller.module';
 import { BridgeCacheModule } from './bridge/bridge-cache.module';
 import { BodyCaptureModule } from './body-capture/body-capture.module';

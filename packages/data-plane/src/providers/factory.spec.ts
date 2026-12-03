@@ -7,6 +7,7 @@ import {
   type BatchSeamInput,
 } from './factory';
 import type { NormalizedRequest } from '../proxy/translate';
+import { OPENAI_ADMISSION_PROFILE } from './batch/admission-profiles';
 
 const base = {
   baseUrl: 'https://api.example/v1',
@@ -239,6 +240,7 @@ describe('batch seam attachment by family (add-batch-inference task 2.10)', () =
         textOnly: false,
         echoesJobId: false,
         cacheLevers: { ttl: false, cacheKey: false },
+        admission: OPENAI_ADMISSION_PROFILE,
       },
     } as unknown as import('./batch').BatchAdapter;
     const adapter = createProviderAdapter(

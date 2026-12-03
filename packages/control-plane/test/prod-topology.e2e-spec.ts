@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { Redis } from 'ioredis';
 import { HMAC, createBatchHarness } from './batch/harness';
 import { bridgeTenant } from './bridge/support';
 import { liveJob } from './bridge/delivery-support';
@@ -34,6 +36,14 @@ import { liveJob } from './bridge/delivery-support';
  * BUFFERED bridged waiter holds ends the process through the drain too. A buffered waiter is not
  * tracked by the stream registry, so without the drain-start release it would hold `server.close()`
  * until the SIGKILL fallback.
+ *
+ * add-batch-admission-limits task 10.4: the same real graph boots with `AdmissionModule` imported
+ * by `BatchModule` and `BatchPollerModule`, and the batch upstream runtime provided by
+ * `BatchModule`. Both reach their consumers as `@Optional()` arguments, so a missing import or
+ * export would not fail boot: it would silently run without the gate, which no hand-wired harness
+ * can see. The scenario therefore needs evidence that the poller of the compiled graph holds a
+ * live gate (its first heal drains a planted hold) and that the runtime factory ran (a value
+ * below its cross-field minimum stops the boot).
  */
 
 /** The environment as the test process started with it, taken before anything in this file boots
@@ -368,6 +378,82 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
     });
     expect(forcedKill).toBe(false);
   });
+
+  it('boots the real graph with the admission module and the upstream runtime resolved, answers the existing probes and heals a planted hold (add-batch-admission-limits task 10.4)', async () => {
+    // A hold no job row backs, in the keys of an owner and a provider that exist nowhere, written
+    // long before the heal's grace: the bridged lane's first heal (due at once) removes it, and only
+    // a poller that holds a live gate can. It is the only key this scenario writes, and it is
+    // deleted below whatever happens.
+    const redis = new Redis(ORIGINAL_ENV['REDIS_URL'] ?? 'redis://localhost:6379', {
+      maxRetriesPerRequest: 1,
+    });
+    redis.on('error', () => undefined);
+    const planted = `batch:adm:{${randomUUID()}:${randomUUID()}}:queued_requests`;
+    try {
+      await redis.hset(planted, { ghost: '5:1000', __t: '5' });
+      const { forcedKill } = await withProdServer(
+        undefined,
+        async (server) => {
+          // The existing probes still answer with the gate in the graph.
+          const health = await probe(`${server.baseUrl}/api/health`);
+          expect(health.status).toBe(200);
+          expect(await bounded('health body', health.json())).toEqual({ status: 'ok' });
+          const shell = await probe(`${server.baseUrl}/`);
+          expect(shell.status).toBe(200);
+          expect(shell.headers.get('content-type')).toContain('text/html');
+          await bounded('SPA shell body', shell.text());
+          const batches = await probePost(`${server.baseUrl}/v1/batches`, '{}');
+          expect(batches.status).toBe(401);
+          expect(batches.headers.get('content-type')).toContain('application/json');
+          const refused = (await bounded('batches body', batches.json())) as {
+            error?: { type?: unknown };
+          };
+          expect(refused.error?.type).toBe('authentication_error');
+
+          // The registry the gate and the service publish on is the one the scrape serves.
+          const metrics = await bounded(
+            'metrics body',
+            (await probe(`${server.baseUrl}/metrics`)).text(),
+          );
+          for (const series of [
+            'polyrouter_batch_admission_total',
+            'polyrouter_batch_admission_refusals_total',
+            'polyrouter_batch_admission_used',
+            'polyrouter_batch_provider_refusals_total',
+          ]) {
+            expect(metrics).toContain(`# HELP ${series} `);
+          }
+
+          // The poller holds the real gate: its first heal drains the planted hold.
+          const healBy = Date.now() + 40_000;
+          while ((await redis.exists(planted)) === 1) {
+            if (Date.now() > healBy) {
+              throw new Error(
+                'the planted hold was not healed: the poller of the real graph has no live gate',
+              );
+            }
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        },
+        // Pinned: a developer shell must not switch the gate off under the scenario.
+        { BATCH_ADMISSION_ENABLED: 'true' },
+      );
+      // The gate's own connection closed with the server, so SIGTERM ended it through its drain.
+      expect(forcedKill).toBe(false);
+
+      // The upstream runtime is built by `BatchModule`'s factory when Nest builds the module: a
+      // value inside its schema bounds but under its cross-field minimum (the completion window
+      // plus an hour) stops the boot, naming the variable and never its value.
+      await expect(
+        withProdServer(undefined, () => Promise.resolve(), {
+          BATCH_OPENAI_INPUT_EXPIRES_S: '3600',
+        }),
+      ).rejects.toThrow(/BATCH_OPENAI_INPUT_EXPIRES_S/);
+    } finally {
+      await redis.del(planted);
+      redis.disconnect();
+    }
+  }, 180_000);
 
   it('a SIGTERM while a buffered bridged waiter holds ends the process through the drain, never the SIGKILL fallback (add-batch-bridge task 10.1)', async () => {
     // The only test that builds the REAL module graph, so it is the one that proves `BridgeModule`

@@ -11,6 +11,7 @@ import type { BatchJobStatus } from '@polyrouter/shared';
 import { capabilityDemandOf } from '../proxy/output-caps';
 import type { NormalizedRequest, NormalizedResponse } from '../proxy/translate';
 import type { CallContext } from './adapter';
+import type { BatchAdmissionProfile } from './batch/admission-profiles';
 import type { ProviderErrorKind } from './errors';
 
 /** What an upstream can report: the job vocabulary minus polyrouter's two local
@@ -171,6 +172,11 @@ export interface BatchLimits {
   /** The seam's prompt-cache levers. REQUIRED, like `textOnly` and `echoesJobId`, so a new
    * adapter states them at compile time. */
   readonly cacheLevers: CacheLevers;
+  /** What this family limits and whether every call against it counts, as a static profile
+   * (add-batch-admission-limits, design D3). REQUIRED, like the declarations above, so a new
+   * adapter states it at compile time and cannot omit it. The numbers are not here: the control
+   * plane's `batch-admission` knobs supply them. */
+  readonly admission: BatchAdmissionProfile;
 }
 
 /** Whether `request` breaks what the batch upstream documents it accepts, decided

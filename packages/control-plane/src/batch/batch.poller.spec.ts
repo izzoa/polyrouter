@@ -2,6 +2,10 @@
 // `finish()`. The poller is built without its constructor (which opens BullMQ queues and Redis
 // connections), over fakes for exactly what `finish` and the cleanup read, so the order of the
 // calls, the bound and the outcome counted are pinned without a database or a provider.
+//
+// Task 9.5 (design D5) adds the admission half over the same kind of rig: the release at every
+// terminal status, which `finish()` makes, and the heal, which is the fifth step of the bridged
+// lane's maintenance.
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import {
@@ -11,7 +15,15 @@ import {
   type BatchInputDeletion,
   type CallContext,
 } from '@polyrouter/data-plane';
-import type { BatchJobRow, ProviderRow } from '@polyrouter/shared/server';
+import type { BatchJobErrorKind } from '@polyrouter/shared';
+import { userPrincipal, type BatchJobRow, type ProviderRow } from '@polyrouter/shared/server';
+import { batchAdmissionConfigSchema, resolveAdmissionRuntime } from '../admission/admission.config';
+import {
+  BatchAdmission,
+  type AdmissionHoldRow,
+  type HealIfDueInput,
+  type ReleaseRef,
+} from '../admission/batch-admission.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { BatchPoller } from './batch.poller';
 import type { BatchUpstreamRuntime } from './upstream.config';
@@ -33,6 +45,7 @@ const jobRow = (over: Record<string, unknown> = {}): BatchJobRow =>
     ownerUserId: 'u1',
     agentId: 'a1',
     providerId: 'p1',
+    modelId: 'm1',
     origin: 'batch',
     status: 'finalizing',
     itemCount: 2,
@@ -74,7 +87,52 @@ interface Rig {
     job?: BatchJobRow;
     provider?: ProviderRow | null;
     batch?: BatchAdapter | null;
+    status?: 'completed' | 'failed' | 'expired' | 'cancelled';
+    errorKind?: BatchJobErrorKind | null;
   }) => Promise<unknown>;
+  /** The fake admission gate the poller was built with, when the rig was asked for one. */
+  readonly gate: FakeGate | null;
+}
+
+/** A stand-in for the admission gate that records every release the poller makes of a terminal job
+ * (into the rig's own event log, so its place among the writes is pinned) and every heal it is asked
+ * for, and can be told to fail either. */
+interface FakeGate {
+  readonly admission: BatchAdmission;
+  readonly released: ReleaseRef[];
+  readonly heals: HealIfDueInput[];
+}
+
+interface GateOptions {
+  /** `releaseTerminal` rejects with this. */
+  releaseError?: unknown;
+  /** `releaseTerminal` throws this synchronously instead of returning a promise. */
+  releaseThrows?: unknown;
+  /** `healIfDue` rejects with this. */
+  healError?: unknown;
+}
+
+function fakeGate(log: string[], opts: GateOptions = {}): FakeGate {
+  const released: ReleaseRef[] = [];
+  const heals: HealIfDueInput[] = [];
+  const admission = {
+    releaseTerminal: (ref: ReleaseRef): Promise<void> => {
+      log.push('admission');
+      released.push(ref);
+      if (opts.releaseThrows !== undefined) throw opts.releaseThrows as Error;
+      return opts.releaseError === undefined
+        ? Promise.resolve()
+        : Promise.reject(opts.releaseError as Error);
+    },
+    healIfDue: (input: HealIfDueInput): Promise<void> => {
+      log.push('heal');
+      heals.push(input);
+      return opts.healError === undefined
+        ? Promise.resolve()
+        : Promise.reject(opts.healError as Error);
+    },
+  } as unknown as BatchAdmission;
+  return { admission, released, heals };
 }
 
 function rig(
@@ -89,6 +147,8 @@ function rig(
     shuttingDown?: boolean;
     /** Fields of the SETTLED row beyond what a completed job has (the cleanup reads this row). */
     settledOver?: Record<string, unknown>;
+    /** Build the poller with a fake admission gate (absent: built without one). */
+    admission?: GateOptions;
   } = {},
 ): Rig {
   const log: string[] = [];
@@ -116,11 +176,13 @@ function rig(
           },
         }),
   } as unknown as BatchAdapter;
+  const gate = opts.admission === undefined ? null : fakeGate(log, opts.admission);
   const poller = Object.create(BatchPoller.prototype) as BatchPoller;
   Object.assign(poller, {
     logger: new Logger('BatchPoller'),
     shuttingDown: opts.shuttingDown === true,
     upstream: opts.runtime === null ? undefined : (opts.runtime ?? RUNTIME),
+    admission: gate?.admission,
     metrics,
     db: {
       batchJobs: {
@@ -176,15 +238,15 @@ function rig(
     ).finish(
       PRINCIPAL,
       over.job ?? jobRow(opts.bridged === true ? { origin: 'bridge' } : {}),
-      'completed',
-      null,
+      over.status ?? 'completed',
+      over.errorKind ?? null,
       { completed: 2, failed: 0, settledCostMicros: 1_234, syncEquivalentMicros: null },
       {
         ...(over.provider === null ? {} : { provider: over.provider ?? PROVIDER }),
         ...(over.batch === null ? {} : { batch: over.batch ?? seam }),
       },
     );
-  return { poller, metrics, log, settled, released, deletes, seam, finish };
+  return { poller, metrics, log, settled, released, deletes, seam, finish, gate };
 }
 
 const CLEANUP = 'polyrouter_batch_upstream_cleanup_total';
@@ -445,6 +507,369 @@ describe('the terminal job input-file cleanup (add-batch-admission-limits, desig
       release();
       await done;
       expect(await counted(r.metrics)).toEqual(['{provider="openai-main",outcome="deleted"} 1']);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 9.5 (design D5): a terminal job releases its admission holds.
+// ---------------------------------------------------------------------------------------------
+
+describe('a terminal job releases its admission holds (add-batch-admission-limits D5)', () => {
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => warn.mockRestore());
+
+  /** The ids the release names: the row's own, which are the ones the submission reserved under. */
+  const REF: ReleaseRef = {
+    ownerUserId: 'u1',
+    providerId: 'p1',
+    modelId: 'm1',
+    jobId: 'job-1',
+  };
+
+  type Terminal = 'completed' | 'failed' | 'expired' | 'cancelled';
+  const KINDS: ReadonlyArray<[string, Terminal, BatchJobErrorKind | null]> = [
+    ['completed', 'completed', null],
+    ['failed', 'failed', 'upstream_rejected'],
+    ['expired', 'expired', null],
+    ['cancelled', 'cancelled', null],
+    ['submit_lost', 'failed', 'submit_lost'],
+    ['submit_unresolved', 'failed', 'submit_unresolved'],
+    ['provider_missing', 'failed', 'provider_missing'],
+  ];
+
+  it.each(KINDS)(
+    '%s releases the job once, by the row owner, provider and model and the job id',
+    async (name, status, errorKind) => {
+      // *Every terminal status releases the gauges*
+      const r = rig({ admission: {} });
+      // A job whose provider is gone has no adapter and no provider row to hand the finish.
+      const noProvider = name === 'provider_missing' ? { provider: null, batch: null } : {};
+      await r.finish({ status, errorKind, ...noProvider });
+      expect(r.gate!.released).toEqual([REF]);
+    },
+  );
+
+  it('releases under the owner id the submission keyed its hold by: the principal the poller acts under', async () => {
+    // The submit side keys a hold by `principal.userId`; the poller derives its principal from the
+    // row, so the row's owner and the principal's id are one value and the release finds the hold.
+    const r = rig({ admission: {} });
+    await r.finish();
+    expect(r.gate!.released[0]!.ownerUserId).toBe((PRINCIPAL as { userId: string }).userId);
+  });
+
+  it('releases after the settle and the budget release, and before the event and the cleanup', async () => {
+    const r = rig({ admission: {} });
+    await r.finish();
+    expect(r.log).toEqual(['settle', 'release', 'admission', 'event', 'delete']);
+  });
+
+  it('releases nothing when the settle lost the check-and-set: another instance owns that job', async () => {
+    // *A lost race never takes another instance's hold*: the release is after the early return.
+    const r = rig({ settleNull: true, admission: {} });
+    await expect(r.finish()).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.gate!.released).toEqual([]);
+    expect(r.log).toEqual(['settle']);
+  });
+
+  it('releases a job once however the transition is reached again: one finish, one release', async () => {
+    const r = rig({ admission: {} });
+    await r.finish();
+    expect(r.gate!.released).toHaveLength(1);
+  });
+
+  describe.each([
+    ['rejects', { releaseError: new Error('redis down: batch:adm:{u1:p1}:creates') }, 'Error'],
+    [
+      'throws synchronously',
+      { releaseThrows: new TypeError('boom batch:adm:{u1:p1}') },
+      'TypeError',
+    ],
+  ] as const)('a release that %s', (_how, gate, errorClass) => {
+    it('never blocks the transition: the row, the reservation, the wake and the cleanup are as without admission', async () => {
+      // *A failed release never blocks the transition*
+      const without = rig({ bridged: true });
+      const baseline = await without.finish();
+      const r = rig({ bridged: true, admission: gate });
+      await expect(r.finish()).resolves.toEqual(baseline);
+      // The same writes in the same order, the reservation released, the waiter woken and the
+      // provider's input file deleted: only the release itself is added to the log.
+      expect(r.log.filter((x) => x !== 'admission')).toEqual(without.log);
+      expect(r.log).toEqual(
+        expect.arrayContaining(['settle', 'release', 'event', 'wake', 'delete']),
+      );
+      expect(r.released).toEqual(without.released);
+      expect(r.settled).toHaveLength(1);
+    });
+
+    it('is logged by job id and error class alone, never the message, a key or an id of another kind', async () => {
+      const r = rig({ admission: gate });
+      await r.finish();
+      expect(warn).toHaveBeenCalledWith(`batch job-1 admission release failed: ${errorClass}`);
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const leak of ['batch:adm', 'redis down', 'boom', 'u1', 'p1', 'm1']) {
+        expect(logged).not.toContain(leak);
+      }
+    });
+  });
+
+  it('a poller built without the gate is exactly as before: no release, the same writes', async () => {
+    const r = rig();
+    expect(r.gate).toBeNull();
+    await r.finish();
+    expect(r.log).toEqual(['settle', 'release', 'event', 'delete']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 9.5 (design D5): the heal is the fifth step of the bridged lane.
+// ---------------------------------------------------------------------------------------------
+
+describe('the admission heal on the bridged lane (add-batch-admission-limits D5)', () => {
+  type Step = 'release' | 'close' | 'abandon' | 'erase';
+  type ProviderAnswer = { name: string; baseUrl: string | null; secret?: string } | null;
+
+  interface LaneOptions {
+    /** A fake gate (absent: no gate), or a REAL gate that is switched off. */
+    admission?: GateOptions | 'real-off';
+    /** The bridged rows the lane's own read returns (default: none, so no bridged job exists). */
+    laneRows?: BatchJobRow[];
+    /** What the instance-level accessor returns, given the limit it was asked for. */
+    holds?: (limit: number) => AdmissionHoldRow[];
+    /** What the owner-scoped provider lookup returns (default: a row). */
+    provider?: ProviderAnswer;
+    /** One of the claim sweeps rejects with this. */
+    failStep?: { step: Step; error: Error };
+  }
+
+  function laneRig(opts: LaneOptions = {}) {
+    const log: string[] = [];
+    const step = (name: Step): jest.Mock =>
+      jest.fn(() => {
+        log.push(name);
+        return opts.failStep?.step === name
+          ? Promise.reject(opts.failStep.error)
+          : Promise.resolve([]);
+      });
+    const sweeps = {
+      releaseUnadopted: step('release'),
+      closeExpiredClaims: step('close'),
+      closeAbandonedHops: step('abandon'),
+      eraseDigests: step('erase'),
+    };
+    const holdLimits: number[] = [];
+    const admissionHolds = jest.fn((limit: number) => {
+      holdLimits.push(limit);
+      return Promise.resolve(opts.holds?.(limit) ?? []);
+    });
+    const findProvider = jest.fn(() =>
+      Promise.resolve(
+        opts.provider === undefined
+          ? { name: 'OpenAI work', baseUrl: 'https://api.openai.com/v1', secret: 'sk-x' }
+          : opts.provider,
+      ),
+    );
+    const gate =
+      opts.admission === undefined || opts.admission === 'real-off'
+        ? null
+        : fakeGate(log, opts.admission);
+    const real =
+      opts.admission === 'real-off'
+        ? new BatchAdmission(
+            null as never,
+            resolveAdmissionRuntime(
+              batchAdmissionConfigSchema.parse({ BATCH_ADMISSION_ENABLED: 'false' }),
+            ),
+          )
+        : undefined;
+    const advance = jest.fn(() => Promise.resolve({ settled: false, terminal: null }));
+    const poller = Object.create(BatchPoller.prototype) as BatchPoller;
+    Object.assign(poller, {
+      logger: new Logger('BatchPoller'),
+      shuttingDown: false,
+      inFlight: new Set<string>(),
+      metrics: new ProxyMetrics(),
+      sweeps,
+      advance,
+      admission: gate?.admission ?? real,
+      leases: { acquire: () => Promise.resolve({ release: () => Promise.resolve() }) },
+      maintenance: {
+        batchJobs: {
+          bridgeLaneRows: () => {
+            log.push('lane-read');
+            return Promise.resolve(opts.laneRows ?? []);
+          },
+          admissionHolds,
+        },
+      },
+      db: {
+        providers: { findById: findProvider },
+        batchJobs: {
+          findById: (_p: unknown, id: string) =>
+            Promise.resolve(jobRow({ id, origin: 'bridge', status: 'in_progress' })),
+        },
+      },
+    });
+    const occurrence = (): Promise<void> => poller.sweepBridged();
+    return {
+      poller,
+      log,
+      sweeps,
+      gate,
+      admissionHolds,
+      holdLimits,
+      findProvider,
+      advance,
+      occurrence,
+    };
+  }
+
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => warn.mockRestore());
+
+  it('runs after the four claim sweeps, as the fifth step', async () => {
+    const r = laneRig({ admission: {} });
+    await r.occurrence();
+    expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase', 'heal']);
+  });
+
+  it('runs on an occurrence that found no bridged job at all', async () => {
+    // *The heal runs without any bridged job and stops when admission is off*
+    const r = laneRig({ admission: {}, laneRows: [] });
+    await r.occurrence();
+    expect(r.advance).not.toHaveBeenCalled();
+    expect(r.gate!.heals).toHaveLength(1);
+  });
+
+  it('is handed the instance-level read and an owner-scoped provider lookup, nothing else', async () => {
+    const holds: AdmissionHoldRow[] = [
+      {
+        ownerUserId: 'u-9',
+        providerId: 'p-9',
+        modelId: 'm-9',
+        id: 'j-9',
+        itemCount: 3,
+        estimatedInputTokens: 1_200,
+      },
+    ];
+    const r = laneRig({ admission: {}, holds: () => holds });
+    await r.occurrence();
+    const input = r.gate!.heals[0]!;
+    // The rows come through the accessor, never nothing and never by id.
+    await expect(input.readRows()).resolves.toEqual(holds);
+    expect(r.admissionHolds).toHaveBeenCalledTimes(1);
+    // The lookup is OWNER-SCOPED by the row's own owner (invariant 5), and only the two fields the
+    // heal needs leave it: a credential or any other column of the provider row is dropped.
+    await expect(input.providerOf('u-9', 'p-9')).resolves.toEqual({
+      name: 'OpenAI work',
+      baseUrl: 'https://api.openai.com/v1',
+    });
+    expect(r.findProvider).toHaveBeenCalledWith(userPrincipal('u-9'), 'p-9');
+  });
+
+  it('reports a provider row that no longer exists as null, so its holds drain', async () => {
+    const r = laneRig({ admission: {}, provider: null });
+    await r.occurrence();
+    await expect(r.gate!.heals[0]!.providerOf('u-9', 'p-9')).resolves.toBeNull();
+  });
+
+  describe('the rows it reads are the COMPLETE set or none', () => {
+    it('asks for one row more than it accepts, and a read that fills that extra row ends the attempt', async () => {
+      // The heal REMOVES a hold no row backs: a read cut short by its limit would drain the holds of
+      // every row left out, so a truncated read never reaches it.
+      const r = laneRig({ admission: {} });
+      await r.occurrence();
+      const input = r.gate!.heals[0]!;
+      await input.readRows();
+      const asked = r.holdLimits[0]!;
+      const row = (n: number): AdmissionHoldRow => ({
+        ownerUserId: 'u',
+        providerId: 'p',
+        modelId: 'm',
+        id: `j-${n}`,
+        itemCount: 1,
+        estimatedInputTokens: 1,
+      });
+      const rows = (n: number): AdmissionHoldRow[] => Array.from({ length: n }, (_, i) => row(i));
+
+      // One short of the extra row: the whole live set fit, and it is returned as it is.
+      const whole = laneRig({ admission: {}, holds: (limit) => rows(limit - 1) });
+      await whole.occurrence();
+      await expect(whole.gate!.heals[0]!.readRows()).resolves.toHaveLength(asked - 1);
+
+      // The extra row was filled: there may be more, so the read fails with its own class.
+      const cut = laneRig({ admission: {}, holds: (limit) => rows(limit) });
+      await cut.occurrence();
+      await expect(cut.gate!.heals[0]!.readRows()).rejects.toMatchObject({
+        name: 'AdmissionRowsTruncatedError',
+      });
+    });
+  });
+
+  it('is off with the gate: a switched-off gate reads no row and looks up no provider', async () => {
+    // *...stops when admission is off*: nothing is read, nothing is touched, the sweeps still run.
+    const r = laneRig({ admission: 'real-off', holds: () => [] });
+    await r.occurrence();
+    expect(r.admissionHolds).not.toHaveBeenCalled();
+    expect(r.findProvider).not.toHaveBeenCalled();
+    expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase']);
+  });
+
+  it('is absent without the gate: a poller built without it runs its four steps as before', async () => {
+    const r = laneRig();
+    await r.occurrence();
+    expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase']);
+    expect(r.admissionHolds).not.toHaveBeenCalled();
+  });
+
+  describe('a failing heal stops nothing else', () => {
+    const secret = 'ECONNRESET batch:adm:{u-1:p-1}:creates sk-secret';
+
+    it('is contained: the occurrence resolves, the claim sweeps ran, and the next occurrence runs the lane again', async () => {
+      // *A failing heal stops nothing else*
+      const row = jobRow({ id: 'j-lane', origin: 'bridge', status: 'in_progress' });
+      const r = laneRig({ admission: { healError: new Error(secret) }, laneRows: [row] });
+      await expect(r.occurrence()).resolves.toBeUndefined();
+      expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase', 'heal']);
+      expect(r.advance).toHaveBeenCalledTimes(1);
+
+      // The next occurrence polls and sweeps as usual.
+      await expect(r.occurrence()).resolves.toBeUndefined();
+      expect(r.advance).toHaveBeenCalledTimes(2);
+      expect(r.sweeps.releaseUnadopted).toHaveBeenCalledTimes(2);
+      expect(r.sweeps.eraseDigests).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs the error class alone: no message, key, owner or provider id', async () => {
+      const r = laneRig({ admission: { healError: new Error(secret) } });
+      await r.occurrence();
+      expect(warn).toHaveBeenCalledWith('batch bridge admission sweep failed: Error');
+      const logged = JSON.stringify(warn.mock.calls);
+      for (const leak of ['ECONNRESET', 'batch:adm', 'sk-secret', 'u-1', 'p-1']) {
+        expect(logged).not.toContain(leak);
+      }
+    });
+
+    it('does not turn the lane into a failed job when the heal throws something that is not an Error', async () => {
+      const r = laneRig({ admission: { healError: 'plain string' } });
+      await expect(r.occurrence()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith('batch bridge admission sweep failed: string');
+    });
+
+    it('is not stopped by a claim sweep that failed before it', async () => {
+      const r = laneRig({
+        admission: {},
+        failStep: { step: 'close', error: new Error('deadlock detected') },
+      });
+      await r.occurrence();
+      expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase', 'heal']);
+      expect(warn).toHaveBeenCalledWith('batch bridge close sweep failed: deadlock detected');
     });
   });
 });

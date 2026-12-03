@@ -28,6 +28,7 @@ import {
   badRequest,
   batchExpired,
   batchFailed,
+  batchProviderLimit,
   bridgeCapacity,
   bridgeClientUnconfigured,
   bridgeError,
@@ -540,6 +541,16 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
       () => bridgeCapacity(10),
     ],
     [
+      // add-batch-admission-limits D7: new work refused by the provider's admission gate.
+      'batch_provider_limit',
+      429,
+      'rate_limit_error',
+      'batch_provider_limit',
+      "the provider's batch capacity for this request is not available right now; retry after the indicated delay",
+      RETRY,
+      () => batchProviderLimit(10),
+    ],
+    [
       'batch_failed',
       502,
       'api_error',
@@ -702,6 +713,94 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
       if (other.status === 429) expect(message(other)).not.toBe(pending);
     }
     expect(message(bridgeCapacity(10))).not.toBe(pending);
+    expect(message(batchProviderLimit(10))).not.toBe(pending);
+  });
+
+  // add-batch-admission-limits D7 (batch-admission › "The three retryable 429s are told apart in
+  // both envelopes", "The message names nothing"): provider admission is a THIRD retryable 429 of
+  // the bridge, and the provider's own `429` is a fourth thing, so a client can tell all of them
+  // apart by status and fixed message, in the Anthropic envelope too, which renders no `code`.
+  describe('batch_provider_limit', () => {
+    const wireMessage = (e: ProxyError, protocol: ClientProtocol): string => {
+      const body = renderProxyError(e, protocol).body as { error: { message: string } };
+      return body.error.message;
+    };
+
+    it.each(PROTOCOLS)(
+      'is told apart from batch_pending, bridge_capacity and the provider rate limit (%s)',
+      (protocol) => {
+        const limit = wireMessage(batchProviderLimit(10), protocol);
+        const others = [
+          wireMessage(bridgePending(10), protocol),
+          wireMessage(bridgeCapacity(10), protocol),
+          wireMessage(
+            providerErrorToProxy(new ProviderError('rate_limit', 'x', { status: 429 })),
+            protocol,
+          ),
+        ];
+        expect(others).toContain('upstream rate limited');
+        for (const other of others) expect(other).not.toBe(limit);
+        expect(new Set([limit, ...others]).size).toBe(4);
+        // And from every other 429 a provider kind can give.
+        for (const kind of PROVIDER_ERROR_KINDS) {
+          const mappedKind = providerErrorToProxy(new ProviderError(kind, 'x'));
+          if (mappedKind.status === 429) expect(wireMessage(mappedKind, protocol)).not.toBe(limit);
+        }
+      },
+    );
+
+    it('uses its own status and message pair: no other kind of the three taxonomies shares it', () => {
+      const own = BRIDGE_MAP.batch_provider_limit;
+      for (const kind of BRIDGE_ERROR_KINDS) {
+        if (kind === 'batch_provider_limit') continue;
+        expect(BRIDGE_MAP[kind].message).not.toBe(own.message);
+      }
+      for (const kind of PROVIDER_ERROR_KINDS) {
+        const other = providerErrorToProxy(new ProviderError(kind, 'x'));
+        expect(other.publicMessage).not.toBe(own.message);
+      }
+      for (const kind of ROUTE_ERROR_KINDS) {
+        const other = routeError({ error: kind, detail: 'x' });
+        expect(other.publicMessage).not.toBe(own.message);
+      }
+    });
+
+    it('names no provider, model, tier, dimension, figure or upstream text', () => {
+      const err = batchProviderLimit(37);
+      const said = err.publicMessage;
+      expect(said).not.toMatch(/\d/);
+      expect(said).not.toMatch(
+        /tier|model|creates|requests|queued|concurrent|window|gauge|openai|anthropic|openrouter|gpt|claude/i,
+      );
+      // The retry delay is a header, never part of the message.
+      expect(said).not.toContain('37');
+      // Whatever the caller computed, the body is the same constant.
+      expect(batchProviderLimit(1).publicMessage).toBe(said);
+      expect(batchProviderLimit(60).publicMessage).toBe(said);
+    });
+
+    it('carries a whole-second Retry-After of 1 to 60 and x-should-retry: true, and nothing else', () => {
+      const retryAfter = (e: ProxyError): string | undefined => e.headers['retry-after'];
+      expect(batchProviderLimit(10).headers).toEqual({
+        'retry-after': '10',
+        'x-should-retry': 'true',
+      });
+      expect(retryAfter(batchProviderLimit(37.2))).toBe('38'); // rounded UP: the retry never lands early
+      expect(retryAfter(batchProviderLimit(340))).toBe('60');
+      expect(retryAfter(batchProviderLimit(0))).toBe('1');
+      expect(retryAfter(batchProviderLimit(-3))).toBe('1');
+      expect(retryAfter(batchProviderLimit(Number.NaN))).toBe('60');
+      expect(Object.isFrozen(batchProviderLimit(10).headers)).toBe(true);
+    });
+
+    it('is not a fixed-header kind: bridgeError cannot build it, so no answer can lose its Retry-After', () => {
+      // `BridgeFixedKind` excludes it, so the call below is a COMPILE error (the root typecheck
+      // fails if the exclusion is dropped); the one constructor that can build it sets the headers
+      // a retry needs.
+      // @ts-expect-error `batch_provider_limit` carries a runtime Retry-After, so it has its own constructor
+      void (() => bridgeError('batch_provider_limit'));
+      expect(batchProviderLimit(10).headers['retry-after']).toBe('10');
+    });
   });
 
   it('every message is a constant: it names no tier key, model id, digest, custom_id, spend figure or upstream text', () => {
@@ -727,6 +826,7 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
     for (const err of [
       bridgePending(10),
       bridgeCapacity(10),
+      batchProviderLimit(10),
       batchFailed({ retry: false }),
       batchExpired(10),
     ]) {
@@ -784,6 +884,7 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
       expect(retryAfter(bridgePending(0))).toBe('1');
       expect(retryAfter(bridgePending(-5))).toBe('1');
       expect(retryAfter(bridgeCapacity(4.2))).toBe('5'); // rounded UP, so the retry never lands early
+      expect(retryAfter(batchProviderLimit(100_000))).toBe('60');
       expect(retryAfter(batchExpired(Number.NaN))).toBe('60');
       expect(retryAfter(batchFailed({ retry: true, retryAfterS: 900 }))).toBe('60');
       expect(retryAfter(bridgedItemError({ kind: 'rate_limit' }, { retryAfterS: 900 }))).toBe('60');

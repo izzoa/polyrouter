@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
-import type { BreakerState } from '@polyrouter/data-plane';
+import type { AdmissionDimension, BreakerState } from '@polyrouter/data-plane';
 import type { HopTrigger, TurnOutcome } from '../bridge/walk-rule';
 
 /** Upstream call outcome (#21). `canceled` = the CLIENT went away (never a
@@ -67,6 +67,12 @@ export type BatchSeamOp = (typeof BATCH_SEAM_OPS)[number];
  * delete (no upstream id, an unverified echo, a seam with no delete, a removed provider). */
 export const BATCH_CLEANUP_OUTCOMES = ['deleted', 'already_gone', 'failed', 'skipped'] as const;
 export type BatchCleanupOutcome = (typeof BATCH_CLEANUP_OUTCOMES)[number];
+
+/** How one batch admission ended: the ONLY `outcome` values of
+ * `polyrouter_batch_admission_total` (add-batch-admission-limits, design D15). `unavailable` is
+ * the fail-open case: the counter could not answer, so the request was admitted without it. */
+export const BATCH_ADMISSION_OUTCOMES = ['admitted', 'refused', 'unavailable'] as const;
+export type BatchAdmissionOutcome = (typeof BATCH_ADMISSION_OUTCOMES)[number];
 
 /** What the bridge cache policy did with one bridged submission (add-bridge-cache-policy D15):
  * the ONLY label of `polyrouter_bridge_cache_policy_total`. One per submission on a `1h` tier
@@ -229,6 +235,32 @@ export class ProxyMetrics {
     name: 'polyrouter_batch_upstream_cleanup_total',
     help: 'Terminal batch jobs whose provider-side input file was cleaned up, by provider and outcome: deleted, already_gone, failed, skipped',
     labelNames: ['provider', 'outcome'] as const,
+    registers: [this.registry],
+  });
+  /** The admission gate's decisions (add-batch-admission-limits D15), labelled by the provider's
+   * display name (bounded by instance config) and a closed set: never an owner, job, provider or
+   * model id, key or digest. */
+  private readonly batchAdmission = new Counter({
+    name: 'polyrouter_batch_admission_total',
+    help: 'Batch admission decisions by provider and outcome: admitted, refused, unavailable (the counter could not answer, so the request was admitted without it)',
+    labelNames: ['provider', 'outcome'] as const,
+    registers: [this.registry],
+  });
+  /** Which dimension refused (design D15): the FIRST dimension, in the family's profile order, that
+   * could not admit. Labelled by the provider's display name and the five dimension ids, a closed
+   * set: never an owner, job, provider or model id, key or digest. */
+  private readonly batchAdmissionRefusals = new Counter({
+    name: 'polyrouter_batch_admission_refusals_total',
+    help: 'Batch admissions refused, by provider and the dimension that could not admit: creates, requests, concurrent_jobs, queued_requests, queued_tokens',
+    labelNames: ['provider', 'dimension'] as const,
+    registers: [this.registry],
+  });
+  /** What the admission counters held at the last heal, summed over owners (design D15), so an
+   * operator can alert before refusals begin. A gauge the heal sets, never one a request moves. */
+  private readonly batchAdmissionUsed = new Gauge({
+    name: 'polyrouter_batch_admission_used',
+    help: 'Amount held on each admission gauge dimension at the last heal, summed over owners, by provider and dimension',
+    labelNames: ['provider', 'dimension'] as const,
     registers: [this.registry],
   });
   private readonly bridgeOpenJobs = new Gauge({
@@ -411,6 +443,26 @@ export class ProxyMetrics {
   /** How one terminal job's provider-side input file ended up, once per terminal job. */
   recordBatchUpstreamCleanup(provider: string, outcome: BatchCleanupOutcome): void {
     this.safe(() => this.batchUpstreamCleanup.inc({ provider, outcome }));
+  }
+
+  /** One admission decision (add-batch-admission-limits D15). */
+  recordBatchAdmission(provider: string, outcome: BatchAdmissionOutcome): void {
+    this.safe(() => this.batchAdmission.inc({ provider, outcome }));
+  }
+
+  /** One admission refused by `dimension`, the first that could not admit (design D15). Raised in
+   * step with `recordBatchAdmission(provider, 'refused')`, once per refusal. */
+  recordBatchAdmissionRefusal(provider: string, dimension: AdmissionDimension['id']): void {
+    this.safe(() => this.batchAdmissionRefusals.inc({ provider, dimension }));
+  }
+
+  /** What one gauge dimension of one provider held at the last heal, summed over owners. */
+  setBatchAdmissionUsed(
+    provider: string,
+    dimension: AdmissionDimension['id'],
+    amount: number,
+  ): void {
+    this.safe(() => this.batchAdmissionUsed.set({ provider, dimension }, Math.max(0, amount)));
   }
 
   /** One bridge event (add-batch-bridge D19), counted when it happens. */

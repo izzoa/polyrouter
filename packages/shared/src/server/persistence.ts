@@ -1950,6 +1950,29 @@ export interface BatchJobMaintenance {
    * terminal row whose flag is clear, holds.
    */
   upstreamIdHeld(upstreamId: string): Promise<boolean>;
+  /**
+   * The provider admission heal's read (add-batch-admission-limits, design D5): every
+   * non-terminal row of every owner, as the six ids and integers the gate keys a hold by and
+   * nothing else, through the sweep's own partial index, oldest-updated first and bounded by
+   * `limit`. It returns no `BatchJobRow`, no upstream id, digest, price, tier key or any
+   * prompt-shaped value, so a row of another tenant reaches the heal only as the numbers a
+   * counter needs. A caller that needs the COMPLETE set (the heal removes a hold no row backs)
+   * asks for one more row than it will accept and treats a longer answer as truncated.
+   */
+  admissionHolds(limit: number): Promise<BatchAdmissionHoldRow[]>;
+}
+
+/** One non-terminal job as the admission heal reads it: ids and integers only
+ * (`BatchJobMaintenance.admissionHolds`). Every other column is left out on purpose, so a later
+ * added column cannot ride along. */
+export interface BatchAdmissionHoldRow {
+  readonly ownerUserId: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  /** The job id: the field of its hold in a gauge. */
+  readonly id: string;
+  readonly itemCount: number;
+  readonly estimatedInputTokens: number;
 }
 
 /** A claim `bridgeCloseExpiredClaims` closed. `undeliveredSuccess` is true when the job

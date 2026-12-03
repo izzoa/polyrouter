@@ -8,13 +8,27 @@ import { Logger } from '@nestjs/common';
 import {
   CallCancelledError,
   ProviderError,
+  ANTHROPIC_ADMISSION_PROFILE,
+  OPENAI_ADMISSION_PROFILE,
   getAdapter,
+  type BatchAdapter,
+  type BatchAdmissionProfile,
   type BatchSubmitInput,
   type CallContext,
   type NormalizedRequest,
 } from '@polyrouter/data-plane';
 import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
-import type { BatchJobInsertInput } from '@polyrouter/shared/server';
+import { userPrincipal, type BatchJobInsertInput } from '@polyrouter/shared/server';
+import {
+  type AdmissionHold,
+  type AdmitInput,
+  type AdmitResult,
+  BatchAdmission,
+  type CountedCallRef,
+  type ReleaseMode,
+} from '../admission/batch-admission.service';
+import { batchAdmissionConfigSchema, resolveAdmissionRuntime } from '../admission/admission.config';
+import { keysOf } from '../admission/admission.rules';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { AdapterBuildError, type AdapterBuildFailure } from '../providers/adapter-builder';
 import { ProxyMetrics } from '../observability/proxy-metrics';
@@ -34,6 +48,8 @@ const PRINCIPAL = { userId: 'u-1', orgId: null } as never;
 const AGENT = 'agent-1';
 
 interface BatchLimitsFake {
+  /** The seam's static admission profile, handed to the gate verbatim. */
+  admission: unknown;
   maxItems: number | null;
   maxBytes: number | null;
   customIdPattern: RegExp | null;
@@ -67,6 +83,91 @@ const model = (id: string, ext: string, variant: string | null = null) => ({
   listedIsFree: false,
 });
 
+/** What a seam's `limits.admission` is in these specs: opaque to the service, which only passes it on. */
+const SEAM_PROFILE = Object.freeze({ family: 'openai', dimensions: [], countsEveryCall: false });
+
+/** What the fake gate answers the next `admit` with. */
+type AdmitScript =
+  | 'admit'
+  | 'inert'
+  | { readonly refuse: string; readonly retryAfterS: number }
+  | { readonly throws: Error };
+
+interface FakeGate {
+  readonly admission: BatchAdmission;
+  /** Every `admit` input, in order. */
+  readonly calls: AdmitInput[];
+  /** Every release of a hold, in order (a second release of the same hold is recorded too). */
+  readonly releases: { readonly jobId: string; readonly mode: ReleaseMode }[];
+  /** Every seam the service composed the call counter over (task 9.5), with the ref it named. It is
+   * kept out of the shared event log on purpose: composing a seam writes nothing and is not a step
+   * of a submission, so the order assertions of 9.2 stay exactly what they were. */
+  readonly composed: { readonly ref: CountedCallRef; readonly handed: BatchAdapter }[];
+  /** Every call made through a composed seam, by the seam's own method name. */
+  readonly noted: string[];
+}
+
+/** A gate whose answer is scripted and whose every call is recorded, into `log` as well when given. */
+function fakeGate(
+  script: AdmitScript = 'admit',
+  log: string[] = [],
+  releaseError?: Error,
+): FakeGate {
+  const calls: AdmitInput[] = [];
+  const releases: FakeGate['releases'][number][] = [];
+  const composed: FakeGate['composed'][number][] = [];
+  const noted: string[] = [];
+  const admission = {
+    // The real gate returns the same seam when it counts nothing and a wrapper that notes each
+    // call after the create otherwise; this one always wraps, so the composition is visible.
+    countCalls: (batch: BatchAdapter, ref: CountedCallRef): BatchAdapter => {
+      composed.push({ ref: { ...ref }, handed: batch });
+      return {
+        ...batch,
+        status: (id, ctx) => {
+          noted.push('status');
+          return batch.status(id, ctx);
+        },
+        results: (id, ctx) => {
+          noted.push('results');
+          return batch.results(id, ctx);
+        },
+        list: (ctx) => {
+          noted.push('list');
+          return batch.list(ctx);
+        },
+        cancel: (id, ctx) => {
+          noted.push('cancel');
+          return batch.cancel(id, ctx);
+        },
+      };
+    },
+    admit: (input: AdmitInput): Promise<AdmitResult> => {
+      log.push('admit');
+      calls.push(input);
+      if (typeof script === 'object' && 'throws' in script) return Promise.reject(script.throws);
+      if (typeof script === 'object') {
+        return Promise.resolve({
+          kind: 'refused',
+          dimension: script.refuse as never,
+          retryAfterS: script.retryAfterS,
+        });
+      }
+      const hold: AdmissionHold = {
+        jobId: input.jobId,
+        inert: script === 'inert',
+        release: (mode) => {
+          log.push(`release:${mode}`);
+          releases.push({ jobId: input.jobId, mode });
+          return releaseError === undefined ? Promise.resolve() : Promise.reject(releaseError);
+        },
+      };
+      return Promise.resolve({ kind: 'admitted', hold });
+    },
+  } as unknown as BatchAdmission;
+  return { admission, calls, releases, composed, noted };
+}
+
 function rig(
   over: {
     enabled?: boolean;
@@ -84,9 +185,21 @@ function rig(
     metrics?: ProxyMetrics;
     /** More methods on the batch seam, beside `limits` and `submit`. */
     seamExtra?: Record<string, unknown>;
+    /** The admission gate the service is built with (absent: built without it). */
+    admission?: BatchAdmission;
+    /** A shared event log, so a fake gate's calls interleave with the service's own. */
+    log?: string[];
+    /** The job-row insert rejects with this. */
+    insertError?: Error;
+    /** Recording the failed row rejects with this. */
+    failError?: Error;
+    /** An applicable `block` budget exists. */
+    block?: boolean;
+    /** Budget enforcement cannot be read (fail-closed): the reservation and the lookup reject. */
+    fault?: boolean;
   } = {},
 ): Rig {
-  const log: string[] = [];
+  const log: string[] = over.log ?? [];
   const inserted: Record<string, unknown>[] = [];
   const creates: Rig['creates'] = [];
   let loads = 0;
@@ -96,6 +209,7 @@ function rig(
     maxBodyBytes: over.maxBodyBytes ?? 1_000_000,
   };
   const limits: BatchLimitsFake = {
+    admission: SEAM_PROFILE,
     maxItems: null,
     maxBytes: null,
     customIdPattern: null,
@@ -149,6 +263,7 @@ function rig(
     batchJobs: {
       insert: (_p: unknown, values: Record<string, unknown>) => {
         log.push('insert');
+        if (over.insertError !== undefined) return Promise.reject(over.insertError);
         inserted.push(values);
         return Promise.resolve({ ...values, submittedAt: new Date(), status: 'submitting' });
       },
@@ -158,6 +273,7 @@ function rig(
       },
       fail: () => {
         log.push('fail');
+        if (over.failError !== undefined) return Promise.reject(over.failError);
         return Promise.resolve();
       },
       update: (_p: unknown, _id: string, patch: Record<string, unknown>) => {
@@ -190,6 +306,7 @@ function rig(
   const budgets = {
     reserveForBatch: () => {
       log.push('reserve');
+      if (over.fault === true) return Promise.reject(new BudgetEnforcementUnavailableError());
       return Promise.resolve(
         reserve === 'rejected'
           ? {
@@ -199,7 +316,10 @@ function rig(
           : { outcome: reserve },
       );
     },
-    hasBlockBudget: () => Promise.resolve(false),
+    hasBlockBudget: () =>
+      over.fault === true
+        ? Promise.reject(new BudgetEnforcementUnavailableError())
+        : Promise.resolve(over.block === true),
     releaseForBatch: () => {
       log.push('release');
       return Promise.resolve();
@@ -217,6 +337,7 @@ function rig(
     undefined,
     over.upstream,
     over.metrics,
+    over.admission,
   );
   // The real builder decrypts credentials and resolves DNS; the seam under test starts
   // after it, so it is replaced with one that hands back a config.
@@ -612,10 +733,20 @@ interface WalkRigOptions {
   readonly collision?: boolean;
   /** The upstream retention runtime the service is built with (absent: built without it). */
   readonly upstream?: BatchUpstreamRuntime;
+  /** The admission gate the service is built with (absent: built without it). */
+  readonly admission?: BatchAdmission;
+  /** A shared event log, so a fake gate's calls interleave with the service's own. */
+  readonly log?: string[];
+  /** What the claim answers instead of the new row: a value (lost, refused) or a throw. */
+  readonly claimAnswer?: unknown;
+  readonly claimError?: Error;
+  /** What the hop answers instead of the new row: a value (lost, refused) or a throw. */
+  readonly hopAnswer?: unknown;
+  readonly hopError?: Error;
 }
 
 function walkRig(opts: WalkRigOptions) {
-  const log: string[] = [];
+  const log: string[] = opts.log ?? [];
   const claims: Record<string, unknown>[] = [];
   const hops: Record<string, unknown>[] = [];
   const inserted: Record<string, unknown>[] = [];
@@ -658,11 +789,15 @@ function walkRig(opts: WalkRigOptions) {
       claim: (_p: unknown, input: { job: Record<string, unknown> }) => {
         log.push('claim');
         claims.push(input as unknown as Record<string, unknown>);
+        if (opts.claimError !== undefined) return Promise.reject(opts.claimError);
+        if (opts.claimAnswer !== undefined) return Promise.resolve(opts.claimAnswer);
         return Promise.resolve({ row: { ...input.job, submittedAt: new Date() } });
       },
       hop: (_p: unknown, input: { job: Record<string, unknown> }) => {
         log.push('hop');
         hops.push(input as unknown as Record<string, unknown>);
+        if (opts.hopError !== undefined) return Promise.reject(opts.hopError);
+        if (opts.hopAnswer !== undefined) return Promise.resolve(opts.hopAnswer);
         return Promise.resolve({ row: { ...input.job, submittedAt: new Date() } });
       },
     },
@@ -671,6 +806,10 @@ function walkRig(opts: WalkRigOptions) {
         log.push('insert');
         inserted.push(values);
         return Promise.resolve({ ...values, submittedAt: new Date(), status: 'submitting' });
+      },
+      discard: () => {
+        log.push('discard');
+        return Promise.resolve();
       },
       update: (_p: unknown, id: string, patch: Record<string, unknown>) => {
         log.push('update');
@@ -722,6 +861,7 @@ function walkRig(opts: WalkRigOptions) {
           ? undefined
           : {
               limits: {
+                admission: SEAM_PROFILE,
                 maxItems: null,
                 maxBytes: null,
                 customIdPattern: null,
@@ -752,6 +892,8 @@ function walkRig(opts: WalkRigOptions) {
     {} as never,
     undefined,
     opts.upstream,
+    undefined,
+    opts.admission,
   );
   Object.assign(svc, {
     builder: {
@@ -2086,5 +2228,576 @@ describe('a provider rate limit at the seam is counted by the service (add-batch
     const err = await refusal(r.svc.submitOne(PRINCIPAL, AGENT, input()));
     expect(err.status).toBe(429);
     expect(r.log).toEqual(['insert', 'reserve', 'create', 'fail', 'release']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 9.2 (design D2, D5, D8, D9): the provider admission gate at the
+// three submission paths. The gate is a fake whose answer is scripted and whose every call lands
+// in the service's own event log, so ORDER is pinned with the writes and the create.
+// ---------------------------------------------------------------------------------------------
+
+describe('provider admission at the submission seam (add-batch-admission-limits D2, D5, D8, D9)', () => {
+  const OWNER = userPrincipal('u-1');
+  const REFUSE = { refuse: 'creates', retryAfterS: 37 } as const;
+  const warn = (): jest.SpyInstance =>
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  afterEach(() => jest.restoreAllMocks());
+
+  /** The one-item `/v1/batches`-shaped path (`submitResolved`), with a gate built over its log. */
+  const plain = (
+    script: AdmitScript = 'admit',
+    over: Parameters<typeof rig>[0] = {},
+    releaseError?: Error,
+  ) => {
+    const log: string[] = [];
+    const gate = fakeGate(script, log, releaseError);
+    const r = rig({ ...over, admission: gate.admission, log });
+    return { r, gate, log };
+  };
+
+  describe('submitResolved: /v1/batches and an unbridged one-item submission', () => {
+    it('admits once, after pricing and before the row, and hands the gate ids and integers only', async () => {
+      const { r, gate, log } = plain();
+      await r.svc.submitOne(OWNER, AGENT, input());
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'create', 'update']);
+      expect(gate.calls).toHaveLength(1);
+      const [call] = gate.calls;
+      // The owner is the principal's own id, the value every row's `ownerUserId` carries.
+      expect(call).toEqual({
+        ownerUserId: 'u-1',
+        providerId: 'prov',
+        modelId: 'm-gpt',
+        jobId: r.inserted[0]!.id,
+        itemCount: 1,
+        estimatedInputTokens: r.inserted[0]!.estimatedInputTokens,
+        profile: SEAM_PROFILE,
+        providerName: 'openai-test',
+      });
+      // Nothing else reaches the gate: no digest, tier key, body, credential or custom id.
+      expect(Object.keys(call!).sort()).toEqual([
+        'estimatedInputTokens',
+        'itemCount',
+        'jobId',
+        'modelId',
+        'ownerUserId',
+        'profile',
+        'providerId',
+        'providerName',
+      ]);
+    });
+
+    it('releases nothing on a successful create: the hold lasts until the job is terminal', async () => {
+      const { r, gate } = plain();
+      await r.svc.submitOne(OWNER, AGENT, input());
+      expect(gate.releases).toEqual([]);
+    });
+
+    it('a refusal throws batch_provider_limit with its delay and leaves nothing behind', async () => {
+      const { r, gate, log } = plain(REFUSE);
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, input()));
+      expect(err).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+      expect(err.headers).toMatchObject({ 'retry-after': '37', 'x-should-retry': 'true' });
+      // No row, no reservation, no upstream call, no hold to release.
+      expect(log).toEqual(['admit']);
+      expect(r.inserted).toEqual([]);
+      expect(r.creates).toEqual([]);
+      expect(gate.releases).toEqual([]);
+    });
+
+    it('a gate that is inert admits exactly as before and still releases through its hold', async () => {
+      const { r, log } = plain('inert');
+      await r.svc.submitOne(OWNER, AGENT, input());
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'create', 'update']);
+    });
+
+    it('releases UNUSED, once, when the job row cannot be written, and rethrows the original error', async () => {
+      const boom = new Error('connection terminated');
+      const { r, gate, log } = plain('admit', { insertError: boom });
+      await expect(r.svc.submitOne(OWNER, AGENT, input())).rejects.toBe(boom);
+      expect(log).toEqual(['admit', 'insert', 'release:unused']);
+      expect(gate.releases).toEqual([{ jobId: gate.calls[0]!.jobId, mode: 'unused' }]);
+    });
+
+    it('a release that itself fails never replaces the error that sent it', async () => {
+      const spy = warn();
+      const boom = new Error('connection terminated');
+      const { r, gate } = plain(
+        'admit',
+        { insertError: boom },
+        new Error('redis went away with secret-token'),
+      );
+      await expect(r.svc.submitOne(OWNER, AGENT, input())).rejects.toBe(boom);
+      expect(gate.releases).toHaveLength(1);
+      // Logged by job id and error class only, never by message.
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith(
+        `batch ${gate.calls[0]!.jobId}: admission hold not released (Error)`,
+      );
+    });
+
+    it('releases UNUSED, once, after the row is discarded, when a block budget refuses (402)', async () => {
+      const { r, gate, log } = plain('admit', { reserve: 'rejected' });
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, input()));
+      expect(err).toMatchObject({ status: 402, code: 'budget_exceeded' });
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'discard', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when an unbounded item meets a block budget (batch_unbounded)', async () => {
+      const { r, gate, log } = plain('admit', { block: true, catalogMaxOutputTokens: null });
+      const err = await refusal(
+        r.svc.submitOne(OWNER, AGENT, input({ request: ir({ params: {} }) })),
+      );
+      expect(err.code).toBe('batch_unbounded');
+      expect(log).toEqual(['admit', 'insert', 'discard', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when budget enforcement cannot be read (fail-closed 503)', async () => {
+      const { r, gate, log } = plain('admit', { fault: true });
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, input()));
+      expect(err.status).toBe(503);
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'discard', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases REJECTED, once, after the failure is recorded, when the provider rejects the create', async () => {
+      const { r, gate, log } = plain('admit', {
+        createError: new ProviderError('rate_limit', 'slow down', { status: 429 }),
+      });
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, input()));
+      expect(err.status).toBe(429);
+      // The reservation goes back first; the gate's gauge holds go with the thrown error.
+      expect(log).toEqual([
+        'admit',
+        'insert',
+        'reserve',
+        'create',
+        'fail',
+        'release',
+        'release:rejected',
+      ]);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['rejected']);
+    });
+
+    it('still releases REJECTED when recording the failed row throws', async () => {
+      const boom = new Error('connection terminated');
+      const { r, gate } = plain('admit', {
+        createError: new ProviderError('unavailable', 'boom', { status: 500 }),
+        failError: boom,
+      });
+      await expect(r.svc.submitOne(OWNER, AGENT, input())).rejects.toBe(boom);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['rejected']);
+    });
+
+    it.each([
+      ['a caller abort', new CallCancelledError()],
+      ['a first-byte timeout', new Error('first-byte timeout')],
+      ['a transport fault with no status', new ProviderError('unavailable', 'reset')],
+    ])('releases NOTHING when the create is ambiguous: %s', async (_name, createError) => {
+      const { r, gate, log } = plain('admit', { createError });
+      await r.svc.submitOne(OWNER, AGENT, input()).catch(() => undefined);
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'create']);
+      expect(gate.releases).toEqual([]);
+    });
+  });
+
+  describe('POST /v1/batches: the same call site, whatever the number of items (D8)', () => {
+    const batches = (r: Rig, count = 1) =>
+      r.svc.submit(
+        OWNER,
+        AGENT,
+        Readable.from([
+          Buffer.from(
+            JSON.stringify({
+              endpoint: '/v1/chat/completions',
+              model: 'gpt-4o',
+              requests: Array.from({ length: count }, (_, i) => ({
+                custom_id: `c${String(i)}`,
+                body: { messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 },
+              })),
+            }),
+          ),
+        ]),
+        { setProtocol: () => undefined },
+      );
+
+    it('admits once for the whole batch, with its item count and the estimate its row carries', async () => {
+      const { r, gate, log } = plain();
+      await batches(r, 3);
+      expect(log).toEqual(['admit', 'insert', 'reserve', 'create', 'update']);
+      expect(gate.calls).toHaveLength(1);
+      expect(gate.calls[0]).toMatchObject({
+        ownerUserId: 'u-1',
+        providerId: 'prov',
+        itemCount: 3,
+        estimatedInputTokens: r.inserted[0]!.estimatedInputTokens,
+        jobId: r.inserted[0]!.id,
+      });
+    });
+
+    it('a refusal is the same 429 with the same delay, leaves nothing, and moves no bridge series', async () => {
+      const metrics = new ProxyMetrics();
+      const { r, gate, log } = plain(REFUSE, { metrics });
+      const moving = async (): Promise<string[]> =>
+        (await metrics.metricsText())
+          .split('\n')
+          .filter((l) => /^polyrouter_(bridge_|batch_provider_refusals_total|batches?_)/.test(l));
+      const before = await moving();
+      const err = await refusal(batches(r, 3));
+      expect(err).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+      expect(err.headers['retry-after']).toBe('37');
+      expect(log).toEqual(['admit']);
+      expect(r.inserted).toEqual([]);
+      expect(r.creates).toEqual([]);
+      expect(gate.releases).toEqual([]);
+      // Only the bridge counts a bridge event, and the provider's own rate limit is counted at the
+      // seam: neither moves for a refusal this service made before any call was made.
+      expect(await moving()).toEqual(before);
+    });
+  });
+
+  describe('a service with no gate, a gate that is off, and a gate that fails open', () => {
+    it('built without the gate it asks nothing and submits exactly as before, even for a principal with no kind', async () => {
+      const r = rig();
+      // `PRINCIPAL` lacks `kind`: the owner is only read when there is a gate to tell.
+      await r.svc.submitOne(PRINCIPAL, AGENT, input());
+      expect(r.log).toEqual(['insert', 'reserve', 'create', 'update']);
+    });
+
+    it('a gate whose hold is inert (off, no cap, no profile) changes nothing about the writes', async () => {
+      const off = plain('inert');
+      const bare = rig();
+      await off.r.svc.submitOne(OWNER, AGENT, input());
+      await bare.svc.submitOne(PRINCIPAL, AGENT, input());
+      expect(off.log.filter((e) => e !== 'admit')).toEqual(bare.log);
+    });
+
+    it('a gate that throws is not swallowed here: it fails open inside the gate, so nothing reaches this seam', async () => {
+      // The gate's own contract is that it never throws; if one does, the submission fails
+      // loudly with that error rather than writing anything.
+      const boom = new Error('unexpected');
+      const { r, log } = plain({ throws: boom });
+      await expect(r.svc.submitOne(OWNER, AGENT, input())).rejects.toBe(boom);
+      expect(log).toEqual(['admit']);
+    });
+  });
+
+  describe('submitClaimed: a bridged claim', () => {
+    const claimed = (script: AdmitScript = 'admit', over: Partial<WalkRigOptions> = {}) => {
+      const log: string[] = [];
+      const gate = fakeGate(script, log);
+      const r = walkRig({
+        providers: { a: {}, b: {} },
+        chain: [
+          ['a', 0],
+          ['b', 2],
+        ],
+        ...over,
+        admission: gate.admission,
+        log,
+      });
+      return { r, gate, log };
+    };
+
+    it('admits for the entry it is submitting, after pricing and before the claim', async () => {
+      const { r, gate, log } = claimed();
+      await r.svc.submitOne(OWNER, AGENT, bridged(0), { claim: claimFor() });
+      expect(gate.calls).toHaveLength(1);
+      expect(gate.calls[0]).toMatchObject({ ownerUserId: 'u-1', providerId: 'a', modelId: 'm-a' });
+      expect(log.slice(0, 2)).toEqual(['admit', 'claim']);
+      expect(gate.releases).toEqual([]);
+    });
+
+    it('a refusal leaves no claim, no reservation and no seam call, and consumes no slot', async () => {
+      const { r, gate, log } = claimed(REFUSE);
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, bridged(0), { claim: claimFor() }));
+      expect(err).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+      expect(log).toEqual(['admit']);
+      expect(r.claims).toEqual([]);
+      expect(r.submitted).toEqual([]);
+      expect(gate.releases).toEqual([]);
+    });
+
+    it('releases UNUSED, once, when the claim is lost, and answers the value', async () => {
+      const { r, gate, log } = claimed('admit', { claimAnswer: { lost: true } });
+      await expect(
+        r.svc.submitOne(OWNER, AGENT, bridged(0), { claim: claimFor() }),
+      ).resolves.toEqual({ lost: true });
+      expect(log).toEqual(['admit', 'claim', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when a cap refuses the claim, and answers the value', async () => {
+      const answer = { refused: 'bridge_capacity', retryAfterS: 10 };
+      const { r, gate, log } = claimed('admit', { claimAnswer: answer });
+      await expect(
+        r.svc.submitOne(OWNER, AGENT, bridged(0), { claim: claimFor() }),
+      ).resolves.toEqual(answer);
+      expect(log).toEqual(['admit', 'claim', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when the claim transaction throws, and rethrows that error', async () => {
+      const boom = new Error('deadlock detected');
+      const { r, gate, log } = claimed('admit', { claimError: boom });
+      await expect(r.svc.submitOne(OWNER, AGENT, bridged(0), { claim: claimFor() })).rejects.toBe(
+        boom,
+      );
+      expect(log).toEqual(['admit', 'claim', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+  });
+
+  describe('submitHopped: the walk moves on to the next reserved entry', () => {
+    const attempt = () => {
+      const {
+        bridgeKey: _k,
+        bridgeSlot: _s,
+        requestedMaxTokens: _m,
+        limits: _l,
+        ...rest
+      } = claimFor();
+      return {
+        ...rest,
+        previousJobId: 'job-previous',
+        turnId: 'job-previous',
+        turnStart: new Date(),
+        identicalSlots: 4,
+      };
+    };
+    const hopped = (script: AdmitScript = 'admit', over: Partial<WalkRigOptions> = {}) => {
+      const log: string[] = [];
+      const gate = fakeGate(script, log);
+      const r = walkRig({
+        providers: { a: {}, b: {} },
+        chain: [
+          ['a', 0],
+          ['b', 2],
+        ],
+        ...over,
+        admission: gate.admission,
+        log,
+      });
+      return { r, gate, log };
+    };
+
+    it("admits for the hop's OWN entry and provider, before the hop transaction", async () => {
+      const { r, gate, log } = hopped();
+      await r.svc.submitOne(OWNER, AGENT, bridged(2), { hop: attempt() });
+      expect(gate.calls).toHaveLength(1);
+      expect(gate.calls[0]).toMatchObject({ providerId: 'b', modelId: 'm-b' });
+      expect(log.slice(0, 2)).toEqual(['admit', 'hop']);
+    });
+
+    it('a refusal throws before the hop writes anything, so the head stays hop-due', async () => {
+      const { r, gate, log } = hopped(REFUSE);
+      const err = await refusal(r.svc.submitOne(OWNER, AGENT, bridged(2), { hop: attempt() }));
+      expect(err).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+      expect(log).toEqual(['admit']);
+      expect(r.hops).toEqual([]);
+      expect(r.submitted).toEqual([]);
+      expect(gate.releases).toEqual([]);
+    });
+
+    it('releases UNUSED, once, when the hop is lost to another hopper', async () => {
+      const { r, gate, log } = hopped('admit', { hopAnswer: { lost: true } });
+      await expect(r.svc.submitOne(OWNER, AGENT, bridged(2), { hop: attempt() })).resolves.toEqual({
+        lost: true,
+      });
+      expect(log).toEqual(['admit', 'hop', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when the hop is refused for a full slot set', async () => {
+      const { r, gate, log } = hopped('admit', { hopAnswer: { refused: 'bridge_capacity' } });
+      await expect(r.svc.submitOne(OWNER, AGENT, bridged(2), { hop: attempt() })).resolves.toEqual({
+        refused: 'bridge_capacity',
+      });
+      expect(log).toEqual(['admit', 'hop', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+
+    it('releases UNUSED, once, when the hop transaction throws, and rethrows that error', async () => {
+      const boom = new Error('deadlock detected');
+      const { r, gate, log } = hopped('admit', { hopError: boom });
+      await expect(r.svc.submitOne(OWNER, AGENT, bridged(2), { hop: attempt() })).rejects.toBe(
+        boom,
+      );
+      expect(log).toEqual(['admit', 'hop', 'release:unused']);
+      expect(gate.releases.map((x) => x.mode)).toEqual(['unused']);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// add-batch-admission-limits task 9.5 (design D10): the call counter is composed over the OBSERVED
+// seam at the two places a seam is built. A fake gate shows what is composed and with which ids; the
+// REAL gate over a fake connection shows which calls end up noted and which families are left alone.
+// ---------------------------------------------------------------------------------------------
+
+describe('the call counter is composed over the observed seam (add-batch-admission-limits D10)', () => {
+  const OWNER = userPrincipal('u-1');
+  const PROVIDER_ROW = { id: 'prov', name: 'anthropic-test' } as never;
+  const limited = (): ProviderError =>
+    new ProviderError('rate_limit', 'slow down', { status: 429 });
+  const ok = (): Promise<never> => Promise.resolve({} as never);
+  /** A seam with every member the counter wraps. */
+  const FULL_SEAM = {
+    status: ok,
+    // `results` is an async iterable, not a promise, on the real seam.
+    results: () => (async function* () {})(),
+    list: ok,
+    cancel: ok,
+  };
+  const refusalLines = async (m: ProxyMetrics): Promise<string[]> =>
+    (await m.metricsText())
+      .split('\n')
+      .filter((l) => l.startsWith('polyrouter_batch_provider_refusals_total{'));
+
+  it('batchFor hands the gate the OBSERVED seam, the user id and the provider row id', async () => {
+    // *Each Anthropic seam call after the create is counted once* (the composition site)
+    const gate = fakeGate();
+    const metrics = new ProxyMetrics();
+    const reject = (): Promise<never> => Promise.reject(limited());
+    const r = rig({
+      admission: gate.admission,
+      metrics,
+      seamExtra: { ...FULL_SEAM, status: reject },
+    });
+    const seam = await r.svc.batchFor(OWNER, PROVIDER_ROW);
+
+    expect(gate.composed).toHaveLength(1);
+    expect(gate.composed[0]!.ref).toEqual({ ownerUserId: 'u-1', providerId: 'prov' });
+    // What the counter wraps is the observed seam, not the raw one: a refusal at the raw seam is
+    // counted by the observed seam's own sink exactly once, whichever layer the call goes through.
+    await expect(gate.composed[0]!.handed.status('up')).rejects.toThrow('slow down');
+    await expect(seam.status('up')).rejects.toThrow('slow down');
+    expect(await refusalLines(metrics)).toEqual([
+      'polyrouter_batch_provider_refusals_total{provider="anthropic-test",op="status"} 2',
+    ]);
+    // And the final seam is the counter's: a call through it is noted once.
+    expect(gate.noted).toEqual(['status']);
+  });
+
+  it('notes each of status, results, list and cancel once, and never the create', async () => {
+    const gate = fakeGate();
+    const r = rig({ admission: gate.admission, seamExtra: FULL_SEAM });
+    const seam = await r.svc.batchFor(OWNER, PROVIDER_ROW);
+    await seam.status('up');
+    seam.results('up');
+    await seam.list();
+    await seam.cancel('up');
+    expect(gate.noted).toEqual(['status', 'results', 'list', 'cancel']);
+    // The create passes through the wrapper untouched: the reserve already added its event.
+    await seam.submit(
+      { items: [], model: 'gpt-4o', jobId: 'j-1' } as unknown as BatchSubmitInput,
+      undefined,
+    );
+    expect(gate.noted).toEqual(['status', 'results', 'list', 'cancel']);
+  });
+
+  it('resolveCandidate composes it too, so the seam a submission and a hop resolve is counted', async () => {
+    const gate = fakeGate();
+    const r = rig({ admission: gate.admission, seamExtra: FULL_SEAM });
+    await r.svc.submitOne(OWNER, AGENT, input());
+    expect(gate.composed).toHaveLength(1);
+    expect(gate.composed[0]!.ref).toEqual({ ownerUserId: 'u-1', providerId: 'prov' });
+    // The profile admit reads is the one the composed seam carries: the spread keeps `limits`.
+    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls[0]!.profile).toBe(SEAM_PROFILE);
+  });
+
+  it('composes nothing without a gate, and a service built without one is exactly as before', async () => {
+    const metrics = new ProxyMetrics();
+    const reject = (): Promise<never> => Promise.reject(limited());
+    const r = rig({ metrics, seamExtra: { ...FULL_SEAM, status: reject } });
+    const seam = await r.svc.batchFor(OWNER, PROVIDER_ROW);
+    await expect(seam.status('up')).rejects.toThrow('slow down');
+    expect(await refusalLines(metrics)).toEqual([
+      'polyrouter_batch_provider_refusals_total{provider="anthropic-test",op="status"} 1',
+    ]);
+  });
+
+  it('leaves the seam alone for a principal that is not a user, and throws nothing', async () => {
+    // The counter's key is the owner's id; counting is a courtesy and never changes a call.
+    const gate = fakeGate();
+    const r = rig({ admission: gate.admission, seamExtra: FULL_SEAM });
+    const seam = await r.svc.batchFor({ kind: 'org', orgId: 'o-1' }, PROVIDER_ROW);
+    await seam.status('up');
+    expect(gate.composed).toEqual([]);
+    expect(gate.noted).toEqual([]);
+  });
+
+  describe('with the REAL gate over a fake connection', () => {
+    interface Eval {
+      readonly script: string;
+      readonly keys: string[];
+    }
+    /** A connection that records every `eval` and answers `1`. It has just the surface the gate uses. */
+    const fakeConn = () => {
+      const evals: Eval[] = [];
+      const conn = {
+        status: 'ready',
+        on: () => conn,
+        eval: (script: string, numKeys: number, ...args: string[]) => {
+          evals.push({ script, keys: args.slice(0, numKeys) });
+          return Promise.resolve(1);
+        },
+        quit: () => Promise.resolve('OK'),
+        disconnect: () => undefined,
+      };
+      return { conn, evals };
+    };
+    const realGate = (env: Record<string, string>) => {
+      const { conn, evals } = fakeConn();
+      const runtime = resolveAdmissionRuntime(batchAdmissionConfigSchema.parse(env));
+      const admission = new BatchAdmission({ duplicate: () => conn } as never, runtime);
+      return { admission, evals };
+    };
+    /** Lets a fire-and-forget note reach the fake connection. */
+    const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+    it('notes every Anthropic call after the create on the owner and provider requests window', async () => {
+      const { admission, evals } = realGate({
+        BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE: '60',
+      });
+      const r = rig({
+        admission,
+        limits: { admission: ANTHROPIC_ADMISSION_PROFILE },
+        seamExtra: FULL_SEAM,
+      });
+      const seam = await r.svc.batchFor(OWNER, PROVIDER_ROW);
+      await seam.status('up');
+      seam.results('up');
+      await seam.list();
+      await seam.cancel('up');
+      await settle();
+      expect(evals).toHaveLength(4);
+      // One key, the provider's `requests` window under the same owner and provider ids the
+      // reserve and the terminal release use (the submit-side and the call-side key are one).
+      for (const e of evals) expect(e.keys).toEqual([keysOf('u-1', 'prov').requests]);
+      await admission.onApplicationShutdown();
+    });
+
+    it('notes nothing for a family that does not ask, a zero cap, or a gate that is off', async () => {
+      // *Only families that ask for it are counted* (the composition site)
+      const cases: [BatchAdmissionProfile, Record<string, string>][] = [
+        [OPENAI_ADMISSION_PROFILE, { BATCH_ADMISSION_OPENAI_CREATES_PER_HOUR: '10' }],
+        [ANTHROPIC_ADMISSION_PROFILE, { BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE: '0' }],
+        [ANTHROPIC_ADMISSION_PROFILE, { BATCH_ADMISSION_ENABLED: 'false' }],
+      ];
+      for (const [profile, env] of cases) {
+        const { admission, evals } = realGate(env);
+        const r = rig({ admission, limits: { admission: profile }, seamExtra: FULL_SEAM });
+        const seam = await r.svc.batchFor(OWNER, PROVIDER_ROW);
+        await seam.status('up');
+        await seam.list();
+        await settle();
+        expect(evals).toEqual([]);
+        await admission.onApplicationShutdown();
+      }
+    });
   });
 });

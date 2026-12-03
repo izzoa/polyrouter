@@ -17,6 +17,7 @@ import {
   type BatchUpstreamStatus,
   type CacheLevers,
 } from '../batch';
+import { OPENROUTER_ADMISSION_PROFILE } from './admission-profiles';
 import { bytesOf, scanTopLevelObject } from './json-stream';
 import {
   asEpochSeconds,
@@ -209,6 +210,8 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
       // OpenRouter echoes nothing polyrouter attached: only a match can find a job.
       echoesJobId: false,
       cacheLevers: OPENROUTER_CACHE_LEVERS,
+      // The provider publishes no batch limit: every dimension's cap defaults to off.
+      admission: OPENROUTER_ADMISSION_PROFILE,
     },
 
     async submit(input, ctx) {

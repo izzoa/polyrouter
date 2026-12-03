@@ -33,6 +33,7 @@ import {
 } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
+  assertUserPrincipal,
   type BatchJobRow,
   type BatchJobTurnRow,
   type BridgeClaimLimits,
@@ -43,6 +44,7 @@ import {
   type Principal,
   type ProviderRow,
 } from '@polyrouter/shared/server';
+import { BatchAdmission, type AdmissionHold } from '../admission/batch-admission.service';
 import { decodeBatchJobsCursor } from '../database/batch-jobs.cursor';
 import { BudgetEnforcementUnavailableError, BudgetService } from '../budgets/budget-service';
 import { listedTwinOf } from '../pricing/listed-twin';
@@ -59,6 +61,7 @@ import {
 } from '../observability/proxy-metrics';
 import { loadRoutingSnapshot } from '../proxy/routing-snapshot';
 import {
+  batchProviderLimit,
   bridgeError,
   bridgedItemError,
   budgetEnforcementUnavailable,
@@ -456,6 +459,10 @@ export class BatchService {
     private readonly upstream?: BatchUpstreamRuntime,
     // The registry the refusal counter lives in (D15). Optional: without it nothing is counted.
     @Optional() private readonly metrics?: ProxyMetrics,
+    // The provider admission gate (add-batch-admission-limits D2, D5). Optional: a surface
+    // assembled without it (the hand-wired harnesses list their dependencies explicitly) never
+    // asks it anything, so it submits exactly as it did before.
+    @Optional() private readonly admission?: BatchAdmission,
   ) {
     // The SAME builder the request path uses (D4) — credentials, OAuth, SSRF,
     // quirks and bounds resolve identically for a batch.
@@ -736,9 +743,19 @@ export class BatchService {
     signal?: AbortSignal,
   ): Promise<BatchJobRow> {
     const { values, ceiling } = await this.priceJob(agentId, target, jobId, job);
-    // (1) The job row — BEFORE the reservation and the create (D6/D8).
-    const row = await this.db.batchJobs.insert(principal, values);
-    return this.reserveAndCreate(principal, agentId, target, row, job, ceiling, { signal });
+    // Provider admission, after pricing and before anything is written (add-batch-admission-limits
+    // D2): a refusal throws here, with no row, reservation or upstream call.
+    const hold = await this.admit(principal, target, values);
+    // (1) The job row — BEFORE the reservation and the create (D6/D8). A throw before it exists
+    // means the attempt was never made, so its hold is released as unused.
+    let row: BatchJobRow;
+    try {
+      row = await this.db.batchJobs.insert(principal, values);
+    } catch (err) {
+      await this.releaseHold(hold, 'unused', jobId);
+      throw err;
+    }
+    return this.reserveAndCreate(principal, agentId, target, row, job, ceiling, { signal, hold });
   }
 
   /**
@@ -758,27 +775,48 @@ export class BatchService {
     bridge: BridgeSubmission,
   ): Promise<BridgeClaimResult> {
     const { values, ceiling } = await this.priceJob(agentId, target, jobId, job, prepared);
+    // Provider admission, after pricing and BEFORE the claim (add-batch-admission-limits D2): a
+    // refusal here leaves no row, no claim and no closed claim, so it never consumes a
+    // resubmission slot.
+    const hold = await this.admit(principal, target, values);
     // A claim's attempt is its turn's first, so this submission starts the turn.
     const submittedAt = new Date();
-    const claimed = await this.db.bridge.claim(
-      principal,
-      {
-        job: values,
-        bridgeKey: bridge.bridgeKey,
-        bridgeSlot: bridge.bridgeSlot,
-        requestedMaxTokens: bridge.requestedMaxTokens,
-        entryPosition,
-        deadlineAt: attemptDeadline(target, entryPosition, bridge.walk, submittedAt, submittedAt),
-        limits: { ...bridge.limits, drainHorizonMs: this.drainHorizonMs(target, bridge) },
-      },
-      bridge.onInserted,
-    );
-    if (!('row' in claimed)) return claimed;
+    let claimed: BridgeClaimResult;
+    try {
+      claimed = await this.db.bridge.claim(
+        principal,
+        {
+          job: values,
+          bridgeKey: bridge.bridgeKey,
+          bridgeSlot: bridge.bridgeSlot,
+          requestedMaxTokens: bridge.requestedMaxTokens,
+          entryPosition,
+          deadlineAt: attemptDeadline(target, entryPosition, bridge.walk, submittedAt, submittedAt),
+          limits: { ...bridge.limits, drainHorizonMs: this.drainHorizonMs(target, bridge) },
+        },
+        bridge.onInserted,
+      );
+    } catch (err) {
+      // A persistence error around the claim: no row exists, the attempt was never made.
+      await this.releaseHold(hold, 'unused', jobId);
+      throw err;
+    }
+    if (!('row' in claimed)) {
+      // A lost slot race or a cap refused the claim: the attempt was never made either.
+      await this.releaseHold(hold, 'unused', jobId);
+      return claimed;
+    }
     return {
-      row: await this.submitInserted(principal, agentId, target, claimed.row, job, ceiling, {
-        submission: bridge,
-        turnStart: claimed.row.submittedAt,
-      }),
+      row: await this.submitInserted(
+        principal,
+        agentId,
+        target,
+        claimed.row,
+        job,
+        ceiling,
+        { submission: bridge, turnStart: claimed.row.submittedAt },
+        hold,
+      ),
     };
   }
 
@@ -798,27 +836,109 @@ export class BatchService {
     hop: BridgeHopSubmission,
   ): Promise<BridgeHopResult> {
     const { values, ceiling } = await this.priceJob(agentId, target, jobId, job, prepared);
-    const moved = await this.db.bridge.hop(
-      principal,
-      {
-        previousJobId: hop.previousJobId,
-        turnId: hop.turnId,
-        job: values,
-        entryPosition,
-        deadlineAt: attemptDeadline(target, entryPosition, hop.walk, new Date(), hop.turnStart),
-        identicalSlots: hop.identicalSlots,
-        drainHorizonMs: this.drainHorizonMs(target, hop),
-      },
-      // The waiter is bound to its turn already: nothing to bind at the insert.
-      () => undefined,
-    );
-    if (!('row' in moved)) return moved;
+    // Provider admission for the hop's own entry and provider, after it is priced and BEFORE the
+    // hop transaction (add-batch-admission-limits D9): a refusal writes nothing, so the head
+    // stays hop-due and the turn alive, and it is thrown for the bridge to answer, never walked
+    // past (`BridgeService.driveHop` does not take it for a refusal of the entry).
+    const hold = await this.admit(principal, target, values);
+    let moved: BridgeHopResult;
+    try {
+      moved = await this.db.bridge.hop(
+        principal,
+        {
+          previousJobId: hop.previousJobId,
+          turnId: hop.turnId,
+          job: values,
+          entryPosition,
+          deadlineAt: attemptDeadline(target, entryPosition, hop.walk, new Date(), hop.turnStart),
+          identicalSlots: hop.identicalSlots,
+          drainHorizonMs: this.drainHorizonMs(target, hop),
+        },
+        // The waiter is bound to its turn already: nothing to bind at the insert.
+        () => undefined,
+      );
+    } catch (err) {
+      // A persistence error around the move: no new row exists, the attempt was never made.
+      await this.releaseHold(hold, 'unused', jobId);
+      throw err;
+    }
+    if (!('row' in moved)) {
+      // The hop was lost to another hopper or refused for a full slot set: never made.
+      await this.releaseHold(hold, 'unused', jobId);
+      return moved;
+    }
     return {
-      row: await this.submitInserted(principal, agentId, target, moved.row, job, ceiling, {
-        submission: hop,
-        turnStart: hop.turnStart,
-      }),
+      row: await this.submitInserted(
+        principal,
+        agentId,
+        target,
+        moved.row,
+        job,
+        ceiling,
+        { submission: hop, turnStart: hop.turnStart },
+        hold,
+      ),
     };
+  }
+
+  /**
+   * Provider admission (add-batch-admission-limits D2, D5, D8, D9): the ONE call every new piece of
+   * paid work passes, made by `submitResolved` (`POST /v1/batches` and any non-bridged
+   * `submitOne`), `submitClaimed` and `submitHopped` immediately after `priceJob`, so the
+   * entry points cannot admit differently. It receives ids and integers only: the owner, the
+   * resolved provider and model, the job id, the item count and the `chars/4` estimate the row
+   * will carry, and the seam's static profile. Never the digest, the fingerprint, the tier key,
+   * the body, the credential or a `custom_id` (invariant 8).
+   *
+   * A refusal throws `batchProviderLimit` BEFORE any row, claim, reservation, `request_log` row
+   * or upstream call exists, so it leaves nothing behind and consumes no resubmission slot. The
+   * hold it returns (null when no gate applies) is released by the fixed rule of D5 on every
+   * exit of the path that follows. It is inert (no Redis call) without the service, with the gate
+   * off, with no cap set for the provider's family and for a family with no profile.
+   *
+   * The owner id is the user principal's own id, the value every row's `ownerUserId` carries, so
+   * the key a hold is made under here is the key the terminal release and the heal address.
+   */
+  private async admit(
+    principal: Principal,
+    target: ResolvedTarget,
+    values: BatchJobInsert,
+  ): Promise<AdmissionHold | null> {
+    if (this.admission === undefined) return null;
+    assertUserPrincipal(principal);
+    const result = await this.admission.admit({
+      ownerUserId: principal.userId,
+      providerId: target.provider.id,
+      modelId: target.model.id,
+      jobId: values.id,
+      itemCount: values.itemCount,
+      estimatedInputTokens: values.estimatedInputTokens,
+      profile: target.batch.limits.admission,
+      providerName: target.provider.name,
+    });
+    if (result.kind === 'refused') throw batchProviderLimit(result.retryAfterS);
+    return result.hold;
+  }
+
+  /**
+   * Ends a hold by the fixed rule of the path that reached here. Best-effort by the hold's own
+   * contract (a failure is logged by job id and error class and never thrown), and guarded again
+   * here because several callers release on the way to rethrowing the error that sent them: a
+   * release must never replace it. Nothing is released when there is no hold.
+   */
+  private async releaseHold(
+    hold: AdmissionHold | null,
+    mode: 'unused' | 'rejected',
+    jobId: string,
+  ): Promise<void> {
+    if (hold === null) return;
+    try {
+      await hold.release(mode);
+    } catch (err) {
+      this.logger.warn(
+        `batch ${jobId}: admission hold not released (${err instanceof Error ? err.constructor.name : typeof err})`,
+      );
+    }
   }
 
   /** The longest the claim can stay answerable when its job ends within its window. */
@@ -842,6 +962,7 @@ export class BatchService {
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
     ceiling: ReturnType<typeof computeCeiling>,
     bridged: BridgedAttempt,
+    hold: AdmissionHold | null,
   ): Promise<BatchJobRow> {
     bridged.submission.onCommitted(row);
     let finished!: () => void;
@@ -854,6 +975,7 @@ export class BatchService {
     try {
       return await this.reserveAndCreate(principal, agentId, target, row, job, ceiling, {
         bridged,
+        hold,
       });
     } finally {
       this.creates.delete(row.id);
@@ -957,7 +1079,13 @@ export class BatchService {
     row: BatchJobRow,
     job: Pick<ParsedBatchSubmission, 'endpoint' | 'items'>,
     ceiling: ReturnType<typeof computeCeiling>,
-    opts: { signal?: AbortSignal | undefined; bridged?: BridgedAttempt },
+    opts: {
+      signal?: AbortSignal | undefined;
+      bridged?: BridgedAttempt;
+      /** What provider admission holds for this job (add-batch-admission-limits D5), or null when
+       * there is none. Required, so no caller of this shared tail can forget to pass it. */
+      hold: AdmissionHold | null;
+    },
   ): Promise<BatchJobRow> {
     const { model, batch } = target;
     const jobId = row.id;
@@ -972,6 +1100,9 @@ export class BatchService {
         bridge.onDiscarded();
         this.wake?.publish({ jobId, kind: 'discarded' });
       }
+      // The job never existed for its caller: its hold is released as unused, after the waiters
+      // are told (add-batch-admission-limits D5), so a slow counter never delays them.
+      await this.releaseHold(opts.hold, 'unused', jobId);
     };
 
     // (2) The atomic check-and-reserve, under the SAME fail mode as a request (D8/D20).
@@ -1031,41 +1162,49 @@ export class BatchService {
     } catch (err) {
       // The upstream ANSWERED with a rejection: definitive — fail the row, release.
       if (err instanceof ProviderError && err.status !== undefined) {
-        // add-bridge-fallback (D3, D6): a bridged rejection is an attempt outcome like any other.
-        // When the walk continues, the SAME write that fails the row stamps it hop-due, so no
-        // lookup ever sees a failed row whose claim is open and takes it for new work.
-        const walking =
-          opts.bridged !== undefined &&
-          (await this.walksAfterRejection(principal, row, err, opts.bridged));
-        const failed = await this.db.batchJobs.fail(
-          principal,
-          jobId,
-          BATCH_KIND_OF[err.kind],
-          walking ? { hopDue: true } : undefined,
-        );
-        if (reserved) {
-          await this.budgets.releaseForBatch(
+        try {
+          // add-bridge-fallback (D3, D6): a bridged rejection is an attempt outcome like any other.
+          // When the walk continues, the SAME write that fails the row stamps it hop-due, so no
+          // lookup ever sees a failed row whose claim is open and takes it for new work.
+          const walking =
+            opts.bridged !== undefined &&
+            (await this.walksAfterRejection(principal, row, err, opts.bridged));
+          const failed = await this.db.batchJobs.fail(
             principal,
-            agentId,
-            row.submittedAt,
-            ceiling.kind === 'bounded' ? ceiling.micros : 0,
+            jobId,
+            BATCH_KIND_OF[err.kind],
+            walking ? { hopDue: true } : undefined,
           );
-        }
-        if (opts.bridged !== undefined && bridge !== undefined) {
-          // The store refuses the stamp for an owner's cancel or a released claim recorded since
-          // the row was read, so the row itself says whether the walk goes on. Its waiter hops;
-          // nothing is recorded and the claim stays open.
-          if (walking && failed !== null && failed.bridgeHopDueAt !== null) {
-            await this.leaveHopDue(principal, failed, opts.bridged);
-            return failed;
+          if (reserved) {
+            await this.budgets.releaseForBatch(
+              principal,
+              agentId,
+              row.submittedAt,
+              ceiling.kind === 'bounded' ? ceiling.micros : 0,
+            );
           }
-          await this.endRejectedBridgedCreate(principal, failed, row, err, opts.bridged);
-          // The caller's own client (and every waiter the wake reaches) gets the status, type
-          // and message `/v1/batches` gives this kind, with `x-should-retry` set by kind and,
-          // for a transient kind, the bridge's fixed `Retry-After`, never the upstream's.
-          throw bridgedItemError(err, { retryAfterS: bridge.retryAfterS });
+          if (opts.bridged !== undefined && bridge !== undefined) {
+            // The store refuses the stamp for an owner's cancel or a released claim recorded since
+            // the row was read, so the row itself says whether the walk goes on. Its waiter hops;
+            // nothing is recorded and the claim stays open.
+            if (walking && failed !== null && failed.bridgeHopDueAt !== null) {
+              await this.leaveHopDue(principal, failed, opts.bridged);
+              return failed;
+            }
+            await this.endRejectedBridgedCreate(principal, failed, row, err, opts.bridged);
+            // The caller's own client (and every waiter the wake reaches) gets the status, type
+            // and message `/v1/batches` gives this kind, with `x-should-retry` set by kind and,
+            // for a transient kind, the bridge's fixed `Retry-After`, never the upstream's.
+            throw bridgedItemError(err, { retryAfterS: bridge.retryAfterS });
+          }
+          throw providerErrorToProxy(err);
+        } finally {
+          // The provider ANSWERED the create with a refusal, so the job holds no queue share:
+          // its gauge holds are released and its window events are KEPT, because the provider
+          // may have counted the attempt. Whatever follows (the walk's hop, the turn's end, the
+          // thrown error) or fails first, the release is made (add-batch-admission-limits D5).
+          await this.releaseHold(opts.hold, 'rejected', jobId);
         }
-        throw providerErrorToProxy(err);
       }
       // Ambiguous — a network fault after the request left, a first-byte timeout,
       // a caller abort: the upstream may hold the job. The row stays `submitting`
@@ -1408,7 +1547,11 @@ export class BatchService {
       model,
       models,
       adapter,
-      batch: spanned(adapter.batch, provider.name, this.refusalSink(provider.name)),
+      batch: this.counted(
+        spanned(adapter.batch, provider.name, this.refusalSink(provider.name)),
+        principal,
+        provider.id,
+      ),
       entries: tier === undefined ? [] : (snapshot.entriesByTierId.get(tier.id) ?? []),
     };
   }
@@ -1587,7 +1730,40 @@ export class BatchService {
     }
     const adapter = this.factory(config, { batchPurpose: 'servicing' });
     if (adapter.batch === undefined) throw batchError('batch_not_supported');
-    return spanned(adapter.batch, provider.name, this.refusalSink(provider.name));
+    return this.counted(
+      spanned(adapter.batch, provider.name, this.refusalSink(provider.name)),
+      principal,
+      provider.id,
+    );
+  }
+
+  /**
+   * Composes the admission gate's call counter over an observed seam (add-batch-admission-limits
+   * D10): for a family whose profile says every call counts (Anthropic's limit is requests a minute
+   * to ALL of its batch endpoints) and only while its `requests` cap is set, each `status`,
+   * `results`, `list` and `cancel` is noted as one event on the provider's window, fire-and-forget,
+   * so a poll is never gated, delayed or refused by it. `batchFor` and `resolveCandidate` are the
+   * only places a seam is built, so every call a job makes after its create goes through here: the
+   * poller, a delivery, the sweeps, a cancel, and the walk's hop. The create is not counted (the
+   * reserve added its event). The seam comes back UNCHANGED, with no Redis call, without the gate,
+   * with it off, with no cap, for a family that does not ask, and for a principal that is not a
+   * user (the counter's key is the owner's id, and counting is a courtesy that never throws).
+   */
+  private counted(batch: BatchAdapter, principal: Principal, providerId: string): BatchAdapter;
+  private counted(
+    batch: BatchAdapter | undefined,
+    principal: Principal,
+    providerId: string,
+  ): BatchAdapter | undefined;
+  private counted(
+    batch: BatchAdapter | undefined,
+    principal: Principal,
+    providerId: string,
+  ): BatchAdapter | undefined {
+    if (batch === undefined || this.admission === undefined || principal.kind !== 'user') {
+      return batch;
+    }
+    return this.admission.countCalls(batch, { ownerUserId: principal.userId, providerId });
   }
 
   /** What a seam call the provider answers with a rate limit is counted by (D15), or nothing

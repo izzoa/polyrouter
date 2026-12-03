@@ -13,7 +13,7 @@ import { TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS, userPrincipal } from '@polyrou
 import { InProcessBridgeWakeBus } from '../batch/bridge-wake.bus';
 import type { BatchService, BridgeSubmission } from '../batch/batch.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
-import { BridgeRequired, ProxyError } from '../proxy/proxy-errors';
+import { BridgeRequired, ProxyError, batchProviderLimit } from '../proxy/proxy-errors';
 import type { StreamDrainRegistry } from '../proxy/stream-drain.registry';
 import { bridgeConfigSchema, resolveBridgeRuntime } from './bridge.config';
 import { BridgeService } from './bridge.service';
@@ -276,6 +276,40 @@ describe('BridgeService events and span (add-batch-bridge task 13.1, design D19)
     expect(await countOf(r.metrics, 'refused')).toBe(1);
     expect(await countOf(r.metrics, 'submitted')).toBe(0);
     expect(holdSpans()[0]!.attributes['polyrouter.bridge.outcome']).toBe('refused');
+  });
+
+  // add-batch-admission-limits task 9.3 (design D7, D15): provider admission refuses NEW work, a cap,
+  // so it is a bridge `capacity` event and a `capacity` span outcome, never `refused`. The cause is
+  // carried by the admission series, not by a new bridge outcome value.
+  it('a claim refused by provider admission counts `capacity`, never `refused` or `submitted`, and ends its span `capacity`', async () => {
+    const r = rig();
+    // Admission refuses before any row exists: nothing is inserted, committed or reserved.
+    r.submitOne.mockImplementationOnce(() => Promise.reject(batchProviderLimit(37)));
+    const err = await run(r.svc, claimHandoff(), ctx(), 10);
+    expect(err).toMatchObject({ status: 429, code: 'batch_provider_limit' });
+    expect((err as ProxyError).headers['retry-after']).toBe('37');
+    expect(await countOf(r.metrics, 'capacity')).toBe(1);
+    expect(await countOf(r.metrics, 'refused')).toBe(0);
+    expect(await countOf(r.metrics, 'submitted')).toBe(0);
+    expect(holdSpans()).toHaveLength(1);
+    expect(holdSpans()[0]!.attributes).toEqual({
+      'polyrouter.bridge.hold_mode': 'buffered',
+      'polyrouter.bridge.outcome': 'capacity',
+    });
+  });
+
+  it('a claim refused by the bridge’s own cap and one refused by provider admission count the same event', async () => {
+    const own = rig({ maxHeld: 0 });
+    await run(own.svc, claimHandoff(), ctx());
+    const admission = rig();
+    admission.submitOne.mockImplementationOnce(() => Promise.reject(batchProviderLimit(10)));
+    await run(admission.svc, claimHandoff(), ctx(), 10);
+    expect(await countOf(own.metrics, 'capacity')).toBe(1);
+    expect(await countOf(admission.metrics, 'capacity')).toBe(1);
+    expect(holdSpans().map((s) => s.attributes['polyrouter.bridge.outcome'])).toEqual([
+      'capacity',
+      'capacity',
+    ]);
   });
 
   it('a delivered result counts `delivered` the first time and `redelivered` after it', async () => {

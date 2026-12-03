@@ -64,6 +64,25 @@ const UPSTREAM_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
   ['BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS', '77'], // below 500
 ];
 
+/** One out-of-bound value per bounded admission knob (add-batch-admission-limits, Phase B, design
+ * D14). `BATCH_ADMISSION_ENABLED` has no bound: only the word `false` changes it, and there is no
+ * fail-mode knob to test. The values are distinct from every bound, so a leak cannot hide behind a
+ * bound's digits. */
+const ADMISSION_OUT_OF_BOUND: ReadonlyArray<readonly [string, string]> = [
+  ['BATCH_ADMISSION_RETRY_AFTER_S', '424242'], // above 60
+  ['BATCH_ADMISSION_REDIS_TIMEOUT_MS', '987654'], // above 5 000
+  ['BATCH_ADMISSION_REDIS_TIMEOUT_MS', '37'], // below 50
+  ['BATCH_ADMISSION_HEAL_INTERVAL_MS', '4242'], // below 10 000
+  ['BATCH_ADMISSION_OPENAI_CREATES_PER_HOUR', '-424242'], // below 0
+  ['BATCH_ADMISSION_OPENAI_QUEUED_INPUT_TOKENS', '99999999999'], // above 2^31-1
+  ['BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE', '1234567'], // above 1 000 000
+  ['BATCH_ADMISSION_ANTHROPIC_QUEUED_REQUESTS', '-424242'], // below 0
+  ['BATCH_ADMISSION_OPENROUTER_REQUESTS_PER_MINUTE', '-424242'], // below 0
+  ['BATCH_ADMISSION_OPENROUTER_CONCURRENT_BATCHES', '1234567'], // above 1 000 000
+  ['BATCH_ADMISSION_OPENROUTER_QUEUED_REQUESTS', '99999999999'], // above 2^31-1
+  ['BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE', '12.5757'], // not an integer
+];
+
 /** The two cross-field minimums, asserted when Nest builds `BatchModule`, which is before any
  * port binds. Each names the variable that has to change and never a value. `expected` is the
  * variable the failure must name; `supplied` is every value that must stay out of stderr. */
@@ -144,6 +163,22 @@ describe('fail-fast boot (app-config)', () => {
 
   it.each(UPSTREAM_OUT_OF_BOUND)(
     'an upstream-retention knob out of bound fails boot naming the variable and not the value (%s=%s)',
+    async (variable, value) => {
+      const { code, stderr } = await runFixture({
+        PATH: process.env['PATH'],
+        TEST_REQUIRED_TOKEN: 'present',
+        [variable]: value,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toContain('Invalid configuration');
+      expect(stderr).toContain(variable);
+      expect(stderr).not.toContain(value);
+    },
+    30_000,
+  );
+
+  it.each(ADMISSION_OUT_OF_BOUND)(
+    'an admission knob out of bound fails boot naming the variable and not the value (%s=%s)',
     async (variable, value) => {
       const { code, stderr } = await runFixture({
         PATH: process.env['PATH'],

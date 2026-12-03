@@ -217,6 +217,7 @@ healthcheck:
 | `BRIDGE_CACHE_ALERT_ENABLED` / `BRIDGE_CACHE_ALERT_MIN_TURNS`                                             | `true` / `20`                         | The batch bridge's break-even cache alert, and the turns in a day it waits for. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `BRIDGE_ANTHROPIC_BETA` / `BRIDGE_OPENAI_CACHE_KEY`                                                       | unset / `off`                         | An optional `anthropic-beta` header on a bridged 1-hour create, and an optional OpenAI cache key. Bounds in [Batch bridge](#batch-bridge)                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `BATCH_OPENAI_*` (2) / `BRIDGE_OPENAI_OUTPUT_EXPIRES_S` / `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS`             | see below                             | What polyrouter asks OpenAI to keep of a batch job's files: whether the uploaded prompt file is deleted once its job is over or its create was rejected, how long that file lives (`BATCH_OPENAI_DELETE_INPUT_FILE`, `BATCH_OPENAI_INPUT_EXPIRES_S`), how long a bridged job's result file lives (`BRIDGE_OPENAI_OUTPUT_EXPIRES_S`), and the most one delete may take (`BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS`). They change what OpenAI keeps, not what polyrouter stores. Bounds in [Batch upstream retention](#batch-upstream-retention)                                                                                |
+| `BATCH_ADMISSION_*` (11)                                                                                  | see below                             | The optional admission gate in front of each batch provider: whether it runs, the retry delay of its refusal, the bound on its Redis call, the heal interval, and seven caps, one per provider limit. A cap of `0` turns its limit off. It refuses new batch work with `429 batch_provider_limit` before any job exists, and it fails open on any Redis fault. Defaults, bounds and where each figure comes from in [Provider admission limits](#provider-admission-limits)                                                                                                                                            |
 | `SEMANTIC_MODEL_PATH`                                                                                     | unset                                 | Opt-in **Layer 2 semantic embedder**: path to a local model bundle (see the semantic-layer section) — pair it with `semantic` in `ROUTING_AUTO_LAYERS`. Also enables the semantic **workload** source (`research` / `writing`). Unset = the module is absent entirely; a set-but-broken path fails boot loudly                                                                                                                                                                                                                                                                                                         |
 | `EVENTS_ENABLED`                                                                                          | `true`                                | Dashboard live event stream (`GET /api/events`). `false` turns it off entirely and the dashboard stays on its normal polling refresh — no feature is lost, only push                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `EVENTS_HEARTBEAT_MS`                                                                                     | `25000`                               | Keep-alive interval; must stay under your proxy's idle-reap window (boot fails if ≥ 60s). Also bounds how fast a revoked session's open stream is closed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -359,10 +360,11 @@ above. Which lifetime a tier asks for is again a tier setting, not a variable. S
 
 > **Compose pass-through.** The repo's `docker-compose.yml` forwards only the keys on its app
 > service's `environment:` allowlist, as described above, and none of the fourteen bridge settings,
-> the four cache settings or the four [upstream-retention settings](#batch-upstream-retention) is
-> on it. A value in `.env` is silently ignored by a checkout or installer install until you add
-> the key there (a bare `BRIDGE_MAX_HELD:`, `BRIDGE_OPENAI_CACHE_KEY:` or
-> `BATCH_OPENAI_INPUT_EXPIRES_S:` line passes it through). The prebuilt-image example passes every
+> the four cache settings, the four [upstream-retention settings](#batch-upstream-retention) or the
+> eleven `BATCH_ADMISSION_*` [admission settings](#provider-admission-limits) is on it. A value in
+> `.env` is silently ignored by a checkout or installer install until you add the key there (a
+> bare `BRIDGE_MAX_HELD:`, `BRIDGE_OPENAI_CACHE_KEY:`, `BATCH_OPENAI_INPUT_EXPIRES_S:` or
+> `BATCH_ADMISSION_ENABLED:` line passes it through). The prebuilt-image example passes every
 > variable in `.env` through.
 
 - **Upgrade:** two additive migrations run on boot: every existing tier stays at `refuse` with the
@@ -481,6 +483,132 @@ pass-through note under the bridge settings above describes.
   expiries to `0` to keep OpenAI's own behaviour.
 - **Rollback:** nothing to run. An older image sends no expiry and deletes nothing, and the files
   of jobs it handles keep OpenAI's 30-day default.
+
+### Provider admission limits
+
+A provider limits how much new batch work an account may start and refuses the rest with a `429`.
+**Admission** lets polyrouter count that work in Redis and refuse a new job itself, before it
+exists, when the job would take a provider past a figure you set. One gate serves a bridged
+request, a bridged fallback hop and `POST /v1/batches`. It is on by default, with the figures
+below. What it is, and what it is not:
+
+- **An optimization that fails open.** It sits in front of the provider's own limit and never
+  replaces it: the provider's own `429` is handled exactly as before. If Redis cannot answer (a
+  connection fault, a script error, or a call slower than `BATCH_ADMISSION_REDIS_TIMEOUT_MS`), the
+  request is admitted exactly as it would be without the gate and counted as `unavailable`, with
+  one warning in 30 seconds that names the error class only. No setting makes it fail closed.
+- **A poll is never gated.** A status check, a result read, a cancel and a list are never
+  refused, delayed or throttled by it, so a job already paid for always reaches its end. For
+  Anthropic they are counted (below), and that count is never awaited.
+- **A refusal is free and retryable.** It is `429 batch_provider_limit` with a `Retry-After` of 1
+  to 60 seconds and `x-should-retry: true`, in the caller's own protocol (see
+  [Errors and headers](./batch-bridge.md#errors-and-headers)). No job row, claim, budget
+  reservation, `request_log` row or provider call exists afterwards, so nothing is charged, and a
+  refusal does not count toward `BRIDGE_MAX_RESUBMITS`. A client's retry is new work and is judged
+  again.
+- **Only new work is judged.** A retry that attaches to an open job, a result that is delivered
+  again and a synchronous request are never gated. A fallback hop is judged for its own entry: if
+  that provider is at its cap the turn is refused and stays due for its hop, so the retry tries
+  the hop again. The bridge never skips to another entry because of a cap, so the served model
+  and its price never change.
+- **Per provider row, not per credential.** Each provider row has its own counters, shared by
+  every app instance through Redis and never by two owners. Two rows that use the same provider
+  key each count alone, so together they can pass the account's limit, and the provider's own
+  `429` stays the backstop. A single request larger than a queue limit's whole figure could never
+  fit even an empty queue, so it is admitted, with a warning that names the setting, and the
+  provider decides.
+
+It stores nothing durable and adds no migration: the counters are Redis keys, and the heal below
+rebuilds them from the job rows. The eleven settings are validated at boot, and a value out of
+bounds fails boot with an error that names the variable and never its value.
+
+| Variable                                         | Default  | Bound                              | Purpose                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------ | -------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BATCH_ADMISSION_ENABLED`                        | `true`   | only the word `false` turns it off | Whether the gate runs at all. Off, nothing in it runs: no Redis call, no counter, no heal. Any other value leaves it on, so a mistyped value never silently drops a guard against a provider ban.                                                                                                        |
+| `BATCH_ADMISSION_RETRY_AFTER_S`                  | `10`     | 1 to 60                            | The `Retry-After`, in whole seconds, of a refusal by a queue or concurrency limit, because nobody knows when a running job ends. A request-rate refusal says instead how long until the oldest counted event leaves its window, rounded up and clamped to 1 to 60. It is never the provider's own value. |
+| `BATCH_ADMISSION_REDIS_TIMEOUT_MS`               | `1000`   | 50 to 5000                         | The bound on one admission call to Redis, and so the most the gate can delay a request. A slower or unreachable Redis admits the request.                                                                                                                                                                |
+| `BATCH_ADMISSION_HEAL_INTERVAL_MS`               | `60000`  | 10000 to 2147483647                | How often the heal reconciles the queue and concurrency holds with the job rows. At least 10 seconds, so it is never a hot loop against Postgres.                                                                                                                                                        |
+| `BATCH_ADMISSION_OPENAI_CREATES_PER_HOUR`        | `1800`   | 0 to 1000000                       | OpenAI batch creates in a rolling hour, per provider row. `0` turns the limit off.                                                                                                                                                                                                                       |
+| `BATCH_ADMISSION_OPENAI_QUEUED_INPUT_TOKENS`     | `0`      | 0 to 2147483647                    | Input tokens held by one OpenAI model's unfinished jobs, per provider row and model, in polyrouter's own `chars/4` estimate, not OpenAI's count. Off until you set it.                                                                                                                                   |
+| `BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE`  | `900`    | 0 to 1000000                       | Requests to Anthropic's batch endpoints in a rolling minute, per provider row: each create, and with the cap set also each status, results, list and cancel call. `0` turns the limit off.                                                                                                               |
+| `BATCH_ADMISSION_ANTHROPIC_QUEUED_REQUESTS`      | `180000` | 0 to 2147483647                    | Requests held by a provider row's unfinished Anthropic jobs, counting each job's items. `0` turns the limit off.                                                                                                                                                                                         |
+| `BATCH_ADMISSION_OPENROUTER_REQUESTS_PER_MINUTE` | `0`      | 0 to 1000000                       | OpenRouter batch creates in a rolling minute, per provider row. Off until you set it.                                                                                                                                                                                                                    |
+| `BATCH_ADMISSION_OPENROUTER_CONCURRENT_BATCHES`  | `0`      | 0 to 1000000                       | Unfinished OpenRouter jobs, per provider row. Off until you set it.                                                                                                                                                                                                                                      |
+| `BATCH_ADMISSION_OPENROUTER_QUEUED_REQUESTS`     | `0`      | 0 to 2147483647                    | Requests held by a provider row's unfinished OpenRouter jobs, counting each job's items. Off until you set it.                                                                                                                                                                                           |
+
+Every numeric setting must be a whole number. The gate is inert, and adds no Redis call to a
+request, when it is off, when none of the resolved provider's caps is set, and for a provider whose
+family is not OpenAI, Anthropic or OpenRouter, including one with no batch API.
+
+**Where each default comes from.** A default exists only where the provider's own documentation
+states a figure that holds for every account, at 90 percent of it, so the gate refuses just before
+the provider would. A limit with no documented figure defaults to `0`, which turns it off, so the
+gate never enforces a number nobody could source: you read the value from the provider and set the
+knob. The figures were read from the providers' pages on 2026-11-26.
+
+| Provider   | Limit                                                    | What the provider documents                                                                                                                                        | Default | Source, and where to read an unpublished figure                                                                                                   |
+| ---------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenAI     | Creates per hour                                         | "You can create up to 2,000 batches per hour"                                                                                                                      | 1800    | [OpenAI batch guide](https://developers.openai.com/api/docs/guides/batch)                                                                         |
+| OpenAI     | Queued input tokens per model                            | A per-model budget, read per organization and project in the console. The numbers are not published.                                                               | off     | The limits page of your OpenAI console ([rate-limits guide](https://developers.openai.com/api/docs/guides/rate-limits))                           |
+| Anthropic  | Requests per minute                                      | Start 1,000, Build 2,000, Scale 4,000, across all batch endpoints. Evaluation-tier figures are not published.                                                      | 900     | [Anthropic rate limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api); for the Evaluation tier, your Anthropic console |
+| Anthropic  | Requests queued                                          | Start 200,000, Build 300,000, Scale 500,000. Evaluation-tier figures are not published.                                                                            | 180000  | The same page; for the Evaluation tier, your Anthropic console                                                                                    |
+| OpenRouter | Requests per minute, concurrent batches, requests queued | None. Its page "does not list fixed numbers", says limits differ between accounts, and says that when a submit hits one, `error.message` states the current value. | off     | [OpenRouter batch API](https://openrouter.ai/docs/guides/features/batch-api); the `error.message` of OpenRouter's own `429`                       |
+
+Three things to know about those figures:
+
+- **Anthropic's request default is the Start tier.** It is the lowest standard tier, so an
+  organization on **Build** raises `BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE` and
+  `BATCH_ADMISSION_ANTHROPIC_QUEUED_REQUESTS`, and one on **Scale** raises them further (90 percent
+  of its tier's figures: 1800 and 270000 on Build, 3600 and 450000 on Scale). A new organization on
+  the Evaluation tier, whose limits are below the standard ones and not published, lowers them to
+  what its console shows.
+- **Polls count against Anthropic, which is inferred and not yet proven.** Anthropic's page says its
+  request limit applies to "all API endpoints" and does not say that a status check is one of them.
+  The gate counts each status, results, list and cancel call as one event beside the create's, but
+  only to measure: it never refuses one. A bridged job checked every 10 seconds makes about six
+  status calls a minute, so on the Start tier roughly 160 open Anthropic jobs use the whole figure.
+  The read-only check that would settle it, a status call and a list against a live Anthropic
+  account while reading the `anthropic-ratelimit-requests-*` response headers, has not been run.
+  If polls turn out not to count, the gate over-counts and refuses a little early, and raising the
+  cap or setting it to `0` removes that.
+- **A rejected create keeps its event.** Whether OpenAI counts a rejected batch create toward the
+  2,000 an hour is not documented, so polyrouter never refunds a create the provider answered: a
+  window may over-count for at most one window length, which is the safe side. A create that was
+  never made (a lost claim, a budget refusal) is refunded.
+
+**The heal.** Every `BATCH_ADMISSION_HEAL_INTERVAL_MS`, on the bridged poll lane's maintenance
+step, the gate reconciles each queue and concurrency count with the unfinished job rows: it adds a
+hold a running job lacks (Redis was flushed, or the job began before the gate), removes a hold that
+no unfinished job backs once it is more than 60 seconds old, and recomputes the totals. A hold is
+released at once when a job ends, so the heal is the backstop for a missed release or a crash. The
+request-rate windows are not healed; they age out. The heal runs with the gate on even when no
+bridged job exists, and reads nothing when it is off. It reads at most 20000 unfinished jobs at
+once: with more it skips that pass and logs `AdmissionRowsTruncatedError`, because a partial read
+would drain the holds of the jobs it left out. Until it has run after a Redis flush, the gate
+under-counts, which admits as it does without the gate.
+
+What it keeps in Redis is ids and integers only, under the `batch:adm:` prefix, each key with a
+lifetime (a window key lives a minute past its window, a queue or concurrency key 72 hours past
+its last write or heal). `polyrouter_batch_admission_total`, `polyrouter_batch_admission_refusals_total`
+and `polyrouter_batch_admission_used` measure it, and the last lets you alert before a refusal
+begins; see [Observability](./batch-bridge.md#observability).
+
+Like the other batch settings, none of these eleven is on the compose allowlist: add a bare key
+such as `BATCH_ADMISSION_ENABLED:` to the app service's `environment:` block, as the Compose
+pass-through note under the bridge settings above describes. Until you do, a
+`BATCH_ADMISSION_ENABLED=false` in `.env` changes nothing on a checkout or installer install.
+
+- **Upgrade:** no migration and no stored or recorded value changes. The gate is on from the first
+  boot with the defaults, so a deployment that sends OpenAI more than 1800 creates an hour, or
+  keeps more than 900 requests a minute or 180000 queued requests at Anthropic, may see
+  `429 batch_provider_limit` near those figures. That includes an Anthropic account on Build or
+  Scale, whose real limits are higher, until you raise the two Anthropic caps. A job that was
+  already running is added to the counts by the first heal. Set `BATCH_ADMISSION_ENABLED=false` to
+  remove the gate and keep the behaviour of the previous release; the heal then reads nothing
+  and the three metrics stop moving.
+- **Rollback:** nothing to run. An older image has no gate and ignores the keys, which expire by
+  themselves, a window's within its length plus a minute (an hour at most) and a queue's within 72
+  hours.
 
 ### The Batches page
 

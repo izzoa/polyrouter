@@ -38,6 +38,7 @@ import {
 } from '@polyrouter/shared/server';
 import { Queue, Worker, type Job } from 'bullmq';
 import { Redis } from 'ioredis';
+import { BatchAdmission } from '../admission/batch-admission.service';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../bridge/bridge.config';
 import { BridgeSweeps } from '../bridge/bridge-sweeps';
 import { closesAtTransition } from '../bridge/close-rule';
@@ -87,6 +88,11 @@ const DEADLINE_COUNTED_TTL_MS = 30 * 86_400_000;
 /** Jobs advanced per sweep. Bounds one occurrence's upstream calls; the next
  * sweep continues from the oldest-updated rows (the accessor's order). */
 const SWEEP_LIMIT = 200;
+/** The most non-terminal rows the admission heal will reconcile against (add-batch-admission-limits
+ * D5). The heal removes a hold no row backs, so a TRUNCATED read would drain the holds of every row
+ * left out: it reads one row more than this and, past it, skips the heal and says so. The live set
+ * is a few hundred rows at most; this is a ceiling that keeps the read bounded, not a working size. */
+const ADMISSION_HEAL_MAX_ROWS = 20_000;
 /** How long a job may stay unresolved before the operator is told, and — for
  * `submission_unknown` — before it is finally failed as `submit_unresolved`. */
 const STALL_NOTIFY_MS = 900_000;
@@ -239,6 +245,15 @@ class InputCleanupTimeoutError extends Error {
   }
 }
 
+/** The class the admission heal is logged under when the live set outgrew what it reads whole: a
+ * heal given part of the rows would remove the holds of the rest, so it does not run. */
+class AdmissionRowsTruncatedError extends Error {
+  constructor() {
+    super('the non-terminal job set exceeds what the admission heal reads in one pass');
+    this.name = 'AdmissionRowsTruncatedError';
+  }
+}
+
 /**
  * Races a call against a bound, so the bound stands even for a seam that ignores its signal. The
  * loser's later settlement is observed, so an abandoned call that fails afterwards is never an
@@ -262,13 +277,19 @@ function withinBound<T>(call: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/** The class of an error, and nothing else: a message may quote a body, a file id or a counter key
+ * (which names an owner and a provider). */
+function errorClass(err: unknown): string {
+  return err instanceof Error ? err.constructor.name : typeof err;
+}
+
 /** The class of a failed cleanup, and nothing else: a message may quote a body or a file id. The
  * one abort source on the call is its own bound, so a cancelled call is the bound's. */
 function cleanupFailureClass(err: unknown): string {
   if (err instanceof CallCancelledError || err instanceof InputCleanupTimeoutError) {
     return InputCleanupTimeoutError.name;
   }
-  return err instanceof Error ? err.constructor.name : typeof err;
+  return errorClass(err);
 }
 
 /** What one job's advance produced, for the sweep's accounting. */
@@ -341,6 +362,9 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     @Optional()
     @Inject(BATCH_UPSTREAM_RUNTIME)
     private readonly upstream?: BatchUpstreamRuntime,
+    // The provider admission gate (add-batch-admission-limits D5, D16). Optional and trailing: a
+    // poller assembled without it releases nothing and heals nothing, exactly as before.
+    @Optional() private readonly admission?: BatchAdmission,
   ) {
     this.producerConn = redis.duplicate({
       maxRetriesPerRequest: 3,
@@ -530,6 +554,12 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
    * window, close every turn left hop-due past its deadline (add-bridge-fallback D4), and NULL the
    * digest of a claim closed for a resubmission window. Each is idempotent and acts on what the
    * database says now.
+   *
+   * A fifth step reconciles the provider admission gauges with the job rows
+   * (add-batch-admission-limits D5): the heal is the guarantee that a leaked hold lasts at most one
+   * interval, and it runs here because this lane runs whether or not a bridged job exists, on every
+   * occurrence, on one instance at a time. It is the LAST step, so nothing it does can delay the
+   * four claim sweeps, and an exception in it is contained like any other step's.
    */
   private async runBridgeMaintenance(): Promise<void> {
     const now = new Date();
@@ -538,16 +568,46 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       ['close', () => this.sweeps.closeExpiredClaims(now)],
       ['abandon', () => this.sweeps.closeAbandonedHops(now)],
       ['erase', () => this.sweeps.eraseDigests(now)],
+      ['admission', () => this.healAdmission()],
     ];
     for (const [name, run] of steps) {
       try {
         await run();
       } catch (err) {
         // Ids and the failure class only: none of these reads a digest into an error, and the
-        // sanitized text is all that is ever logged.
-        this.logger.warn(`batch bridge ${name} sweep failed: ${jobFailureReason(err)}`);
+        // sanitized text is all that is ever logged. The admission step logs the class ALONE: its
+        // work touches counter keys, and a key is an owner's and a provider's id.
+        this.logger.warn(
+          `batch bridge ${name} sweep failed: ${
+            name === 'admission' ? errorClass(err) : jobFailureReason(err)
+          }`,
+        );
       }
     }
+  }
+
+  /**
+   * The admission heal, handed what it reads and nothing more (add-batch-admission-limits D5): the
+   * non-terminal rows as ids and integers through the instance-level accessor, and an OWNER-SCOPED
+   * provider lookup (invariant 5: the row's own owner derives the principal, no by-id read crosses
+   * tenants). `healIfDue` reads no row while the gate is off or the heal is not yet due, and it
+   * contains its own faults; this method adds the bound on the read. The heal REMOVES a hold no row
+   * backs, so a read cut short by its limit must never reach it: one row more than the bound is
+   * asked for, and a longer answer ends the attempt as truncated (the next interval asks again).
+   */
+  private async healAdmission(): Promise<void> {
+    if (this.admission === undefined) return;
+    await this.admission.healIfDue({
+      readRows: async () => {
+        const rows = await this.maintenance.batchJobs.admissionHolds(ADMISSION_HEAL_MAX_ROWS + 1);
+        if (rows.length > ADMISSION_HEAL_MAX_ROWS) throw new AdmissionRowsTruncatedError();
+        return rows;
+      },
+      providerOf: async (ownerUserId, providerId) => {
+        const provider = await this.db.providers.findById(userPrincipal(ownerUserId), providerId);
+        return provider === null ? null : { name: provider.name, baseUrl: provider.baseUrl };
+      },
+    });
   }
 
   /** Advance each row in turn; one job's failure is contained and never stalls the others. */
@@ -1116,6 +1176,12 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         job.reservedCeilingMicros,
       );
     }
+    // The job's gauge holds go with its terminal status (add-batch-admission-limits D5): for EVERY
+    // terminal kind, `provider_missing` included, which has no adapter, because the release needs
+    // only the row's own owner, provider and model ids. After the settle won (a lost race released
+    // nothing here, so it never takes another instance's hold) and after the budget reservation,
+    // and never able to block the transition, the waiters' wake or the cleanup.
+    await this.releaseAdmission(job);
     this.metrics.recordBatch(job.providerId, status);
     this.publish(principal, done);
     if (bridged) {
@@ -1183,6 +1249,27 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     // (add-batch-admission-limits D11, layer 3).
     await this.cleanupInput(done, facts);
     return { settled: items.completed + items.failed > 0, terminal: status };
+  }
+
+  /**
+   * Ends a terminal job's admission holds (add-batch-admission-limits D5): the generic release of
+   * the job's gauge holds under the keys its own owner, provider and model ids name, the same keys
+   * the submission reserved them under. Idempotent and best-effort by the gate's own contract; this
+   * guard exists for a gate that still throws (a fake, a bug): the job is already terminal, so a
+   * failure is logged by job id and error class only and the heal removes the hold later.
+   */
+  private async releaseAdmission(job: BatchJobRow): Promise<void> {
+    if (this.admission === undefined) return;
+    try {
+      await this.admission.releaseTerminal({
+        ownerUserId: job.ownerUserId,
+        providerId: job.providerId,
+        modelId: job.modelId,
+        jobId: job.id,
+      });
+    } catch (err) {
+      this.logger.warn(`batch ${job.id} admission release failed: ${errorClass(err)}`);
+    }
   }
 
   /**

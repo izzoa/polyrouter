@@ -284,6 +284,7 @@ figure or upstream text. Every `Retry-After` is whole seconds, at most 60.
 | ----------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `batch_pending`               | 429    | The hold ended and the turn has not finished. Retry; the retry attaches to it.                                                                                                                                                 | `BRIDGE_RETRY_AFTER_S` (10), `true`                                                                                                                                                         |
 | `bridge_capacity`             | 429    | A cap on open, held, concurrent or recently resubmitted work was reached.                                                                                                                                                      | The seconds until the oldest counted claim leaves the resubmission window, else `BRIDGE_RETRY_AFTER_S`; `true`                                                                              |
+| `batch_provider_limit`        | 429    | [Provider admission](./self-hosting.md#provider-admission-limits) refused new work before any job existed, because the provider's batch capacity for this request is not available right now. Nothing was charged or recorded. | The seconds until the oldest counted event leaves its window, else `BATCH_ADMISSION_RETRY_AFTER_S` (10); `true`                                                                             |
 | `batch_failed`                | 502    | The job ended with nothing to deliver, or its owner cancelled it.                                                                                                                                                              | `BRIDGE_RETRY_AFTER_S`, `true`; for an owner's cancel, no `Retry-After` and `false`                                                                                                         |
 | `batch_expired`               | 504    | The last attempt expired, or was cancelled at the turn's deadline, with no result. A retry is new, capped work.                                                                                                                | `BRIDGE_RETRY_AFTER_S`, `true`                                                                                                                                                              |
 | `bridge_client_unconfigured`  | 400    | The agent is not marked bridge-ready.                                                                                                                                                                                          | none                                                                                                                                                                                        |
@@ -301,6 +302,23 @@ error never reaches the client: a turn that ends answers as its last attempt doe
 (`402`, and `503 budget_enforcement_unavailable`) keep their usual messages, at a fallback too.
 polyrouter never answers a bridged request with a `529`, which Claude Code may take as a reason to
 switch models, and sends no `anthropic-ratelimit-*` headers, which it would read as plan limits.
+
+`batch_provider_limit` is the answer to a provider's limit, and it is the same answer wherever new
+paid work is refused for one: a new bridged request, a fallback hop and `POST /v1/batches`, which
+gives it in its caller's own envelope and for which it is the only new answer. A client that
+already retries `429` with `Retry-After`, as
+[every bridged client has to](#what-every-bridged-client-has-to-do), needs no change: wait the
+stated delay and send the same request again. The retry is new work and is judged again, so a
+limit that has cleared lets it through. A refusal is free. Its message and headers name no
+provider, model, tier, limit or figure, so which provider and which limit are in the
+[metrics](#observability) and not on the wire, and the provider's own `429` is a different answer
+with its own message.
+
+The refusal carries no `x-polyrouter-batch-id`, because no job exists, with one exception: a
+refused fallback hop. The turn already has a first job, so that answer names it, the turn stays due
+for its hop, and the retry attaches to it and tries the hop again. A limit on a later entry never
+makes the bridge skip to another entry or end the turn, so the model that serves and its price do
+not change because of a cap.
 
 | Header                      | Direction | Meaning                                                                                                                                                                                                                                                                |
 | --------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -919,6 +937,14 @@ the rule it follows is written down here.
   30-day default, and polyrouter never deletes an output or error file. Anthropic's and
   OpenRouter's data is not deleted by polyrouter. These settings change what the provider keeps and
   nothing polyrouter stores. See [Batch upstream retention](./self-hosting.md#batch-upstream-retention).
+- **What provider admission keeps.** When the gate is on and a cap is set, it keeps counters in
+  Redis under `batch:adm:`, and nowhere else: the owner, provider, model and job ids that a limit is
+  counted for, a limit's name, integers and timestamps, and for a counted Anthropic call a random
+  nonce. Every key has a lifetime (a rate window's plus a minute, and a queue or concurrency
+  key's 72 hours, renewed by the heal), so an abandoned one disappears by itself. It is never given
+  the digest, a fingerprint, a prompt, a tier key, a `custom_id` or a credential, and its log lines
+  name a job id, an error class or a setting and nothing else. See
+  [Provider admission limits](./self-hosting.md#provider-admission-limits).
 
 ## Deploys
 
@@ -938,7 +964,9 @@ All series carry no id, key, tier or digest.
 
 - `polyrouter_bridge_requests_total{outcome}`: one count per bridge event, where `outcome` is
   `submitted`, `attached`, `delivered`, `redelivered`, `pending`, `released`, `aborted`,
-  `refused` or `capacity`.
+  `refused` or `capacity`. `capacity` counts a `bridge_capacity` refusal and also a
+  `batch_provider_limit` refusal of a new claim or a fallback hop: a cap refused the work, not the
+  request, so it is never counted `refused`. The admission series below say which limit.
 - `polyrouter_bridge_open_jobs`: bridged jobs not yet terminal, as of the latest bridged poll
   sweep. `polyrouter_batch_active` counts only `/v1/batches` jobs, so no job counts twice.
 - `polyrouter_bridge_turnaround_seconds{provider}`: submission to completion, on buckets from one
@@ -964,6 +992,23 @@ All series carry no id, key, tier or digest.
   nothing provably its own to delete: an Anthropic or OpenRouter job, one with no provider id or an
   unconfirmed one, or one whose provider was removed (labelled `(removed)`). The delete after a
   rejected create is logged by job id and error class and is not a series.
+- `polyrouter_batch_admission_total{provider,outcome}`: one count for each decision of
+  [provider admission](./self-hosting.md#provider-admission-limits), bridged or `/v1/batches`,
+  where `outcome` is `admitted`, `refused` or `unavailable`. `unavailable` is a request the counter
+  could not judge (Redis did not answer within `BATCH_ADMISSION_REDIS_TIMEOUT_MS`), which was
+  admitted without it, so a rising count means the gate is failing open. A request the gate never
+  judged (it is off, no cap is set for its provider, or its provider has no limits) is not counted.
+- `polyrouter_batch_admission_refusals_total{provider,dimension}`: one count for each refusal, by
+  the first limit that could not admit the request, where `dimension` is `creates`, `requests`,
+  `concurrent_jobs`, `queued_requests` or `queued_tokens`. This is where the cause of a
+  `429 batch_provider_limit` is, because the answer itself names none.
+- `polyrouter_batch_admission_used{provider,dimension}`: a gauge the heal sets, once per heal
+  interval, to what the queue and concurrency counters held (`concurrent_jobs`, `queued_requests`
+  and `queued_tokens`; a rate window is not in it), summed over owners. A provider that held
+  something at an earlier heal and holds nothing now reads `0`. Alert on it against your cap to be
+  warned before refusals begin. The `provider` label of all three admission series is the
+  provider's display name, and none of them carries an owner, job, provider or model id, a key or a
+  digest.
 
 The two cache series, `polyrouter_bridge_cache_policy_total` and
 `polyrouter_bridge_cache_tokens_total`, are described under [Measuring it](#measuring-it).

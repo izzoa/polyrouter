@@ -29,7 +29,7 @@ import {
   createOpenRouterBatchAdapter,
   createProviderAdapter,
 } from '@polyrouter/data-plane';
-import type { BatchFactory } from '@polyrouter/data-plane';
+import type { AdmissionFamily, BatchFactory } from '@polyrouter/data-plane';
 import { Queue } from 'bullmq';
 import { Pool } from 'pg';
 import { Redis } from 'ioredis';
@@ -43,6 +43,12 @@ import {
   BODY_CAPTURE_CONFIG,
   loadBodyCaptureConfig,
 } from '../../src/body-capture/body-capture.config';
+import {
+  BATCH_ADMISSION_RUNTIME,
+  loadAdmissionRuntime,
+} from '../../src/admission/admission.config';
+import { BATCH_ADMISSION_FAMILY_OF } from '../../src/admission/admission.family';
+import { BatchAdmission } from '../../src/admission/batch-admission.service';
 import { BatchAdminController } from '../../src/batch/batch-admin.controller';
 import { BatchController } from '../../src/batch/batch.controller';
 import type { AuthedRequest } from '../../src/auth/principal.decorator';
@@ -122,6 +128,7 @@ import '../../src/redis/redis.config';
 import '../../src/auth/auth.config';
 import '../../src/budgets/budgets.config';
 import '../../src/batch/batch.config';
+import '../../src/admission/admission.config';
 import '../../src/bridge/bridge.config';
 import '../../src/pricing/pricing.config';
 
@@ -185,6 +192,19 @@ const seamBySuffix = (baseUrl: string): BatchFactory | undefined => {
   if (baseUrl.endsWith('/ant')) return createAnthropicBatchAdapter;
   if (baseUrl.endsWith('/oai')) return createOpenAiBatchAdapter;
   return undefined;
+};
+
+/**
+ * The admission family of a stub provider, by the same suffix `seamBySuffix` picks its seam by
+ * (add-batch-admission-limits D16). Every stub provider shares ONE host, so the production rule
+ * (`admissionFamilyOfHost`, host-derived) maps none of them to a family; the heal reads a row's
+ * family through this substitute instead, exactly as the factory reads its seam.
+ */
+export const admissionFamilyBySuffix = (baseUrl: string): AdmissionFamily | null => {
+  if (baseUrl.endsWith('/or')) return 'openrouter';
+  if (baseUrl.endsWith('/ant')) return 'anthropic';
+  if (baseUrl.endsWith('/oai')) return 'openai';
+  return null;
 };
 
 export const e2eBatchFactory: BatchAdapterFactory = (config, deps = {}) => {
@@ -371,6 +391,8 @@ export interface BatchHarness {
   waiters?: BridgeWaiterRegistry;
   /** The live in-flight registry, so a test can assert a bridged refusal published nothing. */
   inflight?: InflightRegistry;
+  /** Present only when `withAdmission` was requested (add-batch-admission-limits). */
+  admission?: BatchAdmission;
   /** Present only when `withBodyCapture` was requested: the real log writer, to flush. */
   writer?: LogWriter;
   stalls: StallRecord[];
@@ -466,6 +488,15 @@ export async function createBatchHarness(
      * today's bytes and request counts.
      */
     withUpstream?: boolean;
+    /**
+     * Provide the batch admission gate (add-batch-admission-limits, design D16): its runtime
+     * (`BATCH_ADMISSION_*`, resolved from `process.env` as a boot resolves them, so a suite sets
+     * its variables before booting), the family rule keyed on the stub's URL suffix, and the
+     * counter itself over the harness's own Redis. Left out, nothing provides it, and the
+     * services that take it as a trailing `@Optional()` argument (task 9.2) are built without it,
+     * so every existing suite keeps today's behaviour: no cap, no Redis round trip.
+     */
+    withAdmission?: boolean;
   } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
@@ -614,6 +645,13 @@ export async function createBatchHarness(
       ...(opts.withUpstream === true
         ? [{ provide: BATCH_UPSTREAM_RUNTIME, useFactory: resolveBatchUpstreamRuntime }]
         : []),
+      ...(opts.withAdmission === true
+        ? [
+            { provide: BATCH_ADMISSION_RUNTIME, useFactory: loadAdmissionRuntime },
+            { provide: BATCH_ADMISSION_FAMILY_OF, useValue: admissionFamilyBySuffix },
+            BatchAdmission,
+          ]
+        : []),
       ...(opts.withAnalytics === true
         ? [
             AnalyticsService,
@@ -674,6 +712,7 @@ export async function createBatchHarness(
       ? { poller: app.get(BatchPoller), settlement: app.get(BatchSettlement) }
       : {}),
     ...(opts.withBodyCapture === true ? { writer: app.get(LogWriter) } : {}),
+    ...(opts.withAdmission === true ? { admission: app.get(BatchAdmission) } : {}),
     ...(opts.withBridge === true
       ? {
           bridge: app.get(BridgeService),

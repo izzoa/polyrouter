@@ -793,12 +793,14 @@ export class BridgeService implements BeforeApplicationShutdown {
   /**
    * What a claimer's own failed submission is, as this attempt's span outcome (the event itself
    * was counted by the detached claim, whether or not an attempt was left to tell): a cap
-   * refusal is `capacity`; anything refused before the reservation was decided is `refused`; a
+   * refusal is `capacity`, and so is provider admission's refusal of new work, which is a cap too
+   * (add-batch-admission-limits D7: the cause is carried by the admission series, not by a new
+   * outcome value); anything else refused before the reservation was decided is `refused`; a
    * create the upstream rejected after it is the new job's own error, written to its claimer for
    * the first time, so `delivered`.
    */
   private failedSubmission(attempt: BridgeAttempt, error: unknown, tr: HoldTrace): void {
-    if (error instanceof ProxyError && error.code === 'bridge_capacity') tr.outcome = 'capacity';
+    if (isCapacityRefusal(error)) tr.outcome = 'capacity';
     else if (!attempt.reserved) tr.outcome = 'refused';
     else {
       this.count('delivered');
@@ -866,9 +868,13 @@ export class BridgeService implements BeforeApplicationShutdown {
       this.count('capacity');
       return { kind: 'failed', error: bridgeCapacity(this.rt.retryAfterS) };
     } catch (error) {
+      // Provider admission refused new work before any row, claim or reservation existed: a cap
+      // refused it, so it is `capacity` like `bridge_capacity`, never `refused`
+      // (add-batch-admission-limits D7).
+      if (isProviderLimit(error)) this.count('capacity');
       // A typed refusal raised before the reservation was decided (a budget refusal, the
       // unbounded ceiling, enforcement unavailable) refused new work before any job existed.
-      if (!attempt.reserved && error instanceof ProxyError) this.count('refused');
+      else if (!attempt.reserved && error instanceof ProxyError) this.count('refused');
       this.logUnheard(attempt, error);
       return { kind: 'failed', error };
     }
@@ -1039,6 +1045,14 @@ export class BridgeService implements BeforeApplicationShutdown {
           final: await this.refusedHopFinal(ctx.principal, head),
           reason: 'budget',
         });
+      } else if (isProviderLimit(err)) {
+        // Provider admission refused the hop before anything was written: no row, claim change,
+        // reservation or upstream call, so the head stays hop-due and the turn alive. It is a cap,
+        // so `capacity` like a refused new claim. The entry is NOT passed over, so the walk never
+        // goes to a later one because of a cap (add-batch-admission-limits D9, OQ6): the answer
+        // below reaches this waiter, whose retry attaches and tries the hop again.
+        outcome = 'capacity';
+        this.count('capacity');
       } else if (!committed && refusesTheEntry(err)) {
         outcome = 'skipped';
         attempt.passedOver.add(plan.position);
@@ -1268,7 +1282,24 @@ export class BridgeService implements BeforeApplicationShutdown {
  * API asked for an image, a route that no longer resolves): a client-class refusal. A server fault
  * is not one: it stays the submitter's error and the turn stays hop-due. */
 function refusesTheEntry(err: unknown): boolean {
-  return err instanceof ProxyError && err.status >= 400 && err.status < 500;
+  // Provider admission's refusal is a `429`, but it is a verdict on the provider's load, not on
+  // the entry: passing the entry over would send the turn to a later one, which changes the model
+  // served and its price because of a cap (add-batch-admission-limits D9, OQ6).
+  return (
+    err instanceof ProxyError && err.status >= 400 && err.status < 500 && !isProviderLimit(err)
+  );
+}
+
+/** Whether `err` is provider admission's refusal of new work (`batch_provider_limit`), thrown by
+ * `BatchService` before anything is written (add-batch-admission-limits D7). */
+function isProviderLimit(err: unknown): boolean {
+  return err instanceof ProxyError && err.code === 'batch_provider_limit';
+}
+
+/** Whether `err` is a refusal by a cap: the bridge's own (an agent, slot, fingerprint or held cap,
+ * `bridge_capacity`) or provider admission's. Each is a `capacity` event, never a `refused` one. */
+function isCapacityRefusal(err: unknown): boolean {
+  return (err instanceof ProxyError && err.code === 'bridge_capacity') || isProviderLimit(err);
 }
 
 /** The bridge's fixed answer for the first reserved entry's refusal (design D16): no message

@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import {
   BRIDGE_CLIENT_CONTRACT,
   BRIDGE_CODEX_NOTE,
+  BRIDGE_CANCEL_LIMITED_HOSTS,
+  BRIDGE_CANCEL_LIMITED_PROVIDERS,
   BRIDGE_CONTRACT_KEY,
   BRIDGE_RECIPES,
   BRIDGE_RECIPE_IDS,
@@ -201,6 +203,21 @@ describe('the bridge recipes — one source for the dashboard and the docs', () 
     // The probe (task 17.2, P5) has not run: the status says so rather than claiming it works.
     expect(openrouter.toolCalls).toBe('unverified');
     expect(openrouter.toolCallsText).toContain('aren’t verified');
+  });
+
+  it('records, for a cancel-limited batch provider, what a refused deadline cancel means', () => {
+    const openrouter = BRIDGE_CANCEL_LIMITED_PROVIDERS.openrouter;
+    expect(openrouter.label).toBe('OpenRouter');
+    expect(openrouter.cancelText).toContain('turn batch cancellation off');
+    expect(openrouter.cancelText).toContain('charged for what it completes');
+    expect(openrouter.cancelText).toContain('only if it then fails');
+  });
+
+  it('keys every cancel-limited host to the server’s own provider family', () => {
+    for (const [host, key] of Object.entries(BRIDGE_CANCEL_LIMITED_HOSTS)) {
+      expect(deriveProviderFamily(`https://${host}/api/v1`), host).toBe(key);
+      expect(BRIDGE_CANCEL_LIMITED_PROVIDERS[key], host).toBeDefined();
+    }
   });
 
   it('keys every text-only host to the server’s own provider family', () => {

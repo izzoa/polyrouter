@@ -176,6 +176,8 @@ describe('Anthropic batch adapter — create', () => {
       echoesJobId: false,
       cacheLevers: { ttl: true, cacheKey: false },
       admission: ANTHROPIC_ADMISSION_PROFILE,
+      // Not probed: 0 states no lag is known.
+      idVisibilityLagMs: 0,
     });
     expect(ANTHROPIC_CUSTOM_ID.test('req_2')).toBe(true);
     expect(ANTHROPIC_CUSTOM_ID.test('a'.repeat(64))).toBe(true);
@@ -398,6 +400,26 @@ describe('Anthropic batch adapter — status, results, list, cancel', () => {
         for await (const _ of batch.results('msgbatch_gone')) void _;
       })(),
     ).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+    // The cancel route's own 404 is not-found too (the assertion this spec lacked).
+    const { batch: gone } = build(() =>
+      errorResponse(
+        404,
+        JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'nope' } }),
+      ),
+    );
+    await expect(gone.cancel('msgbatch_gone')).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+  });
+
+  it('a cancel 403 is a plain `permission` provider error: only OpenRouter reports a refusal (fix-openrouter-batch-visibility-lag D6)', async () => {
+    const { batch } = build(() =>
+      errorResponse(
+        403,
+        JSON.stringify({ type: 'error', error: { type: 'permission_error', message: 'no' } }),
+      ),
+    );
+    const err = await batch.cancel('msgbatch_x').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err).toMatchObject({ kind: 'permission', status: 403 });
   });
 
   it('a listing entry that omits or malforms its creation time or counts reports null, never zero or a guess', async () => {

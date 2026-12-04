@@ -136,6 +136,24 @@ export class BatchUpstreamNotFoundError extends Error {
   }
 }
 
+/** The upstream refused a cancel request for this account (OpenRouter answers `403 Batch
+ * cancellation is not enabled for this organization` where the feature is off). A typed seam
+ * outcome beside `BatchUpstreamNotFoundError`, NOT a `ProviderError`: a refusal is a fact about
+ * one route for one account, never a provider fault, so it must not enter the breaker-classified
+ * taxonomy or the fallback walk (fix-openrouter-batch-visibility-lag D6).
+ *
+ * It carries the numeric status only. Its message asserts no cause (a `403` may also mean a
+ * restricted key), and it holds no body, credential or request id: the upstream's text is
+ * withheld by policy (invariant 8). */
+export class BatchCancelRefusedError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super('the upstream refused the cancel request');
+    this.name = 'BatchCancelRefusedError';
+    this.status = status;
+  }
+}
+
 /** Which prompt-cache levers a seam's ITEM WIRE has (add-bridge-cache-policy). Callers read
  * this declaration, never a provider's kind, protocol or URL. */
 export interface CacheLevers {
@@ -177,6 +195,13 @@ export interface BatchLimits {
    * adapter states it at compile time and cannot omit it. The numbers are not here: the control
    * plane's `batch-admission` knobs supply them. */
   readonly admission: BatchAdmissionProfile;
+  /** How long, in whole milliseconds, a job this seam has just accepted may stay invisible by
+   * id: a status read of a job the create returned a `202` for can answer not-found for a short
+   * while (OpenRouter's does, about four seconds). The poller reads a not-found as "not visible
+   * yet" rather than as proof the job never ran until that long after the create timeout has
+   * passed (fix-openrouter-batch-visibility-lag). 0 means no lag is known. REQUIRED, like the
+   * declarations above, so a new adapter states it at compile time and cannot omit it. */
+  readonly idVisibilityLagMs: number;
 }
 
 /** Whether `request` breaks what the batch upstream documents it accepts, decided

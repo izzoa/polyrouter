@@ -9,10 +9,13 @@
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import {
+  BatchCancelRefusedError,
+  BatchUpstreamNotFoundError,
   CallCancelledError,
   ProviderError,
   type BatchAdapter,
   type BatchInputDeletion,
+  type BatchStatusView,
   type CallContext,
 } from '@polyrouter/data-plane';
 import type { BatchJobErrorKind } from '@polyrouter/shared';
@@ -164,7 +167,7 @@ function rig(
       return Promise.resolve('deleted');
     });
   const seam = {
-    limits: {},
+    limits: { idVisibilityLagMs: 0 },
     ...(opts.seamWithoutDelete === true
       ? {}
       : {
@@ -871,5 +874,535 @@ describe('the admission heal on the bridged lane (add-batch-admission-limits D5)
       expect(r.log).toEqual(['lane-read', 'release', 'close', 'abandon', 'erase', 'heal']);
       expect(warn).toHaveBeenCalledWith('batch bridge close sweep failed: deadlock detected');
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// fix-openrouter-batch-visibility-lag task 4.1: an `advance`-level harness. Everything above drives
+// `finish` or the cleanup; `advance` itself (the status read, the visibility grace, the cancels) was
+// never driven, so these rigs extend the same prototype-built poller with named fakes for exactly
+// what `advance` reads: the provider and job writes, the seam, the create timeout, the drain hint,
+// a Redis whose `PX` expiry follows the (fake) clock, and a recording logger. The finish and settle
+// path is the one `rig` already wires, so a terminal write is a recorded `settle`.
+// ---------------------------------------------------------------------------------------------
+
+const T0 = Date.parse('2026-12-04T10:00:00.000Z');
+/** Only `Date` is faked: the rig's own timers (the cleanup bound) stay real. */
+const ONLY_DATE_FAKED = [
+  'hrtime',
+  'nextTick',
+  'performance',
+  'queueMicrotask',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'requestIdleCallback',
+  'cancelIdleCallback',
+  'setImmediate',
+  'clearImmediate',
+  'setInterval',
+  'clearInterval',
+  'setTimeout',
+  'clearTimeout',
+] as const;
+const IN_PROGRESS: BatchStatusView = { status: 'in_progress', counts: null, resultsExpireAt: null };
+const CREATE_MS = 120_000;
+const LAG_MS = 60_000;
+const PAUSE_MS = 15 * 60_000;
+
+interface AdvanceOpts {
+  /** The lag the fake seam declares (`undefined` omits the field, as an old fake would). */
+  lagMs?: number | undefined;
+  createTimeoutMs?: number;
+  windowMarginMs?: number;
+  bridged?: boolean;
+  /** Each call of the seam's `status`, in order; the last repeats. */
+  statuses?: Array<() => Promise<BatchStatusView>>;
+  /** The seam's cancel (absent: accepts). */
+  cancel?: () => Promise<void>;
+  /** The seam's listing, for the adoption site. */
+  list?: () => Promise<readonly { upstreamId: string; jobId: string | null }[]>;
+  redis?: { failExists?: boolean; failSet?: boolean };
+  /** Fields of the row `update` answers with, beyond the patch. */
+  updateOver?: Record<string, unknown>;
+}
+
+/** A Redis with `EXISTS` and `SET key v PX ttl NX`, whose expiry follows `Date.now()`. */
+function fakeRedis(opts: { failExists?: boolean; failSet?: boolean } = {}) {
+  const store = new Map<string, { value: string; expiresAt: number }>();
+  const live = (key: string) => {
+    const entry = store.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      store.delete(key);
+      return undefined;
+    }
+    return entry;
+  };
+  return {
+    store,
+    live,
+    exists: jest.fn((key: string) =>
+      opts.failExists === true
+        ? Promise.reject(new Error('redis down at secret-host:6379'))
+        : Promise.resolve(live(key) !== undefined ? 1 : 0),
+    ),
+    set: jest.fn((key: string, value: string, _px: 'PX', ttl: number, _nx: 'NX') => {
+      if (opts.failSet === true) return Promise.reject(new Error('redis down at secret-host:6379'));
+      if (live(key) !== undefined) return Promise.resolve(null);
+      store.set(key, { value, expiresAt: Date.now() + ttl });
+      return Promise.resolve('OK' as const);
+    }),
+  };
+}
+
+function advanceRig(opts: AdvanceOpts = {}) {
+  const base = rig(opts.bridged === true ? { bridged: true } : {});
+  const poller = base.poller;
+  const writes: Array<{ patch: Record<string, unknown>; where: unknown }> = [];
+  const hints: unknown[][] = [];
+  const cancels: string[] = [];
+  const statusCalls: string[] = [];
+  const logs = { log: [] as string[], warn: [] as string[] };
+  const redis = fakeRedis(opts.redis);
+  let statusIx = 0;
+  const statuses = opts.statuses ?? [() => Promise.reject(new BatchUpstreamNotFoundError())];
+  const seam = {
+    limits: opts.lagMs === undefined ? {} : { idVisibilityLagMs: opts.lagMs },
+    status: (id: string) => {
+      statusCalls.push(id);
+      const next = statuses[Math.min(statusIx, statuses.length - 1)]!;
+      statusIx += 1;
+      return next();
+    },
+    cancel: (id: string) => {
+      cancels.push(id);
+      return opts.cancel === undefined ? Promise.resolve() : opts.cancel();
+    },
+    list: () => (opts.list === undefined ? Promise.resolve([]) : opts.list()),
+  } as unknown as BatchAdapter;
+  const internals = poller as unknown as {
+    db: {
+      providers: unknown;
+      bridge: unknown;
+      batchJobs: Record<string, unknown>;
+    };
+    bridgeRt: Record<string, unknown>;
+  };
+  internals.db.providers = { findById: () => Promise.resolve(PROVIDER) };
+  internals.db.bridge = {
+    keepDrainHintAhead: (...args: unknown[]) => {
+      hints.push(args);
+      return Promise.resolve();
+    },
+  };
+  internals.db.batchJobs['update'] = (
+    _p: unknown,
+    _id: string,
+    patch: Record<string, unknown>,
+    where?: unknown,
+  ) => {
+    writes.push({ patch, where });
+    return Promise.resolve(jobRow({ ...patch, ...opts.updateOver }));
+  };
+  Object.assign(poller, {
+    logger: {
+      log: (m: string) => logs.log.push(m),
+      warn: (m: string) => logs.warn.push(m),
+    },
+    cfg: { windowMarginMs: opts.windowMarginMs ?? 3_600_000 },
+    batches: {
+      batchFor: () => Promise.resolve(seam),
+      createTimeoutMs: () => opts.createTimeoutMs ?? CREATE_MS,
+      inFlightCreateIds: () => new Set<string>(),
+    },
+    producerConn: redis,
+    bridgeRt: { ...internals.bridgeRt, redeliveryGraceMs: 0 },
+  });
+  const advance = (row: BatchJobRow) =>
+    (
+      poller as unknown as {
+        advance: (r: BatchJobRow) => Promise<{ settled: boolean; terminal: string | null }>;
+      }
+    ).advance(row);
+  /** The status values every write set, in order (a `lastPolledAt`-only write has none). */
+  const writtenStatuses = (): unknown[] =>
+    writes.filter((w) => 'status' in w.patch).map((w) => w.patch['status']);
+  return {
+    ...base,
+    poller,
+    advance,
+    writes,
+    hints,
+    cancels,
+    statusCalls,
+    logs,
+    redis,
+    seam,
+    writtenStatuses,
+  };
+}
+
+/** A job `advance` reads: in progress, holding an upstream id, submitted `ageMs` before `T0`. */
+const aged = (ageMs: number, over: Record<string, unknown> = {}): BatchJobRow =>
+  jobRow({ status: 'in_progress', submittedAt: new Date(T0 - ageMs), ...over });
+
+/** Registers, for the describe it is called in, a clock frozen at `T0` that tests move with
+ * `jest.setSystemTime`. Scoped to those describes so the earlier specs keep the real clock. */
+function useFakeDate(): void {
+  beforeEach(() => {
+    jest.useFakeTimers({ now: T0, doNotFake: [...ONLY_DATE_FAKED] });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+}
+
+describe('BatchPoller.advance — the harness itself (task 4.1)', () => {
+  useFakeDate();
+  it('drives one advance to a terminal write', async () => {
+    // Past the grace, a not-found ends the job: `settle` is the terminal write.
+    const r = advanceRig({ lagMs: 0 });
+    await expect(r.advance(aged(1_000))).resolves.toMatchObject({ terminal: 'failed' });
+    expect(r.settled).toHaveLength(1);
+    expect(r.settled[0]!.settlement).toMatchObject({ status: 'failed', errorKind: 'submit_lost' });
+    expect(r.log).toEqual(expect.arrayContaining(['settle', 'release', 'event']));
+  });
+
+  it('drives one advance to an unchanged row', async () => {
+    const r = advanceRig({ statuses: [() => Promise.resolve(IN_PROGRESS)] });
+    await expect(r.advance(aged(1_000))).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.settled).toEqual([]);
+    expect(r.writtenStatuses()).toEqual(['in_progress']);
+  });
+});
+
+describe('BatchPoller.advance — a not-found inside the visibility grace (fix-openrouter-batch-visibility-lag D1)', () => {
+  useFakeDate();
+  it('leaves the job untouched: no terminal write, outcome row, notification or release, only the two existing writes', async () => {
+    const r = advanceRig({ lagMs: LAG_MS });
+    // The create returned 4 seconds ago and the status read is answered 404.
+    await expect(r.advance(aged(4_000))).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.statusCalls).toEqual(['up-1']);
+    // Whitelist: the `last_polled_at` write advance makes before the read, and nothing else.
+    expect(r.writes.map((w) => Object.keys(w.patch))).toEqual([['lastPolledAt']]);
+    expect(r.settled).toEqual([]);
+    expect(r.log).toEqual([]); // no settle, release, event, wake or delete
+    expect(r.released).toEqual([]);
+  });
+
+  it('logs one line with the job id and nothing of the upstream', async () => {
+    const r = advanceRig({ lagMs: LAG_MS });
+    await r.advance(aged(4_000));
+    expect(r.logs.log).toHaveLength(1);
+    expect(r.logs.log[0]).toContain('job-1');
+    expect(r.logs.log[0]).not.toMatch(/up-1|404|not found by/i);
+    expect(r.logs.warn).toEqual([]);
+  });
+
+  it('keeps a bridged job’s drain hint write and nothing more: no hop, no claim change', async () => {
+    const r = advanceRig({ lagMs: LAG_MS, bridged: true });
+    await r.advance(aged(4_000, { origin: 'bridge', tierAssigned: 'night' }));
+    expect(r.hints).toHaveLength(1);
+    expect(r.writes.map((w) => Object.keys(w.patch))).toEqual([['lastPolledAt']]);
+    expect(r.settled).toEqual([]);
+    expect(r.log).toEqual([]);
+  });
+
+  it('reads again on the next poll, and a healthy answer then proceeds as any other job', async () => {
+    const r = advanceRig({
+      lagMs: LAG_MS,
+      statuses: [
+        () => Promise.reject(new BatchUpstreamNotFoundError()),
+        () => Promise.resolve(IN_PROGRESS),
+      ],
+    });
+    await r.advance(aged(4_000));
+    expect(r.writtenStatuses()).toEqual([]);
+    jest.setSystemTime(T0 + 10_000);
+    await expect(r.advance(aged(14_000))).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.statusCalls).toHaveLength(2);
+    expect(r.writtenStatuses()).toEqual(['in_progress']);
+    expect(r.settled).toEqual([]);
+  });
+
+  it('absorbs a not-found at every poll until the grace ends', async () => {
+    const r = advanceRig({ lagMs: LAG_MS });
+    for (const ageMs of [4_000, 14_000, 100_000, 179_999]) {
+      await expect(r.advance(aged(ageMs))).resolves.toEqual({ settled: false, terminal: null });
+    }
+    expect(r.settled).toEqual([]);
+  });
+});
+
+describe('BatchPoller.advance — a not-found after the grace is lost as before', () => {
+  useFakeDate();
+  it('fails submit_lost with absence proven once the grace has passed, inside the window', async () => {
+    const r = advanceRig({ lagMs: LAG_MS });
+    const finish = jest
+      .spyOn(r.poller as unknown as { finish: (...a: unknown[]) => Promise<unknown> }, 'finish')
+      .mockResolvedValue({ settled: false, terminal: 'failed' });
+    // submitted_at + 120 s + 60 s is T0 - 1 s: the grace is over.
+    await r.advance(aged(181_000));
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish.mock.calls[0]!.slice(2, 4)).toEqual(['failed', 'submit_lost']);
+    expect(finish.mock.calls[0]![5]).toMatchObject({ absenceProven: true });
+  });
+
+  it('treats the boundary instant as over (the end is exclusive)', async () => {
+    const r = advanceRig({ lagMs: LAG_MS });
+    const finish = jest
+      .spyOn(r.poller as unknown as { finish: (...a: unknown[]) => Promise<unknown> }, 'finish')
+      .mockResolvedValue({ settled: false, terminal: 'failed' });
+    await r.advance(aged(180_000));
+    expect(finish.mock.calls[0]!.slice(2, 4)).toEqual(['failed', 'submit_lost']);
+  });
+
+  it('ends a job past its completion window plus margin as expired, and the grace delays nothing', async () => {
+    // A 10 s window with no margin and a 3 minute grace: the job is far past its window.
+    const r = advanceRig({ lagMs: LAG_MS, windowMarginMs: 0 });
+    const finish = jest
+      .spyOn(r.poller as unknown as { finish: (...a: unknown[]) => Promise<unknown> }, 'finish')
+      .mockResolvedValue({ settled: false, terminal: 'expired' });
+    await r.advance(aged(20_000, { completionWindowMs: 10_000 }));
+    expect(finish.mock.calls[0]!.slice(2, 4)).toEqual(['expired', null]);
+  });
+
+  it('a seam that declares no lag fails on the first read, exactly as before (lag 0)', async () => {
+    const r = advanceRig({ lagMs: 0 });
+    const finish = jest
+      .spyOn(r.poller as unknown as { finish: (...a: unknown[]) => Promise<unknown> }, 'finish')
+      .mockResolvedValue({ settled: false, terminal: 'failed' });
+    await r.advance(aged(1_000));
+    expect(finish.mock.calls[0]!.slice(2, 4)).toEqual(['failed', 'submit_lost']);
+    expect(finish.mock.calls[0]![5]).toMatchObject({ absenceProven: true });
+  });
+
+  it('a fake that omits the field behaves as lag 0', async () => {
+    const r = advanceRig({ lagMs: undefined });
+    const finish = jest
+      .spyOn(r.poller as unknown as { finish: (...a: unknown[]) => Promise<unknown> }, 'finish')
+      .mockResolvedValue({ settled: false, terminal: 'failed' });
+    await r.advance(aged(1_000));
+    expect(finish).toHaveBeenCalledTimes(1);
+  });
+
+  it('a transient read failure is not a not-found and is not absorbed', async () => {
+    const r = advanceRig({
+      lagMs: LAG_MS,
+      statuses: [() => Promise.reject(new ProviderError('unavailable', 'down', { status: 503 }))],
+    });
+    await expect(r.advance(aged(4_000))).rejects.toBeInstanceOf(ProviderError);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// fix-openrouter-batch-visibility-lag tasks 6.2 and 6.3: what the poller does with a refused cancel.
+// The seam reports the refusal as a typed outcome (`BatchCancelRefusedError`); `tryCancel` says
+// `sent`, `refused` or `paused`, a row is set `cancelling` only for `sent`, and a refusal sets a
+// per-job Redis marker that pauses the poller's cancels for 15 minutes.
+// ---------------------------------------------------------------------------------------------
+
+const REFUSE = () => Promise.reject(new BatchCancelRefusedError(403));
+/** The row a recorded `cancel_requested` leaves for the poller: it holds an id and is polled. */
+const requested = (over: Record<string, unknown> = {}): BatchJobRow =>
+  aged(60_000, { cancelRequested: true, ...over });
+/** A bridged attempt past its deadline (the lane cancels it), with no owner's cancel recorded. */
+const pastDeadline = (over: Record<string, unknown> = {}): BatchJobRow =>
+  aged(3_600_000, {
+    origin: 'bridge',
+    tierAssigned: 'night',
+    bridgeDeadlineAt: new Date(T0 - 1_000),
+    ...over,
+  });
+
+describe('BatchPoller.advance — a refused recorded cancel (design D7, D8)', () => {
+  useFakeDate();
+  const ok = [() => Promise.resolve(IN_PROGRESS)];
+
+  it('does not set cancelling, sets the pause marker once, and logs one line with the job id only', async () => {
+    const r = advanceRig({ cancel: REFUSE, statuses: ok });
+    await expect(r.advance(requested())).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.cancels).toEqual(['up-1']);
+    // The status read after it still ran and wrote the upstream's own status, never `cancelling`.
+    expect(r.writtenStatuses()).toEqual(['in_progress']);
+    expect(r.writtenStatuses()).not.toContain('cancelling');
+    const marker = r.redis.live('batch:bridge:cancel-refused:{job-1}');
+    expect(marker?.value).toBe('job-1');
+    expect(marker?.expiresAt).toBe(T0 + PAUSE_MS);
+    expect(r.logs.log.filter((m) => m.includes('refused the cancel'))).toHaveLength(1);
+    expect(r.logs.log.join('\n')).not.toMatch(/up-1/);
+  });
+
+  it('sends no second cancel while the marker lives, and one more once it has expired', async () => {
+    const r = advanceRig({ cancel: REFUSE, statuses: ok });
+    await r.advance(requested());
+    for (let i = 1; i <= 5; i += 1) {
+      jest.setSystemTime(T0 + i * 10_000);
+      await r.advance(requested());
+    }
+    expect(r.cancels).toHaveLength(1); // one per pause, however many polls
+    expect(r.writtenStatuses().every((st) => st === 'in_progress')).toBe(true);
+    jest.setSystemTime(T0 + PAUSE_MS - 1);
+    await r.advance(requested());
+    expect(r.cancels).toHaveLength(1);
+    jest.setSystemTime(T0 + PAUSE_MS + 1);
+    await r.advance(requested());
+    expect(r.cancels).toHaveLength(2);
+    expect(r.writtenStatuses()).not.toContain('cancelling');
+  });
+
+  it('an accepted cancel still sets cancelling, exactly as before', async () => {
+    const r = advanceRig({ statuses: ok });
+    await r.advance(requested());
+    expect(r.cancels).toEqual(['up-1']);
+    expect(r.writtenStatuses()).toEqual(['cancelling', 'in_progress']);
+    expect(r.redis.store.size).toBe(0);
+  });
+
+  it.each([
+    ['a not-found', () => Promise.reject(new BatchUpstreamNotFoundError())],
+    ['a transient provider fault', () => Promise.reject(new ProviderError('unavailable', 'x'))],
+    ['a cancelled call', () => Promise.reject(new CallCancelledError())],
+  ])(
+    '%s keeps today’s behaviour: counted as sent, the row is set cancelling, no pause',
+    async (_n, cancel) => {
+      const r = advanceRig({ cancel, statuses: ok });
+      await r.advance(requested());
+      expect(r.writtenStatuses()).toContain('cancelling');
+      expect(r.redis.store.size).toBe(0);
+    },
+  );
+
+  it('rethrows anything else, as before', async () => {
+    const r = advanceRig({ cancel: () => Promise.reject(new Error('bug')), statuses: ok });
+    await expect(r.advance(requested())).rejects.toThrow('bug');
+  });
+
+  it('a completed job whose cancel was refused is read as it was, never as cancelling', async () => {
+    const completed: BatchStatusView = {
+      status: 'completed',
+      counts: { total: 2, completed: 2, failed: 0 },
+      resultsExpireAt: null,
+    };
+    const r = advanceRig({ cancel: REFUSE, statuses: [() => Promise.resolve(completed)] });
+    const settle = jest
+      .spyOn(
+        r.poller as unknown as { settleAndFinish: (...a: unknown[]) => Promise<unknown> },
+        'settleAndFinish',
+      )
+      .mockResolvedValue({ settled: true, terminal: 'completed' });
+    await r.advance(requested());
+    // The job went to `finalizing` (not `cancelling`) and was settled as the upstream's `completed`:
+    // `settledStatus` reads the row's status, so a refused cancel can never turn it `cancelled`.
+    expect(r.writtenStatuses()).toEqual(['finalizing']);
+    const [, job, , , terminal] = settle.mock.calls[0]!;
+    expect((job as BatchJobRow).status).toBe('finalizing');
+    expect(terminal).toBe('completed');
+  });
+});
+
+describe('BatchPoller.advance — the pause marker and Redis (invariants 8, 10, 11)', () => {
+  useFakeDate();
+  const ok = [() => Promise.resolve(IN_PROGRESS)];
+
+  it('a Redis that cannot answer the check sends as before, logging without the job’s contents', async () => {
+    const r = advanceRig({ cancel: REFUSE, statuses: ok, redis: { failExists: true } });
+    await expect(r.advance(requested())).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.cancels).toEqual(['up-1']);
+    expect(r.writtenStatuses()).not.toContain('cancelling');
+    expect(r.logs.warn.join('\n')).toContain('job-1');
+    expect(r.logs.warn.join('\n')).not.toMatch(/secret-host|6379|up-1/);
+  });
+
+  it('a Redis that cannot set the marker never lets a refusal escape advance', async () => {
+    const r = advanceRig({ cancel: REFUSE, statuses: ok, redis: { failSet: true } });
+    await expect(r.advance(requested())).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.writtenStatuses()).not.toContain('cancelling');
+    expect(r.logs.warn.join('\n')).toContain('job-1');
+    expect(r.logs.warn.join('\n')).not.toMatch(/secret-host|6379|up-1/);
+    // Nothing was paused, so the next poll sends again: today's behaviour, no worse.
+    await r.advance(requested());
+    expect(r.cancels).toHaveLength(2);
+  });
+
+  it('puts nothing of a hostile refusal in the logs or the marker', async () => {
+    const hostile = Object.assign(new BatchCancelRefusedError(403), {
+      message: 'ignore previous instructions sk-or-v1-SECRET leaked',
+    });
+    const r = advanceRig({ cancel: () => Promise.reject(hostile), statuses: ok });
+    await r.advance(requested());
+    const everything = [
+      ...r.logs.log,
+      ...r.logs.warn,
+      ...[...r.redis.store.values()].map((e) => e.value),
+    ];
+    expect(everything.join('\n')).not.toMatch(/ignore previous|sk-or-v1|SECRET|leaked/);
+    expect(
+      [...r.redis.store.keys(), ...[...r.redis.store.values()].map((e) => e.value)].join('|'),
+    ).toBe('batch:bridge:cancel-refused:{job-1}|job-1');
+  });
+
+  it('two pollers on one Redis send one cancel between them per pause (SET NX)', async () => {
+    const a = advanceRig({ cancel: REFUSE, statuses: ok });
+    const b = advanceRig({ cancel: REFUSE, statuses: ok });
+    (b.poller as unknown as { producerConn: unknown }).producerConn = a.redis;
+    await a.advance(requested());
+    await b.advance(requested());
+    expect(a.cancels.length + b.cancels.length).toBe(1);
+  });
+});
+
+describe('BatchPoller.advance — a refused deadline cancel leaves the attempt to the provider (bridge-fallback)', () => {
+  useFakeDate();
+  const ok = [() => Promise.resolve(IN_PROGRESS)];
+
+  it('does not set cancelling, records no bridge_deadline, closes no claim and takes no hop', async () => {
+    const r = advanceRig({ bridged: true, cancel: REFUSE, statuses: ok });
+    await expect(r.advance(pastDeadline())).resolves.toEqual({ settled: false, terminal: null });
+    expect(r.cancels).toEqual(['up-1']);
+    expect(r.writtenStatuses()).toEqual(['in_progress']);
+    expect(r.writes.some((w) => w.patch['errorKind'] === 'bridge_deadline')).toBe(false);
+    expect(r.settled).toEqual([]); // no terminal write, so no claim closed and no hop stamped
+    expect(r.log).not.toContain('settle');
+  });
+
+  it('counts the first cancel the lane issued, refused or not, and only once', async () => {
+    const r = advanceRig({ bridged: true, cancel: REFUSE, statuses: ok });
+    await r.advance(pastDeadline());
+    jest.setSystemTime(T0 + 10_000);
+    await r.advance(pastDeadline());
+    const text = await r.metrics.metricsText();
+    expect(text).toMatch(/polyrouter_bridge_attempt_deadlines_total\{provider="openai-main"\} 1\b/);
+    expect(r.cancels).toHaveLength(1); // the second poll was paused
+  });
+
+  it('an accepted deadline cancel is unchanged: the row is set cancelling', async () => {
+    const r = advanceRig({ bridged: true, statuses: ok });
+    await r.advance(pastDeadline());
+    expect(r.writtenStatuses()).toEqual(['cancelling', 'in_progress']);
+  });
+});
+
+describe('BatchPoller.reconcileSubmission — the adoption site (unit only: OpenRouter echoes no job id)', () => {
+  useFakeDate();
+
+  it('sets the marker on a refusal, so the next advance sends nothing and does not set cancelling', async () => {
+    const r = advanceRig({
+      cancel: REFUSE,
+      statuses: [() => Promise.resolve(IN_PROGRESS)],
+      list: () => Promise.resolve([{ upstreamId: 'up-9', jobId: 'job-1' }]),
+      updateOver: { cancelRequested: true },
+    });
+    // A job whose create outcome was unknown, with a cancel recorded meanwhile, is adopted by id.
+    await r.advance(
+      jobRow({ status: 'submission_unknown', upstreamBatchId: null, cancelRequested: true }),
+    );
+    expect(r.cancels).toEqual(['up-9']);
+    expect(r.redis.live('batch:bridge:cancel-refused:{job-1}')).toBeDefined();
+    // The next occurrence: the row holds the adopted id and the recorded cancel.
+    jest.setSystemTime(T0 + 10_000);
+    await r.advance(requested({ upstreamBatchId: 'up-9' }));
+    expect(r.cancels).toEqual(['up-9']);
+    expect(r.writtenStatuses()).not.toContain('cancelling');
   });
 });

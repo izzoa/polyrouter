@@ -18,6 +18,8 @@ import {
   rateStatus,
   reservationFormula,
   servingEntry,
+  cancelLimitedBatchProvider,
+  reservedCancelLimitedProvider,
   textOnlyBatchProvider,
   walkOrder,
   worstCaseWait,
@@ -293,6 +295,68 @@ describe('textOnlyBatchProvider', () => {
     expect(textOnlyBatchProvider(null)).toBeNull();
     expect(textOnlyBatchProvider(undefined)).toBeNull();
     expect(textOnlyBatchProvider('not a url')).toBeNull();
+  });
+});
+
+describe('cancelLimitedBatchProvider (fix-openrouter-batch-visibility-lag)', () => {
+  it('knows OpenRouter by its host and carries the sentence the dialog shows', () => {
+    for (const url of ['https://openrouter.ai/api/v1', 'https://OPENROUTER.AI/api/v1/']) {
+      const p = cancelLimitedBatchProvider(url);
+      expect(p?.label, url).toBe('OpenRouter');
+      expect(p?.cancelText, url).toContain('turn batch cancellation off');
+    }
+  });
+
+  it('knows no other host, and never throws on a missing or malformed base URL', () => {
+    expect(cancelLimitedBatchProvider('https://api.anthropic.com')).toBeNull();
+    expect(cancelLimitedBatchProvider('https://api.openai.com/v1')).toBeNull();
+    expect(cancelLimitedBatchProvider('https://openrouter.ai.evil.example/v1')).toBeNull();
+    expect(cancelLimitedBatchProvider(null)).toBeNull();
+    expect(cancelLimitedBatchProvider(undefined)).toBeNull();
+    expect(cancelLimitedBatchProvider('not a url')).toBeNull();
+  });
+
+  it('answers null, never undefined, for a host that names an Object property', () => {
+    for (const url of ['http://constructor:8080/v1', 'http://__proto__/v1']) {
+      expect(cancelLimitedBatchProvider(url), url).toBeNull();
+      expect(textOnlyBatchProvider(url), url).toBeNull();
+    }
+  });
+});
+
+describe('reservedCancelLimitedProvider', () => {
+  const providers = [
+    { id: 'p-oai', baseUrl: 'https://api.openai.com/v1' },
+    { id: 'p-or', baseUrl: 'https://openrouter.ai/api/v1' },
+  ];
+  const models = [
+    { id: 'm-oai', providerId: 'p-oai' },
+    { id: 'm-or', providerId: 'p-or' },
+  ] as ModelDto[];
+  const entry = (modelId: string, position: number, mode: 'any' | 'batch'): TierEntryDto =>
+    ({ id: `e${String(position)}`, tierId: 't', modelId, position, mode }) as TierEntryDto;
+
+  it('finds the provider when ANY reserved entry is served by it, not only the serving one', () => {
+    const entries = [entry('m-oai', 0, 'batch'), entry('m-or', 1, 'batch')];
+    expect(reservedCancelLimitedProvider(entries, models, providers)?.label).toBe('OpenRouter');
+  });
+
+  it('does not stop at an earlier entry whose host names an Object property', () => {
+    const odd = [...providers, { id: 'p-odd', baseUrl: 'http://constructor:8080/v1' }];
+    const oddModels = [...models, { id: 'm-odd', providerId: 'p-odd' }] as ModelDto[];
+    const entries = [entry('m-odd', 0, 'batch'), entry('m-or', 1, 'batch')];
+    expect(reservedCancelLimitedProvider(entries, oddModels, odd)?.label).toBe('OpenRouter');
+  });
+
+  it('ignores an entry that is not reserved for batch, and finds none where none is limited', () => {
+    expect(
+      reservedCancelLimitedProvider(
+        [entry('m-oai', 0, 'batch'), entry('m-or', 1, 'any')],
+        models,
+        providers,
+      ),
+    ).toBeNull();
+    expect(reservedCancelLimitedProvider([], models, providers)).toBeNull();
   });
 });
 

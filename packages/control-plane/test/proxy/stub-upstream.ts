@@ -67,6 +67,16 @@ export interface StubUpstream {
    * (`GET /v1/messages/batches/:id`, `GET /api/beta/batches/:id`): the OpenAI knob above never
    * reaches them (add-batch-admission-limits task 10.2). Null is none, and nothing else changes. */
   batchStatusFault: StubFault;
+  /** OpenRouter shape only (fix-openrouter-batch-visibility-lag): a batch created while this is
+   * above 0 is invisible by id for that many ms after its create, every lookup answering the
+   * probed `404`, then visible as normal (a real OpenRouter did this for about four seconds).
+   * The OpenAI and Anthropic shapes never read it. Default 0: no delay, nothing else changes. */
+  visibleAfterMs: number;
+  /** OpenRouter shape only: true makes `POST /api/beta/batches/:id/cancel` answer the probed
+   * `403 Batch cancellation is not enabled for this organization`, BEFORE the by-id existence
+   * check as the probe observed, leaving the batch untouched. Every cancel, refused or not, is
+   * already in `requests` (method POST, path ending `/cancel`). Default false. */
+  cancelRefused: boolean;
   /** The same, for `GET /oai/files/:id/content` (the results read). */
   resultsFault: StubFault;
   /** The same, for `POST /oai/batches/:id/cancel`. */
@@ -391,6 +401,11 @@ export interface StubBatch {
   /** The upstream no longer knows this job (add-batch-bridge): every lookup by id (status,
    * cancel, results, files) is a 404 and the listing omits it. */
   gone?: boolean;
+  /** The upstream has not yet indexed this job (fix-openrouter-batch-visibility-lag): every
+   * lookup by id (status, cancel, results) answers 404 until this epoch-ms instant, then the
+   * job is visible as normal. Set at create from the stub's `visibleAfterMs`; a test may also
+   * assign it. Absent / 0 is visible at once, which is every other suite's behaviour. */
+  visibleAt?: number;
   /** OpenAI file plane: the input file the create referenced, so the batch object names it as a
    * real provider's does (add-batch-admission-limits). Absent for the other shapes. */
   inputFileId?: string;
@@ -568,6 +583,8 @@ interface OpenAiStubState {
   uploadFail: boolean;
   statusFault: StubFault;
   batchStatusFault: StubFault;
+  visibleAfterMs: number;
+  cancelRefused: boolean;
   resultsFault: StubFault;
   cancelFault: StubFault;
   listFault: StubFault;
@@ -817,6 +834,8 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     uploadFail: false,
     statusFault: null,
     batchStatusFault: null,
+    visibleAfterMs: 0,
+    cancelRefused: false,
     resultsFault: null,
     cancelFault: null,
     listFault: null,
@@ -969,6 +988,10 @@ export async function startStubUpstream(): Promise<StubUpstream> {
             requests: items,
             results: null,
             cancel_initiated: false,
+            // OpenRouter shape only: invisible by id until the knob's delay has passed.
+            ...(!isAnthropic && openAi.visibleAfterMs > 0
+              ? { visibleAt: Date.now() + openAi.visibleAfterMs }
+              : {}),
           };
           batches.set(b.id, b);
           // `*createdrop*` → the job exists upstream, but the connection dies before the answer.
@@ -999,7 +1022,21 @@ export async function startStubUpstream(): Promise<StubUpstream> {
           );
         }
         const b = id !== undefined ? batches.get(id) : undefined;
-        if (b === undefined || b.gone === true) {
+        // The probed refusal comes BEFORE the existence check (the one cancel sent inside the
+        // lag was answered 403, not 404) and leaves the batch untouched.
+        if (!isAnthropic && action === 'cancel' && req.method === 'POST' && openAi.cancelRefused) {
+          return json(403, {
+            error: {
+              message: 'Batch cancellation is not enabled for this organization.',
+              code: 403,
+            },
+          });
+        }
+        if (
+          b === undefined ||
+          b.gone === true ||
+          (b.visibleAt !== undefined && b.visibleAt > Date.now())
+        ) {
           return json(
             404,
             isAnthropic
@@ -1280,6 +1317,18 @@ export async function startStubUpstream(): Promise<StubUpstream> {
     },
     set batchStatusFault(fault: StubFault) {
       openAi.batchStatusFault = fault;
+    },
+    get visibleAfterMs() {
+      return openAi.visibleAfterMs;
+    },
+    set visibleAfterMs(ms: number) {
+      openAi.visibleAfterMs = ms;
+    },
+    get cancelRefused() {
+      return openAi.cancelRefused;
+    },
+    set cancelRefused(on: boolean) {
+      openAi.cancelRefused = on;
     },
     get resultsFault() {
       return openAi.resultsFault;

@@ -10,11 +10,14 @@
  * as unknown rather than zero.
  */
 import {
+  BRIDGE_CANCEL_LIMITED_HOSTS,
+  BRIDGE_CANCEL_LIMITED_PROVIDERS,
   BRIDGE_TEXT_ONLY_HOSTS,
   BRIDGE_TEXT_ONLY_PROVIDERS,
   DEFAULT_TIER_KEY,
   batchReservedEntries,
   isWhollyBatchReserved,
+  type BridgeCancelLimitedProvider,
   type BridgeTextOnlyProvider,
 } from '@polyrouter/shared';
 import type { ModelDto, TierDto, TierEntryDto } from './api';
@@ -194,15 +197,52 @@ export function reservationFormula(rates: BridgeRates): ReservationFormula {
 export function textOnlyBatchProvider(
   baseUrl: string | null | undefined,
 ): BridgeTextOnlyProvider | null {
+  const key = ownKey(BRIDGE_TEXT_ONLY_HOSTS, hostOf(baseUrl));
+  return key === undefined ? null : BRIDGE_TEXT_ONLY_PROVIDERS[key];
+}
+
+/** The table's entry for a host, only when the table OWNS that host: a plain object also answers
+ * for `constructor` and `__proto__`, which a hostname can spell. */
+function ownKey<K extends string>(
+  table: Readonly<Record<string, K>>,
+  host: string | null,
+): K | undefined {
+  return host !== null && Object.hasOwn(table, host) ? table[host] : undefined;
+}
+
+/** The host of a provider row's base URL, lower-cased, or null when it is missing or malformed. */
+function hostOf(baseUrl: string | null | undefined): string | null {
   if (baseUrl === null || baseUrl === undefined) return null;
-  let host: string;
   try {
-    host = new URL(baseUrl).hostname.toLowerCase();
+    return new URL(baseUrl).hostname.toLowerCase();
   } catch {
     return null;
   }
-  const key = BRIDGE_TEXT_ONLY_HOSTS[host];
-  return key === undefined ? null : BRIDGE_TEXT_ONLY_PROVIDERS[key];
+}
+
+/** The cancel-limited batch provider a provider row is, or null (fix-openrouter-batch-visibility-
+ * lag). Decided from the base URL's host, through the host list the shared recipes pin to the
+ * server's own provider-family rule. */
+export function cancelLimitedBatchProvider(
+  baseUrl: string | null | undefined,
+): BridgeCancelLimitedProvider | null {
+  const key = ownKey(BRIDGE_CANCEL_LIMITED_HOSTS, hostOf(baseUrl));
+  return key === undefined ? null : BRIDGE_CANCEL_LIMITED_PROVIDERS[key];
+}
+
+/** The cancel-limited provider ANY reserved entry is served by, or null: a later entry is exactly
+ * where a refused deadline cancel matters, so the serving entry alone is not enough. */
+export function reservedCancelLimitedProvider(
+  entries: readonly TierEntryDto[],
+  models: readonly ModelDto[],
+  providers: readonly { id: string; baseUrl?: string | null }[],
+): BridgeCancelLimitedProvider | null {
+  for (const e of walkOrder(entries)) {
+    const providerId = models.find((m) => m.id === e.modelId)?.providerId;
+    const found = cancelLimitedBatchProvider(providers.find((p) => p.id === providerId)?.baseUrl);
+    if (found !== null) return found;
+  }
+  return null;
 }
 
 /** Whether the tier is bridge-ACTIVE: stored `bridge` and wholly reserved. */

@@ -6,6 +6,7 @@ import 'reflect-metadata';
 import { Readable } from 'node:stream';
 import { Logger } from '@nestjs/common';
 import {
+  BatchCancelRefusedError,
   CallCancelledError,
   ProviderError,
   ANTHROPIC_ADMISSION_PROFILE,
@@ -2799,5 +2800,95 @@ describe('the call counter is composed over the observed seam (add-batch-admissi
         await admission.onApplicationShutdown();
       }
     });
+  });
+});
+
+// fix-openrouter-batch-visibility-lag D7 (batch-inference › "A refused cancel leaves the job as it
+// was"): the owner's cancel of a job that holds an upstream id. A refusal is its own typed seam
+// outcome, so it is answered with its own public error and records NOTHING; every other failure of
+// the cancel keeps the mapping it always had. Over a service built without its constructor, and a
+// fake store whose writes are recorded, so "records nothing" is an assertion about the writes.
+describe('BatchService.cancelForOwner and a refused cancel', () => {
+  const ROW = {
+    id: 'job-1',
+    ownerUserId: 'u-1',
+    agentId: AGENT,
+    providerId: 'prov',
+    status: 'in_progress',
+    upstreamBatchId: 'up-1',
+    cancelRequested: false,
+    bridgeEchoUnverified: false,
+    origin: 'bridge',
+  };
+
+  function cancelRig(cancel: () => Promise<void>, over: Record<string, unknown> = {}) {
+    const writes: Array<Record<string, unknown>> = [];
+    const asked: string[] = [];
+    const svc = Object.create(BatchService.prototype) as BatchService;
+    Object.assign(svc, {
+      db: {
+        batchJobs: {
+          findById: (_p: unknown, id: string) =>
+            Promise.resolve(id === 'job-1' ? { ...ROW, ...over } : null),
+          update: (_p: unknown, _id: string, patch: Record<string, unknown>) => {
+            writes.push(patch);
+            return Promise.resolve({ ...ROW, ...over, ...patch });
+          },
+        },
+        providers: { findById: () => Promise.resolve({ id: 'prov', name: 'or' }) },
+      },
+      batchFor: () =>
+        Promise.resolve({
+          cancel: (id: string) => {
+            asked.push(id);
+            return cancel();
+          },
+        }),
+    });
+    return { svc, writes, asked };
+  }
+
+  it('throws the refusal public error and records nothing: no cancel_requested, no cancelling', async () => {
+    const r = cancelRig(() => Promise.reject(new BatchCancelRefusedError(403)));
+    const err = await refusal(r.svc.cancelForOwner(PRINCIPAL, 'job-1'));
+    expect(err).toMatchObject({ status: 403, code: 'batch_cancel_refused' });
+    expect(err.publicMessage).toBe(
+      'the provider does not allow this batch to be cancelled for this account; it keeps running and anything it completes is still charged',
+    );
+    expect(r.asked).toEqual(['up-1']);
+    // The job is unchanged: a bridged row stays answerable to its waiters (an open claim carrying
+    // `cancel_requested` would answer them 502 batch_failed while the provider runs the job on).
+    expect(r.writes).toEqual([]);
+  });
+
+  it('answers the same through the agent-key door', async () => {
+    const r = cancelRig(() => Promise.reject(new BatchCancelRefusedError(403)));
+    const err = await refusal(r.svc.cancel(PRINCIPAL, AGENT, 'job-1'));
+    expect(err).toMatchObject({ status: 403, code: 'batch_cancel_refused' });
+    expect(r.writes).toEqual([]);
+  });
+
+  it('keeps every other failure as it was: a provider fault maps through the provider taxonomy', async () => {
+    const r = cancelRig(() =>
+      Promise.reject(new ProviderError('permission', 'denied', { status: 403 })),
+    );
+    const err = await refusal(r.svc.cancelForOwner(PRINCIPAL, 'job-1'));
+    expect(err).toMatchObject({ status: 403, code: 'upstream_permission' });
+    expect(r.writes).toEqual([]);
+  });
+
+  it('an accepted cancel still records cancelling and cancel_requested', async () => {
+    const r = cancelRig(() => Promise.resolve());
+    const out = await r.svc.cancelForOwner(PRINCIPAL, 'job-1');
+    expect(out.changed).toBe(true);
+    expect(r.writes).toEqual([{ status: 'cancelling', cancelRequested: true }]);
+  });
+
+  it("another tenant's id is batch_not_found with no upstream call", async () => {
+    const r = cancelRig(() => Promise.reject(new BatchCancelRefusedError(403)));
+    const err = await refusal(r.svc.cancelForOwner(PRINCIPAL, 'job-of-someone-else'));
+    expect(err).toMatchObject({ status: 404, code: 'batch_not_found' });
+    expect(r.asked).toEqual([]);
+    expect(r.writes).toEqual([]);
   });
 });

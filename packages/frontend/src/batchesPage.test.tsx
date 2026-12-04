@@ -543,6 +543,30 @@ describe('cancelling is destructive, and behaves like it (7.2)', () => {
     }
   });
 
+  // fix-openrouter-batch-visibility-lag D9: the dashboard answers a refused cancel (batch
+  // cancellation is off for the provider account) with a 409 carrying the fixed message. The page
+  // already renders any server message in place, so this pins that the wording reaches the owner
+  // with no frontend change: the dialog stays open, the job is untouched, nothing is toasted.
+  it('a cancel the provider refuses shows the fixed message in the dialog and leaves the job running', async () => {
+    const message =
+      'the provider does not allow this batch to be cancelled for this account; it keeps running and anything it completes is still charged';
+    const fake = new FakeApiClient({ batchJobs: [job('c5r')] });
+    const h = await mount(fake);
+    vi.spyOn(fake, 'cancelBatch').mockRejectedValueOnce(new ApiError(409, 'Conflict', message));
+    try {
+      const dialog = await openCancel(h, 'c5r');
+      commitOf(dialog).click();
+      await flush();
+      expect(h.host.querySelector('.confirm-card')).toBe(dialog);
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(message);
+      expect(commitOf(dialog).disabled).toBe(false);
+      expect(rowFor(h.host, 'c5r').textContent).toContain('In progress');
+      expect(h.store.state.toast).toBeNull();
+    } finally {
+      h.dispose();
+    }
+  });
+
   // A review asked for the dialog to stay open when the reload after an accepted cancel fails.
   // It closes: the destructive request succeeded (ADDED "the dialog closes once the request
   // succeeds"), so an alert reading "Cancel batch failed" would report a failure that did not

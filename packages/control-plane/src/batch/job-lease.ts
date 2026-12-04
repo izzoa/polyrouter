@@ -33,6 +33,19 @@ export const jobLeaseKey = (jobId: string): string => `batch:bridge:lease:{${job
 export const deadlineCountedKey = (jobId: string): string =>
   `batch:bridge:deadline-counted:{${jobId}}`;
 
+/**
+ * The marker that the poller's cancel for a job was refused (fix-openrouter-batch-visibility-lag
+ * D8): set `NX` with `CANCEL_REFUSED_PAUSE_MS` when the seam reports a refusal, checked before every
+ * poller cancel. It holds the job id only (invariants 8 and 10); an owner's cancel never reads it.
+ * Hash-tagged on the job id like the keys above, so it maps to one Redis Cluster slot.
+ */
+export const cancelRefusedKey = (jobId: string): string => `batch:bridge:cancel-refused:{${jobId}}`;
+
+/** How long a refused poller cancel is not re-sent: long enough that a job polled every 10 or 15
+ * seconds costs about one refused call per 15 minutes instead of one per poll, short enough that an
+ * organization that switches batch cancellation on is used within a quarter of an hour. */
+export const CANCEL_REFUSED_PAUSE_MS = 15 * 60_000;
+
 /** A lease held on one job: hand it back with `release()`. */
 export interface JobLease {
   release(): Promise<void>;

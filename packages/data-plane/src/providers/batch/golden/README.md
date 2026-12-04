@@ -13,7 +13,8 @@ Hand-authored to the published documentation as of 2026-09:
   `requests[]`, `endpoint`/`model` serialized before `requests`, results inlined
   on the GET of a completed batch, list with `first_id`/`last_id`/`has_more`,
   30-day artifact retention). The cancel route is inferred from the object's
-  OpenAI-compatible conventions and pinned only through the stub.
+  OpenAI-compatible conventions and pinned through the stub; the one live
+  observation of it is a refusal (`openrouter/cancel-refused.json`, below).
 - `anthropic/` — the Message Batches API reference (`/v1/messages/batches`,
   `requests[{custom_id, params}]`, `processing_status` in
   `in_progress | canceling | ended`, five-way `request_counts`, JSONL results,
@@ -36,6 +37,12 @@ usage carries the `cache_creation` TTL split, pinning that the outcome's usage k
 part (`cacheWrite1hTokens`). The failure shapes (an `errored` result, a non-2xx line, an error
 object, a 2xx line whose body cannot be read, and a line with neither a `response` nor an `error`)
 are pinned inline in each adapter's spec, with the `reportedFailed` mark settlement bills by.
+
+`openrouter/cancel-refused.json` is the one live response here: the `403` OpenRouter answered to
+`POST /api/beta/batches/{id}/cancel` on 2026-12-03 for an organization with batch cancellation
+switched off (probe P-F1, `Plans/bridge-research/live-probes-2026-12-03.md`), scrubbed to the
+status and the error object (no ids, headers or credentials). It pins that the seam reports it as
+a `BatchCancelRefusedError` by status, whatever the message says (fix-openrouter-batch-visibility-lag).
 
 No live keys or account data are embedded. `retrieve-ended.json` deliberately
 carries a foreign `results_url` to pin that the adapter reads results from the

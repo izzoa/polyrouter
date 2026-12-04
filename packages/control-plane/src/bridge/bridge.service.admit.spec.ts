@@ -59,6 +59,7 @@ const TEXT_ONLY: BatchLimits = {
   completionWindowMs: 86_400_000,
   textOnly: true,
   cacheLevers: { ttl: false, cacheKey: false },
+  idVisibilityLagMs: 0,
 } as unknown as BatchLimits;
 const MULTIMODAL: BatchLimits = { ...TEXT_ONLY, textOnly: false } as unknown as BatchLimits;
 

@@ -39,6 +39,7 @@ import {
   eventually,
   jobOf,
   jobsOf,
+  pastVisibilityGrace,
   post,
   rawCall,
   runtime,
@@ -298,9 +299,10 @@ describe('bridged claim windows, drain hint and clamp (add-batch-bridge task 8.1
       },
       {
         name: 'an upstream that no longer knows the job inside its window (submit_lost)',
-        drive: ({ upstream }) => {
+        drive: async ({ job, upstream }) => {
+          // OpenRouter-shaped: back-dated past the visibility grace, inside the window.
+          await pastVisibilityGrace(h, job.id);
           upstream.gone = true;
-          return Promise.resolve();
         },
         status: 'failed',
         errorKind: 'submit_lost',

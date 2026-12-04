@@ -155,6 +155,39 @@ describe('dashboard batch surface — Phase B §4 (add-batch-inference)', () => 
     expect((await h.port.batchJobs.findById(owner.principal, id))!.cancelRequested).toBe(true);
   });
 
+  it('a cancel the provider refuses is a 409 with a fixed message, records nothing, and another tenant’s id is still a 404 (fix-openrouter-batch-visibility-lag task 7.6)', async () => {
+    const id = (await submit(owner, [item('rf1')])).body.id as string;
+    const upstream = h.stub.batches.get(
+      (await h.port.batchJobs.findById(owner.principal, id))!.upstreamBatchId!,
+    )!;
+    const before = (await h.port.batchJobs.findById(owner.principal, id))!;
+    h.stub.cancelRefused = true;
+    try {
+      const refused = await request(server)
+        .post(`/api/batches/${id}/cancel`)
+        .set('x-test-user', owner.userId);
+      expect(refused.status).toBe(409);
+      expect(refused.body.message).toMatch(/does not allow this batch to be cancelled/);
+      // The text names no upstream words: it is fixed, whatever the provider said.
+      expect(JSON.stringify(refused.body)).not.toMatch(/organization|not enabled/i);
+
+      const after = (await h.port.batchJobs.findById(owner.principal, id))!;
+      expect(after.cancelRequested).toBe(false);
+      expect(after.status).toBe(before.status);
+      expect(upstream.cancel_initiated).toBe(false);
+
+      // Another tenant's id is a 404 and sends nothing upstream.
+      const sent = h.stub.requests.length;
+      const foreign = await request(server)
+        .post(`/api/batches/${id}/cancel`)
+        .set('x-test-user', other.userId);
+      expect(foreign.status).toBe(404);
+      expect(h.stub.requests.length).toBe(sent);
+    } finally {
+      h.stub.cancelRefused = false;
+    }
+  });
+
   it('shows a bridged job with its origin and claimOpen and no claim column, and an api job reads claimOpen false', async () => {
     const t = await bridgeTenant(h, userIds, 'dash-bridged');
     const stranger = await bridgeTenant(h, userIds, 'dash-bridged-stranger');

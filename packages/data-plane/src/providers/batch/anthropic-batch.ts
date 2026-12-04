@@ -229,6 +229,9 @@ export const createAnthropicBatchAdapter: BatchFactory = (t) => {
       cacheLevers: ANTHROPIC_CACHE_LEVERS,
       // Every batch call, not only the create, counts against Anthropic's request limit.
       admission: ANTHROPIC_ADMISSION_PROFILE,
+      // Not probed (no API key was available on 2026-12-03): 0 states no lag is known, not that
+      // none exists. A lag found by the owed probe is a one-line change here.
+      idVisibilityLagMs: 0,
     },
 
     async submit(input, ctx) {

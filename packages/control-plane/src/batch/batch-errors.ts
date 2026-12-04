@@ -18,7 +18,8 @@ export type BatchErrorKind =
   | 'batch_unbounded'
   | 'batch_not_found'
   | 'batch_not_ready'
-  | 'batch_results_expired';
+  | 'batch_results_expired'
+  | 'batch_cancel_refused';
 
 interface Mapped {
   readonly status: number;
@@ -73,6 +74,19 @@ export const BATCH_ERROR_MAP: Readonly<Record<BatchErrorKind, Mapped>> = {
     status: 410,
     message: 'batch results are no longer available upstream',
     type: 'invalid_request_error',
+  },
+  // A cancel the provider refuses (OpenRouter answers 403 where an organization has batch
+  // cancellation off; fix-openrouter-batch-visibility-lag D9). Its own kind, not
+  // `upstream_permission` ("model or region"), because the cause is the account's setting, and
+  // `permission_error` stays its type. The Anthropic envelope drops `code`, so the status and
+  // message must be unique among the 403 kinds: the surface spec pins that. The message names no
+  // provider, model, tier or job, and says what the owner needs to know: the batch keeps running
+  // and what it completes is still charged.
+  batch_cancel_refused: {
+    status: 403,
+    message:
+      'the provider does not allow this batch to be cancelled for this account; it keeps running and anything it completes is still charged',
+    type: 'permission_error',
   },
 };
 

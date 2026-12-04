@@ -402,6 +402,8 @@ export const createOpenAiBatchAdapter: BatchFactory = (t) => {
       cacheLevers: OPENAI_CACHE_LEVERS,
       // The limits this family has, as a static profile; the control plane's knobs supply the caps.
       admission: OPENAI_ADMISSION_PROFILE,
+      // No post-create lag was seen on OpenAI's batch API: a not-found on a job it accepted is real.
+      idVisibilityLagMs: 0,
     },
 
     async submit(input, ctx) {

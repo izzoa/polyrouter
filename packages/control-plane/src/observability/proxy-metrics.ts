@@ -292,7 +292,7 @@ export class ProxyMetrics {
   });
   private readonly bridgeAttemptDeadlines = new Counter({
     name: 'polyrouter_bridge_attempt_deadlines_total',
-    help: 'Bridged attempts cancelled at their deadline, once per attempt',
+    help: 'Bridged attempts whose deadline cancel was requested, once per attempt, whether or not the provider accepted it',
     labelNames: ['provider'] as const,
     registers: [this.registry],
   });

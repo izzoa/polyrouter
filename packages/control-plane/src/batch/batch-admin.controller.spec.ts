@@ -2,12 +2,13 @@
 // match-adopted upstream id until its echo verifies, and reports whether its agent's retries still
 // reach it, deriving the last from the row alone. Over a fake port: nothing here touches a database.
 import 'reflect-metadata';
-import { Logger } from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import type { BatchJobRow, BridgeJobCharge } from '@polyrouter/shared/server';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { BatchAdminController, BatchesQueryDto } from './batch-admin.controller';
 import { BatchService } from './batch.service';
+import { BATCH_ERROR_MAP, batchError } from './batch-errors';
 
 const PRINCIPAL = { kind: 'user', userId: 'u-1', orgId: null } as never;
 const AT = new Date('2026-11-26T00:00:00.000Z');
@@ -445,5 +446,40 @@ describe('the origin filter (add-bridge-dashboard task 3.5)', () => {
       ['list', PRINCIPAL, { limit: 25 }],
       ['listActive', PRINCIPAL, {}],
     ]);
+  });
+});
+
+// fix-openrouter-batch-visibility-lag D9 (analytics-api › "A refused dashboard cancel is a
+// readable conflict"): the dashboard route maps the refusal to a `409` carrying the fixed
+// message, keeps its `404`, and rethrows every other error as before.
+describe('POST /api/batches/:id/cancel and a refused cancel', () => {
+  const controllerCancelling = (outcome: () => Promise<unknown>): BatchAdminController =>
+    new BatchAdminController({ cancelForOwner: outcome } as never, {} as never);
+
+  it('answers 409 with the fixed public message for batch_cancel_refused', async () => {
+    const controller = controllerCancelling(() =>
+      Promise.reject(batchError('batch_cancel_refused')),
+    );
+    const err: unknown = await controller.cancel(PRINCIPAL, 'job-1', {}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect((err as ConflictException).getStatus()).toBe(409);
+    expect((err as ConflictException).message).toBe(BATCH_ERROR_MAP.batch_cancel_refused.message);
+  });
+
+  it('keeps a not-found as a 404 (another tenant’s job reads the same)', async () => {
+    const controller = controllerCancelling(() => Promise.reject(batchError('batch_not_found')));
+    const err: unknown = await controller.cancel(PRINCIPAL, 'job-1', {}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NotFoundException);
+    expect((err as NotFoundException).message).toBe('batch not found');
+  });
+
+  it('rethrows every other error as it was', async () => {
+    const other = batchError('batch_not_ready');
+    const controller = controllerCancelling(() => Promise.reject(other));
+    await expect(controller.cancel(PRINCIPAL, 'job-1', {})).rejects.toBe(other);
+    const plain = new Error('boom');
+    await expect(
+      controllerCancelling(() => Promise.reject(plain)).cancel(PRINCIPAL, 'job-1', {}),
+    ).rejects.toBe(plain);
   });
 });

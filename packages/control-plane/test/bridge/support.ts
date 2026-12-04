@@ -237,6 +237,20 @@ export async function backdate(h: BatchHarness, id: string, ms: number): Promise
   );
 }
 
+/** How far `pastVisibilityGrace` back-dates a job: past an OpenRouter job's visibility grace
+ * (`submitted_at` + the create timeout, at least 120 s, + the seam's 60 s lag, so about 3 minutes
+ * with the defaults) and far inside its 24 h completion window. */
+export const PAST_VISIBILITY_GRACE_MS = 30 * 60_000;
+
+/** Back-dates a job past the visibility grace of an OpenRouter-shaped seam (fix-openrouter-batch-
+ * visibility-lag), so an upstream that answers not-found for it is evidence of absence again.
+ * Call it BEFORE setting the stub's `gone` flag on a non-terminal job whose test expects a prompt
+ * `submit_lost`: inside the grace the same 404 would leave the job reserved and polled. OpenAI
+ * and Anthropic shapes declare no lag, so they never need it. */
+export async function pastVisibilityGrace(h: BatchHarness, id: string): Promise<void> {
+  await backdate(h, id, PAST_VISIBILITY_GRACE_MS);
+}
+
 /** Polls until `check` holds, or fails: for an assertion on a write that lands after the HTTP
  * answer (a detached create persisting its id). */
 export async function eventually<T>(

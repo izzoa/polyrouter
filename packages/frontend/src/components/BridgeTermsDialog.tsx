@@ -6,6 +6,7 @@ import {
   formatHours,
   rateStatus,
   reservationFormula,
+  reservedCancelLimitedProvider,
   servingEntry,
   textOnlyBatchProvider,
   walkOrder,
@@ -108,6 +109,9 @@ export function BridgeTermsDialog(props: {
     const providerId = s === null ? undefined : modelOf(s)?.providerId;
     return textOnlyBatchProvider(props.providers.find((p) => p.id === providerId)?.baseUrl);
   };
+  /** Any reserved entry's provider, when an organization there can have cancellation turned off. */
+  const cancelLimited = () =>
+    reservedCancelLimitedProvider(props.entries, props.models, props.providers);
   const breakEven = () => breakEvenShare(rates());
   const formula = () => reservationFormula(rates());
 
@@ -206,6 +210,13 @@ export function BridgeTermsDialog(props: {
               {(p) => (
                 <li data-testid="bridge-term" data-term="text-only">
                   {p().imageText} {p().toolCallsText}
+                </li>
+              )}
+            </Show>
+            <Show when={cancelLimited()}>
+              {(p) => (
+                <li data-testid="bridge-term" data-term="cancel-limit">
+                  {p().cancelText}
                 </li>
               )}
             </Show>

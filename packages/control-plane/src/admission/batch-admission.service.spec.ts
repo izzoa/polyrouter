@@ -9,6 +9,7 @@
 import { Logger } from '@nestjs/common';
 import {
   ANTHROPIC_ADMISSION_PROFILE,
+  BatchCancelRefusedError,
   OPENAI_ADMISSION_PROFILE,
   OPENROUTER_ADMISSION_PROFILE,
   type BatchAdapter,
@@ -1363,6 +1364,7 @@ describe('BatchAdmission.countCalls: note every call, gate none', () => {
         echoesJobId: false,
         cacheLevers: { ttl: true, cacheKey: false },
         admission: profile,
+        idVisibilityLagMs: 0,
       },
       submit: jest.fn(() => Promise.resolve({ upstreamId: 'up-1' })),
       status: jest.fn(() => Promise.resolve({ status: 'in_progress' })),
@@ -1430,6 +1432,23 @@ describe('BatchAdmission.countCalls: note every call, gate none', () => {
     await counted.submit({} as never);
     expect(noteCalls(conn)).toHaveLength(4);
     expect(conn.calls).toHaveLength(4);
+  });
+
+  it('hands a refused cancel to the caller as the very instance it was, and still counts the call (fix-openrouter-batch-visibility-lag)', async () => {
+    const { svc, conn } = make();
+    const batch = seam(ANTHROPIC_ADMISSION_PROFILE);
+    const refusal = new BatchCancelRefusedError(403);
+    batch.cancel.mockRejectedValueOnce(refusal as never);
+    const counted = svc.countCalls(batch, REF);
+    await expect(counted.cancel('up-1')).rejects.toBe(refusal);
+    // A refused cancel still reached the provider's endpoint, so it is one counted call.
+    expect(noteCalls(conn)).toHaveLength(1);
+    // OpenRouter's real profile does not count every call: its seam comes back unwrapped, so the
+    // refusal reaches the caller with no wrapper in between.
+    const or = seam(OPENROUTER_ADMISSION_PROFILE);
+    expect(
+      make({ BATCH_ADMISSION_OPENROUTER_REQUESTS_PER_MINUTE: '60' }).svc.countCalls(or, REF),
+    ).toBe(or);
   });
 
   it('hands the note the requests key, a fresh nonce each time, the window and the key lifetime', async () => {

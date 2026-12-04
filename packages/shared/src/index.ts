@@ -76,6 +76,8 @@ export {
 } from './harness';
 export type { HarnessType } from './harness';
 export {
+  BRIDGE_CANCEL_LIMITED_HOSTS,
+  BRIDGE_CANCEL_LIMITED_PROVIDERS,
   BRIDGE_CLIENT_CONTRACT,
   BRIDGE_CODEX_NOTE,
   BRIDGE_CONTRACT_KEY,
@@ -89,6 +91,7 @@ export {
   bridgeSettingText,
 } from './bridge-recipes';
 export type {
+  BridgeCancelLimitedProvider,
   BridgeClientContract,
   BridgeRecipe,
   BridgeRecipeGroup,

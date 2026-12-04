@@ -103,6 +103,7 @@ import {
   holdReservations,
   jobOf,
   jobsOf,
+  pastVisibilityGrace,
   post as bridgePost,
   rawCall,
   runtime as bridgeDefaults,
@@ -877,6 +878,8 @@ describe('walk series e2e (add-bridge-fallback task 11.1)', () => {
     );
     await expectOneHop('m-lost', 'lost', two, async (t, first) => {
       const row = await jobOf(h, t, await first());
+      // OpenRouter-shaped first entry: back-dated past the visibility grace before it is forgotten.
+      await pastVisibilityGrace(h, row.id);
       h.stub.batches.get(row.upstreamBatchId!)!.gone = true;
       await untilTerminal(h, t, row.id);
     });

@@ -3,7 +3,14 @@
 // so the lease's contract is proven without a server: one holder at a time, a holder never
 // releases its successor's lease, the key is hash-tagged on the job id, and a Redis that cannot
 // answer means no lease.
-import { JobLeases, JOB_LEASE_TTL_MS, jobLeaseKey } from './job-lease';
+import {
+  CANCEL_REFUSED_PAUSE_MS,
+  JobLeases,
+  JOB_LEASE_TTL_MS,
+  cancelRefusedKey,
+  deadlineCountedKey,
+  jobLeaseKey,
+} from './job-lease';
 
 function fakeRedis(opts: { failSet?: boolean; failEval?: boolean } = {}) {
   const store = new Map<string, { value: string; expiresAt: number }>();
@@ -102,5 +109,21 @@ describe('JobLeases', () => {
     const lease = await new JobLeases(flaky.redis).acquire('job-1');
     expect(lease).not.toBeNull();
     await expect(lease!.release()).resolves.toBeUndefined();
+  });
+});
+
+// fix-openrouter-batch-visibility-lag D8: the per-job marker of a refused poller cancel.
+describe('cancelRefusedKey', () => {
+  it('is hash-tagged on the job id, so it maps to one Redis Cluster slot, and holds the id only', () => {
+    expect(cancelRefusedKey('job-1')).toBe('batch:bridge:cancel-refused:{job-1}');
+  });
+
+  it('is its own key: not the lease and not the deadline-counted marker', () => {
+    const keys = [cancelRefusedKey('job-1'), jobLeaseKey('job-1'), deadlineCountedKey('job-1')];
+    expect(new Set(keys).size).toBe(3);
+  });
+
+  it('pauses for 15 minutes', () => {
+    expect(CANCEL_REFUSED_PAUSE_MS).toBe(900_000);
   });
 });

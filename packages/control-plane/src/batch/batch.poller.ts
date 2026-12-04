@@ -7,6 +7,7 @@ import {
   type OnApplicationShutdown,
 } from '@nestjs/common';
 import {
+  BatchCancelRefusedError,
   BatchUpstreamNotFoundError,
   CallCancelledError,
   ProviderError,
@@ -64,7 +65,14 @@ import { BRIDGE_WAKE_BUS, type BridgeWakeBus } from './bridge-wake.bus';
 import { bridgedOutcomeOf } from './bridged-outcome';
 import { billedEstimateMicros, turnParentFields, type TurnParentSource } from './bridged-turn';
 import { bridgedErrorKind, clampBridgedCounts } from './bridged-writes';
-import { JobLeases, deadlineCountedKey, type JobLease } from './job-lease';
+import {
+  CANCEL_REFUSED_PAUSE_MS,
+  JobLeases,
+  cancelRefusedKey,
+  deadlineCountedKey,
+  type JobLease,
+} from './job-lease';
+import { insideVisibilityGrace } from './visibility-grace';
 import { BATCH_UPSTREAM_RUNTIME, type BatchUpstreamRuntime } from './upstream.config';
 
 const QUEUE_NAME = 'batch-poll';
@@ -680,14 +688,19 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     // bridged id adopted by match whose echo has not verified: it may be a stranger's batch, so
     // no upstream cancel is sent for it by any door (add-batch-bridge D10).
     if (row.cancelRequested && status !== 'cancelling' && !row.bridgeEchoUnverified) {
-      await this.tryCancel(batch, row.upstreamBatchId);
-      const moved = await this.db.batchJobs.update(
-        principal,
-        row.id,
-        { status: 'cancelling' },
-        { whenStatusIn: ['validating', 'in_progress', 'finalizing'] },
-      );
-      if (moved !== null) this.publish(principal, moved);
+      // The row is set `cancelling` only once the upstream took the cancel. A refused one (the
+      // provider has cancellation off for the account) or one paused after a refusal leaves the
+      // row exactly as it was: the job is not cancelling, and ends as the provider ends it
+      // (fix-openrouter-batch-visibility-lag D7).
+      if ((await this.tryCancel(batch, row.id, row.upstreamBatchId)) === 'sent') {
+        const moved = await this.db.batchJobs.update(
+          principal,
+          row.id,
+          { status: 'cancelling' },
+          { whenStatusIn: ['validating', 'in_progress', 'finalizing'] },
+        );
+        if (moved !== null) this.publish(principal, moved);
+      }
     }
     // add-bridge-fallback (D8): an attempt past its deadline is cancelled upstream, again on every
     // poll until it is terminal, because a poll that reports it in progress resets its status. It
@@ -701,15 +714,21 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       !row.bridgeEchoUnverified &&
       deadlineReached(row, new Date())
     ) {
-      await this.tryCancel(batch, row.upstreamBatchId);
+      const outcome = await this.tryCancel(batch, row.id, row.upstreamBatchId);
+      // Counts the first cancel the lane ISSUED, accepted or not (the series says "requested").
       await this.countDeadlineCancel(row.id, provider.name);
-      const moved = await this.db.batchJobs.update(
-        principal,
-        row.id,
-        { status: 'cancelling' },
-        { whenStatusIn: ['validating', 'in_progress', 'finalizing'] },
-      );
-      if (moved !== null) this.publish(principal, moved);
+      // A refused cancel leaves the attempt to the provider: the row is not set `cancelling`, no
+      // `bridge_deadline` is recorded and no hop is taken, so the turn waits for the provider's own
+      // end and a result it completes is still delivered (fix-openrouter-batch-visibility-lag D7).
+      if (outcome === 'sent') {
+        const moved = await this.db.batchJobs.update(
+          principal,
+          row.id,
+          { status: 'cancelling' },
+          { whenStatusIn: ['validating', 'in_progress', 'finalizing'] },
+        );
+        if (moved !== null) this.publish(principal, moved);
+      }
     }
 
     let view: BatchStatusView;
@@ -717,9 +736,18 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
       view = await batch.status(row.upstreamBatchId);
     } catch (err) {
       if (err instanceof BatchUpstreamNotFoundError) {
-        // The upstream no longer knows it. Past the local window that IS the
-        // confirmation the expiry rule waits for; before it, the job was never
-        // really created and is provably lost.
+        // A job the upstream has only just accepted can be invisible by id for a short while (the
+        // seam declares how long: OpenRouter's is a `404` for about four seconds after the create).
+        // Inside that grace the not-found is not evidence of anything: the job stays as it is,
+        // reserved and polled again, with no terminal write, hop or outcome row
+        // (fix-openrouter-batch-visibility-lag D1).
+        if (this.notYetVisible(row, provider, batch)) {
+          this.logger.log(`batch ${row.id}: not found inside the visibility grace, read again`);
+          return { settled: false, terminal: null };
+        }
+        // From the grace's end on the upstream's `404` is its own word: past the local window it IS
+        // the confirmation the expiry rule waits for; before it, the job was never really created
+        // and is provably lost.
         return this.expiredOrLost(principal, row, provider, batch);
       }
       throw err;
@@ -782,7 +810,7 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
         this.logger.log(`batch ${row.id}: adopted upstream id after reconciliation`);
         this.publish(principal, adopted);
         // A cancel recorded while the id was unknown applies the moment it is adopted.
-        if (adopted.cancelRequested) await this.tryCancel(batch, found.upstreamId);
+        if (adopted.cancelRequested) await this.tryCancel(batch, row.id, found.upstreamId);
       }
       return { settled: false, terminal: null };
     }
@@ -1402,8 +1430,28 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     this.wake.publish({ jobId: done.id, kind: 'finished' });
   }
 
-  /** The upstream cannot find the job: past its local window that confirms
-   * expiry; before it, the create never really landed. */
+  /**
+   * Whether a not-found status read of this job is still inside its seam's visibility grace
+   * (design D1, D2): `submitted_at` plus the provider's create timeout plus the lag the seam
+   * declares. The grace never reaches past the job's own window: a not-found at or after the
+   * window's end plus margin is the expiry confirmation, so the grace delays nothing there. A seam
+   * that declares no lag (or a fake that omits it) is never inside one.
+   */
+  private notYetVisible(row: BatchJobRow, provider: ProviderRow, batch: BatchAdapter): boolean {
+    const now = Date.now();
+    if (now >= row.submittedAt.getTime() + row.completionWindowMs + this.cfg.windowMarginMs) {
+      return false;
+    }
+    return insideVisibilityGrace(
+      now,
+      row.submittedAt,
+      this.batches.createTimeoutMs(provider),
+      batch.limits.idVisibilityLagMs,
+    );
+  }
+
+  /** The upstream cannot find the job, and it is past its visibility grace (`notYetVisible`): past
+   * its local window that confirms expiry; before it, the create never really landed. */
   private async expiredOrLost(
     principal: Principal,
     row: BatchJobRow,
@@ -1443,15 +1491,71 @@ export class BatchPoller implements OnApplicationBootstrap, OnApplicationShutdow
     }
   }
 
-  /** Best-effort upstream cancel: a failure here never blocks the sweep — the
-   * next occurrence retries, and the job's own status is the record. */
-  private async tryCancel(batch: BatchAdapter, upstreamId: string): Promise<void> {
+  /**
+   * Best-effort upstream cancel: a failure here never blocks the sweep — the next occurrence
+   * retries, and the job's own status is the record. It says what came of it, because only a cancel
+   * the upstream took moves a row to `cancelling` (fix-openrouter-batch-visibility-lag D7, D8):
+   *
+   * - `sent`: the cancel went out and the upstream did not refuse it. A not-found, a transient
+   *   `ProviderError` or a cancelled call count as sent, as they always did.
+   * - `refused`: the seam reported the provider's refusal (`BatchCancelRefusedError`: batch
+   *   cancellation is off for the account). A Redis marker pauses further cancels for the job.
+   * - `paused`: a refusal was recorded within `CANCEL_REFUSED_PAUSE_MS`; no upstream call is made.
+   *
+   * Anything else still rethrows, as before.
+   */
+  private async tryCancel(
+    batch: BatchAdapter,
+    jobId: string,
+    upstreamId: string,
+  ): Promise<'sent' | 'refused' | 'paused'> {
+    if (await this.cancelPaused(jobId)) return 'paused';
     try {
       await batch.cancel(upstreamId);
+      return 'sent';
     } catch (err) {
-      if (err instanceof BatchUpstreamNotFoundError) return;
-      if (err instanceof ProviderError || err instanceof CallCancelledError) return;
+      if (err instanceof BatchCancelRefusedError) {
+        await this.pauseCancels(jobId);
+        return 'refused';
+      }
+      if (err instanceof BatchUpstreamNotFoundError) return 'sent';
+      if (err instanceof ProviderError || err instanceof CallCancelledError) return 'sent';
       throw err;
+    }
+  }
+
+  /** Whether a refused cancel for this job is still inside its pause. A Redis that cannot answer
+   * says no and the poll sends as it did before the marker existed (invariant 11): the marker is a
+   * courtesy to the provider, never a gate on a poll. Logged by job id and error class only. */
+  private async cancelPaused(jobId: string): Promise<boolean> {
+    try {
+      return (await this.producerConn.exists(cancelRefusedKey(jobId))) > 0;
+    } catch (err) {
+      this.logger.warn(`batch ${jobId}: cancel pause not read, sending: error=${errorClass(err)}`);
+      return false;
+    }
+  }
+
+  /** Records that the provider refused this job's cancel: one marker per job, atomic across
+   * instances (`SET NX`, invariant 10), holding the job id and nothing of the response (invariant
+   * 8). One log line, by job id only, is how an operator sees it. A failure to set it is logged and
+   * swallowed: the next poll sends again, which is today's behaviour. */
+  private async pauseCancels(jobId: string): Promise<void> {
+    try {
+      const first = await this.producerConn.set(
+        cancelRefusedKey(jobId),
+        jobId,
+        'PX',
+        CANCEL_REFUSED_PAUSE_MS,
+        'NX',
+      );
+      if (first === 'OK') {
+        this.logger.log(
+          `batch ${jobId}: the provider refused the cancel; not re-sent for ${String(CANCEL_REFUSED_PAUSE_MS / 60_000)} minutes`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(`batch ${jobId}: cancel refusal not recorded: error=${errorClass(err)}`);
     }
   }
 

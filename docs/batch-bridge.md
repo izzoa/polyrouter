@@ -52,7 +52,9 @@ wait that did not name a bridged tier.
    the wait, that retries attach to the same job, that only agents marked bridge-ready can start
    one, which entry serves first and how a failed or stuck attempt falls through to the others
    (each hop a full-price new job, with the worst-case wait), any provider limit (OpenRouter's
-   batch API takes text only, and tool calls through it are not verified yet), the batch-rate
+   batch API takes text only, and tool calls through it are not verified yet; an OpenRouter
+   organization can also have batch cancellation turned off, so a deadline cannot cut its
+   attempt), the batch-rate
    status of each entry, the break-even cache-read share, the per-turn budget reservation, and
    that bridged requests are never body-captured. The dialog also has the per-attempt deadline,
    **Cancel an attempt after (hours)**, 3 by default. Afterwards the tier's card shows the stored
@@ -401,7 +403,7 @@ Two clocks bound a turn.
   the card, or `bridgeAttemptDeadlineMs` on `PATCH /api/routing/tiers/:id`. The default is 3 hours
   (`10800000`). It accepts 10 minutes to 24 hours (a `400` outside that), and no more than
   `BRIDGE_TURN_TOTAL_MS` (a `422`). An attempt that has a later entry to fall through to is
-  cancelled at the provider when it passes. Every tier read returns the value, with the instance's
+  asked to cancel at the provider when it passes. Every tier read returns the value, with the instance's
   total as a read-only `bridgeTurnTotalMs`.
 - **For the whole turn**, `BRIDGE_TURN_TOTAL_MS`: 24 hours by default, counted from the first job's
   submission. The last attempt, with no later entry, runs until then.
@@ -415,8 +417,20 @@ state** before moving on, so a cancel that is slow or has no effect delays the t
 times instead of buying a second job. OpenAI documents that a batch can stay `cancelling` for
 [up to 10 minutes](https://developers.openai.com/api/reference/resources/batches/methods/cancel).
 [Anthropic states no bound](https://platform.claude.com/docs/en/build-with-claude/batch-processing).
-For OpenRouter it is unverified, whether its cancel route works included. polyrouter assumes no
-figure for any of them.
+For OpenRouter it is unverified how long a cancel takes. polyrouter assumes no figure for any of
+them.
+
+**OpenRouter can refuse the cancel altogether.** An organization can have batch cancellation
+turned off, and the 2026-12-03 live probe saw `403 Batch cancellation is not enabled for this
+organization` on the account it used; the batch then ran to completion and was billed. polyrouter
+reads that refusal as what it is: the attempt is **not** marked cancelling, no `bridge_deadline`
+is recorded, and no second job is bought. The turn keeps waiting for OpenRouter's own end, which can
+be later than the deadline (OpenRouter can queue a batch for about three days), the attempt is
+charged for what it completes, a result that arrives is delivered, and the next entry is tried
+only if the attempt then fails. A refused cancel is not sent again for 15 minutes, so a refusing
+provider is not asked every poll. The owner who cancels such a job gets
+`403 permission_error` with the code `batch_cancel_refused` on `/v1` and `409` in the dashboard,
+and nothing is recorded; the job keeps running and anything it completes is still charged.
 
 **A result that beats the cancel is delivered**: it is billed, recorded and sent to the agent, and
 nothing else is tried. An attempt cancelled with no result is recorded as `bridge_deadline`, not
@@ -428,8 +442,8 @@ is cut at the turn's deadline, the agent gets `504 batch_expired`.
 `x-polyrouter-batch-id` names the turn's **first** job on every answer, and that id read through
 `GET /v1/batches/:id` shows that one job, not the later ones. The Batches page lists each attempt
 as its own job, and the dashboard API's `GET /api/batches?turnId=<id>` returns a turn's attempts.
-Cancelling the current attempt ends the turn; cancelling an attempt that has already ended changes
-nothing.
+Cancelling the current attempt ends the turn where the provider accepts a cancel; cancelling an
+attempt that has already ended changes nothing.
 
 ## Turning it off, editing the chain, deleting the tier
 
@@ -975,7 +989,8 @@ All series carry no id, key, tier or digest.
   nothing delivered, which is paid work nobody received.
 - `polyrouter_bridge_hops_total{trigger}`: one count per hop, by what happened to the attempt left:
   `rejected`, `failed`, `expired`, `item_error`, `deadline`, `missing` or `lost`.
-- `polyrouter_bridge_attempt_deadlines_total{provider}`: attempts cancelled at their deadline.
+- `polyrouter_bridge_attempt_deadlines_total{provider}`: attempts whose deadline cancel was
+  requested, once per attempt, whether or not the provider accepted it.
 - `polyrouter_bridge_turns_total{outcome}`: one count per ended turn: `delivered`, `cancelled`, or
   one of the reasons of `bridge_failed`.
 - `polyrouter_bridge_hop_wait_seconds`: how long a turn was due for a hop before one was taken, on

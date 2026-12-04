@@ -69,7 +69,7 @@ function rig(opts: {
       batchFor: (_p, provider) => {
         if (provider.id === opts.throwFor) return Promise.reject(new Error('adapter build failed'));
         return Promise.resolve({
-          limits: { echoesJobId: opts.echoes?.[provider.id] === true },
+          limits: { echoesJobId: opts.echoes?.[provider.id] === true, idVisibilityLagMs: 0 },
         } as never);
       },
     },

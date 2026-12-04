@@ -1303,6 +1303,7 @@ describe('countCalls: every Anthropic call is an event, none is gated (design D1
         echoesJobId: false,
         cacheLevers: { ttl: true, cacheKey: false },
         admission: profile,
+        idVisibilityLagMs: 0,
       },
       submit: () => {
         calls.push('submit');

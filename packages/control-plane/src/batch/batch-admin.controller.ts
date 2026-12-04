@@ -1,5 +1,6 @@
 import {
   Body,
+  ConflictException,
   Controller,
   Get,
   Logger,
@@ -203,6 +204,14 @@ export class BatchAdminController {
       // The agent plane renders the proxy envelope; `/api` speaks Nest's.
       if (err instanceof ProxyError && err.status === 404) {
         throw new NotFoundException('batch not found');
+      }
+      // A cancel the provider refuses (batch cancellation is off for the account) is a conflict
+      // between the request and the provider's capability: a readable `409` carrying the fixed
+      // message, in place of the bare `500` Nest answers to a non-HttpException, and not a `403`,
+      // which a client could mistake for a session problem. This one code only: every other
+      // non-404 `ProxyError` is rethrown as it always was (fix-openrouter-batch-visibility-lag D9).
+      if (err instanceof ProxyError && err.code === 'batch_cancel_refused') {
+        throw new ConflictException(err.publicMessage);
       }
       throw err;
     }

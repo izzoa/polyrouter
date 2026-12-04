@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger, Optional, UnprocessableEntityException } from '@nestjs/common';
 import {
+  BatchCancelRefusedError,
   CallCancelledError,
   ProviderError,
   cacheTtlOf,
@@ -1680,6 +1681,14 @@ export class BatchService {
     try {
       await batch.cancel(row.upstreamBatchId);
     } catch (err) {
+      // The provider refused the cancel (batch cancellation is off for the account): the owner is
+      // told so, with the refusal's own public error, and NOTHING is recorded. On a bridged job an
+      // open claim carrying `cancel_requested` is the owner's cancel, which would answer every
+      // waiter `502 batch_failed` while the provider, having refused, runs the job to its end and
+      // charges for it. A refusal is a typed outcome of the seam, not a `ProviderError`, so it is
+      // caught first. No Redis is read here: an owner's cancel is never paused by the poller's
+      // marker (fix-openrouter-batch-visibility-lag D7, D8).
+      if (err instanceof BatchCancelRefusedError) throw batchError('batch_cancel_refused');
       if (err instanceof ProviderError) throw providerErrorToProxy(err);
       throw toProxyError(err);
     }

@@ -8,7 +8,8 @@
  * touches the request it inspects.
  */
 import type { NormalizedRequest } from '../proxy/translate';
-import { violatesBatchLimits, type BatchLimits } from './batch';
+import { BatchCancelRefusedError, violatesBatchLimits, type BatchLimits } from './batch';
+import { ProviderError } from './errors';
 import { OPENAI_ADMISSION_PROFILE } from './batch/admission-profiles';
 
 const limits = (textOnly: boolean): BatchLimits => ({
@@ -20,6 +21,7 @@ const limits = (textOnly: boolean): BatchLimits => ({
   echoesJobId: false,
   cacheLevers: { ttl: false, cacheKey: false },
   admission: OPENAI_ADMISSION_PROFILE,
+  idVisibilityLagMs: 0,
 });
 
 const TEXT_ONLY = limits(true);
@@ -51,6 +53,7 @@ describe('BatchLimits — every seam states its cache levers (add-bridge-cache-p
       textOnly: false,
       echoesJobId: false,
       admission: OPENAI_ADMISSION_PROFILE,
+      idVisibilityLagMs: 0,
     };
     expect(missing.cacheLevers).toBeUndefined();
   });
@@ -67,8 +70,46 @@ describe('BatchLimits — every seam states its admission profile (add-batch-adm
       textOnly: false,
       echoesJobId: false,
       cacheLevers: { ttl: false, cacheKey: false },
+      idVisibilityLagMs: 0,
     };
     expect(missing.admission).toBeUndefined();
+  });
+});
+
+describe('BatchLimits — every seam states its id-visibility lag (fix-openrouter-batch-visibility-lag)', () => {
+  it('cannot be written without the declaration', () => {
+    // @ts-expect-error `idVisibilityLagMs` is REQUIRED, so a new factory states it at compile time.
+    const missing: BatchLimits = {
+      maxItems: null,
+      maxBytes: null,
+      customIdPattern: null,
+      completionWindowMs: 86_400_000,
+      textOnly: false,
+      echoesJobId: false,
+      cacheLevers: { ttl: false, cacheKey: false },
+      admission: OPENAI_ADMISSION_PROFILE,
+    };
+    expect(missing.idVisibilityLagMs).toBeUndefined();
+  });
+});
+
+describe('BatchCancelRefusedError (fix-openrouter-batch-visibility-lag D6)', () => {
+  it('carries the status only, and is not a ProviderError', () => {
+    const err = new BatchCancelRefusedError(403);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ProviderError);
+    expect(err.name).toBe('BatchCancelRefusedError');
+    expect(err.status).toBe(403);
+    expect(err.message).toBe('the upstream refused the cancel request');
+    // Own enumerable members: the class name and the numeric status, nothing else.
+    expect(Object.keys(err).sort()).toEqual(['name', 'status']);
+  });
+
+  it('holds nothing from a hostile upstream body', () => {
+    // The seam builds it from the status alone, so no body, header or credential can reach it.
+    const err = new BatchCancelRefusedError(403);
+    const dump = JSON.stringify({ ...err, message: err.message, stack: undefined });
+    expect(dump).not.toMatch(/sk-|Bearer|organization|ignore previous/i);
   });
 });
 

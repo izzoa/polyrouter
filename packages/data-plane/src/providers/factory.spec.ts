@@ -241,6 +241,7 @@ describe('batch seam attachment by family (add-batch-inference task 2.10)', () =
         echoesJobId: false,
         cacheLevers: { ttl: false, cacheKey: false },
         admission: OPENAI_ADMISSION_PROFILE,
+        idVisibilityLagMs: 0,
       },
     } as unknown as import('./batch').BatchAdapter;
     const adapter = createProviderAdapter(

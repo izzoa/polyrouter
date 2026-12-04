@@ -309,6 +309,34 @@ export const BRIDGE_TEXT_ONLY_PROVIDERS: Readonly<Record<'openrouter', BridgeTex
   },
 };
 
+/** What the bridge states about a provider whose batch API can refuse a cancel
+ * (fix-openrouter-batch-visibility-lag, design D10): an organization can have batch cancellation
+ * turned off, so a deadline cannot cut an attempt there. A sibling of the text-only table, not an
+ * overload of it: it answers a different question (whose DEADLINE cancel can be refused), and the
+ * two tables may name different hosts as the probes learn more. Static per provider family; the
+ * dashboard cannot know an organization's setting, so it never states more than "can". */
+export interface BridgeCancelLimitedProvider {
+  label: string;
+  /** The dialog's sentence: what a refused deadline cancel means for the turn and the bill. */
+  cancelText: string;
+}
+
+/** The base-URL hosts that reach such a provider, keyed to its entry below, pinned to the server's
+ * own provider-family rule in `bridge-recipes.test.ts` like `BRIDGE_TEXT_ONLY_HOSTS`. */
+export const BRIDGE_CANCEL_LIMITED_HOSTS: Readonly<Record<string, 'openrouter'>> = {
+  'openrouter.ai': 'openrouter',
+};
+
+export const BRIDGE_CANCEL_LIMITED_PROVIDERS: Readonly<
+  Record<'openrouter', BridgeCancelLimitedProvider>
+> = {
+  openrouter: {
+    label: 'OpenRouter',
+    cancelText:
+      'OpenRouter lets an organization turn batch cancellation off. Where it is off, the deadline cancel is refused, the attempt keeps running to OpenRouter’s own end and is charged for what it completes, and the next entry is tried only if it then fails.',
+  },
+};
+
 /** What a harness opens on: one of the recipes, or the client contract for a harness no
  * recipe covers. */
 export const BRIDGE_CONTRACT_KEY = 'contract';

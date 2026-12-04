@@ -1028,3 +1028,101 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
     for (const kind of fixed) expect(bridgeError(kind).code).toBe(BRIDGE_MAP[kind].code);
   });
 });
+
+// fix-openrouter-batch-visibility-lag D9 (batch-inference › "A refused cancel has its own public
+// answer"). The existing surface tests cover the provider, route and bridge kinds for
+// distinctness and enumerate `BATCH_ERROR_MAP` only for its empty-header loop, so nothing checked
+// a BATCH kind. The new kind sits beside two other 403 kinds (`permission`, `plan_entitlement`)
+// and the Anthropic envelope drops `code`, so a client there tells them apart by status and
+// message alone.
+describe('batch_cancel_refused (fix-openrouter-batch-visibility-lag)', () => {
+  const PROTOCOLS: readonly ClientProtocol[] = ['openai', 'anthropic'];
+  const refused = (): ProxyError => batchError('batch_cancel_refused');
+  const wire = (e: ProxyError, protocol: ClientProtocol) => renderProxyError(e, protocol);
+  const messageOf = (e: ProxyError, protocol: ClientProtocol): string =>
+    (wire(e, protocol).body as { error: { message: string } }).error.message;
+  const pairOf = (e: ProxyError, protocol: ClientProtocol): string =>
+    `${String(wire(e, protocol).status)}|${messageOf(e, protocol)}`;
+
+  /** Every other kind of every taxonomy that has a 403, by name, for the failure message. */
+  const others = (): Array<readonly [string, ProxyError]> => [
+    ...ROUTE_ERROR_KINDS.map(
+      (kind) => [`route:${kind}`, routeError({ error: kind, detail: 'x' })] as const,
+    ),
+    ...PROVIDER_ERROR_KINDS.map(
+      (kind) => [`provider:${kind}`, providerErrorToProxy(new ProviderError(kind, 'x'))] as const,
+    ),
+    ...BRIDGE_ERROR_KINDS.map((kind) => {
+      const m = BRIDGE_MAP[kind];
+      return [`bridge:${kind}`, new ProxyError(m.status, m.message, m.type, m.code)] as const;
+    }),
+    ...(Object.keys(BATCH_ERROR_MAP) as BatchErrorKind[])
+      .filter((kind) => kind !== 'batch_cancel_refused')
+      .map((kind) => [`batch:${kind}`, batchError(kind)] as const),
+  ];
+
+  it('is a 403 permission_error with its own code and a fixed message', () => {
+    const err = refused();
+    expect(err.status).toBe(403);
+    expect(err.errorType).toBe('permission_error');
+    expect(err.code).toBe('batch_cancel_refused');
+    expect(err.publicMessage).toBe(BATCH_ERROR_MAP.batch_cancel_refused.message);
+  });
+
+  it.each(PROTOCOLS)(
+    'differs by status and message from every other 403 kind in the %s shape',
+    (protocol) => {
+      const own = pairOf(refused(), protocol);
+      for (const [name, other] of others()) {
+        // `routeError` and the provider kinds each carry a fixed message; a kind that is not a 403
+        // cannot be confused with it, but the check is by (status, message) so it asserts both.
+        expect([name, pairOf(other, protocol)]).not.toEqual([name, own]);
+      }
+      // And the two named neighbours explicitly: the 403s a client could mistake it for.
+      const permission = providerErrorToProxy(new ProviderError('permission', 'x'));
+      const entitlement = providerErrorToProxy(new ProviderError('plan_entitlement', 'x'));
+      expect(permission.status).toBe(403);
+      expect(entitlement.status).toBe(403);
+      expect(messageOf(refused(), protocol)).not.toBe(messageOf(permission, protocol));
+      expect(messageOf(refused(), protocol)).not.toBe(messageOf(entitlement, protocol));
+    },
+  );
+
+  it('does not repeat any (status, message) pair across the batch kinds, in the Anthropic shape', () => {
+    const kinds = Object.keys(BATCH_ERROR_MAP) as BatchErrorKind[];
+    const pairs = kinds.map((kind) => pairOf(batchError(kind), 'anthropic'));
+    expect(new Set(pairs).size).toBe(kinds.length);
+  });
+
+  it('renders its code in the OpenAI shape only', () => {
+    const { message } = BATCH_ERROR_MAP.batch_cancel_refused;
+    expect(wire(refused(), 'openai').body).toEqual({
+      error: { message, type: 'permission_error', code: 'batch_cancel_refused' },
+    });
+    const anthropic = wire(refused(), 'anthropic');
+    expect(anthropic.status).toBe(403);
+    expect(anthropic.body).toEqual({
+      type: 'error',
+      error: { type: 'permission_error', message },
+    });
+    expect(JSON.stringify(anthropic.body)).not.toContain('code');
+  });
+
+  it('carries no header: it is not retryable and not a rate limit', () => {
+    expect(Object.keys(refused().headers)).toEqual([]);
+  });
+
+  it('names no provider, model, tier or job, and no figure', () => {
+    const said = refused().publicMessage;
+    expect(said).not.toMatch(/openrouter|openai|anthropic|gpt|claude|tier|model|job\b|custom_id/i);
+    expect(said).not.toMatch(/\d/);
+    // The detail argument is never part of the public message for this kind's own answer.
+    expect(batchError('batch_cancel_refused').publicMessage).toBe(said);
+  });
+
+  it('leaves the provider-permission mapping untouched', () => {
+    const permission = providerErrorToProxy(new ProviderError('permission', 'x'));
+    expect(permission.code).toBe('upstream_permission');
+    expect(permission.publicMessage).toBe('upstream denied permission for this model or region');
+  });
+});

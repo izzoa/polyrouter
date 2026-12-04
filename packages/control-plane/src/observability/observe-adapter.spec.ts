@@ -6,6 +6,7 @@ import { SpanStatusCode } from '@opentelemetry/api';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
+  BatchCancelRefusedError,
   CallCancelledError,
   OPENAI_ADMISSION_PROFILE,
   ProviderError,
@@ -192,6 +193,7 @@ describe('observeAdapter forwards the batch seam (add-batch-inference D4)', () =
         echoesJobId: false,
         cacheLevers: { ttl: false, cacheKey: false },
         admission: OPENAI_ADMISSION_PROFILE,
+        idVisibilityLagMs: 0,
       },
       submit: jest.fn(() =>
         Promise.resolve({
@@ -260,6 +262,7 @@ describe('observeBatch counts a provider rate limit at the batch seam (add-batch
     echoesJobId: false,
     cacheLevers: { ttl: false, cacheKey: false },
     admission: OPENAI_ADMISSION_PROFILE,
+    idVisibilityLagMs: 0,
   };
   const INPUT = { items: [], model: 'm', jobId: 'j' };
   const OK_STATUS = { status: 'in_progress' as const, counts: null, resultsExpireAt: null };
@@ -340,6 +343,19 @@ describe('observeBatch counts a provider rate limit at the batch seam (add-batch
       await driveAll(observed(failing(err), (op) => seen.push(op)));
       expect(seen).toEqual([]);
     }
+  });
+
+  it('passes a refused cancel through unchanged, as an error span, and never counts it as a provider refusal (fix-openrouter-batch-visibility-lag)', async () => {
+    const err = new BatchCancelRefusedError(403);
+    const seen: BatchSeamOp[] = [];
+    exporter.reset();
+    const seam = observed(failing(err), (op) => seen.push(op));
+    // The very instance reaches the caller: the consumers branch on its class.
+    await expect(seam.cancel('up')).rejects.toBe(err);
+    // A refusal of the cancel route is not a rate limit: the refusal series is untouched.
+    expect(seen).toEqual([]);
+    const cancelSpan = batchSpans().find((s) => s.attributes['polyrouter.batch.op'] === 'cancel');
+    expect(cancelSpan?.attributes['polyrouter.outcome']).toBe('error');
   });
 
   it('counts a rate limit whatever its status, because the seam classifies by kind', async () => {

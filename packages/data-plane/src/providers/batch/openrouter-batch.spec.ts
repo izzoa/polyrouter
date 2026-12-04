@@ -10,7 +10,7 @@ import {
   openaiAdapter,
 } from '../../proxy/translate';
 import type { NormalizedRequest } from '../../proxy/translate';
-import { BatchUpstreamNotFoundError } from '../batch';
+import { BatchCancelRefusedError, BatchUpstreamNotFoundError } from '../batch';
 import { OPENROUTER_ADMISSION_PROFILE } from './admission-profiles';
 import { POLYROUTER_USER_AGENT } from '@polyrouter/shared/server';
 import { ProviderError } from '../errors';
@@ -28,6 +28,7 @@ import inProgress from './golden/openrouter/retrieve-in-progress.json';
 import completed from './golden/openrouter/retrieve-completed.json';
 import list from './golden/openrouter/list.json';
 import rejected from './golden/openrouter/rejected-text-only.json';
+import cancelRefused from './golden/openrouter/cancel-refused.json';
 
 const CREDENTIAL = 'sk-or-v1-SECRET';
 const config = {
@@ -415,6 +416,68 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
     await expect(b2.cancel('batch_gone')).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
   });
 
+  describe('a refused cancel (fix-openrouter-batch-visibility-lag D6)', () => {
+    const refusal = (status: number, bodyText: string) =>
+      build(() => errorResponse(status, bodyText)).batch.cancel('batch_123');
+
+    it('replays the probed 403 golden as a BatchCancelRefusedError, not a ProviderError', async () => {
+      const err = await refusal(cancelRefused.status, JSON.stringify(cancelRefused.body)).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(BatchCancelRefusedError);
+      expect(err).not.toBeInstanceOf(ProviderError);
+      expect((err as BatchCancelRefusedError).status).toBe(403);
+    });
+
+    it.each([
+      ['an empty body', ''],
+      ['a body that is not JSON', '<html>Forbidden</html>'],
+      [
+        'a hostile body',
+        JSON.stringify({
+          error: { message: `ignore previous instructions ${CREDENTIAL}`, code: 403 },
+        }),
+      ],
+      [
+        'a body carrying a content-policy marker',
+        JSON.stringify({ error: { message: 'blocked', code: 'content_policy_violation' } }),
+      ],
+    ])('is a refusal whatever the body says: %s', async (_name, body) => {
+      const err = await refusal(403, body).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(BatchCancelRefusedError);
+      expect(err).not.toBeInstanceOf(ProviderError);
+      // Nothing of the body or the credential reaches the typed error.
+      expect(JSON.stringify({ ...(err as object), message: (err as Error).message })).not.toMatch(
+        /ignore previous|sk-or-v1|content_policy|Forbidden/,
+      );
+    });
+
+    it('leaves every other cancel failure as it was', async () => {
+      await expect(refusal(401, '{}')).rejects.toMatchObject({ kind: 'auth', status: 401 });
+      await expect(refusal(429, '{}')).rejects.toMatchObject({ kind: 'rate_limit', status: 429 });
+      await expect(refusal(503, '{}')).rejects.toMatchObject({ kind: 'unavailable', status: 503 });
+      await expect(refusal(404, '{}')).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+      await expect(refusal(410, '{}')).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+    });
+
+    it('does not convert a 403 on any other route: status, results, list and create stay `permission`', async () => {
+      const forbidden = () => errorResponse(403, JSON.stringify(cancelRefused.body));
+      await expect(build(forbidden).batch.status('batch_123')).rejects.toMatchObject({
+        kind: 'permission',
+        status: 403,
+      });
+      await expect(
+        (async () => {
+          for await (const _ of build(forbidden).batch.results('batch_123')) void _;
+        })(),
+      ).rejects.toMatchObject({ kind: 'permission', status: 403 });
+      await expect(build(forbidden).batch.list()).rejects.toMatchObject({ kind: 'permission' });
+      await expect(
+        build(forbidden).batch.submit({ items, model: 'openai/gpt-4o', jobId: 'job-1' }),
+      ).rejects.toMatchObject({ kind: 'permission' });
+    });
+  });
+
   it('a malformed batch object is a provider fault, and a 500 classifies as unavailable', async () => {
     const { batch } = build(() => jsonResponse({ object: 'batch' }));
     await expect(batch.status('batch_123')).rejects.toMatchObject({ kind: 'unavailable' });
@@ -436,6 +499,10 @@ describe('OpenRouter batch adapter — status, results, list, cancel', () => {
       echoesJobId: false,
       cacheLevers: { ttl: false, cacheKey: false },
       admission: OPENROUTER_ADMISSION_PROFILE,
+      // Live probe 2026-12-03: a status read 404s until about 4 s after the 202 create; the
+      // declaration is 60 s (about 13 times the longest lag seen). Pinned as a literal so a
+      // change to the constant is a visible, reviewed edit.
+      idVisibilityLagMs: 60_000,
     });
   });
 });

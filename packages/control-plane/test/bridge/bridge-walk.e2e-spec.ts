@@ -33,6 +33,7 @@ import {
   expectError,
   jobOf,
   jobsOf,
+  pastVisibilityGrace,
   post,
   rawCall,
   stubOf,
@@ -463,6 +464,9 @@ describe('the bridged walk end to end (add-bridge-fallback task 13.1)', () => {
           if (ending === 'provider_missing') {
             await h.pool.query('DELETE FROM provider WHERE id = $1', [a.providerId]);
           } else {
+            // The first entry is OpenRouter-shaped: a not-found inside its visibility grace is
+            // "not yet visible", so the job is back-dated past the grace before the upstream forgets it.
+            await pastVisibilityGrace(h, a.id);
             (await stubOf(h, t, a.id)).gone = true;
           }
           await untilTerminal(h, t, a.id);

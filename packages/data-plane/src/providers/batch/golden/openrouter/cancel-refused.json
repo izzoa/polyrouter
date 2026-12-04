@@ -1,0 +1,9 @@
+{
+  "status": 403,
+  "body": {
+    "error": {
+      "message": "Batch cancellation is not enabled for this organization.",
+      "code": 403
+    }
+  }
+}

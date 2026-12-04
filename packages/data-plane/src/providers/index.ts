@@ -181,7 +181,12 @@ export {
   parseOpenAiBatch,
 } from './batch/openai-batch';
 export { streamJsonDocument } from './batch/support';
-export { BatchUpstreamNotFoundError, mapUpstreamStatus, violatesBatchLimits } from './batch';
+export {
+  BatchCancelRefusedError,
+  BatchUpstreamNotFoundError,
+  mapUpstreamStatus,
+  violatesBatchLimits,
+} from './batch';
 export {
   ANTHROPIC_ADMISSION_PROFILE,
   OPENAI_ADMISSION_PROFILE,

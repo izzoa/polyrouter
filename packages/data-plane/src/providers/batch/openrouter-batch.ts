@@ -5,11 +5,15 @@ import { BATCH_COMPLETION_WINDOW_MS } from '@polyrouter/shared';
  * stream-parses and returns 400 otherwise), results INLINED on the GET of a
  * completed batch (no separate download endpoint), a newest-first list, and
  * a 30-day artifact retention. Shape pinned from the published quickstart
- * (2026-09); the cancel route follows the object's OpenAI-compatible
- * conventions and is exercised only through the golden stub.
+ * (2026-09). The cancel route exists but is gated per organization: where the
+ * feature is off it answers `403 Batch cancellation is not enabled for this
+ * organization` (live probe 2026-12-03, golden `cancel-refused.json`), which
+ * this seam reports as a `BatchCancelRefusedError`; the accepted path is still
+ * exercised only through the golden stub.
  */
 import type { CallContext, ProviderProtocol } from '../adapter';
 import {
+  BatchCancelRefusedError,
   mapUpstreamStatus,
   type BatchCounts,
   type BatchItemOutcome,
@@ -17,6 +21,7 @@ import {
   type BatchUpstreamStatus,
   type CacheLevers,
 } from '../batch';
+import { ProviderError } from '../errors';
 import { OPENROUTER_ADMISSION_PROFILE } from './admission-profiles';
 import { bytesOf, scanTopLevelObject } from './json-stream';
 import {
@@ -63,6 +68,15 @@ const COMPLETION_WINDOW_MS = BATCH_COMPLETION_WINDOW_MS;
 const RETENTION_MS = 30 * 86_400_000;
 /** One inlined result (a whole completion body) or one metadata member. */
 const MAX_VALUE_BYTES = 32 * 1024 * 1024;
+
+/** How long a batch OpenRouter has just accepted may stay invisible by id. Live probe
+ * 2026-12-03: `GET /api/beta/batches/{id}` answered 404 until 3.9 s after a successful `202`
+ * create and 200 from 4.3 s (3 of 3 trials), and 3 of the first 4 bridged jobs were hit by a
+ * poll in that gap. 60 s is about 13 times the longest lag seen: the cost of a long grace is only
+ * a slower failure for a job that was lost anyway, while the cost of a short one is a failed
+ * healthy job or a duplicate paid one (fix-openrouter-batch-visibility-lag D2). The sample is
+ * small, so the re-probe re-measures it; raise this if a lag nears it. */
+export const OPENROUTER_ID_VISIBILITY_LAG_MS = 60_000;
 
 /** The OpenAI wire drops every Anthropic marker, and no cache key is documented. */
 export const OPENROUTER_CACHE_LEVERS: CacheLevers = { ttl: false, cacheKey: false };
@@ -212,6 +226,7 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
       cacheLevers: OPENROUTER_CACHE_LEVERS,
       // The provider publishes no batch limit: every dimension's cap defaults to off.
       admission: OPENROUTER_ADMISSION_PROFILE,
+      idVisibilityLagMs: OPENROUTER_ID_VISIBILITY_LAG_MS,
     },
 
     async submit(input, ctx) {
@@ -317,12 +332,27 @@ export const createOpenRouterBatchAdapter: BatchFactory = (t) => {
     },
 
     async cancel(id, ctx) {
-      const { res, dispose } = await batchCall(
-        t,
-        `${byId(id)}/cancel`,
-        { method: 'POST', notFoundIsBatch: true },
-        ctx,
-      );
+      let opened: Awaited<ReturnType<typeof batchCall>>;
+      try {
+        opened = await batchCall(
+          t,
+          `${byId(id)}/cancel`,
+          { method: 'POST', notFoundIsBatch: true },
+          ctx,
+        );
+      } catch (err) {
+        // A `403` on the cancel route means this account cannot cancel (the organization has the
+        // feature off, or the key is restricted): reported as its own typed outcome, decided by
+        // status and route, never by the body's text. Converted HERE, after `batchCall` has
+        // returned control, so `rethrowTyped` never sees the new class. Anything else (a `401`,
+        // `429`, `5xx`, a `404` as not-found) is rethrown untouched
+        // (fix-openrouter-batch-visibility-lag D6).
+        if (err instanceof ProviderError && err.status === 403) {
+          throw new BatchCancelRefusedError(403);
+        }
+        throw err;
+      }
+      const { res, dispose } = opened;
       try {
         await res.text(); // drain (bounded) so the guarded dispatcher closes
       } finally {

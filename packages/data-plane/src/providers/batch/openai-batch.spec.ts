@@ -189,6 +189,8 @@ describe('OpenAI batch adapter — the file plane (task 6.1)', () => {
       echoesJobId: true,
       cacheLevers: { ttl: false, cacheKey: true },
       admission: OPENAI_ADMISSION_PROFILE,
+      // No post-create lag was seen on OpenAI: a not-found on an accepted job is real.
+      idVisibilityLagMs: 0,
     });
   });
 
@@ -729,6 +731,8 @@ describe('OpenAI batch adapter — deleteInput (add-batch-admission-limits, D11 
       echoesJobId: true,
       cacheLevers: { ttl: false, cacheKey: true },
       admission: OPENAI_ADMISSION_PROFILE,
+      // No post-create lag was seen on OpenAI: a not-found on an accepted job is real.
+      idVisibilityLagMs: 0,
     });
   });
 
@@ -1028,6 +1032,16 @@ describe('OpenAI batch adapter — status, results, list, cancel (task 6.2)', ()
         for await (const _ of batch.results('gone')) void _;
       })(),
     ).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+    // The cancel route's own 404 is not-found too (the assertion this spec lacked).
+    const { batch: b2 } = build(() => errorResponse(404, '{}'));
+    await expect(b2.cancel('gone')).rejects.toBeInstanceOf(BatchUpstreamNotFoundError);
+  });
+
+  it('a cancel 403 is a plain `permission` provider error: only OpenRouter reports a refusal (fix-openrouter-batch-visibility-lag D6)', async () => {
+    const { batch } = build(() => errorResponse(403, '{"error":{"message":"nope"}}'));
+    const err = await batch.cancel('batch_abc123').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err).toMatchObject({ kind: 'permission', status: 403 });
   });
 });
 

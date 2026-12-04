@@ -11,6 +11,7 @@ import type { App } from 'supertest/types';
 import { BRIDGE_QUEUE_NAME, BRIDGE_SCHEDULER_ID, BatchPoller } from '../../src/batch/batch.poller';
 import { BATCH_CONFIG, type BatchConfig } from '../../src/batch/batch.config';
 import { BRIDGE_WAKE_BUS } from '../../src/batch/bridge-wake.bus';
+import { cancelRefusedKey } from '../../src/batch/job-lease';
 import { BRIDGE_RUNTIME } from '../../src/bridge/bridge.config';
 import { BatchService } from '../../src/batch/batch.service';
 import { BatchSettlement } from '../../src/batch/batch-settlement';
@@ -587,6 +588,51 @@ describe('batch poller + settlement — Phase B §4 (add-batch-inference)', () =
       .set('Authorization', `Bearer ${t.key}`)
       .send({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] });
     expect(chat.status).toBe(200);
+  });
+
+  // --- fix-openrouter-batch-visibility-lag task 7.5: a 404 inside the provider's lag ----------
+
+  it('an OpenRouter job whose status reads land inside the provider’s lag stays live, then completes and settles', async () => {
+    const t = await tenant('poll-lag');
+    h.stub.visibleAfterMs = 10 * 60_000;
+    try {
+      const id = (await submit(t.key, doc('gpt-4o', [item('l1', { max_tokens: 4 })]))).body
+        .id as string;
+      const upstream = await upstreamOf(t, id);
+      const reserved = (await jobOf(t, id)).reservedCeilingMicros!;
+      expect(reserved).toBeGreaterThan(0);
+
+      await poller.sweep();
+      await poller.sweep();
+      // The stub answered each read 404; the job is untouched, still reserved and still polled.
+      const live = await jobOf(t, id);
+      expect(['validating', 'in_progress']).toContain(live.status);
+      expect(live.errorKind).toBeNull();
+      expect(live.reservedCeilingMicros).toBe(reserved);
+      expect(await pendingOf(t)).toBeGreaterThan(0);
+      expect(await itemsOf(t, id)).toHaveLength(0);
+
+      // The provider catches up and completes: the job settles as any other.
+      upstream.visibleAt = 0;
+      completeStubBatch(upstream);
+      await poller.sweep();
+      const done = await jobOf(t, id);
+      expect(done.status).toBe('completed');
+      expect(done.errorKind).toBeNull();
+      expect(await itemsOf(t, id)).toHaveLength(1);
+      expect(await pendingOf(t)).toBe(0);
+    } finally {
+      h.stub.visibleAfterMs = 0;
+    }
+  });
+
+  it('an OpenAI job the upstream no longer knows still fails submit_lost on its first read (no lag declared)', async () => {
+    const t = await tenant('poll-lag-oai');
+    const id = (await submit(t.key, doc('oai-gpt-4o', [item('g1')]))).body.id as string;
+    (await upstreamOf(t, id)).gone = true;
+    await poller.sweep();
+    expect(await jobOf(t, id)).toMatchObject({ status: 'failed', errorKind: 'submit_lost' });
+    expect(await pendingOf(t)).toBe(0);
   });
 });
 
@@ -1501,6 +1547,101 @@ describe('the bridged poll lane — add-batch-bridge task 8.2', () => {
       expect(theirs.filter((e) => e.type === 'batch.updated')).toEqual([]);
     } finally {
       for (const unsubscribe of subscribed) unsubscribe();
+    }
+  }, 120_000);
+
+  // --- fix-openrouter-batch-visibility-lag task 7.8: a cancel the provider refuses ----------------
+
+  /** The cancels the stub received for one upstream job, refused or not. */
+  const cancelsFor = (upstreamId: string): number =>
+    h.stub.requests.filter(
+      (r) => r.method === 'POST' && r.path.split('?')[0]!.endsWith(`/batches/${upstreamId}/cancel`),
+    ).length;
+
+  /** A bridged OpenRouter job whose owner cancelled it while its create was parked: the cancel
+   * took the no-id branch (recorded, nothing sent), and the create then persisted its id. */
+  async function cancelledWhileParked(t: Tenant, label: string) {
+    const tier = await addTier(h, t, {
+      tier: `t-${label}`,
+      shape: 'or',
+      model: `${label}-createhold`,
+    });
+    const body = wire('openai', tier.tier, { messages: [{ role: 'user', content: label }] });
+    const first = bridgePost(server, t, 'openai', body, SUBMISSION_HOLD).then(
+      () => undefined,
+      () => undefined,
+    );
+    await eventually(() => h.stub.heldCreates.count() === 1, 'the create to be parked');
+    const parked = (await bridgeJobsOf(h, t))[0]!;
+    const cancel = await request(server)
+      .post(`/v1/batches/${parked.id}/cancel`)
+      .set('Authorization', `Bearer ${t.key}`);
+    expect(cancel.status).toBe(202);
+    expect(await bridgeJobOf(h, t, parked.id)).toMatchObject({ cancelRequested: true });
+    h.stub.heldCreates.release();
+    await first;
+    const job = await eventually(async () => {
+      const r = await bridgeJobOf(h, t, parked.id);
+      return r.upstreamBatchId !== null ? r : null;
+    }, 'the create to persist its id');
+    return { job, upstream: await stubOf(h, t, job.id) };
+  }
+
+  it('sends a refused cancel once, never shows cancelling, sends it again only after the pause, and the job completes and settles', async () => {
+    await stopLane();
+    h.stub.cancelRefused = true;
+    try {
+      const t = await tenant('refused-parked', { amount: 100 });
+      const { job, upstream } = await cancelledWhileParked(t, 'refused-parked');
+      const before = cancelsFor(upstream.id);
+
+      for (let i = 0; i < 4; i += 1) await poller.sweepBridged();
+      // One cancel from the poller, refused; the pause held the next polls back.
+      expect(cancelsFor(upstream.id) - before).toBe(1);
+      const sent = cancelsFor(upstream.id);
+      const refused = await bridgeJobOf(h, t, job.id);
+      expect(refused.status).not.toBe('cancelling');
+      expect(refused.cancelRequested).toBe(true);
+      expect(await h.redis.exists(cancelRefusedKey(job.id))).toBe(1);
+
+      // The pause is deleted (its 15 minutes cannot be waited out): one more is sent, and refused.
+      await h.redis.del(cancelRefusedKey(job.id));
+      await poller.sweepBridged();
+      expect(cancelsFor(upstream.id)).toBe(sent + 1);
+      expect((await bridgeJobOf(h, t, job.id)).status).not.toBe('cancelling');
+
+      // The provider ran it to completion anyway: the job reads completed, its item settled.
+      completeStubBatch(upstream);
+      let done: BatchJobRow | null = null;
+      for (let i = 0; i < 6 && done === null; i += 1) {
+        await poller.sweepBridged();
+        done = await isTerminal(t, job.id);
+      }
+      expect(done).toMatchObject({ status: 'completed', errorKind: null });
+      expect(done!.completedCount).toBe(1);
+    } finally {
+      h.stub.cancelRefused = false;
+    }
+  }, 120_000);
+
+  it('two instances on one Redis send one cancel between them: the pause is shared state', async () => {
+    await stopLane();
+    h.stub.cancelRefused = true;
+    const first = anotherInstance();
+    const second = anotherInstance();
+    try {
+      const t = await tenant('refused-two', { amount: 100 });
+      const { job, upstream } = await cancelledWhileParked(t, 'refused-two');
+      const before = cancelsFor(upstream.id);
+      await first.sweepBridged();
+      await second.sweepBridged();
+      await Promise.all([first.sweepBridged(), second.sweepBridged()]);
+      expect(cancelsFor(upstream.id) - before).toBe(1);
+      expect((await bridgeJobOf(h, t, job.id)).status).not.toBe('cancelling');
+    } finally {
+      h.stub.cancelRefused = false;
+      await first.onApplicationShutdown();
+      await second.onApplicationShutdown();
     }
   }, 120_000);
 });

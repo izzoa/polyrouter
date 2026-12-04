@@ -116,6 +116,8 @@ interface Setup {
   models?: ModelDto[];
   rules?: RuleDto[];
   baseUrl?: string;
+  /** A second provider `p2` serving the model `c1`, for a tier whose entries span two hosts. */
+  secondBaseUrl?: string;
 }
 
 function makeFake(s: Setup): FakeApiClient {
@@ -124,8 +126,16 @@ function makeFake(s: Setup): FakeApiClient {
   return new FakeApiClient({
     tiers: s.tiers,
     tierEntries,
-    models: { p1: s.models ?? [priced('b1'), priced('b2'), priced('a1')] },
-    providers: [{ id: 'p1', name: 'Provider', baseUrl: s.baseUrl ?? ANTHROPIC } as never],
+    models: {
+      p1: s.models ?? [priced('b1'), priced('b2'), priced('a1')],
+      ...(s.secondBaseUrl !== undefined ? { p2: [model('c1', { providerId: 'p2' })] } : {}),
+    },
+    providers: [
+      { id: 'p1', name: 'Provider', baseUrl: s.baseUrl ?? ANTHROPIC } as never,
+      ...(s.secondBaseUrl !== undefined
+        ? [{ id: 'p2', name: 'Second', baseUrl: s.secondBaseUrl } as never]
+        : []),
+    ],
     ...(s.rules !== undefined ? { rules: s.rules } : {}),
   });
 }
@@ -642,6 +652,62 @@ describe('a text-only serving entry is disclosed', () => {
     await flush();
     expect(dialogOf(h.host)!.querySelector('[data-term="text-only"]')).toBeNull();
     expect(dialogText(h.host)).not.toContain('text only');
+  });
+});
+
+describe('a cancel-limited reserved entry is disclosed (fix-openrouter-batch-visibility-lag)', () => {
+  const OPENAI = 'https://api.openai.com/v1';
+  const CANCEL_TEXT =
+    'OpenRouter lets an organization turn batch cancellation off. Where it is off, the deadline cancel is refused, the attempt keeps running to OpenRouter’s own end and is charged for what it completes, and the next entry is tried only if it then fails.';
+  const setup = (
+    baseUrl: string,
+    secondBaseUrl?: string,
+    spec: readonly (readonly [string, 'any' | 'batch'])[] = [['b1', 'batch']],
+  ): Setup => ({
+    tiers: [tierRow('default'), tierRow('nightly')],
+    chains: { default: chain('default', [['a1', 'any']]), nightly: chain('nightly', spec) },
+    baseUrl,
+    ...(secondBaseUrl !== undefined ? { secondBaseUrl } : {}),
+  });
+
+  it('says a refused deadline cancel leaves the attempt running and charged, when the serving entry is OpenRouter', async () => {
+    const h = await mount(makeFake(setup(OPENROUTER)));
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    expect(term(h.host, 'cancel-limit')).toBe(CANCEL_TEXT);
+  });
+
+  it('says it when only a LATER reserved entry is OpenRouter: that is where a refused cancel matters', async () => {
+    const h = await mount(
+      makeFake(
+        setup(OPENAI, OPENROUTER, [
+          ['b1', 'batch'],
+          ['c1', 'batch'],
+        ]),
+      ),
+    );
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    expect(term(h.host, 'cancel-limit')).toBe(CANCEL_TEXT);
+    // The serving entry is OpenAI's, so the text-only disclosure (serving entry only) stays absent.
+    expect(dialogOf(h.host)!.querySelector('[data-term="text-only"]')).toBeNull();
+  });
+
+  it('states nothing when no reserved entry is OpenRouter, and leaves the text-only term as it was', async () => {
+    const h = await mount(makeFake(setup(ANTHROPIC)));
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    expect(dialogOf(h.host)!.querySelector('[data-term="cancel-limit"]')).toBeNull();
+    expect(dialogText(h.host)).not.toContain('turn batch cancellation off');
+  });
+
+  it('keeps the text-only term exactly as it was beside the new one', async () => {
+    const h = await mount(makeFake(setup(OPENROUTER)));
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    expect(term(h.host, 'text-only')).toBe(
+      'OpenRouter’s batch API takes text only, so a request that carries an image isn’t sent to it. It starts on the next entry that takes images, or is refused if none does. Tool calls through OpenRouter’s batch API aren’t verified yet. Try one with your agent before you rely on it.',
+    );
   });
 });
 

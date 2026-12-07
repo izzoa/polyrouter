@@ -778,14 +778,59 @@ test.describe('selecting moves nothing (1440x900, task 6.1)', () => {
   });
 
   test('segmented options in the budget modal (Alert / Block, the basis)', async ({ page }) => {
-    await open(page, '/browser-harness.html#/limits');
+    // At the threshold is still a two-member track.
+    await open(page, '/browser-harness.html?budget#/limits');
     await store(page, 'openModal', 'newLimit');
-    for (const name of ['At the threshold', 'What this budget counts']) {
-      expect(
-        await sweep(page, `.modal-card [role="group"][aria-label="${name}"] > .rs-seg`),
-        name,
-      ).toEqual([]);
-    }
+    expect(
+      await sweep(page, '.modal-card [role="group"][aria-label="At the threshold"] > .rs-seg'),
+      'At the threshold',
+    ).toEqual([]);
+    // The basis is money spent alone (stop-pricing-subscriptions D8): one option, so the
+    // selection cannot move to a sibling. A new budget has it selected, and re-selecting it
+    // moves nothing.
+    const basis = '.modal-card [role="group"][aria-label="What this budget counts"] > .rs-seg';
+    expect(await page.locator(basis).count(), 'the basis offers one option').toBe(1);
+    await expect(page.locator(basis)).toHaveAccessibleName('Money spent');
+    await expect(page.locator(basis)).toHaveAttribute('aria-pressed', 'true');
+    const cashBefore = await boxes(page, basis);
+    await page.locator(basis).click();
+    await page.waitForTimeout(80);
+    await expect(page.locator(basis)).toHaveAttribute('aria-pressed', 'true');
+    expect(moved(cashBefore, await boxes(page, basis))).toEqual([]);
+    // A legacy budget shows its stored basis as read-only text beside an unselected option
+    // (`?budget` carries one, `budget-progress-2`). The text is not a `.rs-seg`, so nothing can
+    // select the deprecated basis, and choosing money spent moves neither box.
+    await store(page, 'closeModal');
+    await page.evaluate(() => {
+      const s = (globalThis as unknown as { __harnessStore?: Record<string, unknown> })
+        .__harnessStore;
+      if (!s) throw new Error('harness store missing');
+      const budgets = (s['state'] as { budgets: Record<string, unknown>[] }).budgets;
+      const legacy = budgets.find((b) => b['meteringBasis'] === 'notional');
+      if (!legacy) throw new Error('the ?budget fixture carries no legacy budget');
+      (s['openBudget'] as (b: unknown) => void)(legacy);
+    });
+    await page.waitForTimeout(60);
+    const legacyText =
+      '.modal-card [role="group"][aria-label="What this budget counts"] > [data-legacy-basis]';
+    await expect(page.locator(basis)).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator(legacyText)).toHaveText('Legacy basis');
+    expect(
+      await page.locator('[aria-label="What this budget counts"] .rs-seg').count(),
+      'the legacy basis is not an option',
+    ).toBe(1);
+    // Choosing money spent adds the conversion line BELOW the group, so the centred card grows
+    // and re-centres by 8px and every viewport `y` moves with it. What must not move is each
+    // member's box inside the group, so both are read relative to the option.
+    const inGroup = async (): Promise<Box[]> =>
+      relativeTo([...(await boxes(page, basis)), ...(await boxes(page, legacyText))]);
+    const legacyBefore = await inGroup();
+    expect(legacyBefore.map((b) => b.label)).toEqual(['Money spent', 'Legacy basis']);
+    await page.locator(basis).click();
+    await expect(page.locator(basis)).toHaveAttribute('aria-pressed', 'true');
+    expect(moved(legacyBefore, await inGroup()), 'choosing money spent on a legacy budget').toEqual(
+      [],
+    );
   });
 
   test('nav items', async ({ page }) => {

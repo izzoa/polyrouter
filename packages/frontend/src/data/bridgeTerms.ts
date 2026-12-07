@@ -23,7 +23,7 @@ import {
 import type { ModelDto, TierDto, TierEntryDto } from './api';
 
 // The break-even share lives in shared (add-bridge-cache-policy): the server's alert computes it
-// with the same function. `BridgeRates` below carries its three inputs.
+// with the same function. `BridgeRates` below carries its inputs, the plan-zero flag included.
 export { breakEvenShare, type BreakEven } from '@polyrouter/shared';
 
 /** What the tier card shows for the bridge control.
@@ -130,6 +130,10 @@ export function bridgeControlState(
 export interface BridgeRates {
   /** The synchronous cache-read rate: what the break-even compares against. */
   syncCacheRead: number | null;
+  /** The synchronous price is a plan zero (`included`), so the break-even does not apply
+   * (stop-pricing-subscriptions D14). Decided by the server's explicit source, never by a zero
+   * figure: a free-billed or local provider's zero is a real rate. */
+  syncIncluded: boolean;
   batchInput: number | null;
   batchOutput: number | null;
   batchCacheRead: number | null;
@@ -141,6 +145,7 @@ export function bridgeRatesOf(model: ModelDto | undefined): BridgeRates {
   const batch = model?.batchEffectivePrice ?? null;
   return {
     syncCacheRead: sync?.cacheReadPricePer1m ?? null,
+    syncIncluded: sync?.source === 'included',
     batchInput: batch?.inputPricePer1m ?? null,
     batchOutput: batch?.outputPricePer1m ?? null,
     batchCacheRead: batch?.cacheReadPricePer1m ?? null,

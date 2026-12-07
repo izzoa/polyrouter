@@ -30,7 +30,7 @@ import {
   money,
   NOT_APPLICABLE,
   share,
-  unpricedCountParts,
+  unknownCountParts,
 } from '../data/figures';
 
 const POLL_MS = 15_000;
@@ -194,18 +194,23 @@ export function Overview(props: { live: boolean }) {
      * to omit a cached workload's largest component while looking exact. */
     const tcache = s.cacheReadTokens + s.cacheWriteTokens;
     const reqs = s.requests;
-    const unpriced = unpricedCountParts(s.unpricedRequests);
+    const unknownParts = unknownCountParts(s.unpricedRequests);
     const disclosures = [
       estimatePricedText(microsOfUsd(s.nativeFamilySpend)),
       estimatedUsageText(s.estimatedCount),
     ].filter((t): t is string => t !== null);
-    // Spend is money owed, so prepaid traffic is stated BESIDE it, never inside it
-    // (dashboard-analytics "Spend means money owed"; redesign-readout-strip D2), in Costs'
-    // words, and only when the range holds some: never `$0.00 served on subscription`.
-    const subscription = microsOfUsd(s.subscriptionSpend);
+    // Spend is money owed, and no subscription dollar figure is stated anywhere on this page:
+    // `subscriptionSpend` stays on the API for history but is not drawn, so a range that spans
+    // the upgrade never reads as a drop in subscription use (stop-pricing-subscriptions D10;
+    // dashboard-analytics "The Observe pages count plan traffic as included and state no
+    // subscription dollars"). The headline still QUALIFIES what it excludes (dashboard-analytics,
+    // "Spend means money owed": it SHALL qualify itself as excluding it rather than presenting an
+    // unqualified total) — in words, never a dollar figure.
     // The requests row states only its subscription share (D3): the rest is cash, free,
-    // unpriced and not-billed rows, not one class, so no "N billed" count.
-    const onPlans = s.subscriptionPricedRequests;
+    // unknown-cost and not-billed rows, not one class, so no "N billed" count. Plan traffic is
+    // counted whether it was recorded at zero (`includedRequests`) or at the API-equivalent
+    // amount of before subscriptions stopped being priced (`subscriptionPricedRequests`).
+    const onPlans = s.includedRequests + s.subscriptionPricedRequests;
     const requestsSub =
       onPlans === 0
         ? undefined
@@ -217,12 +222,9 @@ export function Overview(props: { live: boolean }) {
         id: 'spend',
         label,
         figure: money(microsOfUsd(s.spend), 'cents'),
-        qualifier: unpriced.length > 0 ? <FigureText parts={unpriced} /> : undefined,
-        secondary:
-          subscription > 0
-            ? `${money(subscription, 'cents')} served on subscription, at API rates · excluded from spend`
-            : undefined,
-        sub: disclosures.join(' · '),
+        qualifier: unknownParts.length > 0 ? <FigureText parts={unknownParts} /> : undefined,
+        // Costs' words, so the two pages qualify the same headline the same way.
+        sub: ['both ledgers, excludes subscription', ...disclosures].join(' · '),
       },
       cells: [
         { id: 'requests', label: 'Requests', figure: reqs.toLocaleString(), sub: requestsSub },
@@ -296,9 +298,9 @@ export function Overview(props: { live: boolean }) {
       </Show>
 
       {/* The headline figures as one readout strip (adopt-design-tokens-v2 task 12.1, D10;
-          redesign-readout-strip): spend is the view's one Display figure, with the value
-          served on subscription under it; requests, tokens and success rate are Title rows
-          beside it. */}
+          redesign-readout-strip): spend is the view's one Display figure; requests, tokens
+          and success rate are Title rows beside it. No subscription dollar line sits under
+          spend (stop-pricing-subscriptions D10). */}
       <ReadoutStrip
         focal={strip().focal}
         cells={strip().cells}

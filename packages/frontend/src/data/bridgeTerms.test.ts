@@ -81,6 +81,7 @@ const entry = (modelId: string, position: number, mode: 'any' | 'batch'): TierEn
 
 const rates = (over: Partial<BridgeRates> = {}): BridgeRates => ({
   syncCacheRead: 0.3,
+  syncIncluded: false,
   batchInput: 1.5,
   batchOutput: 7.5,
   batchCacheRead: 0.15,
@@ -135,6 +136,7 @@ describe('rateStatus reads the batch cache-READ rate alone (U7)', () => {
     });
     expect(bridgeRatesOf(m)).toEqual({
       syncCacheRead: 0.3,
+      syncIncluded: false,
       batchInput: 1.5,
       batchOutput: 7.5,
       batchCacheRead: 0.15,
@@ -170,6 +172,69 @@ describe('breakEvenShare', () => {
       kind: 'share',
       percent: 89,
     });
+  });
+
+  // stop-pricing-subscriptions D14: a plan's live call has no per-token price, so the share the
+  // formula solves for does not exist. A real zero (a free-billed or local provider) is unchanged.
+  it('does not apply when the synchronous price is a plan zero, whatever the batch rates are', () => {
+    expect(breakEvenShare(rates({ syncCacheRead: 0, syncIncluded: true }))).toEqual({
+      kind: 'unknown',
+    });
+    expect(
+      breakEvenShare(rates({ syncCacheRead: 0, syncIncluded: true, batchCacheRead: 0.05 })),
+    ).toEqual({ kind: 'unknown' });
+    // Even where the arithmetic would have said 0%: a plan zero is not a rate.
+    expect(
+      breakEvenShare(
+        rates({ syncCacheRead: 0, syncIncluded: true, batchInput: 0, batchCacheRead: 0.05 }),
+      ),
+    ).toEqual({ kind: 'unknown' });
+  });
+
+  it('still breaks even at a real zero: a free-billed or local provider is not a plan zero', () => {
+    expect(breakEvenShare(rates({ syncCacheRead: 0, batchCacheRead: 0.05 }))).toEqual({
+      kind: 'never',
+    });
+    expect(
+      breakEvenShare(rates({ syncCacheRead: 0, batchInput: 0, batchCacheRead: 0.05 })),
+    ).toEqual({ kind: 'share', percent: 0 });
+    // An absent flag is the pre-change behaviour.
+    const { syncIncluded: _omitted, ...without } = rates({ syncCacheRead: 0 });
+    expect(breakEvenShare(without)).toEqual({ kind: 'never' });
+  });
+
+  it('reads the plan zero from the server source, never from a zero figure alone', () => {
+    const plan = model('m', {
+      effectivePrice: price({
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        cacheReadPricePer1m: 0,
+        source: 'included',
+      }),
+    });
+    expect(bridgeRatesOf(plan).syncIncluded).toBe(true);
+    const free = model('m', {
+      effectivePrice: price({
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        cacheReadPricePer1m: 0,
+        source: 'provider',
+        isFree: true,
+      }),
+    });
+    expect(bridgeRatesOf(free).syncIncluded).toBe(false);
+    const local = model('m', {
+      effectivePrice: price({
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        cacheReadPricePer1m: null,
+        source: 'local',
+        isFree: true,
+      }),
+    });
+    expect(bridgeRatesOf(local).syncIncluded).toBe(false);
+    expect(bridgeRatesOf(model('m')).syncIncluded).toBe(false);
+    expect(bridgeRatesOf(undefined).syncIncluded).toBe(false);
   });
 
   it('is the shared function the server computes its alert with (add-bridge-cache-policy)', () => {

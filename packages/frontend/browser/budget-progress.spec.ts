@@ -66,7 +66,11 @@ for (const theme of ['light', 'dark'])
         await expect(page.locator('.budget-card').first()).toContainText('$12.40');
         await expect(page.locator('.budget-card').first()).toContainText('49.6%');
         await expect(page.locator('.budget-card').first()).toContainText('$9.60');
-        await expect(page.locator('.budget-card').nth(3)).toContainText('unpriced');
+        // The card's own provenance sentence, not its name: the null-cost word is now
+        // `unknown`, and the name holds neither (stop-pricing-subscriptions 6.5, D5).
+        await expect(page.locator('.budget-card').nth(3)).toContainText(
+          '1 metered rows have an unknown cost.',
+        );
         // adopt-figure-states 5.4: a disabled budget over its amount reads `$1.50 over budget` in
         // red status text beside `106%`, and names its disabled state on the same line, never
         // `blocked`; a sub-cent amount reads `<$0.01`, on the card's configured line too.
@@ -76,15 +80,25 @@ for (const theme of ['light', 'dark'])
           '$1.50 over budget · Budget disabled',
         );
         await expect(disabled).not.toContainText('blocked');
-        const red = await disabled.locator('[data-testid="budget-over"]').evaluate((el) => {
-          const probe = document.createElement('span');
-          probe.style.color = 'var(--red-text)';
-          document.body.append(probe);
-          const want = getComputedStyle(probe).color;
-          probe.remove();
-          return { got: getComputedStyle(el).color, want };
-        });
-        expect(red.got).toBe(red.want);
+        // The reduced-motion guard gives every colour a 1e-5s transition, so a read taken in the
+        // very frame that applied the dark theme still returns the light colour (the probe below
+        // is created after the change and resolves dark at once). Poll until the colour settles;
+        // a colour that never becomes `var(--red-text)` still fails, naming both values.
+        await expect
+          .poll(
+            () =>
+              disabled.locator('[data-testid="budget-over"]').evaluate((el) => {
+                const probe = document.createElement('span');
+                probe.style.color = 'var(--red-text)';
+                document.body.append(probe);
+                const want = getComputedStyle(probe).color;
+                probe.remove();
+                const got = getComputedStyle(el).color;
+                return got === want ? 'var(--red-text)' : `${got} (var(--red-text) is ${want})`;
+              }),
+            { message: 'the over-budget text is red status text' },
+          )
+          .toBe('var(--red-text)');
         const tiny = page.locator('.budget-card').nth(3);
         await expect(tiny.locator('[data-testid="budget-config"]')).toHaveText(
           'Budget <$0.01 / day',

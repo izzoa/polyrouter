@@ -26,9 +26,21 @@ import {
 } from '@polyrouter/shared/server';
 
 /** The provenance of an `EffectivePrice` — the billing-resolver sources plus the
- * display-only `listed` estimate (add-provider-price-sync-and-edit). */
+ * display-only `listed` estimate (add-provider-price-sync-and-edit), and the two fixed zeros of
+ * plan traffic (stop-pricing-subscriptions): `included` (a subscription, or a flat-rate custom
+ * provider) and `provider` (a custom provider the owner billed `free`). Hand-copied from the
+ * resolver's `PriceSource` on purpose: `toEffectivePrice` assigns one to the other, so the
+ * compiler fails the day the resolver gains a source this type lacks. */
 export type EffectivePriceSource =
-  'model' | 'local' | 'bundled' | 'refresh' | 'manual' | 'native_family' | 'listed';
+  | 'model'
+  | 'local'
+  | 'bundled'
+  | 'refresh'
+  | 'manual'
+  | 'native_family'
+  | 'listed'
+  | 'included'
+  | 'provider';
 
 /** A model's current effective price for display (add-provider-price-sync-and-edit).
  * Resolved read-time through the SAME pure resolver the recorded-cost path uses
@@ -60,9 +72,12 @@ export interface EffectivePrice {
 }
 
 /** Resolve a model's effective DISPLAY price: the pure billing resolver first
- * (model-own for custom/local → local-free → catalog → native family), and ONLY when
- * that is unknown, the per-provider `listed` estimate (flagged `estimated`). Display
- * only — this never recomputes historical cost (invariant 4). */
+ * (subscription-included → model-own for custom/local → local-free → a custom provider's billing
+ * mode → catalog → native family), and ONLY when that is unknown, the per-provider `listed`
+ * estimate (flagged `estimated`). Display only — this never recomputes historical cost
+ * (invariant 4). A subscription model, and one on a flat-rate or free-billed custom provider,
+ * resolves to a known zero with source `included` / `provider`, never flagged an estimate; a
+ * subscription's BATCH price is null. */
 export function toEffectivePrice(
   model: ModelRow,
   providerKind: string,
@@ -73,6 +88,10 @@ export function toEffectivePrice(
    * model's and not on the catalog row — so a resolution that omitted it would
    * report null for exactly the provider whose batch rate is most often knowable. */
   batch: { twin: ModelRow | null } | null = null,
+  /** The provider's billing mode (stop-pricing-subscriptions D13; `PriceContext.billingModeOf`).
+   * Optional: absent, null or any unrecognised string is `per_token`. The resolver reads it for a
+   * `custom` provider in SYNC mode only, so passing it beside `batch` changes nothing. */
+  billingMode?: string | null,
 ): EffectivePrice | null {
   // The listed fallback lives in the shared resolver (record-listed-price-fallback),
   // so display + recorded cost resolve identically — this supplies the model's
@@ -88,6 +107,7 @@ export function toEffectivePrice(
       listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
       listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
       listedIsFree: model.listedIsFree ?? false,
+      ...(billingMode === undefined ? {} : { billingMode }),
     },
     catalogRow,
     nativeCatalogRow,
@@ -114,7 +134,8 @@ export function toEffectivePrice(
     isFree: snap.isFree,
     source: snap.source,
     // Both the native-family (adjacent channel) and listed (provider's own
-    // estimate) fallbacks are estimates, not authoritative catalog rates.
+    // estimate) fallbacks are estimates, not authoritative catalog rates. The included and
+    // provider-free zeros are KNOWN, so they are never an estimate.
     estimated: snap.source === 'native_family' || snap.source === 'listed',
   };
 }
@@ -218,8 +239,20 @@ export interface PriceContext {
    * does not issue a SECOND providers read. */
   providerOf(model: ModelRow): ProviderRow | undefined;
   kindOf(model: ModelRow): string;
+  /** The owning provider's billing mode as stored (stop-pricing-subscriptions D13), or undefined
+   * when the provider has none or is not in the set. Pass it to `toEffectivePrice`, which hands it
+   * to the resolver (a `custom` provider, sync mode only). Never a catalog read. */
+  billingModeOf(model: ModelRow): string | undefined;
   catalogRowOf(model: ModelRow): ModelPriceRow | null;
   nativeRowOf(model: ModelRow): ModelPriceRow | null;
+}
+
+/** The billing mode a provider row carries, or undefined. The column is NOT NULL text, but this reads
+ * it as `unknown` on purpose: a row that somehow holds a non-string (a fixture, a driver quirk) is
+ * "no mode" and so `per_token`, never a value the resolver would have to interpret. */
+function billingModeOfProvider(provider: ProviderRow | undefined): string | undefined {
+  const mode: unknown = provider?.billingMode;
+  return typeof mode === 'string' ? mode : undefined;
 }
 
 /**
@@ -260,6 +293,7 @@ export async function loadPriceContext(
   return {
     providerOf: (m) => provById.get(m.providerId),
     kindOf: (m) => provById.get(m.providerId)?.kind ?? 'custom',
+    billingModeOf: (m) => billingModeOfProvider(provById.get(m.providerId)),
     catalogRowOf: (m) => rowFor(keyByModel, m),
     nativeRowOf: (m) => rowFor(nativeKeyByModel, m),
   };

@@ -84,10 +84,12 @@ export interface AutoPerfVm {
        * it, so it is not `not applicable`; adopt-figure-states notes/flags.md F3). */
       sharePct: string;
       /** Formatted dollars at four decimals; null = no costable component → the bare word
-       * `unpriced`, with no dash. */
+       * `unknown`, with no dash. */
       spend: string | null;
-      /** "n unpriced" (parent + attempt components), or null when fully priced. */
-      unpricedNote: string | null;
+      /** "n unknown" (parent + attempt components with an unknown cost), or null when fully
+       * priced. The wire fields it is built from keep their names (`unpricedRequests`,
+       * `unpricedAttempts`; stop-pricing-subscriptions D5). */
+      unknownNote: string | null;
       /** How many of `requests` the workload stage ROUTED (add-workload-routing);
        * `none` is never routed. */
       routed: number;
@@ -207,9 +209,9 @@ const EMPTY_WORKLOAD_MIX: AutoPerformance['workloadMix'] = {
 
 /** Pure workload-mix view derivation (add-workload-telemetry D7). Exported for
  * tests. EMPTY (null) ONLY when there are no classified parents AND no classes
- * — attempt-only classes render. Spend honesty: null → the bare word `unpriced`
- * (no dash), a numeric 0 → a `$0.0000` figure with no qualifier, any unpriced parent
- * OR attempt component → "n unpriced". Spend is at four decimals (adopt-figure-states
+ * — attempt-only classes render. Spend honesty: null → the bare word `unknown`
+ * (no dash), a numeric 0 → a `$0.0000` figure with no qualifier, any unknown-cost parent
+ * OR attempt component → "n unknown". Spend is at four decimals (adopt-figure-states
  * D2). Coverage names STRUCTURALLY evaluated requests (legacy rows were never
  * workload-evaluated); the revision note scopes itself to request figures (attempt
  * spend may come from out-of-range parents). */
@@ -218,7 +220,7 @@ export function toWorkloadVm(wm: AutoPerformance['workloadMix']): AutoPerfVm['wo
   return {
     evaluated: wm.evaluated,
     rows: wm.classes.map((c) => {
-      const unpriced = c.unpricedRequests + c.unpricedAttempts;
+      const unknownCost = c.unpricedRequests + c.unpricedAttempts;
       return {
         class: c.class,
         label: c.class === 'none' ? 'no specialist workload' : c.class,
@@ -227,7 +229,7 @@ export function toWorkloadVm(wm: AutoPerformance['workloadMix']): AutoPerfVm['wo
         // ("Attempt-only classes are not an empty state"); see notes/flags.md F3.
         sharePct: wm.evaluated === 0 ? '0%' : share(c.requests, wm.evaluated),
         spend: c.spendUsd === null ? null : money(microsOfUsd(c.spendUsd), 'four'),
-        unpricedNote: unpriced > 0 ? `${String(unpriced)} unpriced` : null,
+        unknownNote: unknownCost > 0 ? `${String(unknownCost)} unknown` : null,
         routed: c.routed ?? 0,
       };
     }),

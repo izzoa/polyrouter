@@ -334,9 +334,13 @@ const FINGERPRINT = /^[0-9a-f]{64}$/;
 export const CLAIM_PROTOCOLS = ['openai_compatible', 'anthropic_compatible', 'openai_responses'];
 export const CLAIM_PROVIDER_KINDS = ['api_key', 'subscription', 'custom', 'local'];
 export const CLAIM_PRICE_MODES = ['sync', 'batch'];
+/** `batch_job_price_source_valid`: the resolver's `PriceSource` minus `included`, `provider`, `model`
+ * and `local` (five). A batch price is never a model-own, local or plan price. */
 export const CLAIM_PRICE_SOURCES = ['bundled', 'refresh', 'manual', 'native_family', 'listed'];
-/** `batch_job_sync_price_source_valid`: a synchronous price, unlike a batch one, can also be the
- * model's own or a local one. */
+/** `batch_job_sync_price_source_valid`: the resolver's `PriceSource` minus `included` and `provider`
+ * (seven). A synchronous price, unlike a batch one, can also be the model's own or a local one, but
+ * never a plan label: a subscription has no batch seam and the billing mode never reaches the batch
+ * path (stop-pricing-subscriptions D13). The spec pins both lists to `PRICE_SOURCES`. */
 export const CLAIM_SYNC_PRICE_SOURCES = [...CLAIM_PRICE_SOURCES, 'model', 'local'];
 
 const isInt = (v: unknown, min: number, max: number): v is number =>

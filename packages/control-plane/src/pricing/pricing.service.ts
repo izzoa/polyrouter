@@ -205,8 +205,15 @@ type PricedModel = Pick<
 >;
 
 /** The resolver's model context: one mapping, so the synchronous and the batch snapshots of a
- * model are read from the same fields. */
-function priceInputOf(model: PricedModel, providerKind: string): PriceResolutionInput {
+ * model are read from the same fields. `billingMode` (stop-pricing-subscriptions D13) is the
+ * provider's billing setting and is passed ONLY on the synchronous recorded-cost path: the batch
+ * and bridge paths call this without it, so a batch job can never record `included` or `provider`.
+ * Absent keeps the input exactly as it was before the setting existed. */
+function priceInputOf(
+  model: PricedModel,
+  providerKind: string,
+  billingMode?: string | null,
+): PriceResolutionInput {
   return {
     providerKind,
     modelInputPricePer1m: model.inputPricePer1m,
@@ -217,6 +224,7 @@ function priceInputOf(model: PricedModel, providerKind: string): PriceResolution
     listedCacheReadPricePer1m: model.listedCacheReadPricePer1m,
     listedCacheWritePricePer1m: model.listedCacheWritePricePer1m,
     listedIsFree: model.listedIsFree ?? false,
+    ...(billingMode === undefined ? {} : { billingMode }),
   };
 }
 
@@ -239,12 +247,30 @@ export class PricingService {
     return this.db.pricing.listLatest(now);
   }
 
+  /**
+   * The synchronous price of a model for a recorded row. `billingMode` is the DISPATCH-TIME provider
+   * row's billing setting (stop-pricing-subscriptions D3/D13), read by the resolver for a `custom`
+   * provider only; absent is `per_token`.
+   *
+   * When the deciding rung needs no catalog row (a `subscription` kind, or a `custom` provider billed
+   * `flat_rate` or `free` whose model has no price of its own) the answer is returned WITHOUT the one
+   * or two catalog `priceAt` reads, so a catalog read failure cannot fail a row whose price does not
+   * depend on the catalog. The resolver stays the only authority: it is asked first, with no catalog
+   * row, and only its included / provider-free answers (which no catalog row can change) end the
+   * resolution here; every other answer falls through to the reads exactly as before.
+   */
   async resolveForModel(
     model: PricedModel,
     providerBaseUrl: string | null,
     providerKind: string,
     at: Date,
+    billingMode?: string | null,
   ): Promise<PriceSnapshot | null> {
+    const input = priceInputOf(model, providerKind, billingMode);
+    const early = resolveModelPrice(input, null, null);
+    if (early !== null && (early.source === 'included' || early.source === 'provider')) {
+      return early;
+    }
     const key =
       providerBaseUrl !== null ? deriveModelKey(providerBaseUrl, model.externalModelId) : null;
     const catalogRow = key !== null ? await this.db.pricing.priceAt(key, at) : null;
@@ -260,7 +286,7 @@ export class PricingService {
       );
       if (nativeKey !== null) nativeRow = await this.db.pricing.priceAt(nativeKey, at);
     }
-    return resolveModelPrice(priceInputOf(model, providerKind), catalogRow, nativeRow);
+    return resolveModelPrice(input, catalogRow, nativeRow);
   }
 
   /**
@@ -317,11 +343,15 @@ export class PricingService {
     });
     // The native-family row counts only when the exact row is absent, the synchronous rule,
     // though this path also loads it when the exact row merely lacks a batch pair.
-    const syncSnapshot = resolveModelPrice(
-      input,
-      catalogRow,
-      catalogRow === null ? nativeRow : null,
-    );
+    // A subscription has no batch seam, and its synchronous price is now the included zero, a label
+    // `batch_job.sync_price_source` refuses (stop-pricing-subscriptions D13): so the settlement
+    // snapshot is withheld for that kind rather than left to a single upstream refusal. A batch job
+    // never resolves through the subscription rung. `null` is the existing "synchronous price
+    // unknown" value, never a zero standing in for it.
+    const syncSnapshot =
+      providerKind === 'subscription'
+        ? null
+        : resolveModelPrice(input, catalogRow, catalogRow === null ? nativeRow : null);
     return {
       snapshot,
       syncSnapshot,

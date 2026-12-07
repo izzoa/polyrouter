@@ -14,7 +14,8 @@ const TONE_COLOR: Record<FigureTone, string | null> = {
 /** Renders a figure's parts (adopt-figure-states design D1, "Figure parts and their
  * tones"). Each part is one no-wrap unit, so a figure wraps only between parts, never
  * inside `· est.`, `· est. usage` or `not billed`; parts are separated by single spaces, so
- * the rendered text is exactly the figure's string form. Colour only repeats the words. */
+ * the rendered text is exactly the figure's string form. Colour only repeats the words. A part
+ * that carries `assistive` is exposed to assistive technology under that expansion. */
 export function FigureText(props: { parts: readonly FigurePart[] }): JSX.Element {
   return (
     <For each={props.parts}>
@@ -23,7 +24,14 @@ export function FigureText(props: { parts: readonly FigurePart[] }): JSX.Element
         return (
           <>
             {i() > 0 ? ' ' : null}
-            <span style={{ 'white-space': 'nowrap', ...(color === null ? {} : { color }) }}>
+            <span
+              style={{ 'white-space': 'nowrap', ...(color === null ? {} : { color }) }}
+              // Terse words that need an expansion for assistive technology (`· 4 unknown` reads
+              // "4 requests with an unknown cost"): the label replaces the text for it, and the
+              // painted text and the DOM's text stay exactly the figure's string form.
+              role={p.assistive === undefined ? undefined : 'img'}
+              aria-label={p.assistive}
+            >
               {p.text}
             </span>
           </>

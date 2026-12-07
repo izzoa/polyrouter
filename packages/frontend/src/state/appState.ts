@@ -56,6 +56,7 @@ import {
   TIER_HEADER_NAME,
   type AgentDto,
   type AnalyticsSummary,
+  type ApiBillingMode,
   type ApiClient,
   type ApiProviderKind,
   type AutoLayers,
@@ -118,6 +119,8 @@ import {
 } from '../data/batchBand';
 import { BRIDGE_SUMMARY_POLL_MS } from '../data/bridgeInsights';
 import { effectiveRuleOrder } from '../data/bandTargets';
+import { basisToSend } from '../data/budgetForm';
+import { billingLabel } from '../data/providerBilling';
 
 /** A band rule belongs to the (band, scope) selection (add-workload-scoped-bands):
  * scope null → the GENERIC rules (no class); a class → that class's rules only. */
@@ -432,9 +435,15 @@ export interface AppState {
     editingId: string | null;
     hadCredential: boolean;
     clearCredential: boolean;
-    /** The kind the provider had when edit opened — so the "prices will be cleared"
-     * warning fires only on a real transition into api_key/subscription. */
+    /** The kind the provider had when edit opened — so the kind-change note (what the new kind
+     * does to model prices) shows only on a real kind change. */
     origKind: ProviderKindId;
+    /** stop-pricing-subscriptions D13: how a `custom` provider is billed, as the Billing control
+     * has it picked, and the value the dialog opened with (`per_token` for a new provider and
+     * for every other kind). The PATCH carries `billingMode` only for a `custom` form and only
+     * when it differs from `origBillingMode`. */
+    billingMode: ApiBillingMode;
+    origBillingMode: ApiBillingMode;
     /** Set when editing an OAuth-connected row (add-chatgpt-responses): endpoint/
      * kind/protocol are preset-pinned server-side, so the edit submits a NAME-ONLY
      * patch (credential rotate/clear still follows the SO-1 rules) and the modal
@@ -786,6 +795,7 @@ function toProvider(p: ProviderDto): Provider {
     credentialError: p.credentialError,
     firstByteTimeoutMs: p.firstByteTimeoutMs,
     idleTimeoutMs: p.idleTimeoutMs,
+    billingMode: p.billingMode ?? 'per_token',
     autoPruneUnlisted: p.autoPruneUnlisted ?? true,
     imitateClientIdentity: p.imitateClientIdentity ?? false,
     clientIdentity: p.clientIdentity ?? null,
@@ -836,6 +846,8 @@ function emptyNp(): AppState['np'] {
     hadCredential: false,
     clearCredential: false,
     origKind: 'api',
+    billingMode: 'per_token',
+    origBillingMode: 'per_token',
     oauthPreset: null,
     keyPreset: null,
     autoPruneUnlisted: true,
@@ -893,6 +905,12 @@ function buildProviderInput(form: ProviderForm): CreateProviderInput {
     baseUrl: form.baseUrl.trim(),
     ...(firstByteTimeoutMs !== undefined ? { firstByteTimeoutMs } : {}),
     ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+    // The Billing control exists for a custom endpoint alone, and the server refuses any other
+    // mode on another kind (422), so a mode the form still holds from a kind the owner left is
+    // never sent. `per_token` is the default, so it is left unsaid.
+    ...(form.kind === 'custom' && form.billingMode !== undefined && form.billingMode !== 'per_token'
+      ? { billingMode: form.billingMode }
+      : {}),
   };
   const credential = form.credential.trim();
   return credential ? { ...base, credential } : base;
@@ -930,9 +948,10 @@ function emptyBudgetForm(): BudgetForm {
     agentId: '',
     window: 'day',
     action: 'alert',
-    // New budgets meter money owed; existing ones were migrated to `notional` so their
-    // enforcement did not change under them (split-subscription-spend).
+    // New budgets meter money owed. `notional` is deprecated (stop-pricing-subscriptions D8):
+    // the form never offers it, and a legacy budget keeps the basis it loaded with.
     meteringBasis: 'cash',
+    loadedBasis: 'cash',
     amount: '10.00',
     notifyChannelIds: [],
     enabled: true,
@@ -941,8 +960,11 @@ function emptyBudgetForm(): BudgetForm {
   };
 }
 
-/** Populate the budget form from an existing budget (edit), or empty (create). */
+/** Populate the budget form from an existing budget (edit), or empty (create). A budget
+ * still on the deprecated `notional` basis keeps it as both the picked and the LOADED basis,
+ * so saving an unrelated field leaves it as stored (`basisToSend`). */
 function budgetFormFrom(b: BudgetDto): BudgetForm {
+  const basis: BudgetForm['meteringBasis'] = b.meteringBasis === 'notional' ? 'notional' : 'cash';
   return {
     id: b.id,
     name: b.name,
@@ -950,7 +972,8 @@ function budgetFormFrom(b: BudgetDto): BudgetForm {
     agentId: b.agentId ?? '',
     window: b.window === 'week' ? 'week' : b.window === 'month' ? 'month' : 'day',
     action: b.action === 'block' ? 'block' : 'alert',
-    meteringBasis: b.meteringBasis === 'notional' ? 'notional' : 'cash',
+    meteringBasis: basis,
+    loadedBasis: basis,
     amount: String(b.amount),
     notifyChannelIds: [...b.notifyChannelIds],
     enabled: b.enabled,
@@ -1541,6 +1564,11 @@ export interface AppStore {
   loadPlanUsageHistory: (id: string) => Promise<PlanUsageHistoryDto>;
   deleteProvider: (id: string, call?: DestructiveCall) => Promise<void>;
   loadModels: (providerId: string) => Promise<void>;
+  /** The Billing control on a custom provider's card (stop-pricing-subscriptions D13): saves the
+   * choice at once, then reads the provider's models again (a billing mode moves every model's
+   * resolved price, which the server derives on read). A refusal is spoken and changes nothing,
+   * so the control reads the stored mode again. */
+  setProviderBilling: (providerId: string, mode: ApiBillingMode) => Promise<void>;
   setModelPrice: (providerId: string, modelId: string, body: ModelPricingInput) => Promise<void>;
   /** Remove a model the provider no longer lists (add-live-subscription-models), after
    * a confirmation that states how many tier entries and rules the removal affects.
@@ -1940,12 +1968,27 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     settlePlanChoice();
   };
 
+  /** Per-provider model reads in flight, and the generation of the latest one. A model's
+   * effective price is derived on read, so a read issued BEFORE a billing-mode save can resolve
+   * AFTER the post-save read and write the pre-change prices back over them. Only the newest
+   * read per provider commits, so an older response can never win; `modelsInFlight` lets the
+   * Billing save know a read is outstanding (its own refresh must then still run, or the card
+   * would keep stale prices). */
+  const modelsInFlight = new Map<string, number>();
+  let modelsGen = 0;
   const loadModels = async (providerId: string): Promise<void> => {
+    const gen = (modelsGen += 1);
+    modelsInFlight.set(providerId, gen);
     try {
       const rows = await client.listModels(providerId);
+      // A read that a NEWER read for the same provider has superseded writes nothing.
+      if (modelsInFlight.get(providerId) !== gen) return;
       setState('models', providerId, rows);
     } catch (e) {
+      if (modelsInFlight.get(providerId) !== gen) return;
       sayFailure(err(e));
+    } finally {
+      if (modelsInFlight.get(providerId) === gen) modelsInFlight.delete(providerId);
     }
   };
 
@@ -4385,6 +4428,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
           if (form.autoPruneUnlisted !== form.origAutoPruneUnlisted) {
             patch.autoPruneUnlisted = form.autoPruneUnlisted;
           }
+          // The Billing control (stop-pricing-subscriptions D13), custom only and only when it
+          // changed: a mode the form still holds from a kind the owner left is never sent (the
+          // server resets it itself on a move away from custom, and answers 422 for a mode on
+          // another kind), and an unrelated edit never rewrites it.
+          if (form.kind === 'custom' && form.billingMode !== form.origBillingMode) {
+            patch.billingMode = form.billingMode;
+          }
           // Same rule for the identity switch (allow-preset-client-identity): on both the
           // full patch and the OAuth name-only patch, only when changed.
           if (form.imitateClientIdentity !== form.origImitateClientIdentity) {
@@ -4398,6 +4448,11 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
           const typed = form.credential.trim();
           if (form.clearCredential) patch.credential = '';
           else if (typed) patch.credential = typed;
+          // A billing or kind change moves every model's resolved price, which the server derives
+          // on read. Decided here, from the form as it stands, because the form is reset below.
+          const repriced =
+            patch.billingMode !== undefined ||
+            (patch.kind !== undefined && form.kind !== form.origKind);
           const updated = await client.updateProvider(editingId, patch);
           setState(
             produce((s) => {
@@ -4407,6 +4462,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
             }),
           );
           say(`Provider ${updated.name} updated`);
+          // A list already loaded for this provider is read again so its rows say so.
+          if (repriced && state.models[editingId] !== undefined) await loadModels(editingId);
           return;
         }
         const created = await client.createProvider(buildProviderInput(form));
@@ -4438,6 +4495,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
           hadCredential: p.hasCredential,
           clearCredential: false,
           origKind: apiKindToUi(p.kind),
+          billingMode: p.billingMode,
+          origBillingMode: p.billingMode,
           oauthPreset: p.oauthPreset,
           keyPreset: p.keyPreset,
           firstByteTimeoutS:
@@ -4780,6 +4839,26 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       say('Provider deleted');
     },
     loadModels,
+    setProviderBilling: async (providerId, mode) => {
+      try {
+        const updated = await client.updateProvider(providerId, { billingMode: mode });
+        // In place, by id: the same object keeps its identity, so `<For>` does not re-create the
+        // card — an open model list stays open and the keyboard focus stays on the Billing select
+        // (the busy helper cannot return focus to a detached node). Same rule as
+        // `refreshPlanUsage` and `acknowledgeTermsRisk`; no list reload follows.
+        setState('providers', (p) => p.id === providerId, reconcile(toProvider(updated)));
+        say(`Billing set to ${billingLabel(mode)}`);
+        // The repriced rows must be visible, so read the models whenever the card could show
+        // them: a cached list, or one whose read is still in flight (an older read can otherwise
+        // resolve after this one and write stale prices). `loadModels` keeps only the latest
+        // read per provider.
+        if (state.models[providerId] !== undefined || modelsInFlight.has(providerId)) {
+          await loadModels(providerId);
+        }
+      } catch (e) {
+        sayFailure(err(e));
+      }
+    },
     setModelPrice: async (providerId, modelId, body) => {
       try {
         const updated = await client.updateModelPricing(modelId, body);
@@ -5451,12 +5530,15 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       bumpBudgets();
       if (f.id) pendingBudgets.add(f.id);
       progressLoader.cancel(f.id ? [f.id] : []);
+      // The basis rides along ONLY when the owner changed it (stop-pricing-subscriptions D8):
+      // the server stores any basis it is sent as `cash`, so echoing a legacy budget's loaded
+      // basis back would convert it silently on an unrelated edit.
       const body: CreateBudgetInput = {
         name,
         scope: f.scope,
         window: f.window,
         action: f.action,
-        meteringBasis: f.meteringBasis,
+        ...basisToSend(f),
         amount,
         notifyChannelIds: f.notifyChannelIds,
         enabled: f.enabled,

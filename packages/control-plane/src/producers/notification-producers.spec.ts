@@ -1,7 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { userPrincipal } from '@polyrouter/shared/server';
 import { Redis } from 'ioredis';
-import { NotificationProducers } from './notification-producers';
+import { NotificationProducers, type BudgetEventArgs } from './notification-producers';
+import { renderEvent, type NotificationEvent } from '../notifications/notification.types';
 import type { NotificationService } from '../notifications/notification.service';
 import type { ProducersConfig } from './producers.config';
 
@@ -146,6 +147,49 @@ describe('NotificationProducers.budgetAlert / budgetBlock', () => {
       scope: { ownerUserId: 'u1', limitId: 'b1', lifecycleId: 'p' },
       fields: { limitName: 'Cap', spent: '$0.00', threshold: '$5.00' },
     });
+  });
+});
+
+describe('NotificationProducers: the metering basis on a budget notice (stop-pricing-subscriptions D8)', () => {
+  const args = (meteringBasis: string): BudgetEventArgs => ({
+    ownerUserId: 'u1',
+    budgetId: 'b1',
+    periodId: 'p',
+    name: 'Cap',
+    spendEstimated: false,
+    meteringBasis,
+    spent: 7_000_000,
+    threshold: 3_000_000,
+    channelIds: [],
+  });
+  const emitted = (emit: jest.Mock): NotificationEvent =>
+    emit.mock.calls[0]![0] as NotificationEvent;
+
+  it.each(['budgetAlert', 'budgetBlock'] as const)(
+    '%s carries the basis ONLY for a notional budget, and the rendered notice follows it',
+    (method) => {
+      const notional = make(1);
+      notional.producers[method](args('notional'));
+      expect(emitted(notional.emit).fields).toMatchObject({ meteringBasis: 'notional' });
+      expect(renderEvent(emitted(notional.emit)).body).toContain(
+        'also counts subscription usage recorded at API rates before subscriptions stopped being priced',
+      );
+
+      const cash = make(1);
+      cash.producers[method](args('cash'));
+      expect(emitted(cash.emit).fields).not.toHaveProperty('meteringBasis');
+      expect(renderEvent(emitted(cash.emit)).body).not.toContain('subscription');
+    },
+  );
+
+  it('adds no payload field of its own: a notional notice differs from a cash one by the basis alone', () => {
+    const n = make(1);
+    const c = make(1);
+    n.producers.budgetAlert(args('notional'));
+    c.producers.budgetAlert(args('cash'));
+    expect(Object.keys(emitted(n.emit).fields).sort()).toEqual(
+      [...Object.keys(emitted(c.emit).fields), 'meteringBasis'].sort(),
+    );
   });
 });
 

@@ -98,8 +98,10 @@ export interface RecordingContext {
   readonly workloadSource?: string;
   readonly workloadRevision?: string;
   /** `protocol` is the UPSTREAM's wire protocol (the serving provider's), not this
-   * context's client `protocol`: cost prices a cache write by it (add-batch-cache-pricing). */
-  readonly provider: Pick<ProviderRow, 'baseUrl' | 'kind' | 'protocol'>;
+   * context's client `protocol`: cost prices a cache write by it (add-batch-cache-pricing).
+   * `kind` and `billingMode` are the DISPATCH-TIME provider row's values, never re-read at write
+   * time (stop-pricing-subscriptions D3/D13): they decide the recorded price source. */
+  readonly provider: Pick<ProviderRow, 'baseUrl' | 'kind' | 'billingMode' | 'protocol'>;
   readonly model: Pick<
     ModelRow,
     | 'externalModelId'
@@ -516,6 +518,7 @@ function pricingOf(ctx: RecordingContext): DraftPricing {
     listedIsFree: ctx.model.listedIsFree ?? false,
     providerBaseUrl: ctx.provider.baseUrl,
     providerKind: ctx.provider.kind,
+    billingMode: ctx.provider.billingMode,
     providerProtocol: ctx.provider.protocol,
     at: new Date(), // request-completion time — used for the immutable price lookup
   };

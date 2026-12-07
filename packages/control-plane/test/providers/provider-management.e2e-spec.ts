@@ -2631,4 +2631,736 @@ describe('provider management', () => {
       expect(r.rows.map((x) => x.t)).toEqual(['routing_entry']);
     });
   });
+  // stop-pricing-subscriptions (task 2.2, design D13): a custom endpoint's billing mode prices every
+  // one of its models, including those a later sync adds, without a per-model action.
+  describe('billing mode (stop-pricing-subscriptions D13)', () => {
+    type PricedModel = {
+      id: string;
+      externalModelId: string;
+      effectivePrice: {
+        inputPricePer1m: number;
+        outputPricePer1m: number;
+        isFree: boolean;
+        source: string;
+        estimated: boolean;
+      } | null;
+      batchEffectivePrice: { source: string } | null;
+      listedPrice: unknown;
+    };
+    const modelsOf = async (providerId: string): Promise<PricedModel[]> =>
+      (
+        await request(server)
+          .get(`/api/models?providerId=${providerId}`)
+          .set('x-test-user', alice)
+          .expect(200)
+      ).body as PricedModel[];
+    const byId = (models: PricedModel[], id: string): PricedModel => {
+      const m = models.find((x) => x.externalModelId === id);
+      if (m === undefined) throw new Error(`model ${id} missing`);
+      return m;
+    };
+    const patchProvider = (id: string, body: object, user = alice): request.Test =>
+      request(server).patch(`/api/providers/${id}`).set('x-test-user', user).send(body);
+    const sync = (id: string): request.Test =>
+      request(server).post(`/api/providers/${id}/sync-models`).set('x-test-user', alice);
+    const storedMode = async (id: string): Promise<string> =>
+      (
+        await pool.query<{ billing_mode: string }>(
+          'SELECT billing_mode FROM provider WHERE id = $1',
+          [id],
+        )
+      ).rows[0]!.billing_mode;
+    const INCLUDED = {
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      isFree: false,
+      source: 'included',
+      estimated: false,
+    };
+
+    it('a provider created without a mode reads per_token on every read shape', async () => {
+      const created = await asAlice().send({ ...CUSTOM, credential: 'k' });
+      expect(created.status).toBe(201);
+      expect(created.body.billingMode).toBe('per_token');
+      const id = created.body.id as string;
+      expect(
+        (await request(server).get(`/api/providers/${id}`).set('x-test-user', alice)).body,
+      ).toMatchObject({ billingMode: 'per_token' });
+      const list = await request(server).get('/api/providers').set('x-test-user', alice);
+      expect(
+        (list.body as { id: string; billingMode: string }[]).find((p) => p.id === id),
+      ).toMatchObject({ billingMode: 'per_token' });
+      expect(await storedMode(id)).toBe('per_token');
+    });
+
+    it('flat_rate prices every model as included, a later sync adds its models with no per-model action, and an own price still wins', async () => {
+      // Created flat-rate (the create path), then synced.
+      const created = await asAlice().send({
+        ...CUSTOM,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      expect(created.status).toBe(201);
+      expect(created.body.billingMode).toBe('flat_rate');
+      const id = created.body.id as string;
+      nextModels = () => [
+        { id: 'plain-a' },
+        { id: 'listed-b', pricing: { inputPricePer1m: 7, outputPricePer1m: 9 } },
+        { id: 'owned-c' },
+      ];
+      expect((await sync(id)).body.synced).toBe(3);
+      const first = await modelsOf(id);
+      expect(first).toHaveLength(3);
+      // The owner's own price on one model: the explicit per-model statement.
+      const owned = byId(first, 'owned-c');
+      await request(server)
+        .patch(`/api/models/${owned.id}`)
+        .set('x-test-user', alice)
+        .send({ inputPricePer1m: 1.5, outputPricePer1m: 3 })
+        .expect(200);
+      let models = await modelsOf(id);
+      expect(byId(models, 'plain-a').effectivePrice).toMatchObject(INCLUDED);
+      expect(byId(models, 'listed-b').effectivePrice).toMatchObject(INCLUDED);
+      expect(byId(models, 'owned-c').effectivePrice).toMatchObject({
+        inputPricePer1m: 1.5,
+        outputPricePer1m: 3,
+        source: 'model',
+      });
+      // The captured listed claim stays the channel's own claim, never the model's price.
+      expect(byId(models, 'listed-b').listedPrice).toMatchObject({
+        inputPricePer1m: 7,
+        outputPricePer1m: 9,
+      });
+      // A model a LATER sync adds reads the same, with no per-model action.
+      nextModels = () => [
+        { id: 'plain-a' },
+        { id: 'listed-b' },
+        { id: 'owned-c' },
+        { id: 'late-d' },
+      ];
+      expect((await sync(id)).body.synced).toBe(4);
+      models = await modelsOf(id);
+      expect(models).toHaveLength(4);
+      expect(byId(models, 'late-d').effectivePrice).toMatchObject(INCLUDED);
+      // ...and ?isFree never matches a plan model.
+      const free = await request(server)
+        .get(`/api/models?providerId=${id}&isFree=true`)
+        .set('x-test-user', alice);
+      expect(free.body).toHaveLength(0);
+    });
+
+    it('a flat-rate model the catalog prices states no batch price, and the same model per_token still does', async () => {
+      // `gpt-4o` on an OpenAI-family host has a bundled catalog row WITH a batch pair. The plain
+      // fixtures above are catalog-less, so their null `batchEffectivePrice` could not tell a
+      // nulling from a model that never had one: this model can.
+      const created = await asAlice().send({
+        ...CUSTOM,
+        name: 'catalog-known',
+        baseUrl: 'https://api.openai.com/v1',
+        credential: 'k',
+      });
+      expect(created.status).toBe(201);
+      const id = created.body.id as string;
+      nextModels = () => [{ id: 'gpt-4o' }];
+      await sync(id).expect(200);
+      const control = byId(await modelsOf(id), 'gpt-4o');
+      expect(control.effectivePrice).toMatchObject({ source: 'bundled', estimated: false });
+      expect(control.batchEffectivePrice).toMatchObject({ source: 'bundled' }); // the fixture reaches one
+      await patchProvider(id, { billingMode: 'flat_rate' }).expect(200);
+      const flat = byId(await modelsOf(id), 'gpt-4o');
+      expect(flat.effectivePrice).toMatchObject(INCLUDED);
+      expect(flat.batchEffectivePrice).toBeNull(); // not the catalog pair, not the synchronous zero
+      // The model's own price wins (the statement is the owner's), and batch resolution is then
+      // exactly what it was.
+      await request(server)
+        .patch(`/api/models/${flat.id}`)
+        .set('x-test-user', alice)
+        .send({ inputPricePer1m: 1.5, outputPricePer1m: 3 })
+        .expect(200);
+      const owned = byId(await modelsOf(id), 'gpt-4o');
+      expect(owned.effectivePrice).toMatchObject({ source: 'model' });
+      expect(owned.batchEffectivePrice).toMatchObject({ source: 'bundled' });
+    });
+
+    it('patching a provider to flat_rate prices the models it already holds', async () => {
+      const created = await asAlice().send({ ...CUSTOM, credential: 'k' });
+      const id = created.body.id as string;
+      nextModels = () => [{ id: 'm1' }, { id: 'm2' }];
+      await sync(id).expect(200);
+      expect((await modelsOf(id)).map((m) => m.effectivePrice)).toEqual([null, null]);
+      const patched = await patchProvider(id, { billingMode: 'flat_rate' });
+      expect(patched.status).toBe(200);
+      expect(patched.body.billingMode).toBe('flat_rate');
+      expect((await modelsOf(id)).map((m) => m.effectivePrice)).toEqual([
+        expect.objectContaining(INCLUDED),
+        expect.objectContaining(INCLUDED),
+      ]);
+      // A PATCH that omits the field leaves it.
+      expect((await patchProvider(id, { name: 'renamed' })).body.billingMode).toBe('flat_rate');
+      expect(await storedMode(id)).toBe('flat_rate');
+    });
+
+    it('free reads as the provider-free zero and matches ?isFree, while a flat-rate provider does not', async () => {
+      const free = await asAlice().send({ ...CUSTOM, credential: 'k', billingMode: 'free' });
+      const flat = await asAlice().send({
+        ...CUSTOM,
+        name: 'flat',
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      nextModels = () => [{ id: 'one' }];
+      await sync(free.body.id as string).expect(200);
+      await sync(flat.body.id as string).expect(200);
+      const freeModel = byId(await modelsOf(free.body.id as string), 'one');
+      expect(freeModel.effectivePrice).toMatchObject({
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        isFree: true,
+        source: 'provider',
+        estimated: false,
+      });
+      const filtered = await request(server)
+        .get('/api/models?isFree=true')
+        .set('x-test-user', alice);
+      const ids = (filtered.body as { id: string }[]).map((m) => m.id);
+      expect(ids).toContain(freeModel.id);
+      expect(ids).not.toContain(byId(await modelsOf(flat.body.id as string), 'one').id);
+    });
+
+    it('flipping back to per_token restores each model price state, and no model row is rewritten by a mode', async () => {
+      const created = await asAlice().send({ ...CUSTOM, credential: 'k' });
+      const id = created.body.id as string;
+      nextModels = () => [
+        { id: 'own-a' },
+        { id: 'ticked-b' },
+        { id: 'listed-c', pricing: { inputPricePer1m: 7, outputPricePer1m: 9 } },
+        { id: 'bare-d' },
+      ];
+      await sync(id).expect(200);
+      const seeded = await modelsOf(id);
+      await request(server)
+        .patch(`/api/models/${byId(seeded, 'own-a').id}`)
+        .set('x-test-user', alice)
+        .send({ inputPricePer1m: 2, outputPricePer1m: 4 })
+        .expect(200);
+      await request(server)
+        .patch(`/api/models/${byId(seeded, 'ticked-b').id}`)
+        .set('x-test-user', alice)
+        .send({ isFree: true })
+        .expect(200);
+      const rawRows = async () =>
+        (await pool.query('SELECT * FROM model WHERE provider_id = $1 ORDER BY id', [id])).rows;
+      const before = await modelsOf(id);
+      const rowsBefore = await rawRows();
+      expect(byId(before, 'listed-c').effectivePrice).toMatchObject({
+        source: 'listed',
+        estimated: true,
+      });
+      expect(byId(before, 'bare-d').effectivePrice).toBeNull();
+
+      for (const mode of ['flat_rate', 'free']) {
+        await patchProvider(id, { billingMode: mode }).expect(200);
+        const during = await modelsOf(id);
+        // Own price and own Free tick win; the others follow the mode.
+        expect(byId(during, 'own-a').effectivePrice).toMatchObject({ source: 'model' });
+        expect(byId(during, 'ticked-b').effectivePrice).toMatchObject({ source: 'model' });
+        for (const bare of ['listed-c', 'bare-d']) {
+          expect(byId(during, bare).effectivePrice).toMatchObject({
+            source: mode === 'flat_rate' ? 'included' : 'provider',
+          });
+        }
+        await patchProvider(id, { billingMode: 'per_token' }).expect(200);
+        expect(await modelsOf(id)).toEqual(before); // each model's previous price state
+        expect(await rawRows()).toEqual(rowsBefore); // and not one model row was touched
+      }
+    });
+
+    it('refuses a non-default mode on any kind but custom (422 naming the kind) and writes nothing', async () => {
+      for (const [kind, baseUrl] of [
+        ['api_key', 'https://1.1.1.1/v1'],
+        ['subscription', 'https://1.1.1.1/v1'],
+        ['local', 'http://127.0.0.1:11434/v1'],
+      ] as const) {
+        const before = (
+          await pool.query('SELECT count(*)::int AS n FROM provider WHERE owner_user_id = $1', [
+            alice,
+          ])
+        ).rows[0].n as number;
+        for (const billingMode of ['flat_rate', 'free']) {
+          const res = await asAlice().send({
+            name: 'x',
+            kind,
+            protocol: 'openai_compatible',
+            baseUrl,
+            credential: 'k',
+            billingMode,
+          });
+          expect(res.status).toBe(422);
+          expect(JSON.stringify(res.body)).toContain(kind);
+        }
+        const after = (
+          await pool.query('SELECT count(*)::int AS n FROM provider WHERE owner_user_id = $1', [
+            alice,
+          ])
+        ).rows[0].n as number;
+        expect(after).toBe(before);
+        // per_token is accepted on every kind.
+        const ok = await asAlice().send({
+          name: 'ok',
+          kind,
+          protocol: 'openai_compatible',
+          baseUrl,
+          credential: 'k',
+          billingMode: 'per_token',
+        });
+        expect(ok.status).toBe(201);
+        // A PATCH on the stored provider is judged on the resulting kind as well.
+        const patched = await patchProvider(ok.body.id as string, { billingMode: 'flat_rate' });
+        expect(patched.status).toBe(422);
+        expect(JSON.stringify(patched.body)).toContain(kind);
+        expect(await storedMode(ok.body.id as string)).toBe('per_token');
+      }
+    });
+
+    it('rejects an unknown value and an explicit null before any write (400), on create and on update', async () => {
+      const created = await asAlice().send({ ...CUSTOM, credential: 'k', billingMode: 'free' });
+      const id = created.body.id as string;
+      for (const bad of ['bogus', 'FLAT_RATE', '', 'included', null, 0]) {
+        expect(
+          (await asAlice().send({ ...CUSTOM, credential: 'k', billingMode: bad })).status,
+        ).toBe(400);
+        expect((await patchProvider(id, { billingMode: bad })).status).toBe(400);
+      }
+      expect(await storedMode(id)).toBe('free');
+    });
+
+    it('a kind change away from custom resets the mode in the same write and no model still reads it', async () => {
+      for (const target of [
+        { kind: 'api_key' },
+        { kind: 'subscription' },
+        { kind: 'local', baseUrl: 'http://127.0.0.1:11434/v1' },
+      ]) {
+        const created = await asAlice().send({
+          ...CUSTOM,
+          credential: 'k',
+          billingMode: 'flat_rate',
+        });
+        const id = created.body.id as string;
+        nextModels = () => [{ id: 'm1' }];
+        await sync(id).expect(200);
+        expect(byId(await modelsOf(id), 'm1').effectivePrice).toMatchObject(INCLUDED);
+        const moved = await patchProvider(id, target);
+        expect(moved.status).toBe(200);
+        expect(moved.body).toMatchObject({ kind: target.kind, billingMode: 'per_token' });
+        expect(await storedMode(id)).toBe('per_token');
+        const price = byId(await modelsOf(id), 'm1').effectivePrice;
+        expect(price?.source).not.toBe('provider');
+        if (target.kind === 'subscription')
+          expect(price).toMatchObject(INCLUDED); // by its kind
+        else expect(price?.source).not.toBe('included');
+        // Moving it back to custom starts at per_token: a mode never outlives its kind.
+        if (target.kind === 'api_key') {
+          const back = await patchProvider(id, { kind: 'custom' });
+          expect(back.body.billingMode).toBe('per_token');
+        }
+      }
+    });
+
+    it('a mode left on a row that is not custom reads per_token, a rename leaves it inert, and a move back to custom does not revive it', async () => {
+      // The state two overlapping PATCHes (a mode set, a kind change) could leave behind: written by
+      // hand, because no sequential request can produce it.
+      const stray = async (): Promise<string> => {
+        const made = await asAlice().send({ ...CUSTOM, kind: 'api_key', credential: 'k' });
+        expect(made.status).toBe(201);
+        const sid = made.body.id as string;
+        await pool.query(`UPDATE provider SET billing_mode = 'flat_rate' WHERE id = $1`, [sid]);
+        const read = await request(server).get(`/api/providers/${sid}`).set('x-test-user', alice);
+        expect(read.body.billingMode).toBe('per_token'); // never a mode on a kind that cannot hold one
+        return sid;
+      };
+      // A rename names neither kind nor mode, so it writes no mode at all: the stored value stays
+      // as it was (inert, since the resolver reads the mode for a custom provider only) and a
+      // concurrent PATCH's mode is never overwritten. The safe shape still reports per_token.
+      const renamed = await stray();
+      expect((await patchProvider(renamed, { name: 'renamed' })).body.billingMode).toBe(
+        'per_token',
+      );
+      expect(await storedMode(renamed)).toBe('flat_rate');
+      // ...and a move to custom that states no mode starts at per_token, never at the stray value.
+      const moved = await stray();
+      const back = await patchProvider(moved, { kind: 'custom' });
+      expect(back.status).toBe(200);
+      expect(back.body).toMatchObject({ kind: 'custom', billingMode: 'per_token' });
+      expect(await storedMode(moved)).toBe('per_token');
+    });
+
+    it('a rename that read an api_key provider cannot overwrite the flat_rate a concurrent PATCH committed', async () => {
+      // The interleaving: P1 (a name-only rename) reads the row as api_key; P2 then moves it to
+      // custom/flat_rate and commits; P1 writes from its stale read. A write of `per_token` here
+      // would price the owner's flat-rate endpoint per token.
+      const created = await asAlice().send({ ...CUSTOM, kind: 'api_key', credential: 'k' });
+      expect(created.status).toBe(201);
+      const id = created.body.id as string;
+      const p1 = patchProvider(id, { name: 'renamed' });
+      const p2 = patchProvider(id, { kind: 'custom', billingMode: 'flat_rate' });
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      // Whichever order the two commits took, the rename carried no mode: the flat-rate choice is
+      // the only thing that can have written one, and it is never overwritten.
+      const mode = await storedMode(id);
+      const kind = (
+        await pool.query<{ kind: string }>(`SELECT kind FROM provider WHERE id = $1`, [id])
+      ).rows[0]!.kind;
+      expect(kind).toBe('custom');
+      expect(mode).toBe('flat_rate');
+      expect((await patchProvider(id, {})).body.billingMode).toBe('flat_rate');
+    });
+
+    it('is owner-scoped: another tenant cannot read or change the mode', async () => {
+      const created = await asAlice().send({
+        ...CUSTOM,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      const id = created.body.id as string;
+      expect((await patchProvider(id, { billingMode: 'free' }, bob)).status).toBe(404);
+      expect(await storedMode(id)).toBe('flat_rate');
+      const bobList = await request(server).get('/api/providers').set('x-test-user', bob);
+      expect(JSON.stringify(bobList.body)).not.toContain(id);
+    });
+
+    // provider-management, "A kind change away from custom resets the billing mode": a move to
+    // `local` preserves explicit model prices, a move to `api_key`/`subscription` clears them in
+    // the SAME operation as the kind update. Both the preservation and the rollback of a failed
+    // clear need a real transaction, so they are asserted here rather than in the unit spec.
+    it('a move to local PRESERVES a model own price and Free tick; a move to api_key clears both in the same operation', async () => {
+      nextModels = () => [{ id: 'm1' }];
+      for (const target of [
+        { kind: 'local', baseUrl: 'http://127.0.0.1:11434/v1' },
+        { kind: 'api_key' },
+      ] as const) {
+        const created = await asAlice().send({
+          ...CUSTOM,
+          credential: 'k',
+          billingMode: 'flat_rate',
+        });
+        const id = created.body.id as string;
+        await sync(id).expect(200);
+        const model = byId(await modelsOf(id), 'm1');
+        await request(server)
+          .patch(`/api/models/${model.id}`)
+          .set('x-test-user', alice)
+          .send({ inputPricePer1m: 1.5, outputPricePer1m: 3 })
+          .expect(200);
+        expect(byId(await modelsOf(id), 'm1').effectivePrice).toMatchObject({
+          source: 'model',
+          inputPricePer1m: 1.5,
+          outputPricePer1m: 3,
+        });
+
+        const moved = await patchProvider(id, target);
+        expect(moved.status).toBe(200);
+        expect(moved.body).toMatchObject({ kind: target.kind, billingMode: 'per_token' });
+        const after = byId(await modelsOf(id), 'm1');
+        if (target.kind === 'local') {
+          // A local provider honors a model-own price, so the owner's statement survives.
+          expect(after.effectivePrice).toMatchObject({
+            source: 'model',
+            inputPricePer1m: 1.5,
+            outputPricePer1m: 3,
+          });
+        } else {
+          // Cleared: the resolver would ignore it anyway, and no surface may show it.
+          const row = await pool.query<{ i: string | null; o: string | null }>(
+            'SELECT input_price_per_1m AS i, output_price_per_1m AS o FROM model WHERE id = $1',
+            [model.id],
+          );
+          expect(row.rows[0]).toEqual({ i: null, o: null });
+        }
+      }
+    });
+
+    it('a kind change whose model-price clear fails leaves the provider UNCHANGED (one operation)', async () => {
+      nextModels = () => [{ id: 'm1' }];
+      const created = await asAlice().send({
+        ...CUSTOM,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      const id = created.body.id as string;
+      await sync(id).expect(200);
+      const model = byId(await modelsOf(id), 'm1');
+      await request(server)
+        .patch(`/api/models/${model.id}`)
+        .set('x-test-user', alice)
+        .send({ inputPricePer1m: 1.5, outputPricePer1m: 3 })
+        .expect(200);
+      // Make the model-price clear fail for this one request: a trigger that rejects the clear
+      // inside the transaction, so the provider UPDATE must roll back with it.
+      await pool.query(`
+        CREATE OR REPLACE FUNCTION sp10_reject_price_clear() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.input_price_per_1m IS NULL AND OLD.input_price_per_1m IS NOT NULL THEN
+            RAISE EXCEPTION 'sp10: model-price clear refused';
+          END IF;
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql;
+        CREATE TRIGGER sp10_reject_price_clear BEFORE UPDATE ON model
+          FOR EACH ROW EXECUTE FUNCTION sp10_reject_price_clear();
+      `);
+      try {
+        const res = await patchProvider(id, { kind: 'api_key' });
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        // Neither half landed: the kind is still custom, the mode still flat_rate, the price kept.
+        const row = await pool.query<{ kind: string; billing_mode: string }>(
+          'SELECT kind, billing_mode FROM provider WHERE id = $1',
+          [id],
+        );
+        expect(row.rows[0]).toEqual({ kind: 'custom', billing_mode: 'flat_rate' });
+        const price = await pool.query<{ i: string | null }>(
+          'SELECT input_price_per_1m AS i FROM model WHERE id = $1',
+          [model.id],
+        );
+        expect(Number(price.rows[0]!.i)).toBe(1.5);
+      } finally {
+        await pool.query('DROP TRIGGER IF EXISTS sp10_reject_price_clear ON model');
+        await pool.query('DROP FUNCTION IF EXISTS sp10_reject_price_clear()');
+      }
+    });
+  });
+
+  // stop-pricing-subscriptions (task 3.2, provider-management): a subscription model reads the included
+  // zero on `/api/models`, from no catalog, native-family, listed or stale own figure, and a price cannot
+  // be set on it. One provider holds EVERY source a price could have come from before this change.
+  describe('a subscription model carries the included price (stop-pricing-subscriptions)', () => {
+    type PlanModel = {
+      id: string;
+      externalModelId: string;
+      effectivePrice: Record<string, unknown> | null;
+      batchEffectivePrice: unknown;
+      listedPrice: { inputPricePer1m: number; outputPricePer1m: number } | null;
+      inputPricePer1m: number | null;
+      outputPricePer1m: number | null;
+      supportsTools?: boolean;
+      supportsVision?: boolean;
+      capabilitiesEstimated?: boolean;
+    };
+    const SUB_HOST = {
+      name: 'plan',
+      kind: 'subscription',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+    };
+    const INCLUDED = {
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      cacheReadPricePer1m: 0,
+      cacheWritePricePer1m: 0,
+      cacheWrite1hPricePer1m: 0,
+      cacheWrite1hBasis: null,
+      isFree: false,
+      source: 'included',
+      estimated: false,
+    };
+    const LEGACY_ID = `legacy-plan-${Date.now()}`;
+    const modelsOf = async (providerId: string, query = ''): Promise<PlanModel[]> =>
+      (
+        await request(server)
+          .get(`/api/models?providerId=${providerId}${query}`)
+          .set('x-test-user', alice)
+          .expect(200)
+      ).body as PlanModel[];
+    const named = (models: PlanModel[], ext: string): PlanModel => {
+      const m = models.find((x) => x.externalModelId === ext);
+      if (m === undefined) throw new Error(`model ${ext} missing`);
+      return m;
+    };
+    const legacyRow = async (): Promise<string | undefined> =>
+      (
+        await pool.query<{ j: string }>(
+          'SELECT to_jsonb(r)::text AS j FROM request_log r WHERE r.id = $1',
+          [LEGACY_ID],
+        )
+      ).rows[0]?.j;
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM request_log WHERE id = $1', [LEGACY_ID]);
+      await pool.query('DELETE FROM model_price WHERE model_key = ANY($1)', [TEST_CATALOG_KEYS]);
+    });
+
+    it('reads the included zero beside a catalog row, a native-family row, a captured listing and a stale own price, and the same models on an api_key provider still read the catalog', async () => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      const at = new Date('2020-01-01T00:00:00.000Z');
+      await port.pricing.insertVersion({
+        modelKey: 'openrouter:openai/cap-exact',
+        inputPricePer1m: 1,
+        outputPricePer1m: 2,
+        contextWindow: 128_000,
+        supportsTools: true,
+        supportsVision: false,
+        source: 'manual',
+        validFrom: at,
+      });
+      await port.pricing.insertVersion({
+        modelKey: 'anthropic:cap-native',
+        inputPricePer1m: 3,
+        outputPricePer1m: 4,
+        supportsVision: true,
+        source: 'manual',
+        validFrom: at,
+      });
+      const listed = { inputPricePer1m: 7, outputPricePer1m: 9 };
+      nextModels = () => [
+        { id: 'openai/cap-exact', pricing: listed },
+        { id: 'anthropic/cap-native', pricing: listed },
+        { id: 'plain/listed-only', pricing: listed },
+      ];
+      const plan = await asAlice().send({ ...SUB_HOST, credential: 'k' });
+      expect(plan.status).toBe(201);
+      const planId = plan.body.id as string;
+      await request(server)
+        .post(`/api/providers/${planId}/sync-models`)
+        .set('x-test-user', alice)
+        .expect(200);
+      const control = await asAlice().send({
+        ...SUB_HOST,
+        name: 'metered',
+        kind: 'api_key',
+        credential: 'k',
+      });
+      const controlId = control.body.id as string;
+      await request(server)
+        .post(`/api/providers/${controlId}/sync-models`)
+        .set('x-test-user', alice)
+        .expect(200);
+      // A model-own price left from a former custom kind, restored by a request racing the kind change.
+      const stale = named(await modelsOf(planId), 'plain/listed-only');
+      await port.models.update(userPrincipal(alice), stale.id, {
+        inputPricePer1m: 11,
+        outputPricePer1m: 12,
+      });
+      // A request row recorded before this change, at an API-equivalent cost, for this provider's kind.
+      const versionId =
+        (
+          await pool.query<{ id: string }>(
+            `SELECT id FROM model_price WHERE source = 'bundled' LIMIT 1`,
+          )
+        ).rows[0]?.id ?? null;
+      await pool.query(
+        `INSERT INTO request_log (id, owner_user_id, decision_layer, routing_reason, input_tokens,
+           output_tokens, duration_ms, status, provider_kind, cost, price_source, price_version_id,
+           input_price_snapshot, output_price_snapshot)
+         VALUES ($1, $2, 'explicit', 'explicit model', 1000, 500, 250, 'success', 'subscription',
+           0.5, 'bundled', $3, 3, 15)`,
+        [LEGACY_ID, alice, versionId],
+      );
+      const recordedBefore = await legacyRow();
+      // The fixture is what it claims: a catalog-priced, positive-cost subscription row.
+      expect(recordedBefore).toMatch(/"price_source": "bundled"/);
+      expect(recordedBefore).toMatch(/"provider_kind": "subscription"/);
+      expect(recordedBefore).toMatch(/"cost": 0\.5/);
+
+      const models = await modelsOf(planId);
+      expect(models).toHaveLength(3);
+      for (const m of models) {
+        expect(m.effectivePrice).toEqual(INCLUDED);
+        expect(m.batchEffectivePrice).toBeNull();
+        // The captured listing is the channel's own claim, kept and never the model's price.
+        expect(m.listedPrice).toMatchObject(listed);
+      }
+      // The stale own price is still on the row, and is never what the model reads.
+      expect(named(models, 'plain/listed-only')).toMatchObject({
+        inputPricePer1m: 11,
+        outputPricePer1m: 12,
+      });
+      // The catalog still DESCRIBES a plan model, exact key and native-family alike.
+      expect(named(models, 'openai/cap-exact')).toMatchObject({
+        supportsTools: true,
+        supportsVision: false,
+      });
+      expect(named(models, 'anthropic/cap-native')).toMatchObject({
+        supportsVision: true,
+        capabilitiesEstimated: true,
+      });
+      // The control: an api_key provider with the same ids reads the catalog, then the native-family
+      // estimate, then the listing, none of it included.
+      const metered = await modelsOf(controlId);
+      expect(named(metered, 'openai/cap-exact').effectivePrice).toMatchObject({
+        inputPricePer1m: 1,
+        outputPricePer1m: 2,
+        source: 'manual',
+        estimated: false,
+      });
+      expect(named(metered, 'anthropic/cap-native').effectivePrice).toMatchObject({
+        inputPricePer1m: 3,
+        outputPricePer1m: 4,
+        source: 'native_family',
+        estimated: true,
+      });
+      expect(named(metered, 'plain/listed-only').effectivePrice).toMatchObject({
+        inputPricePer1m: 7,
+        outputPricePer1m: 9,
+        source: 'listed',
+      });
+      // isFree=true never matches an included model; isFree=false still lists every one of them.
+      expect(await modelsOf(planId, '&isFree=true')).toEqual([]);
+      expect(await modelsOf(planId, '&isFree=false')).toHaveLength(3);
+      // Listing rewrote no recorded cost, price snapshot or price source.
+      expect(await legacyRow()).toBe(recordedBefore);
+    });
+
+    it('refuses a price and a Free tick on a subscription model (422, saying why), stores nothing, and a custom model still takes one', async () => {
+      nextModels = () => [{ id: 'm-plan' }];
+      const plan = await asAlice().send({ ...SUB_HOST, credential: 'k' });
+      const planId = plan.body.id as string;
+      await request(server)
+        .post(`/api/providers/${planId}/sync-models`)
+        .set('x-test-user', alice)
+        .expect(200);
+      const model = named(await modelsOf(planId), 'm-plan');
+      for (const body of [{ inputPricePer1m: 1, outputPricePer1m: 2 }, { isFree: true }]) {
+        const res = await request(server)
+          .patch(`/api/models/${model.id}`)
+          .set('x-test-user', alice)
+          .send(body);
+        expect(res.status).toBe(422);
+        expect(String((res.body as { message: unknown }).message)).toMatch(
+          /subscription model has no per-token price/,
+        );
+        expect(String((res.body as { message: unknown }).message)).not.toMatch(/catalog/);
+      }
+      const after = named(await modelsOf(planId), 'm-plan');
+      expect(after).toMatchObject({ inputPricePer1m: null, outputPricePer1m: null });
+      expect(after.effectivePrice).toEqual(INCLUDED);
+      // A custom provider's per-model price and Free tick are exactly what they were.
+      const custom = await asAlice().send({ ...CUSTOM, credential: 'k' });
+      const customId = custom.body.id as string;
+      await request(server)
+        .post(`/api/providers/${customId}/sync-models`)
+        .set('x-test-user', alice)
+        .expect(200);
+      const cm = named(await modelsOf(customId), 'm-plan');
+      const priced = await request(server)
+        .patch(`/api/models/${cm.id}`)
+        .set('x-test-user', alice)
+        .send({ inputPricePer1m: 1.5, outputPricePer1m: 3 })
+        .expect(200);
+      expect(priced.body.effectivePrice).toMatchObject({
+        source: 'model',
+        inputPricePer1m: 1.5,
+        outputPricePer1m: 3,
+        isFree: false,
+      });
+      const ticked = await request(server)
+        .patch(`/api/models/${cm.id}`)
+        .set('x-test-user', alice)
+        .send({ isFree: true })
+        .expect(200);
+      expect(ticked.body.effectivePrice).toMatchObject({ source: 'model', isFree: true });
+      expect((await modelsOf(customId, '&isFree=true')).map((m) => m.externalModelId)).toEqual([
+        'm-plan',
+      ]);
+    });
+  });
 });

@@ -23,6 +23,7 @@ const ctx = (over: Partial<RecordingContext> = {}): RecordingContext => ({
   provider: {
     baseUrl: 'https://api.openai.com/v1',
     kind: 'api_key',
+    billingMode: 'per_token',
     protocol: 'openai_compatible',
   },
   model: {
@@ -112,6 +113,7 @@ describe('RequestRecorder', () => {
       provider: {
         baseUrl: 'https://api.anthropic.com',
         kind: 'api_key',
+        billingMode: 'per_token',
         protocol: 'anthropic_compatible',
       },
     });
@@ -132,6 +134,7 @@ describe('RequestRecorder', () => {
         provider: {
           baseUrl: 'https://api.openai.com/v1',
           kind: 'api_key',
+          billingMode: 'per_token',
           protocol: 'openai_compatible',
         },
       }),
@@ -140,6 +143,37 @@ describe('RequestRecorder', () => {
     expect((enqueue.mock.calls[0]![0] as RequestLogDraft).pricing.providerProtocol).toBe(
       'openai_compatible',
     );
+  });
+
+  it("copies the serving provider's dispatch-time kind and billing mode into the draft pricing on both ledgers (stop-pricing-subscriptions D3/D13)", () => {
+    // The recorder reads them from the context the proxy built at dispatch, never from a later
+    // provider read, so a flat-rate or free custom provider is priced by what it was when called.
+    const enqueueAttempt = jest.fn();
+    const enqueue = jest.fn();
+    const writer = { enqueue, enqueueAttempt } as unknown as LogWriter;
+    const recorder = new RequestRecorder(writer, new ProxyMetrics());
+    for (const billingMode of ['flat_rate', 'free', 'per_token'] as const) {
+      enqueue.mockClear();
+      enqueueAttempt.mockClear();
+      const served = ctx({
+        provider: {
+          baseUrl: 'https://1.1.1.1/v1',
+          kind: 'custom',
+          billingMode,
+          protocol: 'openai_compatible',
+        },
+      });
+      recorder.record(served, { status: 'success', outputChars: 0 });
+      recorder.recordAttempt('req-1', served, { status: 'fallback', outputChars: 8 }, 0);
+      expect((enqueue.mock.calls[0]![0] as RequestLogDraft).pricing).toMatchObject({
+        providerKind: 'custom',
+        billingMode,
+      });
+      expect((enqueueAttempt.mock.calls[0]![0] as { pricing: unknown }).pricing).toMatchObject({
+        providerKind: 'custom',
+        billingMode,
+      });
+    }
   });
 
   it('passes the provider-reported 1-hour cache-write part through to the draft usage (add-batch-cache-pricing)', () => {

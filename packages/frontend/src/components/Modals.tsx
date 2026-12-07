@@ -3,17 +3,33 @@ import { createEffect, createSignal, For, on, Show } from 'solid-js';
 import { useModalSurface } from '../a11y';
 import {
   EVENT_TYPES,
+  type ApiBillingMode,
   type BudgetScope,
   type BudgetWindow,
   type ChannelKind,
   type EventType,
   type SmtpSecure,
 } from '../data/api';
+import {
+  CASH_CAPTION,
+  CASH_OPTION,
+  CONVERTS_LINE,
+  convertsLegacyBasis,
+  isLegacyBasis,
+  LEGACY_BASIS_OPTION,
+  LEGACY_CAPTION,
+} from '../data/budgetForm';
+import {
+  BILLING_HELP,
+  BILLING_OPTIONS,
+  kindChangeNote,
+  SUBSCRIPTION_COST_LINE,
+} from '../data/providerBilling';
 import { PROVIDER_KINDS } from '../state/appState';
 import { onSubscriptionConnect } from '../state/fieldChecks';
 import { useApp } from '../state/context';
 import type { Harness } from '../types';
-import { FieldNote, useFields } from './Field';
+import { FieldNote, helpId, useFields } from './Field';
 import { IdentityConsent } from './IdentityConsent';
 import { IdentitySwitch } from './IdentitySwitch';
 import { OauthSteps } from './OauthSteps';
@@ -578,6 +594,43 @@ export function Modals() {
                         <div class="t-caption" style="color:var(--amber-text)">
                           {FLAT_PLAN_TOS}
                         </div>
+                        {/* The terms-risk notice above is about the provider's terms alone. This
+                            one line says what recording does (stop-pricing-subscriptions D3): a
+                            metered key chosen here records a known zero, so the form states it
+                            where the choice is made. */}
+                        <div data-subscription-cost class="t-caption" style="color:var(--text3)">
+                          {SUBSCRIPTION_COST_LINE}
+                        </div>
+                      </Show>
+                      {/* stop-pricing-subscriptions D13: how a custom endpoint is billed, for every
+                          model it lists, including one a later sync adds. Shown for the custom
+                          kind alone (it follows the kind the form currently has), so changing the
+                          kind away from custom takes the control away and the save never sends a
+                          mode for another kind. */}
+                      <Show when={state.np.kind === 'custom'}>
+                        <div data-billing-control>
+                          <label class="field-label" for="f-np-billing" style="display:block">
+                            Billing
+                          </label>
+                          <select
+                            class="select"
+                            id="f-np-billing"
+                            value={state.np.billingMode}
+                            aria-describedby={helpId('f-np-billing')}
+                            onChange={(e) =>
+                              setState('np', 'billingMode', e.currentTarget.value as ApiBillingMode)
+                            }
+                          >
+                            <For each={BILLING_OPTIONS}>
+                              {(o) => (
+                                <option value={o.id} selected={state.np.billingMode === o.id}>
+                                  {o.label}
+                                </option>
+                              )}
+                            </For>
+                          </select>
+                          <FieldNote for="f-np-billing" error={null} help={BILLING_HELP} />
+                        </div>
                       </Show>
                       {/* allow-preset-client-identity: only where the provider's preset declares an
                     identity that is available for it (the safe view's `clientIdentity`). */}
@@ -592,16 +645,24 @@ export function Modals() {
                           />
                         )}
                       </Show>
+                      {/* An edit that changes the kind says what the CHOSEN kind does to model prices
+                          (stop-pricing-subscriptions): an API-key provider is priced from the
+                          catalog, a subscription provider has no price, and either way the
+                          per-model prices are cleared on save. It never says a subscription is
+                          priced from the catalog. */}
                       <Show
                         when={
                           state.np.editingId !== null &&
-                          (state.np.kind === 'api' || state.np.kind === 'sub') &&
-                          (state.np.origKind === 'custom' || state.np.origKind === 'local')
+                          state.np.kind !== state.np.origKind &&
+                          kindChangeNote(state.np.kind) !== null
                         }
                       >
-                        <div class="t-caption" style="color:var(--amber-text)">
-                          An API-key/subscription provider is priced from the catalog — any
-                          per-model prices you set are cleared on save.
+                        <div
+                          data-kind-change-note
+                          class="t-caption"
+                          style="color:var(--amber-text)"
+                        >
+                          {kindChangeNote(state.np.kind)}
                         </div>
                       </Show>
                       {/* Advanced patience (fix-long-call-timeouts): blank = inherit the
@@ -895,10 +956,14 @@ export function Modals() {
                       </div>
                     </div>
                   </div>
-                  {/* The basis is only meaningful if it is visible — a budget silently
-                    metering prepaid subscription usage would look like it was metering
-                    money (split-subscription-spend). */}
-                  <div>
+                  {/* What a budget counts (stop-pricing-subscriptions D8; dashboard-config "The
+                    budget form offers the cash basis alone and shows a legacy basis read-only"):
+                    money spent is the one option. `notional` is deprecated, so a budget the boot
+                    conversion has not reached yet shows its stored basis as read-only text
+                    beside it, never as a control to pick. Money spent stays unselected there
+                    until the owner chooses it: auto-picking it would send a basis on every save
+                    and convert the budget silently. */}
+                  <div data-counts-control>
                     <div class="field-label">Counts</div>
                     <div
                       role="group"
@@ -909,27 +974,49 @@ export function Modals() {
                       <button
                         type="button"
                         class="rs-seg rs-seg--fill"
-                        data-label="Money spent"
+                        data-label={CASH_OPTION}
                         aria-pressed={state.bf.meteringBasis === 'cash'}
                         onClick={() => setState('bf', 'meteringBasis', 'cash')}
                       >
-                        Money spent
+                        {CASH_OPTION}
                       </button>
-                      <button
-                        type="button"
-                        class="rs-seg rs-seg--fill"
-                        data-label="+ subscription usage"
-                        aria-pressed={state.bf.meteringBasis === 'notional'}
-                        onClick={() => setState('bf', 'meteringBasis', 'notional')}
+                      {/* Read-only: static text inside the track, never a `.rs-seg`, so no
+                          control can select the deprecated basis. It centres on the option's
+                          line. Its inset is on the 4px scale: the option's own 11px is a
+                          derived CONTROL padding (the scale guard exempts it for `.rs-seg`
+                          alone), and this is text, not a control. */}
+                      <Show when={isLegacyBasis(state.bf)}>
+                        <span
+                          data-legacy-basis
+                          class="t-caption"
+                          style="color:var(--text3);align-self:center;padding:0 12px;margin-left:auto"
+                        >
+                          {LEGACY_BASIS_OPTION}
+                        </span>
+                      </Show>
+                    </div>
+                    <div
+                      data-counts-caption
+                      class="t-caption"
+                      style="color:var(--text3);margin-top:4px"
+                    >
+                      {isLegacyBasis(state.bf) ? LEGACY_CAPTION : CASH_CAPTION}
+                    </div>
+                    {/* One line, only while saving would convert a legacy budget. The polite status
+                        region is MOUNTED EMPTY whenever the legacy form is open, and only its text
+                        is inserted when Money spent is chosen: a region inserted together with its
+                        content is not reliably announced, because a screen reader announces an
+                        UPDATE to a live region it is already observing. */}
+                    <Show when={isLegacyBasis(state.bf)}>
+                      <div
+                        data-basis-converts
+                        role="status"
+                        class="t-caption"
+                        style="color:var(--text3);margin-top:4px"
                       >
-                        + subscription usage
-                      </button>
-                    </div>
-                    <div class="t-caption" style="color:var(--text3);margin-top:4px">
-                      {state.bf.meteringBasis === 'cash'
-                        ? 'Counts only what you are billed for. Subscription requests are prepaid, so they never use up this budget.'
-                        : 'Also counts subscription requests priced at the provider’s API rate — a rough way to cap usage of a flat-rate plan, not money spent.'}
-                    </div>
+                        {convertsLegacyBasis(state.bf) ? CONVERTS_LINE : ''}
+                      </div>
+                    </Show>
                   </div>
                   <div>
                     <div class="field-label">Notify channels</div>

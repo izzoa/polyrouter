@@ -57,7 +57,9 @@ import {
 
 /** The auto-performance response: accessor aggregates + the resolved savings
  * presentation (USD from micros, discriminated basis) — or null savings when
- * the `auto_high` basis is unresolvable/unpriced (never a fabricated zero). */
+ * the `auto_high` basis is unresolvable/unpriced, or is a plan (a subscription model or a
+ * flat-rate custom one, which has no per-token price to save against), never a fabricated
+ * zero. */
 export interface AutoPerformanceView extends Omit<AutoPerformanceData, 'savings'> {
   /** Per-agent calibration evidence (add-per-agent-calibration-evidence).
    * Additive; carries its own (calibration) window, so it does NOT follow the
@@ -69,6 +71,7 @@ export interface AutoPerformanceView extends Omit<AutoPerformanceData, 'savings'
     grossUsd: number | null;
     excessUsd: number | null;
     rows: number;
+    /** Rows left out of the saving as uncostable, a plan-served cheap leg included. */
     uncostedRows: number;
     basis: { kind: 'tier' | 'model'; label: string; model: string; scoped: boolean };
   } | null;
@@ -317,10 +320,20 @@ export class AnalyticsService {
       provider.baseUrl,
       provider.kind,
       new Date(),
+      // The provider row's own billing setting, so a flat-rate or free custom basis resolves as it
+      // is recorded (stop-pricing-subscriptions D13).
+      provider.billingMode,
     );
     if (price === null || price.inputPricePer1m == null || price.outputPricePer1m == null) {
       return null; // unpriced basis — unknown never becomes a number
     }
+    // A plan basis (a subscription model, or a flat-rate custom one) resolves to the included
+    // snapshot, whose five rates are all 0. Priced at zero the counterfactual would be 0 and every
+    // cheaper-routed row would read as a negative saving equal to its whole billed spend. A plan
+    // has no per-token price to save against, so the basis is unavailable, exactly as an unknown
+    // one is: `savings` is null as a whole, never zero (stop-pricing-subscriptions task 4.4(a)).
+    // A `provider`-free or local basis is a real, priced zero and stays a basis.
+    if (price.source === 'included') return null;
     return {
       rates: {
         inputPer1m: price.inputPricePer1m,

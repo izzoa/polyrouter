@@ -1476,7 +1476,7 @@ describe('step announcements (task 5.1, design D10)', { timeout: 20_000 }, () =>
     h.store.state.requestList.find((r) => r.id === id)!;
 
   /** `req-005` priced `· est.` (the default fixture estimates no price), so the free figure
-   * state carries both of its words; `req-006` is `unpriced`. */
+   * state carries both of its words; `req-006` is `unknown`. */
   function estimatedClient(): FakeApiClient {
     const client = new FakeApiClient();
     client.requestRows = client.requestRows.map((r) =>
@@ -1554,7 +1554,7 @@ describe('step announcements (task 5.1, design D10)', { timeout: 20_000 }, () =>
         await step(
           () => press(rowFor(h, 'req-005')!, 'ArrowDown'),
           'req-006',
-          `${time('req-006')} · Model 2 · Fallback · unpriced`,
+          `${time('req-006')} · Model 2 · Fallback · unknown`,
         );
         await step(() => press(rowFor(h, 'req-006')!, 'ArrowUp'), 'req-005');
       } else {
@@ -1567,7 +1567,7 @@ describe('step announcements (task 5.1, design D10)', { timeout: 20_000 }, () =>
         await step(
           () => press(next(h), 'ArrowDown'),
           'req-006',
-          `${time('req-006')} · Model 2 · Fallback · unpriced`,
+          `${time('req-006')} · Model 2 · Fallback · unknown`,
         );
         await step(() => press(next(h), 'ArrowUp'), 'req-005');
       }
@@ -1579,6 +1579,46 @@ describe('step announcements (task 5.1, design D10)', { timeout: 20_000 }, () =>
       await step(() => press(prev(h), 'ArrowUp'), 'req-004');
     });
   }
+
+  // stop-pricing-subscriptions 6.4: the announcement ends with the row's own cost cell, so an
+  // included row is announced as the bare word and the receipt's total says the same. The same
+  // row on a metered provider (`$0 free · est.`) is pinned by the announcement test above it.
+  it('announces a plan row’s cost as `included`, the word its cost cell and its receipt total read', async () => {
+    const client = new FakeApiClient();
+    client.requestRows = client.requestRows.map((r) =>
+      r.id === 'req-005'
+        ? {
+            ...r,
+            providerKind: 'subscription',
+            priceSource: 'included',
+            billed: true,
+            cost: 0,
+            attemptCostMicros: 0,
+            inputPriceSnapshot: 0,
+            outputPriceSnapshot: 0,
+            cacheReadPriceSnapshot: 0,
+            cacheWritePriceSnapshot: 0,
+            priceEstimated: false,
+          }
+        : r,
+    );
+    const h = await mount({ wide: true, narrow: false, client });
+    await activate(rowFor(h, 'req-004')!);
+    const r = region(h)!;
+    fakeTimers();
+    press(rowFor(h, 'req-004')!, 'ArrowDown');
+    await settle();
+    expect(shownId(h)).toBe('req-005');
+    const time = fmtTime(
+      Date.parse(h.client.requestRows.find((x) => x.id === 'req-005')!.createdAt),
+    );
+    expect(r.textContent).toBe(`${time} · Model 1 · OK · included`);
+    expect(r.textContent).toBe(rowLine(h, 'req-005'));
+    expect(cellText(rowFor(h, 'req-005')!, 'Cost')).toBe('included');
+    expect(drawer(h)!.querySelector('[data-testid="inspector-total-cost"]')?.textContent).toBe(
+      'included',
+    );
+  });
 
   it('is the same node across a step and a crossing either way, and modal after a downward crossing it is inside the dialog', async () => {
     const h = await mount({ wide: true });

@@ -32,14 +32,21 @@ export function batchHelpLines(model: ModelDto | undefined): string[] {
   const sp = model?.effectivePrice;
   if (!bp) {
     lines.push('Batch rate unknown for this model — the provider publishes none we can read.');
-  } else if (bp.isFree) {
+  } else if (bp.source === 'included') {
+    // A plan's zero is `included`, not a free one (D7): decided before `isFree`, as everywhere.
+    lines.push('Batch rate: included.');
+  } else if (bp.isFree || bp.source === 'provider') {
     lines.push(`Batch rate: free${bp.estimated ? ' (estimate)' : ''}.`);
   } else {
+    // The synchronous price in the server's own words (stop-pricing-subscriptions D7): a plan
+    // model's zero is `included`, never a `$0 / $0` pair, and a missing price is `unknown`.
     const sync = sp
-      ? sp.isFree
-        ? 'free'
-        : `${usd(sp.inputPricePer1m)} / ${usd(sp.outputPricePer1m)}`
-      : 'unpriced';
+      ? sp.source === 'included'
+        ? 'included'
+        : sp.isFree || sp.source === 'provider'
+          ? 'free'
+          : `${usd(sp.inputPricePer1m)} / ${usd(sp.outputPricePer1m)}`
+      : 'unknown';
     lines.push(
       `Batch ${usd(bp.inputPricePer1m)} / ${usd(bp.outputPricePer1m)} per 1M${
         bp.estimated ? ' (estimate)' : ''

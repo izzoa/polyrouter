@@ -686,11 +686,13 @@ async function readoutCells(page: Page): Promise<{
  * edges are compared with a 0.5px sub-pixel allowance: an order, a containment and a level,
  * not a size. */
 test.describe('the readout strip', () => {
-  // Costs with `?costs=split`: subscription, estimate-priced and pre-snapshot spend at once, so
-  // the strip holds both rows and its longest qualification.
+  // Costs with `?costs=split`: an estimate-priced portion and pre-snapshot spend at once, so
+  // the strip holds its row and its longest qualification. The range also holds
+  // `subscriptionSpend`, and no cell states it (stop-pricing-subscriptions D10): the strip is
+  // the focal cell and the one estimate-priced row.
   for (const [route, query, count] of [
     ['#/overview', '', 4],
-    ['#/costs', '?costs=split', 3],
+    ['#/costs', '?costs=split', 2],
   ] as const) {
     test(`${route}${query} at 320x568: the rows stack under the focal cell, and nothing overflows`, async ({
       page,
@@ -700,6 +702,10 @@ test.describe('the readout strip', () => {
       await page.waitForSelector('[data-readout-strip] [data-readout-rows]');
       const { cells, rows } = await readoutCells(page);
       expect(cells.length, 'every figure is present').toBe(count);
+      expect(
+        cells.map((c) => c.id),
+        'no cell states a subscription dollar figure, whatever the range holds',
+      ).not.toContain('subscription');
       expect(cells[0]!.id, 'the focal cell comes first').toBe('spend');
       expect(cells[0]!.figure, 'and holds the Display figure').toBe('26px');
       expect(rows, 'the rows column renders').not.toBeNull();
@@ -776,13 +782,14 @@ test.describe('the readout strip', () => {
   });
 
   // "The two sides end level": the focal cell at its tallest on Overview (label, figure, the
-  // subscription line and the estimated-usage line), beside three one-line rows.
+  // qualifier and the estimated-usage line; no subscription line sits under spend,
+  // stop-pricing-subscriptions D10), beside three one-line rows.
   test('#/overview?costs=split at 1280x800: the focal cell and the rows column end level', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await open(page, '#/overview', '?costs=split');
-    await page.waitForSelector('[data-readout-strip] .readout-secondary');
+    await page.waitForSelector('[data-readout-strip] [data-readout-rows]');
     const { cells, rows } = await readoutCells(page);
     const focal = cells[0]!;
     expect(Math.abs(rows!.top - focal.top), 'the two sides start level').toBeLessThan(0.5);
@@ -1520,8 +1527,8 @@ test.describe('overlay paint order follows the layer registry', () => {
  * element-box page sweep cannot: they assert the actual text GLYPHS (via Range rects,
  * not only element boxes) stay inside the pane, that no required figure is clipped or
  * ellipsised to fit, and that every honesty state the view-model can emit — routed
- * counts, the bare `unpriced` (no dash; adopt-figure-states 4.2), free `$0`, priced,
- * `N unpriced`, and attempt-only `0%` — is present at phone width. The default fixture carries only some of those states, so the
+ * counts, the bare `unknown` (no dash; adopt-figure-states 4.2), free `$0`, priced,
+ * `N unknown`, and attempt-only `0%` — is present at phone width. The default fixture carries only some of those states, so the
  * `?workload=boundary` / `?workload=attempt-only` variants supply the rest. A companion
  * block pins that desktop rendering does NOT reflow. */
 
@@ -1622,7 +1629,8 @@ const STATE_ROWS = [
   { id: 'state-usage', cost: '$0.0123', usage: true },
   { id: 'state-free', cost: '$0 free', usage: false },
   { id: 'state-free-est', cost: '$0 free · est.', usage: true },
-  { id: 'state-unpriced', cost: 'unpriced', usage: false },
+  { id: 'state-included', cost: 'included', usage: false },
+  { id: 'state-unknown', cost: 'unknown', usage: false },
   { id: 'state-speck', cost: '<$0.0001', usage: false },
   { id: 'state-not-billed', cost: '$0 · not billed', usage: true },
 ] as const;
@@ -1736,6 +1744,50 @@ for (const vp of [MATRIX[0], MATRIX[3], MATRIX[4]]) {
       // the column-bleed checks above apply to each.
       expect(rows.every((r) => r.grid)).toBe(vp.width !== 320);
     });
+
+    // stop-pricing-subscriptions 6.6 (dashboard-analytics "Requests table cost cell reads
+    // included"; design D6): plan traffic is the bare word in Ink 2, one word of eight characters
+    // in the cost track, never `$0`, never green (green is `free`'s), never Ink 3 (`unknown`'s),
+    // never `· est.`. The `state-included` row is a subscription row recorded at zero.
+    test('the `included` cost cell is the bare word in Ink 2, whole, with no `$0`, green or estimate', async ({
+      page,
+    }) => {
+      await open(page, '#/requests', '?requests=states');
+      await page.waitForSelector('.rs-table-requests button.req-row');
+      const index = STATE_ROWS.findIndex((r) => r.id === 'state-included');
+      expect(index, 'the state-included row is in the expected list').toBeGreaterThanOrEqual(0);
+      const cell = await page.evaluate((i) => {
+        const row = document.querySelectorAll<HTMLElement>('.rs-table-requests button.req-row')[i]!;
+        const value = [...row.querySelectorAll('.rs-cell')]
+          .find((c) => c.querySelector('.rs-cell-label')?.textContent === 'Cost')
+          ?.querySelector<HTMLElement>(':scope > :not(.rs-cell-label)');
+        if (!value) throw new Error('no Cost cell');
+        const colour = (token: string): string => {
+          const probe = document.createElement('span');
+          probe.style.color = `var(${token})`;
+          document.body.append(probe);
+          const got = getComputedStyle(probe).color;
+          probe.remove();
+          return got;
+        };
+        const words = [...value.querySelectorAll<HTMLElement>('span')].filter(
+          (sp) => sp.children.length === 0 && !sp.closest('.sr-only'),
+        );
+        return {
+          text: (value.textContent ?? '').replace(/\s+/g, ' ').trim(),
+          words: words.map((w) => w.textContent ?? ''),
+          colour: words[0] ? getComputedStyle(words[0]).color : null,
+          ink2: colour('--text2'),
+          ink3: colour('--text3'),
+          green: colour('--green-text'),
+        };
+      }, index);
+      expect(cell.text).toBe('included');
+      expect(cell.words, 'one part: no `$0`, no `free`, no `· est.`').toEqual(['included']);
+      expect(cell.colour, 'Ink 2').toBe(cell.ink2);
+      expect(cell.colour, 'never the unknown word’s Ink 3').not.toBe(cell.ink3);
+      expect(cell.colour, 'never free’s green').not.toBe(cell.green);
+    });
   });
 }
 
@@ -1743,21 +1795,21 @@ for (const vp of [MATRIX[0], MATRIX[3], MATRIX[4]]) {
  * tracks") ----
  *
  * `?batches=states` (browserHarness.tsx) heads the list with an active job's `≤ $3.00` ceiling
- * above `reserved, not spent`, and a terminal job whose null settled cost reads `unpriced`.
+ * above `reserved, not spent`, and a terminal job whose null settled cost reads `unknown`.
  * Each Cost cell is measured: inside the pane, every line inside its cell (and, while the table
  * is a grid, inside its own column), and nothing clipped, ellipsized or hidden. */
 for (const vp of [MATRIX[0], MATRIX[3], MATRIX[4]]) {
   test.describe(`batch figure states stay whole inside the pane @ ${vp.name}`, () => {
     test.use({ viewport: { width: vp.width, height: vp.height } });
 
-    test('the `≤ $3.00` ceiling and the `unpriced` settled cost keep their words whole', async ({
+    test('the `≤ $3.00` ceiling and the `unknown` settled cost keep their words whole', async ({
       page,
     }) => {
       await open(page, '#/batches', '?batches=states');
-      await page.waitForSelector('[data-batch-job="bj-unpriced"]');
+      await page.waitForSelector('[data-batch-job="bj-unknown"]');
       const cells = await page.evaluate(() => {
         const pane = document.querySelector('[data-pane="content"]')!.getBoundingClientRect();
-        return ['bj-ceiling', 'bj-unpriced'].map((id) => {
+        return ['bj-ceiling', 'bj-unknown'].map((id) => {
           const row = document.querySelector<HTMLElement>(`[data-batch-job="${id}"]`)!;
           const cell = [...row.querySelectorAll<HTMLElement>('.rs-cell')].find(
             (c) => c.querySelector('.rs-cell-label')?.textContent === 'Cost',
@@ -1788,7 +1840,7 @@ for (const vp of [MATRIX[0], MATRIX[3], MATRIX[4]]) {
         });
       });
       expect(cells[0]!.texts).toEqual(['≤ $3.00', 'reserved, not spent']);
-      expect(cells[1]!.texts).toEqual(['unpriced']);
+      expect(cells[1]!.texts).toEqual(['unknown']);
       for (const c of cells) expect(c.problems, `${c.id} @ ${vp.name}`).toEqual([]);
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -1888,13 +1940,13 @@ test.describe('Workload-mix rows at phone width', () => {
     const geom = await paneOverflow(page, ROW);
     const texts = await workloadRowTexts(page);
     // The default fixture is none / code / structured (see DEFAULT_AUTO_PERF): the
-    // long none label, and `code` carrying the "$1.3100 · 1 unpriced" qualifier.
+    // long none label, and `code` carrying the "$1.3100 · 1 unknown" qualifier.
     expect(geom.count).toBe(3);
     const noneRow = texts.find((t) => t.includes('no specialist workload'));
     const codeRow = texts.find((t) => t.startsWith('code'));
     expect(noneRow, 'the long none-label row is present').toBeTruthy();
-    expect(codeRow ?? '', 'the code row keeps its partial-unpriced qualifier').toContain(
-      '1 unpriced',
+    expect(codeRow ?? '', 'the code row keeps its partial-unknown qualifier').toContain(
+      '1 unknown',
     );
     expect(geom.hidden, 'no required workload figure may be hidden').toEqual([]);
     expect(geom.clipped, 'no required workload figure may be clipped or ellipsised').toEqual([]);
@@ -1916,16 +1968,14 @@ test.describe('Workload-mix rows at phone width', () => {
     // Each honesty state is present ON ITS OWN row — not merely somewhere on the page.
     expect(codeRow, 'routed count on the code row').toContain('7 routed');
     expect(codeRow, 'ordinary priced spend on the code row').toContain('$12.3400');
-    // Null spend is the bare word `unpriced`: no dash and no dollar figure (adopt-figure-states
+    // Null spend is the bare word `unknown`: no dash and no dollar figure (adopt-figure-states
     // 4.2; dashboard-analytics "Workload-mix analytics remain complete at narrow width").
-    expect(visionRow, 'null spend renders "unpriced" on the vision row').toContain('unpriced');
+    expect(visionRow, 'null spend renders "unknown" on the vision row').toContain('unknown');
     expect(visionRow, 'null spend takes no dash on the vision row').not.toContain('—');
     expect(visionRow, 'null spend shows no dollar figure').not.toContain('$');
-    expect(structuredRow, 'partial-pricing qualifier on the structured row').toContain(
-      '1 unpriced',
-    );
+    expect(structuredRow, 'partial-pricing qualifier on the structured row').toContain('1 unknown');
     expect(noneRow, 'free spend renders $0 on the none row').toContain('$0.0000');
-    expect(noneRow, 'a free $0 carries NO unpriced qualifier').not.toContain('unpriced');
+    expect(noneRow, 'a free $0 carries NO unknown qualifier').not.toContain('unknown');
     expect(writingRow, 'a request-zero attempt-only class shows a 0% share').toContain('0%');
     expect(geom.hidden, 'no required workload figure may be hidden').toEqual([]);
     expect(geom.clipped, 'no required workload figure may be clipped or ellipsised').toEqual([]);
@@ -2015,7 +2065,7 @@ for (const vp of [
       }
     });
 
-    test('null spend reads the bare word `unpriced`, with no dash, on its one line', async ({
+    test('null spend reads the bare word `unknown`, with no dash, on its one line', async ({
       page,
     }) => {
       // adopt-figure-states 4.2: the desktop half of the narrow-width honesty check, on the
@@ -2025,7 +2075,7 @@ for (const vp of [
       await page.waitForSelector(ROW);
       const texts = await workloadRowTexts(page);
       const visionRow = texts.find((t) => t.startsWith('vision')) ?? '';
-      expect(visionRow, 'null spend renders "unpriced" on the vision row').toContain('unpriced');
+      expect(visionRow, 'null spend renders "unknown" on the vision row').toContain('unknown');
       expect(visionRow, 'null spend takes no dash on the vision row').not.toContain('—');
       expect(visionRow, 'null spend shows no dollar figure').not.toContain('$');
       const vision = await page.evaluate(() => {
@@ -2041,7 +2091,7 @@ for (const vp of [
         };
       });
       expect(vision.flexWrap).toBe('nowrap');
-      expect(vision.oneFlexLine, 'the unpriced row stays a single flex line').toBe(true);
+      expect(vision.oneFlexLine, 'the unknown row stays a single flex line').toBe(true);
       const geom = await paneOverflow(page, ROW);
       expect(geom.hidden.concat(geom.clipped, geom.escapes)).toEqual([]);
     });

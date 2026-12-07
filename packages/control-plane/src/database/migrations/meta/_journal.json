@@ -386,6 +386,13 @@
       "when": 1796146489567,
       "tag": "0054_spooky_speed_demon",
       "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1796365105324,
+      "tag": "0055_stormy_red_shift",
+      "breakpoints": true
     }
   ]
 }

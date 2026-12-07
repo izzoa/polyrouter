@@ -28,6 +28,8 @@ import {
   fallbackRate,
   filterToRequestParams,
   IN_FLIGHT,
+  INCLUDED_NOTE,
+  INCLUDED_SOURCE_LABEL,
   LACKS_TOOLS,
   LACKS_TOOLS_AND_VISION,
   LACKS_VISION,
@@ -40,6 +42,7 @@ import {
   isTerminalSkip,
   routeTraceCaption,
   PAUSE_LABEL,
+  PROVIDER_FREE_SOURCE_LABEL,
   SKIP_LABEL,
   terminalSkipReason,
   SNAPSHOT_CAPTION_BATCH,
@@ -86,6 +89,7 @@ const SUMMARY: AnalyticsSummary = {
   estimatedCount: 3,
   batchRequests: 0,
   freeRequests: 8,
+  includedRequests: 0,
   notBilledRequests: 0,
   paidRequests: 20,
   unpricedRequests: 2,
@@ -124,6 +128,7 @@ const ROW: RequestRow = {
   usageEstimated: false,
   billed: true,
   priceSource: null,
+  providerKind: 'api_key',
   batchId: null,
   priceMode: null,
   bridge: null,
@@ -318,11 +323,11 @@ describe('the request cost state reaches the table and the inspector (adopt-figu
     expect(toInspectorView(listed).totalCost).toBe('$0 free · est.');
   });
 
-  it('a null-cost row reads `unpriced`, even with attempt cost, and the attempt line keeps that cost', () => {
+  it('a null-cost row reads `unknown`, even with attempt cost, and the attempt line keeps that cost', () => {
     const r: RequestRow = { ...ROW, cost: null, attemptCostMicros: 250, priceEstimated: true };
-    expect(rowCostLabel(r)).toBe('unpriced');
-    expect(toInspectorView(r).totalCost).toBe('unpriced');
-    expect(toInspectorView(r).servedCost).toBe('unpriced');
+    expect(rowCostLabel(r)).toBe('unknown');
+    expect(toInspectorView(r).totalCost).toBe('unknown');
+    expect(toInspectorView(r).servedCost).toBe('unknown');
     expect(toInspectorView(r).attemptCost).toBe('$0.0003 · est.');
   });
 
@@ -535,22 +540,22 @@ describe('toInspectorView', () => {
     expect(v.semanticBand).toBe('high');
   });
 
-  it('keeps a `0` snapshot ("$0 free") distinct from a `null` snapshot ("unpriced")', () => {
+  it('keeps a `0` snapshot ("$0 free") distinct from a `null` snapshot ("unknown")', () => {
     const v = toInspectorView(ROW);
     const byLabel = Object.fromEntries(v.prices.map((p) => [p.label, p]));
     expect(byLabel['cache read']?.value).toBe('$0 free');
     expect(byLabel['cache read']?.free).toBe(true);
-    expect(byLabel['cache write']?.value).toBe('unpriced');
-    expect(byLabel['cache write']?.unpriced).toBe(true);
+    expect(byLabel['cache write']?.value).toBe('unknown');
+    expect(byLabel['cache write']?.unknown).toBe(true);
     expect(byLabel['input']?.value).toBe('$1.5 / 1M');
   });
 
-  it('renders a null served cost as "unpriced" (≠ $0.00), and a `0` cost as $0.0000', () => {
+  it('renders a null served cost as "unknown" (≠ $0.00), and a `0` cost as $0.0000', () => {
     expect(toInspectorView({ ...ROW, cost: null, attemptCostMicros: 250 }).servedCost).toBe(
-      'unpriced',
+      'unknown',
     );
     expect(toInspectorView({ ...ROW, cost: null, attemptCostMicros: 250 }).totalCost).toBe(
-      'unpriced',
+      'unknown',
     );
     expect(toInspectorView({ ...ROW, cost: 0 }).servedCost).toBe('$0.0000');
     expect(toInspectorView({ ...ROW, cost: 0 }).totalCost).toBe('$0.0000');
@@ -851,10 +856,10 @@ describe('toInspectorView — native-family provenance (add-native-price-fallbac
     expect(v.totalCost.endsWith(' · est.')).toBe(true); // the combined total is marked
   });
 
-  it('legacy/unpriced rows render exactly as before', () => {
+  it('legacy/unknown rows render exactly as before', () => {
     const v = toInspectorView({ ...base, cost: null, priceSource: null, priceEstimated: false });
     expect(v.priceSourceLabel).toBeNull();
-    expect(v.totalCost).toBe('unpriced');
+    expect(v.totalCost).toBe('unknown');
   });
 });
 
@@ -916,8 +921,8 @@ describe('not-billed rows (zero-cost-unbilled-errors)', () => {
     expect(v.prices.map((p) => p.value)).toEqual([
       '$2 / 1M · est.',
       '$8 / 1M · est.',
-      'unpriced',
-      'unpriced',
+      'unknown',
+      'unknown',
     ]);
   });
 
@@ -1013,16 +1018,16 @@ describe('inspector unit prices render at display precision (zero-cost-unbilled-
       cacheReadPriceSnapshot: 0.09999999999999999,
       cacheWritePriceSnapshot: null,
     };
-    expect(priced(artifact)).toEqual(['$3 / 1M', '$15 / 1M', '$0.1 / 1M', 'unpriced']);
+    expect(priced(artifact)).toEqual(['$3 / 1M', '$15 / 1M', '$0.1 / 1M', 'unknown']);
     expect(priced({ ...artifact, priceSource: 'native_family' })).toEqual([
       '$3 / 1M · est.',
       '$15 / 1M · est.',
       '$0.1 / 1M · est.',
-      'unpriced',
+      'unknown',
     ]);
   });
 
-  it('ordinary prices, `$0 free` and `unpriced` read as before; real sub-dollar prices keep their digits', () => {
+  it('ordinary prices, `$0 free` and `unknown` read as before; real sub-dollar prices keep their digits', () => {
     expect(
       priced({
         inputPriceSnapshot: 0,
@@ -1030,7 +1035,7 @@ describe('inspector unit prices render at display precision (zero-cost-unbilled-
         cacheReadPriceSnapshot: 2.5,
         cacheWritePriceSnapshot: null,
       }),
-    ).toEqual(['$0 free', '$0.0375 / 1M', '$2.5 / 1M', 'unpriced']);
+    ).toEqual(['$0 free', '$0.0375 / 1M', '$2.5 / 1M', 'unknown']);
     // Display only: the view never rewrites the stored snapshot on the row.
     const row = { ...ROW, cacheReadPriceSnapshot: 0.09999999999999999 };
     toInspectorView(row);
@@ -2443,7 +2448,7 @@ describe('the price receipt states its provenance (add-route-trace-inspector 3.5
     expect(toInspectorView({ ...ROW, priceSource: null }).receiptSource).toBeNull();
   });
 
-  it('an unpriced request makes no snapshot claim: no caption, an `unpriced` total, no `$0.00`', () => {
+  it('an unknown-cost request makes no snapshot claim: no caption, an `unknown` total, no `$0.00`', () => {
     const v = toInspectorView({
       ...ROW,
       cost: null,
@@ -2453,12 +2458,12 @@ describe('the price receipt states its provenance (add-route-trace-inspector 3.5
       cacheWritePriceSnapshot: null,
     });
     expect(v.receiptCaption).toBeNull();
-    expect(v.totalCost).toBe('unpriced');
+    expect(v.totalCost).toBe('unknown');
     expect(v.tokenRows.map((t) => t.text)).toEqual([
-      '1,000 × unpriced',
-      '500 × unpriced',
-      '10 × unpriced',
-      '20 × unpriced',
+      '1,000 × unknown',
+      '500 × unknown',
+      '10 × unknown',
+      '20 × unknown',
     ]);
     // What the receipt draws: the token rows, the served and total rows, and no attempts row
     // (the attempt cost is zero). DS-3's always-computed `attemptCost` is not drawn.
@@ -2468,7 +2473,7 @@ describe('the price receipt states its provenance (add-route-trace-inspector 3.5
       v.totalCost,
       partsTextOf(v.attemptsRowParts),
     ];
-    expect(drawn).toEqual([...drawn.slice(0, 4), 'unpriced', 'unpriced', null]);
+    expect(drawn).toEqual([...drawn.slice(0, 4), 'unknown', 'unknown', null]);
     expect(drawn.join(' ')).not.toContain('$0.00');
   });
 
@@ -2483,7 +2488,7 @@ describe('the price receipt states its provenance (add-route-trace-inspector 3.5
       priceEstimated: true,
     });
     expect(v.receiptSource).toBe('provider-listed · estimate');
-    const priced = v.tokenRows.filter((t) => partsTextOf(t.priceParts) !== 'unpriced');
+    const priced = v.tokenRows.filter((t) => partsTextOf(t.priceParts) !== 'unknown');
     expect(priced.map((t) => partsTextOf(t.priceParts))).toEqual([
       '$4 / 1M · est.',
       '$16 / 1M · est.',
@@ -2514,7 +2519,7 @@ describe('the price receipt itemises the snapshot and totals it exactly (add-rou
     ]);
     expect(v.tokenRows[2]!.countParts).toBeNull();
     // Input and output always render, a recorded zero count included; a cache count with no
-    // snapshot still renders, priced `unpriced`.
+    // snapshot still renders, priced `unknown`.
     const zero = toInspectorView({
       ...ROW,
       outputTokens: 0,
@@ -2526,7 +2531,7 @@ describe('the price receipt itemises the snapshot and totals it exactly (add-rou
     expect(zero.tokenRows.map((t) => t.text)).toEqual([
       '1,000 × $1.5 / 1M',
       '0 × $6 / 1M',
-      '12 × unpriced',
+      '12 × unknown',
     ]);
   });
 
@@ -4138,5 +4143,215 @@ describe('the route trace of a bridged request', () => {
     const r: RequestRow = { ...BRIDGED, committedMs: null };
     expect(traceTexts(r).join(' ')).not.toContain(COMMITTED_AT);
     expect(toRouteTrace(r).at(-1)).toMatchObject({ kind: 'outcome', committed: null });
+  });
+});
+
+/** stop-pricing-subscriptions 6.4 (D4, D6; dashboard-analytics "An included request's receipt shows
+ * plan inclusion, not a price"): the receipt of plan traffic keeps its token counts and states no
+ * price, and every state that is not plan traffic is untouched. */
+describe('the included receipt (stop-pricing-subscriptions 6.4)', () => {
+  const PLAN: RequestRow = {
+    ...ROW,
+    id: 'plan',
+    providerKind: 'subscription',
+    priceSource: 'included',
+    inputTokens: 1_204,
+    outputTokens: 310,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    inputPriceSnapshot: 0,
+    outputPriceSnapshot: 0,
+    cacheReadPriceSnapshot: 0,
+    cacheWritePriceSnapshot: 0,
+    cost: 0,
+    attemptCostMicros: 0,
+    billed: true,
+    priceEstimated: false,
+    usageEstimated: false,
+  };
+  const allText = (v: ReturnType<typeof toInspectorView>): string =>
+    JSON.stringify([
+      v.servedCost,
+      v.totalCost,
+      // `attemptCost` is always computed but drawn only with a non-zero attempt cost (its row is
+      // `attemptsRowParts`), so the drawn attempts row stands in for it here.
+      partsTextOf(v.attemptsRowParts),
+      v.receiptSource,
+      v.receiptNote,
+      v.priceSourceLabel,
+      v.tokenRows.map((t) => t.text),
+      v.prices.map((p) => p.value),
+    ]);
+
+  it('states the constants the spec words', () => {
+    expect(INCLUDED_NOTE).toBe('Included with the subscription — no per-token price applies');
+    expect(INCLUDED_SOURCE_LABEL).toBe('included with subscription');
+    expect(PROVIDER_FREE_SOURCE_LABEL).toBe('free — set on this provider');
+  });
+
+  it('keeps the counts, drops the unit prices, names the plan, and reads included served and total', () => {
+    const v = toInspectorView(PLAN);
+    expect(v.includedReceipt).toBe(true);
+    // Both counts, and no `× $… / 1M`; a cache class with no count draws no row.
+    expect(v.tokenRows.map((t) => [t.label, t.text])).toEqual([
+      ['input', '1,204'],
+      ['output', '310'],
+    ]);
+    expect(v.tokenRows.every((t) => t.priceParts === null)).toBe(true);
+    expect(v.tokenRows.every((t) => t.countParts !== null)).toBe(true);
+    expect(v.receiptSource).toBe('included with subscription');
+    expect(v.priceSourceLabel).toBe('included with subscription');
+    expect(v.receiptNote).toBe(INCLUDED_NOTE);
+    expect(v.servedCost).toBe('included');
+    expect(v.totalCost).toBe('included');
+    expect(v.attemptsRowParts).toBeNull();
+    // The table's cost cell reads the same word, and the unit-price view is empty.
+    expect(rowCostLabel(PLAN)).toBe('included');
+    expect(v.prices).toEqual([]);
+    // The snapshot caption reads as it does for any synchronous row.
+    expect(v.receiptCaption).toBe(SNAPSHOT_CAPTION_SYNC);
+    // Neither `$0 free`, `unknown`, `$0.00` nor an estimate on any of it.
+    expect(allText(v)).not.toMatch(/\$0 free|unknown|\$0\.00|× \$|est\./);
+  });
+
+  it('a recorded cache count stays as a count; a cache class with no count draws no row, whatever its snapshot', () => {
+    const v = toInspectorView({ ...PLAN, cacheReadTokens: 5_000, cacheWriteTokens: null });
+    expect(v.tokenRows.map((t) => [t.label, t.text])).toEqual([
+      ['input', '1,204'],
+      ['output', '310'],
+      ['cache read', '5,000'],
+    ]);
+    const both = toInspectorView({ ...PLAN, cacheReadTokens: 7, cacheWriteTokens: 9 });
+    expect(both.tokenRows.map((t) => t.label)).toEqual([
+      'input',
+      'output',
+      'cache read',
+      'cache write',
+    ]);
+  });
+
+  it('estimated usage still marks each count, and the plan note outranks the usage note', () => {
+    const v = toInspectorView({ ...PLAN, usageEstimated: true });
+    expect(v.tokenRows.map((t) => t.text)).toEqual(['1,204 · est. usage', '310 · est. usage']);
+    expect(v.receiptNote).toBe(INCLUDED_NOTE);
+    // The money figures carry no marker: estimated usage never marks money.
+    expect(v.totalCost).toBe('included');
+  });
+
+  it('a flat-rate custom endpoint reads exactly as a subscription provider (the source arm, kind custom)', () => {
+    const flat = toInspectorView({ ...PLAN, providerKind: 'custom' });
+    const sub = toInspectorView(PLAN);
+    expect(flat.tokenRows).toEqual(sub.tokenRows);
+    expect(flat.receiptSource).toBe('included with subscription');
+    expect(flat.receiptNote).toBe(INCLUDED_NOTE);
+    expect(flat.totalCost).toBe('included');
+    expect(rowCostLabel({ ...PLAN, providerKind: 'custom' })).toBe('included');
+  });
+
+  it('a zero-cost subscription row recorded before the change reads included whatever its price source (the kind arm)', () => {
+    const legacy: RequestRow = { ...PLAN, priceSource: 'bundled' };
+    const v = toInspectorView(legacy);
+    expect(v.includedReceipt).toBe(true);
+    expect(v.totalCost).toBe('included');
+    expect(v.receiptSource).toBe('included with subscription');
+    expect(v.tokenRows.map((t) => t.text)).toEqual(['1,204', '310']);
+    // A row with no price source at all, on a subscription provider, still reads included.
+    expect(toInspectorView({ ...legacy, priceSource: null }).totalCost).toBe('included');
+  });
+
+  it('a subscription row recorded before the change with an amount renders it plainly, never as included', () => {
+    const legacy: RequestRow = {
+      ...PLAN,
+      priceSource: 'bundled',
+      inputPriceSnapshot: 3,
+      outputPriceSnapshot: 15,
+      cacheReadPriceSnapshot: null,
+      cacheWritePriceSnapshot: null,
+      cost: 0.0042,
+    };
+    const v = toInspectorView(legacy);
+    expect(v.includedReceipt).toBe(false);
+    expect(v.tokenRows.map((t) => t.text)).toEqual(['1,204 × $3 / 1M', '310 × $15 / 1M']);
+    expect(v.receiptSource).toBe('bundled');
+    expect(v.receiptNote).toBeNull();
+    expect(v.servedCost).toBe('$0.0042');
+    expect(v.totalCost).toBe('$0.0042');
+    expect(rowCostLabel(legacy)).toBe('$0.0042');
+    expect(allText(v)).not.toContain('included');
+  });
+
+  it('a row priced `provider` reads `$0 free`, names the owner’s setting, and keeps its zero unit prices', () => {
+    const free: RequestRow = {
+      ...PLAN,
+      providerKind: 'custom',
+      priceSource: 'provider',
+      cacheReadPriceSnapshot: null,
+      cacheWritePriceSnapshot: null,
+    };
+    const v = toInspectorView(free);
+    expect(v.includedReceipt).toBe(false);
+    expect(v.servedCost).toBe('$0 free');
+    expect(v.totalCost).toBe('$0 free');
+    expect(rowCostLabel(free)).toBe('$0 free');
+    expect(v.receiptSource).toBe('free — set on this provider');
+    expect(v.receiptNote).toBeNull();
+    expect(v.tokenRows.map((t) => t.text)).toEqual(['1,204 × $0 free', '310 × $0 free']);
+    // The owner's statement is not an estimate, and the row is never read as a plan.
+    expect(allText(v)).not.toMatch(/est\.|included/);
+  });
+
+  it('a free model on a metered provider is `$0 free` with its recorded source, never included', () => {
+    const free: RequestRow = {
+      ...PLAN,
+      providerKind: 'api_key',
+      priceSource: 'bundled',
+    };
+    const v = toInspectorView(free);
+    expect(v.includedReceipt).toBe(false);
+    expect(v.totalCost).toBe('$0 free');
+    expect(v.receiptSource).toBe('bundled');
+    expect(allText(v)).not.toContain('included');
+    // Neither kind nor source recorded: never inferred included.
+    const neither = toInspectorView({ ...free, providerKind: null, priceSource: null });
+    expect(neither.includedReceipt).toBe(false);
+    expect(neither.totalCost).toBe('$0 free');
+  });
+
+  it('a not-billed request on a plan reads not billed, never included, with the not-billed note, and still no free price', () => {
+    const r: RequestRow = { ...PLAN, status: 'error', billed: false };
+    const v = toInspectorView(r);
+    expect(v.servedCost).toBe(NOT_BILLED);
+    expect(v.totalCost).toBe(NOT_BILLED);
+    expect(rowCostLabel(r)).toBe(NOT_BILLED);
+    expect(v.receiptNote).toBe(NOT_BILLED_NOTE);
+    expect(v.notBilled).toBe(true);
+    // The source is the plan's own, so the unit rows are the fixed zeros and are not printed.
+    expect(v.includedReceipt).toBe(true);
+    expect(v.tokenRows.every((t) => t.priceParts === null)).toBe(true);
+    expect(allText(v)).not.toMatch(/\$0 free|unknown/);
+  });
+
+  it('a superseded attempt’s cost is never hidden: served reads included, the attempts row and the total show the cost', () => {
+    for (const priceSource of ['included', 'bundled'] as const) {
+      const r: RequestRow = { ...PLAN, priceSource, attemptCostMicros: 3_100, escalated: true };
+      const v = toInspectorView(r);
+      expect(v.servedCost, priceSource).toBe('included');
+      expect(partsTextOf(v.attemptsRowParts), priceSource).toBe('$0.0031');
+      expect(v.totalCost, priceSource).toBe('$0.0031');
+      expect(rowCostLabel(r), priceSource).toBe('$0.0031');
+      // The served call is still plan traffic, so its receipt still states no price.
+      expect(v.includedReceipt, priceSource).toBe(true);
+      expect(
+        v.tokenRows.every((t) => t.priceParts === null),
+        priceSource,
+      ).toBe(true);
+    }
+  });
+
+  it('the total, the table cell and the step line all read the same included word', () => {
+    expect(toInspectorView(PLAN).totalCost).toBe(rowCostLabel(PLAN));
+    expect(toInspectorView({ ...PLAN, providerKind: 'custom' }).totalCost).toBe(
+      rowCostLabel({ ...PLAN, providerKind: 'custom' }),
+    );
   });
 });

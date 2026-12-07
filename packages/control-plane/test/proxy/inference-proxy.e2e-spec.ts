@@ -1389,6 +1389,267 @@ describe('inference proxy e2e', () => {
     });
   });
 
+  // stop-pricing-subscriptions (task 2.2, 3.1): the listing resolves a custom provider's price under
+  // its billing mode, through the same shared context the dashboard uses, in EVERY shape the catalog
+  // is served in: the OpenAI list, the Anthropic list, the by-id route in both, and a model a later
+  // sync adds.
+  it("prices a custom provider's models under its billing mode in every envelope, by id and for a later-synced model, and every other entry as before", async () => {
+    const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+    const made: string[] = [];
+    const providerIds = new Map<string, string>();
+    try {
+      const addCustom = async (billingMode: string, ext: string, own = false): Promise<void> => {
+        const provider = await port.providers.insert(A.principal, {
+          name: `custom-${billingMode}-${ext}`,
+          kind: 'custom',
+          protocol: 'openai_compatible',
+          baseUrl: 'https://1.1.1.1/v1',
+          billingMode,
+        });
+        made.push(provider.id);
+        providerIds.set(ext, provider.id);
+        await port.models.createForProvider(A.principal, provider.id, {
+          externalModelId: ext,
+          ...(own ? { inputPricePer1m: 1.5, outputPricePer1m: 3 } : {}),
+        });
+      };
+      await addCustom('flat_rate', 'bm-flat');
+      await addCustom('free', 'bm-free');
+      await addCustom('per_token', 'bm-per-token');
+      await addCustom('flat_rate', 'bm-flat-own', true);
+      // A model a LATER sync adds to each plan-like provider: the sync path's own upsert, with no
+      // per-model action (the suite runs no sync of its own; `/api/models` has the real-sync case).
+      for (const ext of ['bm-flat', 'bm-free']) {
+        await port.models.upsertForProvider(A.principal, providerIds.get(ext)!, {
+          externalModelId: `${ext}-late`,
+          lastSyncedAt: new Date(),
+        });
+      }
+      const FLAT = {
+        input_per_1m: 0,
+        output_per_1m: 0,
+        is_free: false,
+        source: 'included',
+        estimated: false,
+      };
+      const FREE = {
+        input_per_1m: 0,
+        output_per_1m: 0,
+        is_free: true,
+        source: 'provider',
+        estimated: false,
+      };
+      // Every shape the catalog is served in, each asserted the same way.
+      for (const anthropic of [false, true]) {
+        const data = (await list(A.key, anthropic)).body.data as Record<string, unknown>[];
+        const pricing = (id: string): unknown => data.find((m) => m.id === id)!.pricing;
+        expect(pricing('bm-flat')).toEqual(FLAT);
+        expect(pricing('bm-flat-late')).toEqual(FLAT);
+        expect(pricing('bm-free')).toEqual(FREE);
+        expect(pricing('bm-free-late')).toEqual(FREE);
+        // The owner's own price wins over the provider's mode; a per-token provider has no price.
+        expect(pricing('bm-flat-own')).toMatchObject({
+          input_per_1m: 1.5,
+          output_per_1m: 3,
+          source: 'model',
+        });
+        expect(data.find((m) => m.id === 'bm-per-token')).not.toHaveProperty('pricing');
+        // An entry on a provider with no mode is exactly as before.
+        expect(pricing('gpt-4o')).toMatchObject({
+          is_free: true,
+          source: 'local',
+          estimated: false,
+        });
+        // GET /v1/models/{id} carries the same pricing as the list entry, in this envelope, for the
+        // bare id and the provider-qualified one.
+        for (const [ext, expected] of [
+          ['bm-flat', FLAT],
+          ['bm-flat-late', FLAT],
+          ['bm-free', FREE],
+          ['bm-free-late', FREE],
+        ] as const) {
+          for (const id of [ext, `${providerIds.get(ext.replace('-late', ''))!}:${ext}`]) {
+            const res = await retrieve(A.key, id, anthropic);
+            expect(res.status).toBe(200);
+            expect(res.body.pricing).toEqual(expected);
+            expect(res.body).toEqual(data.find((m) => m.id === id));
+          }
+        }
+        const own = await retrieve(A.key, 'bm-flat-own', anthropic);
+        expect(own.body.pricing).toMatchObject({ source: 'model', input_per_1m: 1.5 });
+        expect((await retrieve(A.key, 'bm-per-token', anthropic)).body).not.toHaveProperty(
+          'pricing',
+        );
+      }
+    } finally {
+      for (const id of made) await port.providers.remove(A.principal, id);
+    }
+  });
+
+  // stop-pricing-subscriptions (task 3.1, inference-proxy): a subscription provider's models carry the
+  // included zero, never a figure from the catalog, the native-family row, the provider's listing or a
+  // stale model-own price, in both envelopes, in the list and by id, and every other entry is untouched.
+  it("prices a subscription provider's models as included, never from the catalog, in both envelopes and by id; an api_key provider on the same host still reports the catalog", async () => {
+    const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+    const made: string[] = [];
+    const providerIds = new Map<string, string>();
+    const OPENAI_HOST = 'https://api.openai.com/v1'; // family `openai`: exact key openai:gpt-5-described
+    const AGGREGATOR_HOST = 'https://openrouter.ai/api/v1'; // family `openrouter`: native key anthropic:claude-described
+    const LISTED = { listedInputPricePer1m: 7.5, listedOutputPricePer1m: 8.5, listedIsFree: false };
+    const addProvider = async (
+      name: string,
+      kind: string,
+      baseUrl: string,
+      models: Record<string, object>,
+    ): Promise<void> => {
+      const provider = await port.providers.insert(A.principal, {
+        name,
+        kind,
+        protocol: 'openai_compatible',
+        baseUrl,
+      });
+      made.push(provider.id);
+      providerIds.set(name, provider.id);
+      for (const [externalModelId, extra] of Object.entries(models)) {
+        await port.models.createForProvider(A.principal, provider.id, {
+          externalModelId,
+          ...extra,
+        });
+      }
+    };
+    const INCLUDED = {
+      input_per_1m: 0,
+      output_per_1m: 0,
+      is_free: false,
+      source: 'included',
+      estimated: false,
+    };
+    try {
+      // Every entry the suite already holds, before the new providers exist (the byte-identical
+      // baseline for "every other entry").
+      const baselines = new Map<boolean, Map<string, string>>();
+      for (const anthropic of [false, true]) {
+        const bytes = new Map<string, string>();
+        for (const e of (await list(A.key, anthropic)).body.data as { id: string }[]) {
+          bytes.set(e.id, JSON.stringify(e));
+        }
+        baselines.set(anthropic, bytes);
+      }
+      await addProvider('sub-direct', 'subscription', OPENAI_HOST, {
+        // the exact catalog key (1 / 2) AND a listed claim (7.5 / 8.5)
+        'gpt-5-described': LISTED,
+      });
+      await addProvider('sub-aggregator', 'subscription', AGGREGATOR_HOST, {
+        // only the native-family row (3 / 15) describes it, beside a listed claim
+        'anthropic/claude-described': LISTED,
+      });
+      await addProvider('sub-stale', 'subscription', OPENAI_HOST, {
+        // a model-own price left from a former custom kind (11 / 12): never honoured on a plan
+        'sub-stale-own': { inputPricePer1m: 11, outputPricePer1m: 12 },
+      });
+      await addProvider('control-direct', 'api_key', OPENAI_HOST, { 'gpt-5-described': LISTED });
+      await addProvider('control-aggregator', 'api_key', AGGREGATOR_HOST, {
+        'anthropic/claude-described': LISTED,
+      });
+      const q = (provider: string, ext: string): string => `${providerIds.get(provider)!}:${ext}`;
+
+      for (const anthropic of [false, true]) {
+        const data = (await list(A.key, anthropic)).body.data as Record<string, unknown>[];
+        const entry = (id: string): Record<string, unknown> => {
+          const e = data.find((m) => m.id === id);
+          if (e === undefined) throw new Error(`entry ${id} is not listed`);
+          return e;
+        };
+        const planIds = [
+          q('sub-direct', 'gpt-5-described'),
+          q('sub-aggregator', 'anthropic/claude-described'),
+          q('sub-stale', 'sub-stale-own'),
+          'sub-stale-own', // unambiguous, so the bare id is advertised too
+        ];
+        for (const id of planIds) {
+          const pricing = entry(id)['pricing'] as Record<string, unknown>;
+          expect(pricing).toEqual(INCLUDED);
+          // No subscription entry carries a number from the catalog, the native-family row, the
+          // provider's own listing or a stale model-own price: every figure on it is zero.
+          expect(Object.values(pricing).filter((v) => typeof v === 'number')).toEqual([0, 0]);
+          // ...and it is the same entry `GET /v1/models/{id}` returns.
+          const res = await retrieve(A.key, id, anthropic);
+          expect(res.status).toBe(200);
+          expect(res.body).toEqual(entry(id));
+        }
+        // The plan model is still DESCRIBED by the catalog row it keys to.
+        expect(entry(q('sub-direct', 'gpt-5-described'))).toMatchObject({
+          context_window: 400_000,
+          supports_tools: true,
+          supports_vision: false,
+        });
+        expect(entry(q('sub-direct', 'gpt-5-described'))).not.toHaveProperty(
+          'capabilities_estimated',
+        );
+        expect(entry(q('sub-aggregator', 'anthropic/claude-described'))).toMatchObject({
+          supports_vision: true,
+          context_window: 200_000,
+          capabilities_estimated: true,
+        });
+        // An api_key provider on the same hosts with the same ids still reports the catalog figure
+        // with its own provenance, estimate marking included.
+        expect(entry(q('control-direct', 'gpt-5-described'))['pricing']).toEqual({
+          input_per_1m: 1,
+          output_per_1m: 2,
+          is_free: false,
+          source: 'manual',
+          estimated: false,
+        });
+        expect(entry(q('control-aggregator', 'anthropic/claude-described'))['pricing']).toEqual({
+          input_per_1m: 3,
+          output_per_1m: 15,
+          is_free: false,
+          source: 'native_family',
+          estimated: true,
+        });
+        // Whole-entry goldens, so a field added to or dropped from either shape fails here: the
+        // plan entry differs from its api_key twin in `pricing` alone, and the twin is the entry an
+        // api_key provider always had.
+        const envelope = anthropic
+          ? (id: string) => ({
+              type: 'model',
+              id,
+              display_name: id,
+              created_at: '1970-01-01T00:00:00.000Z',
+            })
+          : (id: string) => ({ id, object: 'model', created: 0, owned_by: 'polyrouter' });
+        const described = { context_window: 400_000, supports_tools: true, supports_vision: false };
+        expect(entry(q('control-direct', 'gpt-5-described'))).toEqual({
+          ...envelope(q('control-direct', 'gpt-5-described')),
+          ...described,
+          pricing: {
+            input_per_1m: 1,
+            output_per_1m: 2,
+            is_free: false,
+            source: 'manual',
+            estimated: false,
+          },
+        });
+        expect(entry(q('sub-direct', 'gpt-5-described'))).toEqual({
+          ...envelope(q('sub-direct', 'gpt-5-described')),
+          ...described,
+          pricing: INCLUDED,
+        });
+        // Every OTHER entry is byte-identical to before the providers existed. The only entries
+        // that left the listing are the two bare ids the new providers made ambiguous.
+        const baseline = baselines.get(anthropic)!;
+        const now = new Map(data.map((e) => [e.id as string, JSON.stringify(e)]));
+        const vanished = [...baseline.keys()].filter((id) => !now.has(id)).sort();
+        expect(vanished).toEqual(['anthropic/claude-described', 'gpt-5-described']);
+        for (const [id, bytes] of baseline) {
+          if (now.has(id)) expect(now.get(id)).toBe(bytes);
+        }
+      }
+    } finally {
+      for (const id of made) await port.providers.remove(A.principal, id);
+    }
+  });
+
   it('retrieves an id with separators, in either spelling, matching the listing', async () => {
     const data = (await list(A.key)).body.data as { id: string }[];
     const qualified = data.find((m) => m.id.endsWith(':openai/gpt-6-astra'))!.id;

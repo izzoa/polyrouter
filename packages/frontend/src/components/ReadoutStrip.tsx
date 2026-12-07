@@ -14,13 +14,14 @@ export interface ReadoutCell {
 
 /** The focal cell: a cell whose figure may be followed by a qualifier and a secondary line. */
 export interface ReadoutFocalCell extends ReadoutCell {
-  /** Words that qualify the figure itself, such as a partly priced sum's `· 4 unpriced`
+  /** Words that qualify the figure itself, such as a partly priced sum's `· 4 unknown`
    * (adopt-figure-states D11). They follow the figure on its line, OUTSIDE the Display role,
    * so the Display figure's text is the amount alone. Absent renders nothing. */
   qualifier?: JSX.Element;
-  /** A distinctly marked secondary figure under the figure line, at Body size in Ink 2, such
-   * as Overview's `$3.12 served on subscription, at API rates · excluded from spend`
-   * (redesign-readout-strip D2). Absent renders nothing, not an empty line. */
+  /** A distinctly marked secondary figure under the figure line, at Body size in Ink 2
+   * (redesign-readout-strip D2). Absent renders nothing, not an empty line. No page fills it
+   * since stop-pricing-subscriptions D10 removed Overview's subscription dollar line; the slot
+   * and its tests stay for a later figure. */
   secondary?: JSX.Element;
 }
 

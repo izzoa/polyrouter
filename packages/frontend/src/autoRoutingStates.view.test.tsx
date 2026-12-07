@@ -545,6 +545,25 @@ describe('the Cascade row’s savings line follows its honesty rules', () => {
     );
   });
 
+  // stop-pricing-subscriptions 6.5 / D9 (dashboard-analytics "A subscription auto_high target yields no
+  // savings figure"): the aggregation answers `savings: null` when the generic auto_high target is
+  // a plan model, over a range that still holds quality-passed cascade requests. The Cascade row
+  // then renders no estimated-savings content at all, and every other figure is unchanged.
+  it('a plan-model auto_high target (savings null) renders no savings content at all, with the cascade figures unchanged', async () => {
+    h = await mount(new FakeApiClient({ autoPerf: { ...DEFAULT_AUTO_PERF, savings: null } }));
+    await openAutoTab(h.host);
+    expect(q(h.host, 'auto-savings')).toBeNull();
+    expect(q(h.host, 'savings-loading')).toBeNull();
+    const text = h.host.textContent ?? '';
+    expect(text).not.toMatch(/Est\. net savings|savings unavailable|MORE than premium/);
+    // No figure, no `$0`, no reason line stands in for it, and the cascade row still reads.
+    expect(text).not.toMatch(/net savings|excess/i);
+    expect(h.host.querySelector('[data-stage="cascade"]')).not.toBeNull();
+    expect(
+      cellText(h.host.querySelector('[data-stage="cascade"] [data-testid="stage-figure"]')),
+    ).toMatch(/^10 /);
+  });
+
   it('an all-uncostable population keeps the coverage and shows no money', async () => {
     h = await mount(
       new FakeApiClient({ autoPerf: savings({ netUsd: null, rows: 0, uncostedRows: 3 }) }),

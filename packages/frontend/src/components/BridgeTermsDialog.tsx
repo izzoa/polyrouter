@@ -236,6 +236,17 @@ export function BridgeTermsDialog(props: {
             <li data-testid="bridge-term" data-term="break-even">
               {(() => {
                 const b = breakEven();
+                if (rates().syncIncluded) {
+                  // A plan zero is not a rate (stop-pricing-subscriptions D14): there is nothing
+                  // to compare a batch turn against, so no percentage and no "never".
+                  return (
+                    <>
+                      Break-even cache-read share: does not apply. A live call on this entry is
+                      included with its plan and has no per-token price, so a batch turn has nothing
+                      to break even against.
+                    </>
+                  );
+                }
                 if (b.kind === 'share') {
                   return (
                     <>

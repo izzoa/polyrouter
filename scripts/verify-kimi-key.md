@@ -82,8 +82,11 @@ curl -sSN http://localhost:3001/v1/chat/completions \
   -d '{"model":"<synced-model-id>","stream":true,"messages":[{"role":"user","content":"Say ok."}]}'
 ```
 
-Expected: a normal completion and stream. Cost shows as **unknown / flagged** on Kimi (no
-family maps `api.kimi.ai` or `api.kimi.com`, by design). Record any non-2xx and typed error.
+Expected: a normal completion and stream. On both Kimi hosts the request log row is provider
+kind **subscription**, price source **included** and cost **0** (the Requests table's cost cell
+reads `included`, never `unknown`): no catalog family maps `api.kimi.ai` or `api.kimi.com`, and
+none is needed, because a subscription's cost is a fixed zero rather than a lookup. Record any
+non-2xx and typed error.
 
 ## 6. Capped completion (decides `maxTokensSpelling`)
 

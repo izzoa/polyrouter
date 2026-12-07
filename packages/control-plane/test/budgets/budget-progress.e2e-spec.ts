@@ -338,7 +338,10 @@ describe('budget progress — real PostgreSQL snapshot, without Redis', () => {
     const parent = await log(owner, 'api_key', 0);
     let result = available(await read());
     expect(result.provenance).toMatchObject({ meteredRows: 1, unpricedRows: 0 });
-    await attempt(parent, owner, 0, earlier, 'subscription', true, 'native_family');
+    // A subscription attempt recorded BEFORE subscriptions stopped being priced: an
+    // API-equivalent cost above 0 (a zero-cost subscription attempt would be an included row,
+    // which raises no caveat: see the describe below).
+    await attempt(parent, owner, 0.3, earlier, 'subscription', true, 'native_family');
     result = available(await read());
     expect(result.provenance.usageEstimated).toBe(false);
     expect(available(await read([notional])).provenance).toMatchObject({
@@ -355,6 +358,138 @@ describe('budget progress — real PostgreSQL snapshot, without Redis', () => {
       provenance: { meteredRows: 2, unpricedRows: 1, usageEstimated: true, priceEstimated: true },
     });
     expect(Object.keys(port.budgetProgress)).toEqual(['read']);
+  });
+  describe('included rows (stop-pricing-subscriptions)', () => {
+    /** An INCLUDED request: cost exactly 0 on a plan, the call ran (`billed` true), with the
+     * estimated tokens and estimate-marked source that WOULD raise a caveat on any other row. */
+    const included = (
+      kind: string | null = 'subscription',
+      source = 'included',
+      estimated = true,
+    ) => log(owner, kind, 0, agent, earlier, estimated, source, true);
+
+    it.each([
+      ['a subscription row priced from the included source', 'subscription', 'included'],
+      ['a flat-rate custom row priced from the included source', 'custom', 'included'],
+      // The kind arm alone: a row recorded at 0 before the change, with an estimate marker.
+      ['a legacy zero-cost subscription row', 'subscription', 'native_family'],
+      // The source arm alone: no kind recorded, but the source says included.
+      ['a kind-less row priced from the included source', null, 'included'],
+    ] as const)(
+      '%s raises neither provenance flag, on either basis, yet counts as metered activity',
+      async (_name, kind, source) => {
+        await log(owner, 'api_key', 2); // an exact-priced billed row: the baseline
+        await included(kind, source);
+        const result = await read([cash, notional]);
+        for (const i of [0, 1]) {
+          const r = available(result, i);
+          expect(r.spentMicros).toBe(2000000); // a recorded 0 adds nothing
+          expect(r.provenance.usageEstimated).toBe(false);
+          expect(r.provenance.priceEstimated).toBe(false);
+          // No null-cost row is reported (its cost is a known 0), and it is not unclassified.
+          expect(r.provenance.unpricedRows).toBe(0);
+          expect(r.provenance.unknownSpendMicros).toBe(0);
+        }
+        // Metered activity: an included row counts on BOTH bases (the cash basis excludes the
+        // subscription component from SPEND, never from the activity count, so a plan-only
+        // period is never painted as having none); the period is never shown as empty.
+        expect(available(result, 0).provenance.meteredRows).toBe(2);
+        expect(available(result, 1).provenance.meteredRows).toBe(2);
+      },
+    );
+
+    it('raises no caveat from an included attempt either, and its parent keeps its own', async () => {
+      // The attempt ledger has no billed marker: an included attempt is excluded by the
+      // plan predicate alone. A global read joins nothing, an agent read joins the parent.
+      const parent = await log(owner, 'api_key', 2);
+      await attempt(parent, owner, 0, earlier, 'subscription', true, 'native_family');
+      await attempt(parent, owner, 0, earlier, 'custom', true, 'included', 1);
+      const global = await budget(owner, 'notional', 'global', null);
+      const result = await read([notional, global]);
+      for (const i of [0, 1]) {
+        expect(available(result, i).provenance).toMatchObject({
+          meteredRows: 3, // the parent and both attempts
+          usageEstimated: false,
+          priceEstimated: false,
+        });
+      }
+    });
+
+    it('excludes exactly the included rows: a billed estimated row beside them still raises', async () => {
+      await included();
+      await log(owner, 'api_key', 0.25, agent, earlier, true, 'listed', true);
+      await included('custom');
+      const result = available(await read([notional]));
+      expect(result.spentMicros).toBe(250000);
+      expect(result.provenance).toMatchObject({
+        meteredRows: 3,
+        usageEstimated: true,
+        priceEstimated: true,
+      });
+    });
+
+    it('a subscription row recorded earlier at an API-equivalent cost keeps raising as recorded', async () => {
+      // Cost above 0: not included, so a notional budget that meters it discloses the estimate.
+      await log(owner, 'subscription', 5, agent, earlier, true, 'native_family', true);
+      const result = available(await read([notional]));
+      expect(result.spentMicros).toBe(5000000);
+      expect(result.provenance).toMatchObject({ usageEstimated: true, priceEstimated: true });
+    });
+
+    it('a subscription row with a NULL cost stays unknown and still raises; an included row adds none', async () => {
+      await log(owner, 'subscription', null, agent, earlier, true, 'native_family', true);
+      await included();
+      const result = available(await read([notional]));
+      // Exactly one null-cost row (rendered unknown), and no unclassified spend: that
+      // component is the NULL-provider-kind rows alone.
+      expect(result.provenance).toMatchObject({
+        meteredRows: 2,
+        unpricedRows: 1,
+        unknownSpendMicros: 0,
+        usageEstimated: true,
+        priceEstimated: true,
+      });
+    });
+
+    it('a zero-cost row with neither a kind nor a source is never included and keeps raising', async () => {
+      // `is not true`, not `not (…)`: the plan predicate is NULL here, and a negated NULL
+      // would drop the very row that must keep raising provenance.
+      await log(owner, null, 0, agent, earlier, true, null as unknown as string, true);
+      const result = available(await read());
+      expect(result.provenance).toMatchObject({
+        meteredRows: 1,
+        usageEstimated: true,
+        priceEstimated: false,
+      });
+    });
+
+    // spend-limits, "An included request meters zero and raises no estimate caveat": it still
+    // counts as metered activity; dashboard-config, "a period holding only such traffic SHALL NOT
+    // be described as having no activity". The cash basis excludes the subscription component from
+    // SPEND, never from the activity count.
+    it('a CASH period holding only included subscription traffic is metered activity, not an empty one', async () => {
+      await included(); // a subscription row priced `included` at cost 0
+      await included('custom'); // a flat-rate custom row, same state
+      const result = available(await read([cash]));
+      expect(result.spentMicros).toBe(0);
+      // Positive activity, so the card cannot paint "No metered activity this period."
+      expect(result.provenance.meteredRows).toBe(2);
+      expect(result.provenance).toMatchObject({
+        unpricedRows: 0,
+        unknownSpendMicros: 0,
+        usageEstimated: false,
+        priceEstimated: false,
+      });
+      // The same rows under the notional basis, which meters everything.
+      expect(available(await read([notional])).provenance.meteredRows).toBe(2);
+    });
+
+    it('a CASH period with a null-cost subscription row still excludes it (unknown cost, not included)', async () => {
+      await log(owner, 'subscription', null, agent, earlier, true, 'native_family', true);
+      const result = available(await read([cash]));
+      expect(result.provenance.meteredRows).toBe(0);
+      expect(result.provenance.unpricedRows).toBe(0);
+    });
   });
   describe('not-billed rows (zero-cost-unbilled-errors)', () => {
     it('raise neither provenance flag, yet still count as metered activity', async () => {
@@ -384,10 +519,11 @@ describe('budget progress — real PostgreSQL snapshot, without Redis', () => {
       await notBilled('subscription', true, 'native_family');
       await notBilled('api_key', true, 'listed');
       const result = await read([cash, notional]);
-      // cash drops the subscription component, notional keeps it: only the row COUNT
-      // differs, and neither basis is told its spend is an estimate.
+      // A not-billed subscription row at cost 0 is an INCLUDED row, so it counts as metered
+      // activity on the cash basis too (only its spend component is dropped). Neither basis is
+      // told its spend is an estimate.
       expect(available(result).provenance).toMatchObject({
-        meteredRows: 2,
+        meteredRows: 3,
         usageEstimated: false,
         priceEstimated: false,
       });
@@ -396,6 +532,7 @@ describe('budget progress — real PostgreSQL snapshot, without Redis', () => {
         usageEstimated: false,
         priceEstimated: false,
       });
+      expect(available(result).spentMicros).toBe(2000000);
       expect(available(result, 1).spentMicros).toBe(2000000);
     });
 

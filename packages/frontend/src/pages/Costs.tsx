@@ -8,7 +8,7 @@ import { RangeSelector } from '../components/RangeSelector';
 import { Segmented } from '../components/Segmented';
 import type { BreakdownMetric } from '../data/api';
 import { createFigureLoad } from '../data/figureLoad';
-import { estimatedUsageText, microsOfUsd, money, share, unpricedCountParts } from '../data/figures';
+import { estimatedUsageText, microsOfUsd, money, share, unknownCountParts } from '../data/figures';
 import { createPoller } from '../data/poller';
 import { useApp } from '../state/context';
 
@@ -47,16 +47,23 @@ export function Costs(props: { live: boolean }) {
   );
   const estimated = () => state.analyticsSummary?.estimatedCount ?? 0;
   const free = () => state.analyticsSummary?.freeRequests ?? 0;
-  const unpriced = () => state.analyticsSummary?.unpricedRequests ?? 0;
+  // Rows whose cost is not known (the wire field keeps its name, `unpricedRequests`; the card
+  // paints it `unknown`, stop-pricing-subscriptions D5).
+  const unknownCost = () => state.analyticsSummary?.unpricedRequests ?? 0;
   // Requests no provider ran (zero-cost-unbilled-errors). NOT a fifth mix category and not
   // in `total()`: the four segments are computed over requests that ran, and this count is
   // disclosed as one muted caption so the mix does not silently lose rows.
   const notBilled = () => state.analyticsSummary?.notBilledRequests ?? 0;
-  // Priced requests split by what actually costs money. `paidRequests` remains the
-  // priced TOTAL for API consumers; the card shows the two halves.
-  const subPriced = () => state.analyticsSummary?.subscriptionPricedRequests ?? 0;
+  // Plan traffic is `included`, whether it was recorded at zero (`includedRequests`) or at the
+  // API-equivalent amount of before subscriptions stopped being priced
+  // (`subscriptionPricedRequests`), so a range that spans the upgrade shows no step in the count
+  // (stop-pricing-subscriptions D4, D10). `paidRequests` remains the priced TOTAL for API
+  // consumers; the card shows its cash half as `other priced`.
+  const included = () =>
+    (state.analyticsSummary?.includedRequests ?? 0) +
+    (state.analyticsSummary?.subscriptionPricedRequests ?? 0);
   const cashPriced = () => state.analyticsSummary?.cashPricedRequests ?? 0;
-  const total = () => free() + subPriced() + cashPriced() + unpriced();
+  const total = () => free() + included() + cashPriced() + unknownCost();
   const segPct = (n: number): number => (total() === 0 ? 0 : Math.round((n / total()) * 100));
   /** A non-zero category must stay visible rather than rounding to an invisible sliver. */
   const segWidth = (n: number): number => (n > 0 ? Math.max(segPct(n), 2) : 0);
@@ -90,11 +97,13 @@ export function Costs(props: { live: boolean }) {
   /** The headline figures as one readout strip (adopt-design-tokens-v2 task 12.2, D10). Spend
    * is the view's one Display figure, still qualified as both ledgers and excluding
    * subscription, with its estimated-usage count and — when the range holds any — the spend
-   * that predates subscription tracking. Subscription value and the estimate-priced portion
-   * each get their own row, ABSENT rather than "$0" when the range holds none, and each says
-   * how it relates to the headline. On first load only Spend loads, as a skeleton; the two
-   * conditional rows stay absent until the summary says they are non-zero, and a failed read
-   * removes every figure (adopt-figure-states D11). */
+   * that predates subscription tracking. The estimate-priced portion gets its own row, ABSENT
+   * rather than "$0" when the range holds none, and says how it relates to the headline. No
+   * subscription dollar figure is drawn, whatever `subscriptionSpend` the range holds
+   * (stop-pricing-subscriptions D10: the API keeps the field, the page does not state it). On
+   * first load only Spend loads, as a skeleton; the conditional row stays absent until the
+   * summary says it is non-zero, and a failed read removes every figure (adopt-figure-states
+   * D11). */
   const readout = (): { focal: ReadoutFocalCell; cells: ReadoutCell[] } => {
     const st = stripState();
     const s = state.analyticsSummary;
@@ -110,53 +119,41 @@ export function Costs(props: { live: boolean }) {
         cells: [],
       };
     }
-    const unpriced = unpricedCountParts(s.unpricedRequests);
+    const unknownParts = unknownCountParts(s.unpricedRequests);
     const usage = estimatedUsageText(s.estimatedCount);
     // `spend` is cash + unclassified; `cashSpend` is strictly-known cash. Showing the
     // unclassified part separately keeps the headline from claiming precision it lacks.
-    const unknown = microsOfUsd(s.unknownSpend);
-    const subscription = microsOfUsd(s.subscriptionSpend);
+    const unclassified = microsOfUsd(s.unknownSpend);
     const estimatePriced = microsOfUsd(s.nativeFamilySpend);
     return {
       focal: {
         id: 'spend',
         label,
         figure: money(microsOfUsd(s.spend), 'cents'),
-        qualifier: unpriced.length > 0 ? <FigureText parts={unpriced} /> : undefined,
+        qualifier: unknownParts.length > 0 ? <FigureText parts={unknownParts} /> : undefined,
         sub: (
           <>
             both ledgers, excludes subscription{usage === null ? '' : ` · ${usage}`}
-            <Show when={unknown > 0}>
+            <Show when={unclassified > 0}>
               <div>
-                includes {money(unknown, 'cents')} recorded before subscription tracking — cannot be
-                classified
+                includes {money(unclassified, 'cents')} recorded before subscription tracking —
+                cannot be classified
               </div>
             </Show>
           </>
         ),
       },
       cells: [
-        // Prepaid traffic is NOT added to the headline — it is money already spent on a
-        // flat-rate plan. Shown beside it so the figure stays visible and the old combined
-        // total is still reconstructable.
-        ...(subscription > 0
-          ? [
-              {
-                id: 'subscription',
-                label: 'Served on subscription',
-                figure: money(subscription, 'cents'),
-                sub: 'excluded from spend',
-              },
-            ]
-          : []),
         // Costs' estimate-priced disclosure, at four decimals (adopt-figure-states D2, D3).
+        // `counted in spend`, not `included`: the request mix below paints `included` for plan
+        // traffic, and the two senses never share a word on one screen (D5).
         ...(estimatePriced > 0
           ? [
               {
                 id: 'estimate-priced',
                 label: 'Estimate-priced',
                 figure: money(estimatePriced, 'four'),
-                sub: 'included in spend',
+                sub: 'counted in spend',
               },
             ]
           : []),
@@ -204,7 +201,7 @@ export function Costs(props: { live: boolean }) {
       {/* The request mix and cost integrity stay panels, below the strip. */}
       <div class="rs-grid-2" style="display:grid;gap:16px">
         <div class="panel card">
-          <div class="stat-label">Free vs prepaid vs paid</div>
+          <div class="stat-label">Free, included and paid</div>
           {/* The mix is figures from the summary read: a skeleton while it first loads,
               nothing under the page's notice when it failed, never zeros standing in for
               either (adopt-figure-states D5). */}
@@ -215,9 +212,10 @@ export function Costs(props: { live: boolean }) {
               </div>
             </Match>
             <Match when={stripState() === 'ready'}>
-              {/* The two PRICED categories are two intensities of the one accent, adjacent,
-                  so they still read as a single "paid" block subdivided — a second hue would
-                  break the single-accent lock (green/amber/red are semantic status only). */}
+              {/* The included and other-priced categories are two intensities of the one
+                  accent, adjacent, so they still read as one block subdivided — a second hue
+                  would break the single-accent lock (green/amber/red are semantic status
+                  only). */}
               <div
                 data-testid="mix-bar"
                 data-series="focal"
@@ -229,7 +227,7 @@ export function Costs(props: { live: boolean }) {
                 />
                 <div
                   style={{
-                    width: `${String(segWidth(subPriced()))}%`,
+                    width: `${String(segWidth(included()))}%`,
                     background: 'var(--accent-bg)',
                   }}
                 />
@@ -240,7 +238,10 @@ export function Costs(props: { live: boolean }) {
                   }}
                 />
                 <div
-                  style={{ width: `${String(segWidth(unpriced()))}%`, background: 'var(--faint)' }}
+                  style={{
+                    width: `${String(segWidth(unknownCost()))}%`,
+                    background: 'var(--faint)',
+                  }}
                 />
               </div>
               {/* Counts beside percentages: this card is routinely rendered over samples
@@ -265,7 +266,7 @@ export function Costs(props: { live: boolean }) {
                     aria-hidden="true"
                     style="display:inline-block;width:8px;height:8px;border-radius:4px;background:var(--accent-deep);vertical-align:0.02em"
                   />{' '}
-                  subscription {segShare(subPriced())} ({subPriced()})
+                  included {segShare(included())} ({included()})
                 </span>
                 <span>
                   <span
@@ -279,14 +280,13 @@ export function Costs(props: { live: boolean }) {
                     aria-hidden="true"
                     style="display:inline-block;width:8px;height:8px;border-radius:4px;background:var(--faint);vertical-align:0.02em"
                   />{' '}
-                  unpriced {segShare(unpriced())} ({unpriced()})
+                  unknown {segShare(unknownCost())} ({unknownCost()})
                 </span>
               </div>
             </Match>
           </Switch>
           <div class="t-caption" style="color:var(--text3);margin-top:8px">
-            By request count. Subscription requests are prepaid at a flat rate, so their cost is
-            reported separately rather than counted as spend.
+            By request count; plan traffic is included with the subscription and carries no cost.
           </div>
           <Show when={stripState() === 'ready' && notBilled() > 0}>
             <div

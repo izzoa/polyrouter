@@ -23,6 +23,7 @@ const meta = (externalModelId: string, providerBaseUrl: string | null) => ({
   tierKey: 'fast',
   providerBaseUrl,
   providerKind: 'api_key',
+  providerBillingMode: 'per_token',
   providerProtocol: 'openai_compatible',
   model: {
     externalModelId,

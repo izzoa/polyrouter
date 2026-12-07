@@ -219,6 +219,89 @@ describe('bridge_cache_below_breakeven (add-bridge-cache-policy D13)', () => {
   });
 });
 
+/** stop-pricing-subscriptions D8 (task 5.5): a budget still on the deprecated `notional` basis
+ * says it also counts subscription usage recorded at API rates, decided on the basis ALONE. */
+describe('the notional-basis sentence (stop-pricing-subscriptions D8)', () => {
+  const SENTENCE =
+    'This budget also counts subscription usage recorded at API rates before subscriptions stopped being priced.';
+  const budgetTypes = ['budget_alert', 'budget_block'] as const;
+
+  it.each(budgetTypes)('a notional %s notice carries the sentence', (type) => {
+    const { body } = renderEvent(
+      ev(type, {
+        limitName: 'Prod cap',
+        spent: '$9.10',
+        threshold: '$9.00',
+        meteringBasis: 'notional',
+      }),
+    );
+    expect(body).toContain(SENTENCE);
+    // the retired wording is gone
+    expect(body).not.toContain('meters subscription usage');
+  });
+
+  it.each(budgetTypes)(
+    'a notional %s notice carries it on the basis ALONE: no estimate field, no subscription figure',
+    (type) => {
+      // exactly the payload a period holding NO subscription value produces: the producer adds
+      // no subscription component, so the notice cannot depend on one
+      const { body } = renderEvent(ev(type, { limitName: 'Cap', meteringBasis: 'notional' }));
+      expect(body).toContain(SENTENCE);
+    },
+  );
+
+  it.each(budgetTypes)(
+    'a cash %s notice (the basis field absent) never carries it, and states its own basis',
+    (type) => {
+      for (const fields of [
+        { limitName: 'Cap' },
+        { limitName: 'Cap', spendEstimated: 'true' },
+        { limitName: 'Cap', spendEstimated: 'unknown' },
+        { limitName: 'Cap', meteringBasis: 'cash' },
+      ]) {
+        const { body } = renderEvent(ev(type, fields));
+        expect(body).not.toContain('subscription');
+        expect(body).not.toContain('API rates');
+        // The notice states what it meters, so it cannot be mistaken for one that merely
+        // omits the legacy sentence (spend-limits, "A cash notice never carries the sentence").
+        expect(body).toContain('This budget counts money spent.');
+      }
+    },
+  );
+
+  it('puts the sentence after the estimate clause and only on the two budget events', () => {
+    const { body } = renderEvent(
+      ev('budget_alert', {
+        limitName: 'Cap',
+        spent: '$1.00',
+        threshold: '$1.00',
+        spendEstimated: 'true',
+        meteringBasis: 'notional',
+      }),
+    );
+    expect(body.indexOf('estimate-priced')).toBeGreaterThan(-1);
+    expect(body.indexOf(SENTENCE)).toBeGreaterThan(body.indexOf('estimate-priced'));
+    for (const type of EVENTS.filter((t) => t !== 'budget_alert' && t !== 'budget_block')) {
+      expect(renderEvent(ev(type, { meteringBasis: 'notional' })).body).not.toContain(SENTENCE);
+    }
+  });
+
+  it('reaches the email and chat renderers unchanged', () => {
+    const e = ev('budget_block', { limitName: 'Cap', meteringBasis: 'notional' });
+    expect(renderNotificationEmail(e, noLinkCtx).text).toContain(SENTENCE);
+    expect(renderNotificationChat(e, noLinkCtx).body).toContain(SENTENCE);
+    const cash = ev('budget_block', { limitName: 'Cap' });
+    expect(renderNotificationEmail(cash, noLinkCtx).text).not.toContain('subscription');
+    expect(renderNotificationChat(cash, noLinkCtx).body).not.toContain('subscription');
+    expect(renderNotificationEmail(cash, noLinkCtx).text).toContain(
+      'This budget counts money spent.',
+    );
+    expect(renderNotificationChat(cash, noLinkCtx).body).toContain(
+      'This budget counts money spent.',
+    );
+  });
+});
+
 describe('severityFor', () => {
   it('maps the known types', () => {
     expect(severityFor('provider_down')).toBe('failure');

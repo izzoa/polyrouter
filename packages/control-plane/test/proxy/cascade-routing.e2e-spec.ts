@@ -12,9 +12,12 @@ import {
   PERSISTENCE_PORT,
   POLYROUTER_USER_AGENT,
   REDIS_CLIENT,
+  encryptSecret,
+  serializePlainCredential,
   userPrincipal,
   type PersistencePort,
   type Principal,
+  type ProviderRow,
 } from '@polyrouter/shared/server';
 import {
   CircuitBreaker,
@@ -72,6 +75,21 @@ import '../../src/pricing/pricing.config';
 import { SubscriptionOauthService } from '../../src/subscription-oauth/subscription-oauth.service';
 
 const HMAC = 'a'.repeat(64);
+let stubUrl = '';
+/** stop-pricing-subscriptions: a plan-served cheap leg needs a `subscription` / `custom` provider and
+ * its escalation an `api_key` one. Those kinds reach the network (and the SSRF gate) in production, so
+ * the test re-points them at the loopback stub as a `local` adapter, exactly as the request-logging e2e
+ * does; the PROVIDER ROW the proxy loaded (kind, billing mode) is untouched, and it is the row that
+ * decides the price source. `local` and every other config pass through unchanged, so the existing
+ * cascade cases are unaffected. */
+const planAdapterFactory: typeof createProviderAdapter = (config, deps) =>
+  config.kind === 'subscription' || config.kind === 'custom' || config.kind === 'api_key'
+    ? createProviderAdapter(
+        { ...config, baseUrl: stubUrl, kind: 'local', mode: 'selfhosted', credential: '' },
+        deps,
+      )
+    : createProviderAdapter(config, deps);
+const PLAIN_KEY = 'sk-cascade-plan-e2e';
 /** The model-own rate every fixture model carries (zero-cost-unbilled-errors). */
 const PRICE = { inputPricePer1m: 2, outputPricePer1m: 10 } as const;
 
@@ -136,7 +154,16 @@ async function buildApp(): Promise<{ app: INestApplication; server: App }> {
         // no OAuth envelopes, so a call here is a wiring bug worth failing loudly.
         provide: SubscriptionOauthService,
         useValue: {
-          resolveCredential: () => Promise.reject(new Error('oauth seam not stubbed')),
+          // Only a plain pasted key resolves (the plan-served cheap leg's `subscription` row);
+          // an OAuth envelope here is a wiring bug worth failing loudly.
+          resolveCredential: (_principal: Principal, row: ProviderRow) =>
+            row.kind === 'subscription'
+              ? Promise.resolve({
+                  credential: PLAIN_KEY,
+                  authScheme: 'api_key' as const,
+                  envelope: row.encryptedCredentials,
+                })
+              : Promise.reject(new Error('oauth seam not stubbed')),
           availableClientIdentity: () => null,
           identityBindingFor: () => undefined,
         },
@@ -155,7 +182,7 @@ async function buildApp(): Promise<{ app: INestApplication; server: App }> {
         useValue: { checkBlocked: () => Promise.resolve(null), notifyBlocked: () => undefined },
       }, // #16 budgets: allow-all (enforcement asserted in the budgets e2e)
       { provide: PROXY_RUNTIME, useFactory: loadProxyRuntime },
-      { provide: PROXY_ADAPTER_FACTORY, useValue: createProviderAdapter },
+      { provide: PROXY_ADAPTER_FACTORY, useValue: planAdapterFactory },
       { provide: PROXY_BREAKER, useValue: new CircuitBreaker(new InMemoryBreakerStore()) },
       { provide: ROUTING_CONFIG, useFactory: loadRoutingConfig },
       {
@@ -213,6 +240,7 @@ describe('cascade routing e2e', () => {
     process.env['ROUTING_AUTO_LAYERS'] = 'structural,cascade';
     process.env['ROUTING_CASCADE_CHEAP_TIMEOUT_MS'] = '600'; // fast timeout for the hang test
     stub = await startStubUpstream();
+    stubUrl = stub.url;
 
     const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
     pool = new Pool({ connectionString: databaseUrl, max: 2 });
@@ -377,6 +405,8 @@ describe('cascade routing e2e', () => {
     cost: number | null;
     usageEstimated: boolean;
     inputPriceSnapshot: number | null;
+    priceSource: string | null;
+    providerKind: string | null;
     durationMs: number;
     routeLegs: RouteLeg[] | null;
     committedMs: number | null;
@@ -567,6 +597,93 @@ describe('cascade routing e2e', () => {
     expect(row.workloadScore).toBe(0);
     expect(row.workloadSource).toBe('structural');
     expect((attempts[0] as unknown as Record<string, unknown>)['workloadClass']).toBeUndefined();
+  });
+
+  // stop-pricing-subscriptions task 1.5 (design D3; `request-logging` "a cascade attempt prices from its
+  // own provider"): the superseded cheap leg is its own provider call, so its ledger row carries ITS
+  // kind and ITS zero while the served parent, on a metered `api_key` provider, keeps a real cost.
+  describe('a plan-served cheap leg escalating to a metered api_key provider', () => {
+    const ZERO = {
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      cacheReadPriceSnapshot: 0,
+      cacheWritePriceSnapshot: 0,
+      cacheWrite1hPriceSnapshot: 0,
+    } as const;
+    const cases = [
+      { name: 'subscription', kind: 'subscription', billingMode: 'per_token', source: 'included' },
+      { name: 'custom flat_rate', kind: 'custom', billingMode: 'flat_rate', source: 'included' },
+      { name: 'custom free', kind: 'custom', billingMode: 'free', source: 'provider' },
+    ] as const;
+
+    for (const c of cases) {
+      it(`${c.name}: the cheap attempt records ${c.source} against zero snapshots, the served api_key row its own price`, async () => {
+        const credentials = encryptSecret(serializePlainCredential(PLAIN_KEY), 'c'.repeat(64));
+        // A plan model carries NO price of its own (a model-own price would win as `model`).
+        const planProvider = await port.providers.insert(principal, {
+          name: `plan-${c.name}`,
+          kind: c.kind,
+          protocol: 'openai_compatible',
+          baseUrl: 'https://1.1.1.1/v1',
+          billingMode: c.billingMode,
+          encryptedCredentials: credentials,
+        });
+        const cheapModel = (await port.models.createForProvider(principal, planProvider.id, {
+          externalModelId: 'oai-empty', // an empty answer: the gate fails it and the cascade escalates
+        }))!;
+        const meteredProvider = await port.providers.insert(principal, {
+          name: `metered-${c.name}`,
+          kind: 'api_key',
+          protocol: 'openai_compatible',
+          baseUrl: 'https://api.openai.com/v1', // a catalog host: the metered parent has a real price
+          encryptedCredentials: credentials,
+        });
+        const strongModel = (await port.models.createForProvider(principal, meteredProvider.id, {
+          externalModelId: 'gpt-4o', // a bundled-catalog model, no model-own rate
+        }))!;
+        const cheapTier = await port.tiers.insert(principal, {
+          key: `cheap-plan-${c.kind}-${c.billingMode}`,
+        });
+        await port.routingEntries.replaceForTier(principal, cheapTier.id, [cheapModel.id]);
+        const strongTier = await port.tiers.insert(principal, {
+          key: `strong-metered-${c.kind}-${c.billingMode}`,
+        });
+        await port.routingEntries.replaceForTier(principal, strongTier.id, [strongModel.id]);
+        await setBand('auto_low', cheapTier.key);
+        await setBand('auto_high', strongTier.key);
+        try {
+          const res = await send(`sysPlanCascade-${c.name}`);
+          expect(res.status).toBe(200);
+          const row = await log();
+          // The parent: served by the metered api_key provider, escalated, priced by its own kind.
+          expect(row).toMatchObject({
+            modelId: strongModel.id,
+            escalated: true,
+            status: 'success',
+          });
+          // Priced from the catalog (bundled, or a later refresh/override row), never as a plan.
+          expect(['bundled', 'refresh', 'manual']).toContain(row.priceSource);
+          expect(row.inputPriceSnapshot).toBeGreaterThan(0);
+          expect(row.cost).toBeGreaterThan(0);
+          expect(row.providerKind).toBe('api_key');
+          // The superseded cheap call: its OWN kind, its OWN source, a known zero.
+          const attempts = await port.requestAttempts.listForRequest(principal, row.id);
+          expect(attempts).toHaveLength(1);
+          expect(attempts[0]).toMatchObject({
+            modelId: cheapModel.id,
+            providerKind: c.kind,
+            priceSource: c.source,
+            priceVersionId: null,
+            cost: 0,
+            ...ZERO,
+          });
+          expect(attempts[0]!.inputTokens).toBeGreaterThan(0); // real usage, zero price
+        } finally {
+          await setBand('auto_low', 'cheap-bad');
+          await setBand('auto_high', 'premium');
+        }
+      });
+    }
   });
 
   it('rescues to the default tier when the strong tier is down', async () => {

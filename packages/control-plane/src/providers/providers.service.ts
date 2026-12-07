@@ -11,6 +11,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import {
+  BILLING_MODES,
   PERSISTENCE_FACILITIES,
   PERSISTENCE_PORT,
   credentialLockKey,
@@ -23,6 +24,7 @@ import {
   serializePlainCredential,
   userPrincipal,
   variantForProvider,
+  type BillingMode,
   type ModelInsertInput,
   type ModelPatch,
   type PersistenceFacilities,
@@ -174,6 +176,11 @@ export interface SafeProvider {
   /** Outbound token-cap spelling (add-max-tokens-spelling): `auto` (kind-derived) or
    * the literal OpenAI wire field. Meaningful only for `openai_compatible` providers. */
   maxTokensSpelling: MaxTokensSpelling;
+  /** How a `custom` endpoint is billed (stop-pricing-subscriptions D13): `per_token` (default),
+   * `flat_rate` (its models record and read `included`) or `free` (`$0 free`). Always `per_token`
+   * for any other kind. A model carries no field of its own: its `effectivePrice` is already
+   * resolved under this mode. */
+  billingMode: BillingMode;
   hasCredential: boolean;
   // Subscription-OAuth display/state metadata (add-subscription-oauth) — NON-SECRET;
   // never token material. `credentialError` is the durable 'reauthorize_required' state.
@@ -275,7 +282,10 @@ export interface SafeModel {
   inputPricePer1m: number | null;
   outputPricePer1m: number | null;
   // The current effective price for display (billing resolver → listed estimate →
-  // null), resolved on every path that returns a SafeModel. Display only.
+  // null), resolved on every path that returns a SafeModel. Display only. A plan model (a
+  // subscription provider's, or a flat-rate custom provider's) is the included zero, never a
+  // catalog, native-family or listed figure, and a model of a free-billed custom provider is
+  // the provider-free zero (stop-pricing-subscriptions).
   effectivePrice: EffectivePrice | null;
   /** The captured provider-listed channel estimate, ALWAYS exposed when captured
    * (add-native-price-fallback) — so the UI can show the channel's own figure
@@ -430,6 +440,29 @@ export interface PlanUsageView {
 
 const NO_PLAN_USAGE: PlanUsageView = { planUsage: null, planUsageRefresh: null };
 
+const KNOWN_BILLING_MODES: readonly string[] = BILLING_MODES;
+
+/** The billing mode as the API states it. The column is plain text with no CHECK, and the pricing
+ * resolver treats any string it does not recognise as `per_token` and reads the mode for a `custom`
+ * provider only, so the safe shape says the same: a fourth state a client cannot render, or a mode
+ * on a kind that cannot hold one (left by two overlapping PATCHes), reads `per_token`
+ * (stop-pricing-subscriptions D13). */
+function safeBillingMode(stored: string, kind: string): BillingMode {
+  return kind === 'custom' && KNOWN_BILLING_MODES.includes(stored)
+    ? (stored as BillingMode)
+    : 'per_token';
+}
+
+/** A billing mode other than `per_token` belongs to a `custom` provider only (D13). Called with the
+ * RESULTING kind, so an update is judged on the patch merged over the stored row, before any write
+ * and before the SSRF gate (no DNS lookup for a request that is going to be refused). */
+function assertBillingModeFitsKind(kind: string, billingMode: BillingMode | undefined): void {
+  if (billingMode === undefined || billingMode === 'per_token' || kind === 'custom') return;
+  throw new UnprocessableEntityException(
+    `billing mode "${billingMode}" applies only to a custom provider; a ${kind} provider is always per_token`,
+  );
+}
+
 export function toSafe(
   p: ProviderRow,
   clientIdentity: { label: string } | null,
@@ -444,6 +477,7 @@ export function toSafe(
     baseUrl: p.baseUrl,
     status: p.status,
     maxTokensSpelling: p.maxTokensSpelling as MaxTokensSpelling,
+    billingMode: safeBillingMode(p.billingMode, p.kind),
     hasCredential: p.encryptedCredentials !== null,
     oauthPreset: p.oauthPreset,
     keyPreset: p.keyPreset,
@@ -662,7 +696,13 @@ function toSafeModel(
     variant: m.variant,
     baseExternalModelId,
     batchCapable,
-    batchEffectivePrice,
+    // A plan model (a subscription's, or a flat-rate custom provider's) states no batch price: a
+    // plan covers interactive use, and the synchronous zero must not stand in for one. The batch
+    // resolution never reads the billing mode (D13), so a flat-rate custom model with a catalog or
+    // twin batch pair would still resolve one; it is withheld HERE, after the resolver, on the
+    // model's own included state (stop-pricing-subscriptions provider-management). A model priced
+    // `model` (its own price wins), or `provider`-free, keeps what the batch resolution found.
+    batchEffectivePrice: effectivePrice?.source === 'included' ? null : batchEffectivePrice,
     lastSyncedAt: m.lastSyncedAt,
     unlistedSince: m.unlistedSince,
   };
@@ -1082,6 +1122,7 @@ export class ProvidersService {
   }
 
   async create(principal: Principal, dto: CreateProviderDto): Promise<SafeProvider> {
+    assertBillingModeFitsKind(dto.kind, dto.billingMode);
     const baseUrl = await this.normalizeAndGateBaseUrl(dto.kind, dto.baseUrl);
     const values: ProviderInsertInput = {
       name: dto.name,
@@ -1101,6 +1142,8 @@ export class ProvidersService {
       ...(dto.idleTimeoutMs !== undefined ? { idleTimeoutMs: dto.idleTimeoutMs } : {}),
       // Mapped by hand (like every field here) — omit to take the schema `auto` default.
       ...(dto.maxTokensSpelling !== undefined ? { maxTokensSpelling: dto.maxTokensSpelling } : {}),
+      // Omit to take the schema `per_token` default (stop-pricing-subscriptions D13).
+      ...(dto.billingMode !== undefined ? { billingMode: dto.billingMode } : {}),
       // Omit to take the schema default (on).
       ...(dto.autoPruneUnlisted !== undefined ? { autoPruneUnlisted: dto.autoPruneUnlisted } : {}),
     };
@@ -1130,6 +1173,9 @@ export class ProvidersService {
     }
 
     const nextKind = (dto.kind ?? existing.kind) as ProviderKind;
+    // The billing mode belongs to a custom provider (stop-pricing-subscriptions D13): refuse a
+    // non-default one on any other RESULTING kind before anything is written or resolved.
+    assertBillingModeFitsKind(nextKind, dto.billingMode);
     const nextBaseUrl = dto.baseUrl ?? existing.baseUrl;
     if (nextBaseUrl === null) {
       throw new UnprocessableEntityException('provider base_url is required');
@@ -1205,6 +1251,32 @@ export class ProvidersService {
       }
     }
 
+    // The mode this PATCH writes (stop-pricing-subscriptions D13), decided from what the PATCH
+    // NAMES and the RESULTING kind, never from the kind the row happened to hold when it was read
+    // (no lock, no transaction): two overlapping PATCHes, one moving the kind and one setting a
+    // mode, each read the row before either wrote, so a write conditioned on that stale read
+    // could overwrite a mode the other PATCH just committed.
+    //  - a patch that names NEITHER `kind` NOR `billingMode` writes no mode at all, whatever kind
+    //    it read: a name-only rename racing a conversion to custom/flat_rate used to reset that
+    //    mode to per_token, so new requests recorded catalog cost after a successful Flat-rate
+    //    selection. A mode left on a row that is not custom is inert (the resolver reads the mode
+    //    for `custom` only and the safe shape reports `per_token` for any other kind) and the next
+    //    move to custom overwrites it;
+    //  - a patch that names `kind` and leaves it NOT custom: `per_token`, stated on every such
+    //    write (the reset a kind change away from custom requires);
+    //  - a patch that names `kind` and moves it TO custom from another kind: the stated mode, else
+    //    `per_token` (a stored value never carries across a kind change);
+    //  - a custom provider staying custom: the stated mode, omitted preserves it.
+    // The one interleaving a write cannot close is a mode landing AFTER a kind change committed;
+    // that leaves an inert stored value as described above.
+    const billingPatch: BillingMode | undefined =
+      dto.kind === undefined
+        ? dto.billingMode
+        : nextKind !== 'custom'
+          ? 'per_token'
+          : existing.kind !== 'custom'
+            ? (dto.billingMode ?? 'per_token')
+            : dto.billingMode;
     const patch: ProviderPatch = {
       baseUrl: normalized,
       ...(dto.name !== undefined ? { name: dto.name } : {}),
@@ -1218,6 +1290,14 @@ export class ProvidersService {
       ...(dto.idleTimeoutMs !== undefined ? { idleTimeoutMs: dto.idleTimeoutMs } : {}),
       // Omitted preserves the stored value (an explicit null was already rejected at the DTO).
       ...(dto.maxTokensSpelling !== undefined ? { maxTokensSpelling: dto.maxTokensSpelling } : {}),
+      // A custom provider takes the supplied mode (omitted preserves it). A patch that names
+      // `kind` and leaves the provider NOT custom writes `per_token`, so a kind change away from
+      // custom resets a stored mode IN THIS SAME provider UPDATE (stop-pricing-subscriptions D13;
+      // the models' own prices clear separately, below). A patch that names neither `kind` nor
+      // `billingMode` writes no mode at all: it cannot know which kind the row holds by the time
+      // it writes, and a value written from a stale read could overwrite a mode another PATCH
+      // just committed.
+      ...(billingPatch !== undefined ? { billingMode: billingPatch } : {}),
       ...(dto.autoPruneUnlisted !== undefined ? { autoPruneUnlisted: dto.autoPruneUnlisted } : {}),
       ...(dto.imitateClientIdentity !== undefined
         ? { imitateClientIdentity: dto.imitateClientIdentity }
@@ -1261,13 +1341,39 @@ export class ProvidersService {
       incarnationChanges
         ? port.providers.updateResettingHealth(principal, id, patch, 'edit')
         : port.providers.update(principal, id, patch);
+    // A model-own price left over from a custom/local kind is no longer a price the owner can
+    // state for this provider: an api_key provider prices from the catalog and a subscription
+    // provider from the included zero (the resolver ignores a stale own price on both — E5.4,
+    // stop-pricing-subscriptions D1). Clear it so the models read and the stored rows agree when
+    // the kind leaves custom/local, rather than leave a number no surface will ever show.
+    // A move to `local` KEEPS them: a local provider honors a model-own price, so the owner's
+    // per-model statement survives (provider-management, "A kind change away from custom resets the
+    // billing mode").
+    const leftUserPriced =
+      (existing.kind === 'custom' || existing.kind === 'local') &&
+      (nextKind === 'api_key' || nextKind === 'subscription');
+    // The mode reset and this clear are ONE operation (provider-management, the same scenario):
+    // the kind update and the required model-price cleanup take effect together, so a failed
+    // clear rolls the provider update back rather than leaving a committed kind change beside a
+    // manual price that a later move back to custom would reactivate.
+    const writeWithPriceClear = async (port: PersistencePort): Promise<ProviderRow | null> => {
+      const updated = await write(port);
+      if (updated !== null && leftUserPriced) {
+        await port.models.clearPricingForProvider(principal, id);
+      }
+      return updated;
+    };
     // A credential mutation on an OAuth provider serializes on the same per-provider
     // lock as refresh/reauthorize, so an in-flight refresh's conditional write can
     // never clobber or resurrect this mutation.
     const row =
       isOauthConnected && dto.credential !== undefined
-        ? await this.facilities.withAdvisoryLock(credentialLockKey(id), (tx) => write(tx))
-        : await write(this.db);
+        ? await this.facilities.withAdvisoryLock(credentialLockKey(id), (tx) =>
+            writeWithPriceClear(tx),
+          )
+        : leftUserPriced
+          ? await this.facilities.withTransaction((tx) => writeWithPriceClear(tx))
+          : await write(this.db);
     if (!row) throw new NotFoundException();
     // A new credential may belong to another plan or account, so the plan-usage snapshot is
     // discarded and its generation raised (add-subscription-quota-display, design D8) — AFTER the
@@ -1282,13 +1388,8 @@ export class ProvidersService {
     ) {
       await clearPlanUsageSnapshot(this.planUsageStore, this.planUsageRecorder, id, this.logger);
     }
-    // A model-own price left over from a custom/local kind would display for a now
-    // catalog-priced provider (the resolver already ignores it — E5.4); clear it for
-    // GET /api/models consistency when the kind leaves custom/local.
-    const leftUserPriced =
-      (existing.kind === 'custom' || existing.kind === 'local') &&
-      (nextKind === 'api_key' || nextKind === 'subscription');
-    if (leftUserPriced) await this.db.models.clearPricingForProvider(principal, id);
+    // A model-own price left over from a custom/local kind is cleared in the SAME operation as
+    // the provider write (above), so nothing is left to do here.
     // A provider-listed DISPLAY estimate captured from the PRIOR endpoint must not linger
     // after a base_url/protocol change (add-provider-price-sync-and-edit); the next sync
     // repopulates it. Compare the normalized new base_url to the stored one.
@@ -1652,7 +1753,9 @@ export class ProvidersService {
       const nativeRow = ctx.nativeRowOf(r);
       return toSafeModel(
         r,
-        toEffectivePrice(r, kind, catalogRow, nativeRow),
+        // The provider's billing mode rides the SYNC resolution only (stop-pricing-subscriptions
+        // D13): the batch resolution below never sees it.
+        toEffectivePrice(r, kind, catalogRow, nativeRow, null, ctx.billingModeOf(r)),
         baseIdFor(r, idsByProvider.get(r.providerId) ?? new Set()),
         // The providers read inside the context already happened for the display
         // price, so this adds no query — the projection stays bounded (invariant 9).
@@ -1689,8 +1792,10 @@ export class ProvidersService {
   /**
    * Set a custom/local model's user-entered prices (#18 §7.7). Owner-scoped
    * (models owned through their provider — invariant 5). Rejects known-provider
-   * kinds because model-own price is the top of `resolveModelPrice`'s precedence
-   * and would otherwise bypass the bundled catalog. Validates the REQUEST SHAPE
+   * kinds: an api_key model is priced from the bundled catalog, which an own price
+   * would bypass, and a subscription model has no per-token price at all (its traffic
+   * is included with the plan, stop-pricing-subscriptions), so none is ever stored
+   * for it. Validates the REQUEST SHAPE
    * (fields present in the body, not merged with the existing row): exactly one
    * of `{ isFree:true }` or `{ inputPricePer1m, outputPricePer1m }` (both
    * present). Editing the current price never rewrites historical cost — the
@@ -1717,8 +1822,13 @@ export class ProvidersService {
     const provider = await this.db.providers.findById(principal, model.providerId);
     if (!provider) throw new NotFoundException();
     if (provider.kind !== 'custom' && provider.kind !== 'local') {
+      // A subscription model has no per-token price at all (its traffic is included with the plan),
+      // so "comes from the catalog" would be wrong for it; every other known kind still does
+      // (stop-pricing-subscriptions provider-management).
       throw new UnprocessableEntityException(
-        'prices can only be set for custom or local models; known-provider prices come from the catalog',
+        provider.kind === 'subscription'
+          ? 'prices can only be set for custom or local models; a subscription model has no per-token price, its traffic is included with the plan'
+          : 'prices can only be set for custom or local models; known-provider prices come from the catalog',
       );
     }
     const hasInput = dto.inputPricePer1m !== undefined;
@@ -1755,7 +1865,7 @@ export class ProvidersService {
     }
     return toSafeModel(
       updated,
-      toEffectivePrice(updated, provider.kind, catalogRow, nativeRow),
+      toEffectivePrice(updated, provider.kind, catalogRow, nativeRow, null, provider.billingMode),
       null,
       providerBatchCapable(provider),
       // Single-model read: no sibling set in hand, so the twin estimate is not

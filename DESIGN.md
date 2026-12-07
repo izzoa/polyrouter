@@ -261,7 +261,7 @@ components:
 
 The polyrouter dashboard is an operator's switchboard. Every request comes in at one point and leaves along one route, and the board's job is to show which route was lit and why. The brand mark sums it up at 20px: one source node fans out to three routes, and one route is lit in Ink Indigo while the other two stay grey. The system repeats that grammar wherever traffic is explained. Above all, it shapes the **Route Trace**, the signature component that draws a request's real path through the router.
 
-Everything else stays quiet so the lit route can be read. Near-white panels sit on a flat board divided by 1px hairlines, and greys carry the structure. Indigo is spent only on what is active, selected or focused (The Indigo Budget Rule). Figures are honest before they are pretty. Every number is either exact or says what it is instead: estimated, unpriced, pending, stale or reserved (see *Figures and their states*). Density is compact because operators scan rather than read, and type grows only where a number is the point.
+Everything else stays quiet so the lit route can be read. Near-white panels sit on a flat board divided by 1px hairlines, and greys carry the structure. Indigo is spent only on what is active, selected or focused (The Indigo Budget Rule). Figures are honest before they are pretty. Every number is either exact or says what it is instead: estimated, unknown, included, pending, stale or reserved (see *Figures and their states*). Density is compact because operators scan rather than read, and type grows only where a number is the point.
 
 Controls are crisp and tactile. They are small and exact, and they share one height family. Every state (hover, pressed, selected, focus, busy, invalid) is shown as a tone, border or label change, never as lift or glow. On a first visit the theme follows the operating system. Dark mode mirrors every token and drops every shadow.
 
@@ -289,7 +289,7 @@ Controls are crisp and tactile. They are small and exact, and they share one hei
 | Relative time in request lists (`12m ago`; absolute on hover, on focus and in the inspector) | Absolute `HH:MM:SS` in the list and the step announcement | Follow-up: relative time in request lists |
 | Unverified notice copy: `Routing may have changed and the refresh failed.` | `Last loaded targets — routing may have changed; see Targets` | Follow-up: unverified-notice copy |
 | Newer-rows offer reads `12 new` | `N new · load` | Follow-up: newer-rows copy |
-| Aggregate coverage: estimate-priced spend includes `listed` pricing; the unpriced count includes attempts | Omitted from the summary | Follow-up: aggregate coverage (needs an API change) |
+| Aggregate coverage: estimate-priced spend includes `listed` pricing; the unknown count includes attempts | Omitted from the summary | Follow-up: aggregate coverage (needs an API change) |
 | Money grouping follows the browser locale | Not adopted: pinned contract strings fix today's format | Follow-up: locale formatting (needs a spec change) |
 | The Users Members email takes its own line at table width | Just above `table-fit-users` the Members email is cut to nothing, leaving the name and `(you)` | Follow-up: Members email line |
 | Overview's provider dots state their health in visible words (Status-Speaks Rule) | The state word (`healthy`, `failing`, `not tested`) is only each dot's accessible name and `title` | Follow-up: provider-dot state words |
@@ -563,14 +563,15 @@ This block states what the request cost and on what terms. It sits under the Rou
 
 - **Header:** `Price snapshot` (Section style), with an Ink 3 caption. For a normal request: *Recorded with the request — later price changes never apply.* For a batch request: *Batch rate, recorded at submission.* Never claim pricing at request issue time: the snapshot is taken when the request completes, or when a batch is submitted.
 - **Rows:** a key–value list split by Soft Hairline rules.
-  - Input and output rows always render. A cache-read or cache-write row renders only when its count or its snapshot is recorded, showing the unit price alone when the count is null. Each reads count × unit price, with at most six significant digits on the price (`$3 / 1M`, `$0.1 / 1M`). Each marker follows its own figure: `310 · est. usage × $15 / 1M · est.`
-  - A `source` row, e.g. `bundled`, `native family · estimate` or `provider-listed · estimate`.
+  - Input and output rows always render (an included request shows each count with no unit price). A cache-read or cache-write row renders only when its count or its snapshot is recorded, showing the unit price alone when the count is null. Each reads count × unit price, with at most six significant digits on the price (`$3 / 1M`, `$0.1 / 1M`). Each marker follows its own figure: `310 · est. usage × $15 / 1M · est.`
+  - A `source` row, e.g. `bundled`, `native family · estimate`, `provider-listed · estimate`, `included with subscription` or `free — set on this provider`.
   - An `attempts` row when earlier attempts cost money.
   - The **total**, above a Hairline rule, at 13px/600. It equals served cost plus attempt cost, computed exactly in micro-dollars.
-- **Figures:** Geist with tabular figures. Identifiers (model, price version) use Mono. Estimate, unpriced, not-billed and free figures follow *Figures and their states*:
+- **Figures:** Geist with tabular figures. Identifiers (model, price version) use Mono. Estimate, unknown, included, not-billed and free figures follow *Figures and their states*:
   - The total carries `· est.` whenever any price in it was estimated.
   - A not-billed request reads `$0 · not billed`, plus one note line, and never shows `· est.`.
-  - A null snapshot reads `unpriced` and drops the "Recorded with the request" caption.
+  - A null snapshot reads `unknown` and drops the "Recorded with the request" caption.
+  - An included request (traffic on a plan) keeps its token counts and draws no unit-price row. Its `source` row reads `included with subscription`, with no `· est.`, with one note line, *Included with the subscription — no per-token price applies*, and its total reads `included`. It never reads `$0 free` or `unknown`. A superseded attempt that cost money still shows on the `attempts` row, and the total then reads that cost. A request on a custom provider the owner set to Free reads `$0 free` with the source row `free — set on this provider`, never `included`.
 
 ### Request Inspector
 This is where the Route Trace and Price Receipt live, opened from a request row. Its presentation depends on viewport width, and its contents are the same at every width.
@@ -595,10 +596,11 @@ This is where the Route Trace and Price Receipt live, opened from a request row.
 | **Estimated price** | The figure + `· est.` in Ink 3. Provenance rows read `native family · estimate` or `provider-listed · estimate`. | Never amber; an estimate is provenance, not a warning. Never `~`. |
 | **Estimated usage** (tokens the provider didn't report) | The count + `· est. usage` in Ink 3 | Never merged with the price estimate: they are different axes. |
 | **Below display precision** | `<` + one unit of the field's precision, no space: `<$0.01` for cent fields, `<$0.0001` for four-decimal fields | A non-zero amount never prints as zero. Unit prices keep up to six significant digits instead (`$0.1 / 1M`). |
-| **Free** | `$0` + `free` in green text; an estimated free price reads `$0 free · est.` | Local or free-tier models. Never `unpriced`. |
+| **Free** | `$0` + `free` in green text; an estimated free price reads `$0 free · est.` | Local or free-tier models, and a custom provider the owner set to Free. Never `unknown` and never `included`: a plan's zero is not free. |
+| **Included** | The bare word `included` in Ink 2. No `$0`, never green, never `· est.`. | Traffic on a plan: a subscription provider, or a custom provider the owner set to a flat-rate plan. Decided from the recorded provider kind or price source, never from a zero price alone. A model's price reads `included` the same way. Aggregates count it as its own segment of the request mix. |
 | **Not billed** | `$0 · not billed` in Ink 2, plus one note line | Never `· est.`. Aggregates add one muted caption, e.g. `3 not billed`, and no caption when there are none. |
-| **Unpriced / unknown** | The word, `unpriced` or `unknown`, in Ink 3. No dash, never `$0.00`. Aggregates qualify the total, e.g. `· 4 unpriced`. | Provider pricing reads `unpriced — cost not tracked`. |
-| **Notional** | The figure + `valued at API rates` | Subscription usage. It is never called cash. |
+| **Unknown** | The word `unknown` in Ink 3. No dash, never `$0.00`. Aggregates qualify the total, e.g. `· 4 unknown`. | Provider pricing reads `unknown — cost not tracked`. |
+| **Notional** (legacy) | A historical Requests row shows its recorded amount **plainly** — no `valued at API rates` suffix, which would claim a historical row's price was an API-rate valuation. The `valued at API rates` wording belongs to the legacy budget basis explanation on the Limits card, not to a recorded row. | Legacy: subscription usage recorded at API rates before subscriptions stopped being priced. New plan traffic is `included` and records no API-equivalent amount, so this state appears only on history, a Requests row recorded before the change that keeps its amount plainly. It is never called cash. |
 
 **Availability states: whether there is a number**
 
@@ -650,7 +652,7 @@ This is where the Route Trace and Price Receipt live, opened from a request row.
 
 **The Words-Not-Zeros Rule.** A zero is a measurement. Never use it to mean unknown, loading, failed, unavailable or absent. Each of those has its own words.
 
-**The One-Dash Rule.** A lone `—` in a figure slot means *pending* and nothing else. A dash never prefixes or stands in for a state word (`— unpriced` is wrong, `unpriced` is right). Inside a phrase it is ordinary punctuation (`unpriced — cost not tracked`).
+**The One-Dash Rule.** A lone `—` in a figure slot means *pending* and nothing else. A dash never prefixes or stands in for a state word (`— unknown` is wrong, `unknown` is right). Inside a phrase it is ordinary punctuation (`unknown — cost not tracked`).
 
 ### Buttons
 Crisp and tactile: small, exact, plainly pressable, and with every state visible. All buttons have a 6px radius and a 1px border (transparent on fills), sit in the height family, and are labelled with a verb.
@@ -807,7 +809,7 @@ An empty surface teaches its next action. It is one sentence saying what will ap
 
 ### Readout strip
 This is how a page states its headline figures (Overview, Costs). It replaces a row of identical number cards: **one** panel holding a focal cell and, beside it, the other figures as rows, ruled apart by Soft Hairlines.
-- **The focal cell:** it holds the view's one focal figure in Display (26px). On Overview and Costs that is the headline spend for the range. Its 12px Ink 3 label sits above the figure, and its 11px Ink 3 qualification below. A secondary figure, when there is one, gets its own line between them at Body (13px) in Ink 2, e.g. Overview's `$3.12 served on subscription, at API rates · excluded from spend`.
+- **The focal cell:** it holds the view's one focal figure in Display (26px). On Overview and Costs that is the headline spend for the range. Its 12px Ink 3 label sits above the figure, and its 11px Ink 3 qualification below. A secondary figure, when there is one, gets its own line between them at Body (13px) in Ink 2. No page sets one today: a figure that valued plan traffic at API rates was removed when subscriptions stopped being priced, and an included request is counted, never given a dollar figure.
 - **The rows:** every other figure is one row: the 12px Ink 3 label, the figure at Title size (15px/600), then its 11px Ink 3 qualification, e.g. `all on subscription plans`. The rows share their label and figure columns, so every figure starts at one x, and the widest label or figure sets the column for all of them.
 - **Level sides:** the rows divide the panel's height between them, so the focal cell and the rows column end level and neither leaves a blank band under a short figure. A Soft Hairline rules the rows column from the focal cell, and each row from the one above. With no other figures, the focal cell fills the panel alone, with no column and no rule.
 - **Narrow:** below the narrow threshold the rows stack under the focal cell, ruled from it by a top hairline. Each row keeps its label, figure and qualification, and a long qualification wraps in its own column.
@@ -848,7 +850,7 @@ The parts nobody draws still carry the system:
 - **Do** explain traffic with the Route Trace. When a surface answers "where did this go, and why", draw the route in the brand mark's grammar. Don't add another table.
 - **Do** spend indigo by the Indigo Budget: one indigo-filled control and one indigo data series per view. Indigo text is `accent-deep`, never `--accent`.
 - **Do** write color as tokens: `var(--accent)` and its `color-mix` derivations, never a hex in a component.
-- **Do** give every figure slot its states from *Figures and their states*, in words: `· est.`, `unpriced`, `<$0.01`, `$0 · not billed`, `≤ $3.00`, `$1.50 over budget`.
+- **Do** give every figure slot its states from *Figures and their states*, in words: `· est.`, `unknown`, `included`, `<$0.01`, `$0 · not billed`, `≤ $3.00`, `$1.50 over budget`.
 - **Do** draw entry controls with Control Edge (3:1+), and show every state by a change in shape, border or weight, never by a tint alone.
 - **Do** keep every control in the height family (24 / 32px, 44px coarse), and every space on the 4px scale.
 - **Do** give every pressable control visible hover, pressed, focus and busy states, as tone, border or label changes.
@@ -860,7 +862,7 @@ The parts nobody draws still carry the system:
 - **Don't** build a rainbow dashboard: no hue per card, series or category, and no colored stripes or icons used only for identity. Identity is carried by text.
 - **Don't** slide into enterprise grey sludge. That means heavy or doubled borders, Control Edge on surfaces that aren't controls, text below 11px, text lighter than Ink 3, and screens where every panel has equal weight.
 - **Don't** use the hero-metric template (big number, small label, supporting stats, accent) as a row of identical cards. Use one Readout strip with one Display figure.
-- **Don't** let a zero mean unknown, loading, failed, unavailable or absent. Don't pair a dash with a word (`— unpriced`), and don't print an estimate without `· est.`.
+- **Don't** let a zero mean unknown, loading, failed, unavailable or absent. Don't pair a dash with a word (`— unknown`), and don't print an estimate without `· est.`.
 - **Don't** set figures in Mono, or prose in Mono. Mono is for identifiers.
 - **Don't** separate surfaces with drop shadows, nest a panel inside a panel, or show any shadow in dark mode. Selected edges are borders, never `box-shadow`.
 - **Don't** use pure black (#000) text. Ink is #17181a.

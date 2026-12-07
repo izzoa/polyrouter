@@ -9,7 +9,12 @@ import {
   renderOpenAiList,
   type CatalogModel,
 } from './models-catalog';
-import type { EffectivePrice } from '../pricing/model-price-context';
+import {
+  toEffectiveCapabilities,
+  toEffectivePrice,
+  type EffectivePrice,
+} from '../pricing/model-price-context';
+import type { ModelPriceRow, ModelRow } from '@polyrouter/shared/server';
 
 const model = (over: Partial<CatalogModel> = {}): CatalogModel => ({
   providerId: 'openai',
@@ -304,5 +309,272 @@ describe('catalog envelopes', () => {
     };
     expect(wire(full)).toBe(wire(minimal));
     expect(wire(full)).not.toMatch(/cache|documented/);
+  });
+});
+
+// stop-pricing-subscriptions (inference-proxy, tasks 2.2 / 3.1): a plan model's entry carries the
+// included zero and a free-billed model's the provider-free zero, resolved through the SAME shared
+// context `ProxyService.listModels` feeds the builder, so what is asserted here is the composition
+// production performs (row + kind + catalog rows + billing mode -> entry -> either envelope), not a
+// price typed in by hand.
+describe('plan and billing-mode prices on the wire (stop-pricing-subscriptions)', () => {
+  // Distinct, recognisable figures: a catalog or listed number leaking into a plan entry is visible.
+  const EXACT = { in: 4.25, out: 17.5 };
+  const NATIVE = { in: 3.1, out: 9.9 };
+  const LISTED = { in: 7.7, out: 8.8 };
+  const OWN = { in: 1.5, out: 3.25 };
+  const CATALOG_FIGURES = [EXACT.in, EXACT.out, NATIVE.in, NATIVE.out, LISTED.in, LISTED.out];
+
+  const row = (over: Partial<ModelRow> = {}): ModelRow =>
+    ({
+      id: 'm1',
+      providerId: 'prov-1',
+      externalModelId: 'gpt-5-described',
+      displayName: null,
+      variant: null,
+      isFree: false,
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      listedInputPricePer1m: LISTED.in,
+      listedOutputPricePer1m: LISTED.out,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+      ...over,
+    }) as unknown as ModelRow;
+  const catalogRow = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    ({
+      id: 'c1',
+      modelKey: 'openai:gpt-5-described',
+      inputPricePer1m: EXACT.in,
+      outputPricePer1m: EXACT.out,
+      cacheReadPricePer1m: 0.4,
+      cacheWritePricePer1m: 5,
+      contextWindow: 400_000,
+      maxOutputTokens: null,
+      supportsTools: true,
+      supportsVision: false,
+      supportsReasoning: null,
+      isFree: false,
+      batchInputPricePer1m: 2.1,
+      batchOutputPricePer1m: 8.7,
+      source: 'bundled',
+      validFrom: new Date(0),
+      createdAt: new Date(0),
+      ...over,
+    }) as unknown as ModelPriceRow;
+  const nativeRow = catalogRow({
+    modelKey: 'anthropic:claude-described',
+    inputPricePer1m: NATIVE.in,
+    outputPricePer1m: NATIVE.out,
+    contextWindow: 200_000,
+    supportsVision: true,
+  });
+
+  /** What `ProxyService.listModels` does per row, minus the persistence reads. */
+  const entryFor = (
+    kind: string,
+    m: ModelRow,
+    exact: ModelPriceRow | null,
+    native: ModelPriceRow | null,
+    billingMode?: string,
+  ): CatalogModel => ({
+    providerId: m.providerId,
+    externalModelId: m.externalModelId,
+    displayName: m.displayName,
+    variant: m.variant,
+    effectivePrice: toEffectivePrice(m, kind, exact, native, null, billingMode),
+    capabilities: toEffectiveCapabilities(exact, native),
+  });
+  const wire = (
+    c: CatalogModel,
+  ): { openai: Record<string, unknown>; anthropic: Record<string, unknown> } => {
+    const entries = buildCatalog([c], []);
+    return {
+      openai: renderOpenAiEntry(byId(entries, c.externalModelId)!),
+      anthropic: renderAnthropicEntry(byId(entries, c.externalModelId)!),
+    };
+  };
+
+  const INCLUDED = {
+    input_per_1m: 0,
+    output_per_1m: 0,
+    is_free: false,
+    source: 'included',
+    estimated: false,
+  };
+  const PROVIDER_FREE = {
+    input_per_1m: 0,
+    output_per_1m: 0,
+    is_free: true,
+    source: 'provider',
+    estimated: false,
+  };
+
+  it('a subscription model carries the included zero in both envelopes, whichever catalog, native-family or listed figure exists', () => {
+    // Every source a price could have come from before this change, singly and together.
+    const shapes: [string, ModelRow, ModelPriceRow | null, ModelPriceRow | null][] = [
+      [
+        'exact catalog row',
+        row({ listedInputPricePer1m: null, listedOutputPricePer1m: null }),
+        catalogRow(),
+        null,
+      ],
+      [
+        'native-family row',
+        row({ listedInputPricePer1m: null, listedOutputPricePer1m: null }),
+        null,
+        nativeRow,
+      ],
+      ['listed claim only', row(), null, null],
+      ['everything at once', row(), catalogRow(), nativeRow],
+      [
+        'a stale model-own price beside a catalog row',
+        row({ inputPricePer1m: OWN.in, outputPricePer1m: OWN.out }),
+        catalogRow(),
+        null,
+      ],
+      [
+        'nothing at all',
+        row({ listedInputPricePer1m: null, listedOutputPricePer1m: null }),
+        null,
+        null,
+      ],
+    ];
+    for (const [label, m, exact, native] of shapes) {
+      const out = wire(entryFor('subscription', m, exact, native));
+      for (const body of [out.openai, out.anthropic]) {
+        expect({ label, pricing: body['pricing'] }).toEqual({ label, pricing: INCLUDED });
+        // No number from the catalog, the native-family row, the listing or the model's own price.
+        const text = JSON.stringify(body['pricing']);
+        for (const figure of [...CATALOG_FIGURES, OWN.in, OWN.out]) {
+          expect(text).not.toContain(String(figure));
+        }
+      }
+    }
+  });
+
+  it('a plan model still carries the capabilities and context window of the catalog row it keys to', () => {
+    // The price stops coming from the catalog; the description does not (inference-proxy).
+    const exact = wire(entryFor('subscription', row(), catalogRow(), null));
+    for (const body of [exact.openai, exact.anthropic]) {
+      expect(body).toMatchObject({
+        context_window: 400_000,
+        supports_tools: true,
+        supports_vision: false,
+        pricing: INCLUDED,
+      });
+      expect(body).not.toHaveProperty('capabilities_estimated');
+    }
+    const viaNative = wire(entryFor('subscription', row(), null, nativeRow));
+    for (const body of [viaNative.openai, viaNative.anthropic]) {
+      expect(body).toMatchObject({
+        context_window: 200_000,
+        supports_vision: true,
+        capabilities_estimated: true,
+        pricing: INCLUDED,
+      });
+    }
+  });
+
+  it('a flat-rate custom model reads the included zero and a free-billed one the provider-free zero', () => {
+    for (const body of Object.values(
+      wire(entryFor('custom', row(), catalogRow(), null, 'flat_rate')),
+    )) {
+      expect(body['pricing']).toEqual(INCLUDED);
+    }
+    for (const body of Object.values(wire(entryFor('custom', row(), catalogRow(), null, 'free')))) {
+      expect(body['pricing']).toEqual(PROVIDER_FREE);
+    }
+    // Neither mode needs a catalog row, and neither is ever marked an estimate.
+    for (const [mode, expected] of [
+      ['flat_rate', INCLUDED],
+      ['free', PROVIDER_FREE],
+    ] as const) {
+      const bare = wire(
+        entryFor(
+          'custom',
+          row({ listedInputPricePer1m: null, listedOutputPricePer1m: null }),
+          null,
+          null,
+          mode,
+        ),
+      );
+      expect(bare.openai['pricing']).toEqual(expected);
+      expect(bare.anthropic['pricing']).toEqual(expected);
+    }
+  });
+
+  it("a custom model's own price still wins over either mode, and a per_token custom model is exactly as before", () => {
+    const own = row({ inputPricePer1m: OWN.in, outputPricePer1m: OWN.out });
+    for (const mode of ['flat_rate', 'free']) {
+      expect(wire(entryFor('custom', own, null, null, mode)).openai['pricing']).toEqual({
+        input_per_1m: OWN.in,
+        output_per_1m: OWN.out,
+        is_free: false,
+        source: 'model',
+        estimated: false,
+      });
+    }
+    // No mode, or an unrecognised one, and nothing the resolver can price: the price is ABSENT,
+    // never null and never a zero, so a client can tell unknown from included and from free.
+    const nothing = row({ listedInputPricePer1m: null, listedOutputPricePer1m: null });
+    for (const mode of [undefined, 'per_token', 'bogus']) {
+      const out = wire(entryFor('custom', nothing, null, null, mode));
+      expect(out.openai).not.toHaveProperty('pricing');
+      expect(out.anthropic).not.toHaveProperty('pricing');
+    }
+  });
+
+  it('an api_key model with the same rows still reports the catalog figure with its own provenance', () => {
+    expect(wire(entryFor('api_key', row(), catalogRow(), null)).openai['pricing']).toEqual({
+      input_per_1m: EXACT.in,
+      output_per_1m: EXACT.out,
+      is_free: false,
+      source: 'bundled',
+      estimated: false,
+    });
+    expect(wire(entryFor('api_key', row(), null, nativeRow)).anthropic['pricing']).toEqual({
+      input_per_1m: NATIVE.in,
+      output_per_1m: NATIVE.out,
+      is_free: false,
+      source: 'native_family',
+      estimated: true,
+    });
+    expect(wire(entryFor('api_key', row(), null, null)).openai['pricing']).toEqual({
+      input_per_1m: LISTED.in,
+      output_per_1m: LISTED.out,
+      is_free: false,
+      source: 'listed',
+      estimated: true,
+    });
+    // A billing mode on a provider that is not custom is never read.
+    expect(
+      wire(entryFor('api_key', row(), catalogRow(), null, 'flat_rate')).openai['pricing'],
+    ).toMatchObject({
+      source: 'bundled',
+    });
+  });
+
+  it('renders exactly five pricing fields for the plan zeros, with the zero cache rates kept off the wire', () => {
+    for (const c of [
+      entryFor('subscription', row(), catalogRow(), null),
+      entryFor('custom', row(), catalogRow(), null, 'flat_rate'),
+      entryFor('custom', row(), catalogRow(), null, 'free'),
+    ]) {
+      // The resolver states five zero rates for these; the display price carries them for the
+      // dashboard, and the wire still renders its fixed five fields.
+      expect(c.effectivePrice).toMatchObject({ cacheReadPricePer1m: 0, cacheWritePricePer1m: 0 });
+      for (const body of Object.values(wire(c))) {
+        expect(Object.keys(body['pricing'] as object).sort()).toEqual([
+          'estimated',
+          'input_per_1m',
+          'is_free',
+          'output_per_1m',
+          'source',
+        ]);
+        expect(JSON.stringify(body)).not.toMatch(/cache/);
+      }
+    }
   });
 });

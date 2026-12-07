@@ -7,10 +7,12 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import { BATCH_JOB_CACHE_TTLS, CACHE_WRITE_1H_BASES } from '@polyrouter/shared';
 import {
+  PRICE_SOURCES,
   userPrincipal,
   batchJobs,
   type BridgeClaimInput,
   type BridgeClaimLimits,
+  type PriceSource,
 } from '@polyrouter/shared/server';
 import { BridgeInputError, BridgePersistenceError } from '../bridge/bridge-persistence-error';
 import {
@@ -171,6 +173,11 @@ describe('bridge.claim input validation (before any statement)', () => {
     ['an input rate without an output rate', { outputPriceSnapshot: null }, 'job.pricePair'],
     ['a rate pair without its source', { priceSource: null }, 'job.pricePair'],
     ['an unknown price source', { priceSource: 'guess' }, 'job.priceSource'],
+    // stop-pricing-subscriptions: the two plan labels are resolver sources, but a batch job never
+    // carries one (a subscription has no batch seam; the billing mode never reaches the batch path),
+    // so the claim refuses each before any statement, as the CHECK would.
+    ['the included price source', { priceSource: 'included' }, 'job.priceSource'],
+    ['the provider-free price source', { priceSource: 'provider' }, 'job.priceSource'],
     // `batch_job_sync_price_pair` and `batch_job_sync_price_source_valid`
     // (add-bridge-dashboard).
     ['a NaN synchronous rate', { syncCacheReadPriceSnapshot: Number.NaN }, 'job.syncPriceSnapshot'],
@@ -193,6 +200,17 @@ describe('bridge.claim input validation (before any statement)', () => {
     [
       'an unknown synchronous price source',
       { syncPriceSource: 'documented_rule' as never },
+      'job.syncPriceSource',
+    ],
+    // The two plan labels are valid `PriceSource` members (no cast needed), refused at runtime.
+    [
+      'the included synchronous price source',
+      { syncPriceSource: 'included' },
+      'job.syncPriceSource',
+    ],
+    [
+      'the provider-free synchronous price source',
+      { syncPriceSource: 'provider' },
       'job.syncPriceSource',
     ],
     ['a negative ceiling', { reservedCeilingMicros: -1 }, 'job.reservedCeilingMicros'],
@@ -403,6 +421,59 @@ describe("the validator's vocabularies match batch_job's CHECK constraints", () 
     ['batch_job_cache_ttl_valid', [...BATCH_JOB_CACHE_TTLS]],
   ] as Array<[string, string[]]>)('%s', (name, mine) => {
     expect([...mine].sort()).toEqual(valuesOf(name));
+  });
+
+  // stop-pricing-subscriptions task 1.7 / `database-schema` ("The batch-job source CHECKs are not
+  // widened"): the resolver's vocabulary grew to nine labels, and the two CHECKs deliberately did
+  // not. Both are pinned to the resolver's one runtime list (`PRICE_SOURCES`), so a label added
+  // there, or either CHECK widened, fails here until the choice is made on purpose.
+  describe('both source CHECKs stay unwidened against the resolver’s vocabulary', () => {
+    const minus = (...dropped: PriceSource[]): string[] =>
+      PRICE_SOURCES.filter((source) => !dropped.includes(source)).sort();
+
+    it('the resolver reports nine labels', () => {
+      expect([...PRICE_SOURCES].sort()).toEqual(
+        [
+          'bundled',
+          'included',
+          'listed',
+          'local',
+          'manual',
+          'model',
+          'native_family',
+          'provider',
+          'refresh',
+        ].sort(),
+      );
+    });
+
+    it('batch_job_price_source_valid is PriceSource minus included, provider, model and local (five)', () => {
+      expect(minus('included', 'provider', 'model', 'local')).toEqual(
+        ['bundled', 'refresh', 'manual', 'native_family', 'listed'].sort(),
+      );
+      expect([...CLAIM_PRICE_SOURCES].sort()).toEqual(
+        minus('included', 'provider', 'model', 'local'),
+      );
+      expect(CLAIM_PRICE_SOURCES).toHaveLength(5);
+      expect(valuesOf('batch_job_price_source_valid')).toEqual(
+        minus('included', 'provider', 'model', 'local'),
+      );
+    });
+
+    it('batch_job_sync_price_source_valid is PriceSource minus included and provider (seven)', () => {
+      expect([...CLAIM_SYNC_PRICE_SOURCES].sort()).toEqual(minus('included', 'provider'));
+      expect(CLAIM_SYNC_PRICE_SOURCES).toHaveLength(7);
+      expect(valuesOf('batch_job_sync_price_source_valid')).toEqual(minus('included', 'provider'));
+    });
+
+    it('neither CHECK, nor the claim validator, admits a plan label', () => {
+      for (const label of ['included', 'provider']) {
+        expect(CLAIM_PRICE_SOURCES).not.toContain(label);
+        expect(CLAIM_SYNC_PRICE_SOURCES).not.toContain(label);
+        expect(valuesOf('batch_job_price_source_valid')).not.toContain(label);
+        expect(valuesOf('batch_job_sync_price_source_valid')).not.toContain(label);
+      }
+    });
   });
 });
 

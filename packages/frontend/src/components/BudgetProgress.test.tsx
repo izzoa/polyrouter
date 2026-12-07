@@ -6,7 +6,7 @@ import { createAppStore } from '../state/appState';
 import { FakeApiClient } from '../test/fakeClient';
 import { fakeBudgetProgress } from '../test/budgetProgressFixture';
 import type { BudgetProgressEntry } from '../data/budgetProgress';
-import { BudgetProgress } from './BudgetProgress';
+import { budgetBasis, BudgetProgress, LEGACY_BASIS_NOTE } from './BudgetProgress';
 import { budgetChartData } from './BudgetChart';
 import type { BudgetDto } from '../data/api';
 
@@ -184,7 +184,7 @@ describe('Budget progress presentation', () => {
     expect(v.host.textContent).toContain('$12.40');
     v.dispose();
   });
-  it('shows stale retained data, unpriced/estimated provenance, and free versus no activity', () => {
+  it('shows stale retained data, unknown-cost/estimated provenance, and free versus no activity', () => {
     const e = entry(0, 0);
     e.snapshot!.provenance = {
       meteredRows: 4,
@@ -195,7 +195,11 @@ describe('Budget progress presentation', () => {
     };
     e.error = 'refresh failed';
     const v = mount(e);
-    expect(v.host.textContent).toContain('unpriced');
+    // The null-cost sentence says `unknown`, and the unclassified spend is its own sentence, so
+    // the two meanings never share a word (stop-pricing-subscriptions D5).
+    expect(v.host.textContent).toContain('1 metered rows have an unknown cost.');
+    expect(v.host.textContent).toContain('Unclassified spend');
+    expect(v.host.textContent).not.toContain('unpriced');
     expect(v.host.textContent).toContain('estimated pricing');
     expect(v.host.textContent).toContain('as of 12:00 · stale');
     expect(v.host.textContent).not.toMatch(/Stale recorded progress|Refresh failed/);
@@ -204,6 +208,24 @@ describe('Budget progress presentation', () => {
     const empty = mount(entry(0, 0));
     expect(empty.host.textContent).toContain('No metered activity');
     empty.dispose();
+  });
+  it('a plan-only period (included rows at cost 0) is metered activity, never "no activity"', () => {
+    // spend-limits, "An included request meters zero and raises no estimate caveat": it still
+    // counts as metered activity; dashboard-config, "a period holding only such traffic SHALL NOT
+    // be described as having no activity". The server counts such rows on the cash basis too.
+    const e = entry(0, 0);
+    e.snapshot!.provenance = {
+      meteredRows: 3,
+      unpricedRows: 0,
+      unknownSpendMicros: 0,
+      usageEstimated: false,
+      priceEstimated: false,
+    };
+    const v = mount(e);
+    expect(v.host.textContent).not.toContain('No metered activity');
+    expect(v.host.textContent).toContain('Metered activity has zero recorded cost.');
+    expect(v.host.textContent).not.toContain('unknown cost');
+    v.dispose();
   });
   it('renders soft overages, notional/alert/disabled state and precision limits honestly', () => {
     for (const b of [
@@ -239,5 +261,57 @@ describe('Budget progress presentation', () => {
     expect(v.host.textContent).toContain('<$0.01');
     expect(v.host.textContent).not.toMatch(/Infinity|NaN|0%/);
     v.dispose();
+  });
+  // stop-pricing-subscriptions 6.5 (dashboard-config "Notional usage is labelled as value"; spend-limits
+  // "The alert and block notice of a budget still metering notional ..."): the basis line and the
+  // legacy sentence are decided on the stored basis alone.
+  describe('what a budget counts, decided on its stored basis alone', () => {
+    const legacy: BudgetDto = { ...budget, meteringBasis: 'notional' };
+    const figcaption = (host: HTMLElement): string =>
+      host.querySelector('figcaption')?.textContent?.replace(/\s+/g, ' ') ?? '';
+
+    it('a cash card reads `Money spent · cash + unclassified`, never `cash + unknown`, and carries no legacy sentence', () => {
+      expect(budgetBasis(budget)).toBe('Money spent · cash + unclassified');
+      const v = mount(entry());
+      expect(figcaption(v.host)).toContain('Agent · Lobechat · Money spent · cash + unclassified.');
+      expect(v.host.textContent).not.toContain('cash + unknown');
+      expect(v.host.textContent).not.toMatch(/API rates|Legacy|subscription usage/);
+      expect(v.host.querySelector('[data-testid="budget-legacy-basis"]')).toBeNull();
+      v.dispose();
+    });
+
+    it('a legacy notional card says it also counts subscription usage recorded at API rates before the change, and that traffic since adds nothing', () => {
+      expect(budgetBasis(legacy)).toBe(
+        'Legacy basis · includes subscription usage recorded at API rates',
+      );
+      const v = mount(entry(12400000, 0, legacy), legacy);
+      const note = v.host.querySelector('[data-testid="budget-legacy-basis"]');
+      expect(note?.textContent).toBe(LEGACY_BASIS_NOTE);
+      expect(note?.textContent).toContain(
+        'also counts subscription usage recorded at API rates before subscriptions stopped being priced',
+      );
+      expect(note?.textContent).toContain('Subscription traffic served since adds nothing');
+      expect(figcaption(v.host)).toContain('Legacy basis');
+      // The old wording, which presented the total as subscription value, is gone.
+      expect(v.host.textContent).not.toContain('Includes subscription value');
+      v.dispose();
+    });
+
+    it('the legacy sentence shows in every state of the card, because it is a fact of the basis and not of the data', () => {
+      for (const e of [
+        { loading: true, error: null },
+        { loading: false, error: 'Budget progress is temporarily unavailable' },
+        { loading: false, error: 'Awaiting current budget configuration' },
+      ] as const) {
+        const v = mount(e, legacy);
+        expect(v.host.querySelector('[data-testid="budget-legacy-basis"]')?.textContent).toBe(
+          LEGACY_BASIS_NOTE,
+        );
+        v.dispose();
+        const c = mount(e);
+        expect(c.host.querySelector('[data-testid="budget-legacy-basis"]')).toBeNull();
+        c.dispose();
+      }
+    });
   });
 });

@@ -583,9 +583,9 @@ describe('provider.key_preset migration (database-schema, add-key-subscription-p
     );
     expect(col.rows).toEqual([{ data_type: 'text', is_nullable: 'YES', column_default: null }]);
     // Later migrations add their own provider columns (add-subscription-usage-history:
-    // `check_plan_usage`; add-dismissible-terms-risk: `terms_risk_acknowledged_at`); they are not
-    // this migration's to judge.
-    const LATER = ['check_plan_usage', 'terms_risk_acknowledged_at'];
+    // `check_plan_usage`; add-dismissible-terms-risk: `terms_risk_acknowledged_at`;
+    // stop-pricing-subscriptions: `billing_mode`); they are not this migration's to judge.
+    const LATER = ['check_plan_usage', 'terms_risk_acknowledged_at', 'billing_mode'];
     expect((await columnsOf()).filter((c) => !LATER.includes(c))).toEqual(
       [...colsBefore, 'key_preset'].sort(),
     );
@@ -600,6 +600,7 @@ describe('provider.key_preset migration (database-schema, add-key-subscription-p
           key_preset: _keyPreset,
           check_plan_usage: _checkPlanUsage,
           terms_risk_acknowledged_at: _termsRisk,
+          billing_mode: _billingMode,
           ...rest
         }) => rest,
       ),
@@ -796,8 +797,9 @@ describe('plan_usage_sample + provider.check_plan_usage migration (database-sche
     );
     expect(col.rows).toEqual([{ data_type: 'boolean', is_nullable: 'NO', column_default: 'true' }]);
     // Later migrations add their own provider columns (add-dismissible-terms-risk:
-    // `terms_risk_acknowledged_at`); they are not this migration's to judge.
-    const LATER = ['terms_risk_acknowledged_at'];
+    // `terms_risk_acknowledged_at`; stop-pricing-subscriptions: `billing_mode`); they are not this
+    // migration's to judge.
+    const LATER = ['terms_risk_acknowledged_at', 'billing_mode'];
     expect((await providerColumns()).filter((c) => !LATER.includes(c))).toEqual(
       [...colsBefore, 'check_plan_usage'].sort(),
     );
@@ -805,7 +807,14 @@ describe('plan_usage_sample + provider.check_plan_usage migration (database-sche
     expect(rowsAfter).toHaveLength(shapes.length);
     for (const r of rowsAfter) expect(r['check_plan_usage']).toBe(true);
     expect(
-      rowsAfter.map(({ check_plan_usage: _c, terms_risk_acknowledged_at: _t, ...rest }) => rest),
+      rowsAfter.map(
+        ({
+          check_plan_usage: _c,
+          terms_risk_acknowledged_at: _t,
+          billing_mode: _billingMode,
+          ...rest
+        }) => rest,
+      ),
     ).toEqual(rowsBefore);
 
     // The table exists, empty, with exactly the documented columns.
@@ -1014,11 +1023,18 @@ describe('provider.terms_risk_acknowledged_at migration (database-schema, add-di
     expect(col.rows).toEqual([
       { data_type: 'timestamp with time zone', is_nullable: 'YES', column_default: null },
     ]);
-    expect(await providerColumns()).toEqual([...colsBefore, COLUMN].sort());
+    // Later migrations add their own provider columns (stop-pricing-subscriptions:
+    // `billing_mode`); they are not this migration's to judge.
+    const LATER = ['billing_mode'];
+    expect((await providerColumns()).filter((c) => !LATER.includes(c))).toEqual(
+      [...colsBefore, COLUMN].sort(),
+    );
     const rowsAfter = await providerRows();
     expect(rowsAfter).toHaveLength(shapes.length);
     for (const r of rowsAfter) expect(r[COLUMN]).toBeNull();
-    expect(rowsAfter.map(({ [COLUMN]: _t, ...rest }) => rest)).toEqual(rowsBefore);
+    expect(rowsAfter.map(({ [COLUMN]: _t, billing_mode: _billingMode, ...rest }) => rest)).toEqual(
+      rowsBefore,
+    );
   }, 120_000);
 
   it('deleting a provider deletes its acknowledgment; a later provider starts at NULL', async () => {
@@ -1044,6 +1060,276 @@ describe('provider.terms_risk_acknowledged_at migration (database-schema, add-di
     expect(await appliedCount()).toBe(applied);
     expect(await providerColumns()).toEqual(cols);
     expect(await providerRows()).toEqual(rowsBefore);
+  }, 60_000);
+});
+
+describe('provider.billing_mode migration (database-schema, stop-pricing-subscriptions)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_bm_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+  let appliedDir: string;
+  const OWNER = 'u-mig-bm';
+  const COLUMN = 'billing_mode';
+  const ADD_COLUMN = `ADD COLUMN "${COLUMN}"`;
+
+  const journalOf = (): { entries: { tag: string }[] } =>
+    JSON.parse(readFileSync(join(resolveMigrationsFolder(), 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+  /** A migrations folder holding the journal PREFIX `[0, upto)` — `upto` exclusive. The
+   * before/after comparison applies the prefix ending IMMEDIATELY AFTER this change's own
+   * migration, so a later change's legitimately appended migration (which may alter the
+   * provider or ledger schema) can never perturb what this migration is compared for. */
+  function prefixFolder(upto: number): string {
+    const full = resolveMigrationsFolder();
+    const journal = journalOf();
+    const entries = journal.entries.slice(0, upto);
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-bm-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(join(dir, 'meta', '_journal.json'), JSON.stringify({ ...journal, entries }));
+    for (const e of entries) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+  /** The index just past this change's own migration. */
+  const afterBillingMode = (): number => {
+    const full = resolveMigrationsFolder();
+    const at = journalOf().entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(ADD_COLUMN),
+    );
+    if (at < 0) throw new Error(`${COLUMN} migration not found in the journal`);
+    return at + 1;
+  };
+  /** The migrations folder truncated just before the billing_mode migration. */
+  const partialFolder = (): string => prefixFolder(afterBillingMode() - 1);
+
+  const providerColumns = async (): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'provider' ORDER BY column_name`,
+      )
+    ).rows.map((r) => r.column_name);
+  const rowsOf = async (table: string): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+  const providerConstraints = async (): Promise<string[]> =>
+    (
+      await pool.query<{ def: string }>(
+        `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+         WHERE conrelid = 'provider'::regclass ORDER BY conname`,
+      )
+    ).rows.map((r) => r.def);
+  /** The physical file behind the table: a table REWRITE gives it a new one, a metadata-only
+   * `ADD COLUMN` with a constant default does not. */
+  const providerRelfilenode = async (): Promise<string> =>
+    (
+      await pool.query<{ f: string }>(
+        `SELECT relfilenode::text AS f FROM pg_class WHERE oid = 'provider'::regclass`,
+      )
+    ).rows[0]!.f;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    partialDir = partialFolder();
+    appliedDir = prefixFolder(afterBillingMode());
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    for (const dir of [partialDir, appliedDir]) {
+      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is exactly one ADD COLUMN with a constant default and NOT NULL, and the journal lists it', () => {
+    const full = resolveMigrationsFolder();
+    const entries = journalOf().entries;
+    const tag = entries.find((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(ADD_COLUMN),
+    )?.tag;
+    expect(tag).toBeDefined();
+    // The entry is in the journal and in order after everything before it — NOT that it is the
+    // last entry ever: a later change legitimately appends migrations, and pinning the tail
+    // position would fail this change's own guard for a valid successor.
+    const at = entries.findIndex((e) => e.tag === tag);
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(entries.length).toBeGreaterThan(at);
+    const statements = readFileSync(join(full, `${tag!}.sql`), 'utf8')
+      .split('--> statement-breakpoint')
+      .map((q) => q.trim())
+      .filter((q) => q.length > 0);
+    expect(statements).toEqual([
+      `ALTER TABLE "provider" ADD COLUMN "billing_mode" text DEFAULT 'per_token' NOT NULL;`,
+    ]);
+  });
+
+  it('existing providers of every kind read per_token: a defaulted NOT NULL column, no row, ledger or table file touched', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    expect(await providerColumns()).not.toContain(COLUMN); // the "before" world
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-bm@example.test')`,
+      [OWNER],
+    );
+    // Every provider shape that exists before this change.
+    const shapes: Array<[string, string, string, string | null, string | null]> = [
+      ['P-api', 'api_key', 'openai_compatible', null, null],
+      ['P-custom', 'custom', 'openai_compatible', null, null],
+      ['P-local', 'local', 'openai_compatible', null, null],
+      ['P-pasted', 'subscription', 'openai_compatible', null, null],
+      ['P-claude', 'subscription', 'anthropic_compatible', 'claude', null],
+      ['P-chatgpt', 'subscription', 'openai_responses', 'chatgpt', null],
+      ['P-zai', 'subscription', 'openai_compatible', null, 'zai-coding'],
+    ];
+    for (const [id, kind, protocol, oauthPreset, keyPreset] of shapes) {
+      await pool.query(
+        `INSERT INTO provider (id, owner_user_id, name, kind, protocol, oauth_preset, key_preset)
+         VALUES ($1, $2, $1, $3, $4, $5, $6)`,
+        [id, OWNER, kind, protocol, oauthPreset, keyPreset],
+      );
+    }
+    // A recorded request, its attempt and a catalog row: none of them may move (invariant 4, no backfill).
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          usage_estimated, cost, billed, duration_ms, status, escalated, provider_kind,
+          price_source, input_price_snapshot, output_price_snapshot)
+       VALUES ('L-sub', $1, 'default', 'default tier', 100, 4, false, 0.0004, true, 1240,
+               'success', false, 'subscription', 'bundled', 3, 15)`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          cost, status, usage_estimated, provider_kind, price_source)
+       VALUES ('A-sub', 'L-sub', $1, 0, 10, 4, 0.0003, 'success', false, 'subscription', 'bundled')`,
+      [OWNER],
+    );
+    // The legacy NULL-cost subscription row and attempt too (stop-pricing-subscriptions task 1.6):
+    // nothing could be priced, so cost, source and snapshots are NULL, and a migration must neither
+    // fill them with the included zero nor with a catalog figure.
+    await pool.query(
+      `INSERT INTO request_log
+         (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+          usage_estimated, billed, duration_ms, status, escalated, provider_kind)
+       VALUES ('L-sub-null', $1, 'default', 'default tier', 100, 4, false, true, 900,
+               'success', false, 'subscription')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO request_attempt
+         (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+          status, usage_estimated, provider_kind)
+       VALUES ('A-sub-null', 'L-sub-null', $1, 0, 10, 4, 'success', false, 'subscription')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO model_price (id, model_key, input_price_per_1m, output_price_per_1m, source,
+                                valid_from)
+       VALUES ('V-1', 'openai:gpt-mig', 3, 15, 'bundled', now())`,
+    );
+    const colsBefore = await providerColumns();
+    const rowsBefore = await rowsOf('provider');
+    const ledgerBefore = {
+      log: await rowsOf('request_log'),
+      attempt: await rowsOf('request_attempt'),
+      price: await rowsOf('model_price'),
+    };
+    const constraintsBefore = await providerConstraints();
+    const fileBefore = await providerRelfilenode();
+    expect(rowsBefore).toHaveLength(shapes.length);
+
+    // The journal prefix ending IMMEDIATELY AFTER this migration — not the whole journal, which
+    // would also apply every later change's migrations and could no longer isolate this one.
+    await migrate(drizzle(pool), { migrationsFolder: appliedDir });
+
+    // The column: text, NOT NULL, default 'per_token'; every existing row reads per_token.
+    const col = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+       WHERE table_name = 'provider' AND column_name = $1`,
+      [COLUMN],
+    );
+    expect(col.rows).toEqual([
+      { data_type: 'text', is_nullable: 'NO', column_default: "'per_token'::text" },
+    ]);
+    expect(await providerColumns()).toEqual([...colsBefore, COLUMN].sort());
+    const rowsAfter = await rowsOf('provider');
+    expect(rowsAfter).toHaveLength(shapes.length);
+    for (const r of rowsAfter) expect(r[COLUMN]).toBe('per_token');
+    expect(rowsAfter.map(({ [COLUMN]: _mode, ...rest }) => rest)).toEqual(rowsBefore);
+    // No ledger or catalog value moved, no constraint was added, and the table was not rewritten.
+    // Non-vacuity: both legacy subscription shapes are in the compared ledger, each in both tables.
+    expect(ledgerBefore.log.map((r) => [r.id, r.cost, r.price_source])).toEqual([
+      ['L-sub', 0.0004, 'bundled'],
+      ['L-sub-null', null, null],
+    ]);
+    expect(ledgerBefore.attempt.map((r) => [r.id, r.cost, r.price_source])).toEqual([
+      ['A-sub', 0.0003, 'bundled'],
+      ['A-sub-null', null, null],
+    ]);
+    expect({
+      log: await rowsOf('request_log'),
+      attempt: await rowsOf('request_attempt'),
+      price: await rowsOf('model_price'),
+    }).toEqual(ledgerBefore);
+    expect(await providerConstraints()).toEqual(constraintsBefore);
+    expect(await providerRelfilenode()).toBe(fileBefore);
+
+    // Then bring the database up to the WHOLE journal, so the tests below (which exercise the
+    // live schema, not this one migration) see the same world a booted app does.
+    await migrate(drizzle(pool), { migrationsFolder: resolveMigrationsFolder() });
+  }, 120_000);
+
+  it('the database does not enforce the three values, and an older image that omits the column writes per_token', async () => {
+    // Validation belongs to the API (the max_tokens_spelling precedent): a value outside the
+    // set is stored as is, and the resolver reads any unrecognised string as per_token.
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol, billing_mode)
+       VALUES ('P-odd', $1, 'P-odd', 'custom', 'openai_compatible', 'bogus')`,
+      [OWNER],
+    );
+    // An INSERT that never names the column (the previous image) succeeds and reads per_token.
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-old-image', $1, 'P-old-image', 'custom', 'openai_compatible')`,
+      [OWNER],
+    );
+    const rows = await pool.query<{ id: string; mode: string }>(
+      `SELECT id, ${COLUMN} AS mode FROM provider WHERE id IN ('P-odd', 'P-old-image') ORDER BY id`,
+    );
+    expect(rows.rows).toEqual([
+      { id: 'P-odd', mode: 'bogus' },
+      { id: 'P-old-image', mode: 'per_token' },
+    ]);
+    // NOT NULL is the one thing the database does hold: a fourth state cannot be NULL.
+    await expect(
+      pool.query(`UPDATE provider SET ${COLUMN} = NULL WHERE id = 'P-old-image'`),
+    ).rejects.toThrow(/null value/i);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    const applied = await appliedCount();
+    const cols = await providerColumns();
+    const rowsBefore = await rowsOf('provider');
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    expect(await providerColumns()).toEqual(cols);
+    expect(await rowsOf('provider')).toEqual(rowsBefore);
   }, 60_000);
 });
 
@@ -3105,9 +3391,13 @@ describe('batch_job synchronous-price columns migration (database-schema, add-br
   };
   /** Tables the migration must leave exactly as they were. */
   const UNTOUCHED = ['agent', 'tier', 'request_log', 'request_attempt'];
-  /** Every label the price resolver can report: a union member this lacks fails the typecheck,
-   * and one the CHECK lacks fails the case below. */
-  const SOURCES: Record<PriceSource, true> = {
+  /** Every label the price resolver can report that `batch_job_sync_price_source_valid` admits: a
+   * union member this lacks fails the typecheck, and one the CHECK lacks fails the case below.
+   * `included` and `provider` (stop-pricing-subscriptions) are resolver sources the CHECK
+   * deliberately does NOT admit: a subscription never batches and the billing setting never
+   * reaches the batch path, so they are excluded here and a new source must be added or excluded
+   * on purpose. */
+  const SOURCES: Record<Exclude<PriceSource, 'included' | 'provider'>, true> = {
     model: true,
     local: true,
     bundled: true,

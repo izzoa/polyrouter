@@ -209,7 +209,7 @@ export class BridgeCacheMeter {
     if (row === null) return;
     // The batch rates are the job's own snapshot; the live rate is the one in force now.
     const breakEven = breakEvenShare({
-      syncCacheRead: await this.syncCacheRead(userPrincipal(item.owner), row),
+      ...(await this.liveSync(userPrincipal(item.owner), row)),
       batchInput: item.batchInputPricePer1m,
       batchCacheRead: item.batchCacheReadPricePer1m,
     });
@@ -229,16 +229,30 @@ export class BridgeCacheMeter {
     });
   }
 
-  /** The model's synchronous cache-read rate in force now, resolved as the dashboard shows it. */
-  private async syncCacheRead(principal: Principal, row: ModelRow): Promise<number | null> {
+  /** The model's synchronous cache-read rate in force now, resolved as the dashboard shows it,
+   * and whether that price is a plan zero (stop-pricing-subscriptions D14): an `included` live
+   * call has no per-token rate, so the break-even does not apply to it. The provider's billing
+   * mode is passed like every other caller passes it — without it a flat-rate `custom` provider
+   * resolved from the catalog here while the dialog read `included`. */
+  private async liveSync(
+    principal: Principal,
+    row: ModelRow,
+  ): Promise<{ syncCacheRead: number | null; syncIncluded: boolean }> {
     const prices = await loadPriceContext(this.db, principal, [row]);
     const effective = toEffectivePrice(
       row,
       prices.kindOf(row),
       prices.catalogRowOf(row),
       prices.nativeRowOf(row),
+      null,
+      prices.billingModeOf(row),
     );
-    return effective?.cacheReadPricePer1m ?? null;
+    return {
+      syncCacheRead: effective?.cacheReadPricePer1m ?? null,
+      // The resolver's explicit source, never a zero figure alone: a free-billed or local
+      // provider's zero is a real rate and still breaks even at zero.
+      syncIncluded: effective?.source === 'included',
+    };
   }
 
   /** Whether the item's reported total input is below its model's minimum cacheable length. An

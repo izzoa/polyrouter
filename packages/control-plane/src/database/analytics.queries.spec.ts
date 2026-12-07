@@ -30,13 +30,39 @@ async function summarySql(): Promise<{ log: string; attempt: string; result: obj
   return { log: bare(captured[0]!), attempt: bare(captured[1]!), result };
 }
 
+/** The two zero-cost classifiers, exactly (stop-pricing-subscriptions D4). Free is the
+ * complement of included over the zero-cost rows that ran, spelled with `IS DISTINCT FROM`
+ * so a row with neither a kind nor a source stays FREE (never inferred included). */
+const FREE_FILTER =
+  `"cost" = 0 and "billed" is distinct from false and ` +
+  `"provider_kind" is distinct from 'subscription' and "price_source" is distinct from 'included'`;
+const INCLUDED_FILTER =
+  `"cost" = 0 and "billed" is distinct from false and ` +
+  `("provider_kind" = 'subscription' or "price_source" = 'included')`;
+
 describe('analytics summary request mix SQL (zero-cost-unbilled-errors)', () => {
   it('a not-billed row is not free, and a legacy NULL row still is', async () => {
     const { log } = await summarySql();
     // `IS DISTINCT FROM`, not `<>`: a NULL marker (legacy) must still count as free.
-    expect(log).toContain(
-      'cast(count(*) filter (where "cost" = 0 and "billed" is distinct from false) as int)',
-    );
+    expect(log).toContain(`cast(count(*) filter (where ${FREE_FILTER}) as int)`);
+  });
+
+  it('counts a zero-cost plan row as included, never free, by kind OR source', async () => {
+    const { log } = await summarySql();
+    expect(log).toContain(`cast(count(*) filter (where ${INCLUDED_FILTER}) as int)`);
+    // Exactly one column reads each: a second free or included count would let the two
+    // fall out of step, and the request mix would stop partitioning `requests`.
+    expect(log.split(`filter (where ${FREE_FILTER})`)).toHaveLength(2);
+    expect(log.split(`filter (where ${INCLUDED_FILTER})`)).toHaveLength(2);
+  });
+
+  it('keeps included and free as exact complements: neither reads a spend component', async () => {
+    const { log } = await summarySql();
+    // The kind arm is `= 'subscription'` (so NULL is not included) and the free arm is
+    // `IS DISTINCT FROM` (so NULL is free). An inequality (`<>`) in the free arm would
+    // drop every legacy NULL-kind zero-cost row from BOTH counts.
+    expect(log).not.toContain(`"provider_kind" <> 'subscription' and "price_source"`);
+    expect(log).not.toContain(`"price_source" <> 'included'`);
   });
 
   it('counts the not-billed requests apart', async () => {
@@ -52,15 +78,21 @@ describe('analytics summary request mix SQL (zero-cost-unbilled-errors)', () => 
     expect(log).toContain(
       `cast(count(*) filter (where "cost" > 0 and "provider_kind" = 'subscription') as int)`,
     );
-    // Exactly two predicates read the marker; no other aggregate (spend, tokens,
-    // errorCount) may start ignoring it, and request_attempt has no such column.
-    expect(log.match(/"billed"/g)).toHaveLength(2);
+    // Exactly three predicates read the marker (free, included, not-billed); no other
+    // aggregate (spend, tokens, errorCount) may start ignoring it, and request_attempt
+    // has no such column.
+    expect(log.match(/"billed"/g)).toHaveLength(3);
     expect(attempt).not.toMatch(/billed/);
   });
 
   it('reports a zero for both counters when the range holds no rows', async () => {
     const { result } = await summarySql();
-    expect(result).toMatchObject({ requests: 0, freeRequests: 0, notBilledRequests: 0 });
+    expect(result).toMatchObject({
+      requests: 0,
+      freeRequests: 0,
+      includedRequests: 0,
+      notBilledRequests: 0,
+    });
   });
 });
 
@@ -162,5 +194,69 @@ describe('auto aggregation exits SQL (redesign-auto-routing-pipeline)', () => {
     });
     // Five distinct columns — no exit aliases another figure's read.
     expect(new Set(Object.values(result.exits)).size).toBe(5);
+  });
+});
+
+/**
+ * The savings uncostable predicate (stop-pricing-subscriptions task 4.4(b), D9). Behaviour is
+ * asserted against a real database in `test/analytics/analytics.e2e-spec.ts`; this pins the
+ * SHAPE of the SQL with no database: the one included predicate the request mix uses, on the
+ * row or an owner-scoped attempt, NULL-safe in the OR.
+ */
+describe('auto savings uncostable SQL (stop-pricing-subscriptions)', () => {
+  async function savingsSql(): Promise<string> {
+    const captured: string[] = [];
+    const client = {
+      query: (q: string | { text: string }): Promise<{ rows: unknown[]; fields: unknown[] }> => {
+        const text = typeof q === 'string' ? q : q.text;
+        captured.push(text);
+        const columns = text.split(COUNT).length - 1;
+        // The first query (the banded totals) and the savings sums each get one row (the
+        // sums are dereferenced); every other read tolerates an empty result. The savings
+        // query is the one that binds its rates as `double precision`.
+        const rows =
+          captured.length === 1
+            ? [Array.from({ length: columns }, (_, i) => i + 1)]
+            : text.includes('as double precision')
+              ? [[0, 0, 0, 0, 0]]
+              : [];
+        return Promise.resolve({ rows, fields: [] });
+      },
+    };
+    const db = drizzle(client as unknown as Pool);
+    await createAnalyticsAccessor(db).autoPerformance(
+      userPrincipal('owner-1'),
+      { from: new Date('2025-03-01T00:00:00.000Z'), to: new Date('2025-04-01T00:00:00.000Z') },
+      'day',
+      { inputPer1m: 1.4, outputPer1m: 4.4, cacheReadPer1m: null, cacheWritePer1m: null },
+    );
+    const savings = captured.map(bare).filter((t) => t.includes('as double precision'));
+    expect(savings).toHaveLength(1);
+    return savings[0]!;
+  }
+
+  it('leaves a plan-served row out of the saving: the row arm reads the included predicate', async () => {
+    const sql = await savingsSql();
+    expect(sql).toContain(
+      `coalesce("cost" = 0 and "billed" is distinct from false and ("provider_kind" = 'subscription' or "price_source" = 'included'), false)`,
+    );
+  });
+
+  it('also reads an attempt linked to the row, owner-scoped and under the same predicate', async () => {
+    const sql = await savingsSql();
+    expect(sql).toMatch(
+      /exists \(select 1 from "request_attempt" where "request_log_id" = "id" and "owner_user_id" = \$\d+ and "cost" = 0 and \("provider_kind" = 'subscription' or "price_source" = 'included'\)\)/,
+    );
+  });
+
+  it('applies the plan clause to every figure: costed rows, uncosted rows and the three sums', async () => {
+    const sql = await savingsSql();
+    // `rows`, `uncostedRows`, `netMicros`, `grossMicros` and `excessMicros` each read the one
+    // uncostable predicate (or its negation), so a plan-served row is out of all three sums
+    // and counted once in `uncostedRows`; the `coalesce` above keeps the two counts a partition.
+    expect(sql.match(/exists \(select 1 from "request_attempt"/g)).toHaveLength(5);
+    expect(
+      sql.match(/coalesce\("cost" = 0 and "billed" is distinct from false and \(/g),
+    ).toHaveLength(5);
   });
 });

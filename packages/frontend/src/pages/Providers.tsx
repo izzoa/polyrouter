@@ -8,7 +8,7 @@ import {
   onMount,
   Show,
 } from 'solid-js';
-import type { EffectivePrice, ModelPricingInput } from '../data/api';
+import type { ApiBillingMode, EffectivePrice, ModelPricingInput } from '../data/api';
 import { fmtUntil, fmtUsd } from '../data/format';
 import { MAX_USAGE_TICK_MS, nextTickAt, planUsageView } from '../data/planUsage';
 import { unlistedText } from '../data/unlisted';
@@ -23,8 +23,9 @@ import { Notice } from '../components/Notice';
 import { pageTitle } from '../components/Topbar';
 import { createBusy } from '../components/busy';
 import { FigureText } from '../components/FigureText';
-import { priceLabelParts, type FigurePart, type PriceLabel } from '../data/figures';
-import { createLocalFields, FieldNote } from '../components/Field';
+import { effectivePriceLabel, priceLabelParts, type FigurePart } from '../data/figures';
+import { BILLING_HELP, BILLING_OPTIONS } from '../data/providerBilling';
+import { createLocalFields, FieldNote, helpId } from '../components/Field';
 import { PlanUsageGraphs } from '../components/PlanUsageGraphs';
 
 /** setTimeout's delay limit: a longer one overflows and fires at once. */
@@ -54,12 +55,14 @@ function toneTextColor(tone: HealthTone): string {
 }
 
 /** The effective display price — resolved server-side (billing resolver, then the
- * provider-listed estimate) — as figure parts (adopt-figure-states D1, D4): `unpriced` in
- * Ink 3, `$0 free` with only `free` green and `$0` in the price line's own Ink 3, or the unit
- * prices, each followed by an Ink 3 `· est.` when the price was estimated. `null` means
- * genuinely unpriced. */
+ * provider-listed estimate) — as figure parts (adopt-figure-states D1, D4; stop-pricing-
+ * subscriptions D6, D7): `unknown` in Ink 3, the bare word `included` in Ink 2 for the
+ * server's `included` source, `$0 free` with only `free` green and `$0` in the price line's own
+ * Ink 3, or the unit prices, each followed by an Ink 3 `· est.` when the price was estimated.
+ * The label follows the server's explicit source (`effectivePriceLabel`): `null` means
+ * genuinely unknown, and a missing price is never `included`. */
 function priceText(m: Model): readonly FigurePart[] {
-  return priceLabelParts(priceLabelOf(m.effectivePrice));
+  return priceLabelParts(effectivePriceLabel(m.effectivePrice));
 }
 
 /** "· expires in Nh" from the non-secret credential expiry (blank when unknown/past —
@@ -76,7 +79,12 @@ function expiresLabel(iso: string | null): string {
 /** Short provenance line under the price — where the shown number comes from. */
 function priceProvenance(m: Model): string {
   const ep = m.effectivePrice;
-  if (ep === null) return 'unpriced — cost not tracked';
+  if (ep === null) return 'unknown — cost not tracked';
+  // The two fixed zeros are named from the server's explicit source, before the free hint and
+  // the catalog default (stop-pricing-subscriptions D7): a plan model's price is the plan, and it
+  // never shows its provider-listed channel figure beside it (that claim is no price for it).
+  if (ep.source === 'included') return 'included with the subscription';
+  if (ep.source === 'provider') return 'free — set on this provider';
   switch (ep.source) {
     case 'listed':
       return 'provider-listed · estimate';
@@ -89,7 +97,8 @@ function priceProvenance(m: Model): string {
         : 'native family · estimate';
     }
     case 'model':
-      return 'you set this';
+      // The owner's own setting wins over a provider's billing: a Free tick reads free.
+      return ep.isFree ? 'free — you set this' : 'you set this';
     case 'local':
       return 'local model — free';
     default:
@@ -102,26 +111,15 @@ function priceProvenance(m: Model): string {
  * twin is never selectable. The rate itself is the base model's `batchEffectivePrice`, the
  * price resolved in batch mode (catalog batch pair, then native family, then the twin's
  * captured rate as the last resort; provider-management), so a known catalog batch rate is
- * never shown as `unpriced` because the twin row carries no synchronous price, and this line
+ * never shown as `unknown` because the twin row carries no synchronous price, and this line
  * agrees with the batch help on the Routing page.
  *
- * Every state is a price label (adopt-figure-states D4): `batch rate · unpriced`,
+ * Every state is a price label (adopt-figure-states D4): `batch rate · unknown`,
  * `batch rate · $0 free` (only `free` green), or `batch rate · $x / $y per 1M`, each followed
  * by an Ink 3 `· est.` exactly when the batch price was estimated. */
 function batchRateText(bp: EffectivePrice | null): readonly FigurePart[] {
   const lead: FigurePart = { text: 'batch rate ·', tone: 'slot' };
-  return [lead, ...priceLabelParts(priceLabelOf(bp))];
-}
-
-/** A resolved price as a price label: null is `unpriced`, never `$0.00`. */
-function priceLabelOf(ep: EffectivePrice | null): PriceLabel {
-  if (ep === null) return { kind: 'unpriced' };
-  if (ep.isFree) return { kind: 'free', estimated: ep.estimated };
-  return {
-    kind: 'priced',
-    text: `${fmtUsd(ep.inputPricePer1m)} / ${fmtUsd(ep.outputPricePer1m)} per 1M`,
-    estimated: ep.estimated,
-  };
+  return [lead, ...priceLabelParts(effectivePriceLabel(bp))];
 }
 
 /** Split a provider's models into the ROUTABLE rows to render and the batch twins
@@ -359,6 +357,10 @@ function ProviderCard(props: { p: Provider }) {
   const [refreshed, setRefreshed] = createSignal(false);
   const [refreshFailure, setRefreshFailure] = createSignal<string | null>(null);
   const uid = createUniqueId();
+  // stop-pricing-subscriptions D13: the Billing control of a custom provider saves on change, and
+  // is busy (natively disabled, focus handed back) while that request is in flight.
+  const billing = createBusy();
+  const billingId = `${uid}-billing`;
   const cooldownId = `${uid}-refresh-cooldown`;
   const readsId = `${uid}-refresh-reads`;
   let refreshStatus: HTMLElement | undefined;
@@ -522,6 +524,44 @@ function ProviderCard(props: { p: Provider }) {
       <div class="t-caption" style="color:var(--text3)">
         {props.p.hasCredential ? 'credential set (encrypted)' : 'no credential'}
       </div>
+
+      {/* How a custom endpoint is billed (stop-pricing-subscriptions D13), for every model it lists,
+          including one a later sync adds. Custom only: no other kind carries the control, so the
+          dashboard never offers a mode the server refuses. The help line says what a flat-rate
+          choice costs if the plan is in fact metered. */}
+      <Show when={props.p.kind === 'custom'}>
+        <div data-billing-control>
+          <label class="field-label" for={billingId} style="display:block">
+            Billing
+          </label>
+          <select
+            class="select"
+            id={billingId}
+            value={props.p.billingMode}
+            disabled={billing.busy()}
+            aria-busy={billing.busy() ? true : undefined}
+            aria-describedby={helpId(billingId)}
+            onChange={(e) => {
+              const el = e.currentTarget;
+              const mode = el.value as ApiBillingMode;
+              // A refused save leaves the stored mode, so the control shows it again.
+              const restore = (): void => {
+                el.value = props.p.billingMode;
+              };
+              void billing.run(() => app.setProviderBilling(props.p.id, mode)).then(restore);
+            }}
+          >
+            <For each={BILLING_OPTIONS}>
+              {(o) => (
+                <option value={o.id} selected={props.p.billingMode === o.id}>
+                  {o.label}
+                </option>
+              )}
+            </For>
+          </select>
+          <FieldNote for={billingId} error={null} help={BILLING_HELP} />
+        </div>
+      </Show>
 
       <Show when={props.p.oauthPreset !== null && !view().banner}>
         <div data-token-line class="t-caption" style="color:var(--text3)">
@@ -785,14 +825,17 @@ function ProviderCard(props: { p: Provider }) {
                       </div>
                     )}
                   </Show>
-                  <Show
-                    when={editable()}
-                    fallback={
-                      <div class="t-caption" style="color:var(--text3)">
-                        {priceProvenance(m)}
-                      </div>
-                    }
+                  {/* Where the shown price comes from, on every row: a custom or local model keeps
+                      its own price or Free tick under any billing choice, and its row says so
+                      (stop-pricing-subscriptions D7, D13). */}
+                  <div
+                    class="t-caption"
+                    style="color:var(--text3)"
+                    data-price-provenance={m.externalModelId}
                   >
+                    {priceProvenance(m)}
+                  </div>
+                  <Show when={editable()}>
                     <ModelPriceEditor
                       model={m}
                       onSave={(body) => app.setModelPrice(props.p.id, m.id, body)}

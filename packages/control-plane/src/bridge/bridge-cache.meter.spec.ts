@@ -3,7 +3,7 @@
 // once a bucket could alert, and neither fault nor channel reaches the caller. The counters and
 // the alert against real Redis and Postgres are `test/bridge/bridge-cache-meter.e2e-spec.ts`.
 import { breakEvenShare, type BreakEvenRates } from '@polyrouter/shared';
-import type { ModelPriceRow, PersistencePort } from '@polyrouter/shared/server';
+import type { ModelPriceRow, ModelRow, PersistencePort } from '@polyrouter/shared/server';
 import type { Redis } from 'ioredis';
 import { Logger } from '@nestjs/common';
 import type { NotificationProducers } from '../producers/notification-producers';
@@ -39,6 +39,8 @@ function rig(
     syncCacheRead?: number | null;
     rt?: Partial<BridgeCacheRuntime>;
     claimed?: number;
+    /** The owning provider's kind and billing mode, as the real loader reads them. */
+    provider?: { kind?: string; billingMode?: string };
   } = {},
 ) {
   const alert = jest.fn();
@@ -58,14 +60,36 @@ function rig(
       } as unknown as ModelPriceRow,
     ]),
   );
-  const found = jest.fn(() =>
-    Promise.resolve({ id: 'mo', providerId: 'p1', externalModelId: 'claude-x' }),
+  // A model row as the real one reads: its own price columns are null (the catalog prices it),
+  // its listed estimate is absent, and its Free tick is not set. Typed as the port's row so a
+  // test that answers another row must answer a whole one.
+  const found = jest.fn((): Promise<ModelRow> =>
+    Promise.resolve({
+      id: 'mo',
+      providerId: 'p1',
+      externalModelId: 'claude-x',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+    } as unknown as ModelRow),
   );
   const db = {
     models: { findById: found },
     providers: {
       list: () =>
-        Promise.resolve([{ id: 'p1', kind: 'api_key', baseUrl: 'https://api.anthropic.com' }]),
+        Promise.resolve([
+          {
+            id: 'p1',
+            kind: opts.provider?.kind ?? 'api_key',
+            billingMode: opts.provider?.billingMode ?? 'per_token',
+            baseUrl: 'https://api.anthropic.com',
+          },
+        ]),
     },
     pricing: { priceAtMany: priced },
   } as unknown as PersistencePort;
@@ -129,7 +153,7 @@ describe("the alert's threshold is the dialog's number", () => {
       }),
     );
     expect(watched).toHaveBeenCalledTimes(1);
-    expect(watched).toHaveBeenCalledWith(rates);
+    expect(watched).toHaveBeenCalledWith({ ...rates, syncIncluded: false });
 
     const expected = real.breakEvenShare(rates);
     const shouldEmit =
@@ -141,6 +165,60 @@ describe("the alert's threshold is the dialog's number", () => {
         readPercent: 60,
       });
     }
+  });
+});
+
+// stop-pricing-subscriptions D14: a plan's live call is included and has no per-token price,
+// so the alert does not apply to it — it reads no claim and emits nothing, at any turn count.
+// The real resolver runs: a `subscription` provider short-circuits to the included zero and a
+// flat-rate `custom` provider reaches it through the billing mode the meter now passes.
+describe('a plan-zero synchronous price never raises the alert (D14)', () => {
+  it.each([
+    ['a subscription provider', { kind: 'subscription' }],
+    ['a custom provider set to flat_rate', { kind: 'custom', billingMode: 'flat_rate' }],
+  ])(
+    'is silent for %s, whatever the job batch rates and the turn count',
+    async (_label, provider) => {
+      const { meter, alert, hsetnx, priced } = rig({ provider, syncCacheRead: 0.1 });
+      await meter.record(item({ small: false }));
+      // The bucket is at its minimum with a 60% read share, which a metered 95% break-even alerts.
+      expect(hsetnx).not.toHaveBeenCalled();
+      expect(alert).not.toHaveBeenCalled();
+      // The shared function was asked with the plan zero AS such, never as a rate of 0.
+      expect(watched).toHaveBeenCalledWith({
+        syncCacheRead: 0,
+        syncIncluded: true,
+        batchInput: 1,
+        batchCacheRead: 0.05,
+      });
+      expect(priced).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('a real zero is unchanged: a free-billed custom provider and a local one still alert', async () => {
+    const free = rig({ provider: { kind: 'custom', billingMode: 'free' }, syncCacheRead: 0.1 });
+    await free.meter.record(item({ small: false }));
+    expect(free.alert).toHaveBeenCalledTimes(1);
+    expect(free.alert.mock.calls[0]![0]).toMatchObject({ breakEvenPercent: 'never' });
+
+    const local = rig({ provider: { kind: 'local' }, syncCacheRead: 0.1 });
+    await local.meter.record(item({ small: false }));
+    // A local provider's synchronous price is free by its kind and states no cache-read rate.
+    expect(local.alert).not.toHaveBeenCalled();
+    expect(watched).toHaveBeenLastCalledWith({
+      syncCacheRead: null,
+      syncIncluded: false,
+      batchInput: 1,
+      batchCacheRead: 0.05,
+    });
+  });
+
+  it('passes the provider billing mode, so a flat-rate custom entry agrees with the dialog', async () => {
+    // Without the mode the meter resolved this provider from the catalog (0.1) and alerted at
+    // 95%, while the dialog read the model's `included` effective price.
+    const { meter, alert } = rig({ provider: { kind: 'custom', billingMode: 'flat_rate' } });
+    await meter.record(item({ small: false }));
+    expect(alert).not.toHaveBeenCalled();
   });
 });
 
@@ -219,7 +297,11 @@ describe('the orchestration', () => {
     'classifies a reported total of %i on %s from the model row (small=%s)',
     async (total, externalModelId, small) => {
       const { meter, found, evaluate } = rig();
-      found.mockResolvedValue({ id: 'mo', providerId: 'p1', externalModelId });
+      found.mockResolvedValue({
+        id: 'mo',
+        providerId: 'p1',
+        externalModelId,
+      } as unknown as ModelRow);
       await meter.record(item({ fresh: total, read: 0 }));
       // ARGV[2], after the script, the key count and the three keys.
       expect(evaluate.mock.calls[0]![6]).toBe(small);

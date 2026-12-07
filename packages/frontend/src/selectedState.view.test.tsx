@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path';
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from './App';
+import type { BudgetDto } from './data/api';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import { FakeApiClient } from './test/fakeClient';
@@ -308,9 +309,47 @@ describe('each surface exposes its selection in markup, on the class the rule dr
       await flush();
       exactlyOneSelected(group('At the threshold'), 'aria-pressed', 'true', 'Block');
       expect(alert.getAttribute('aria-pressed')).toBe('false');
+      // The basis is money spent alone (stop-pricing-subscriptions D8): one option, and for a new
+      // budget it takes the Selected state.
+      expect(group('What this budget counts').map((b) => labelText(b))).toEqual(['Money spent']);
       exactlyOneSelected(group('What this budget counts'), 'aria-pressed', 'true', 'Money spent');
       for (const b of [...group('At the threshold'), ...group('What this budget counts')])
         expect(b.dataset['label'], labelText(b)).toBe(labelText(b));
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('a legacy budget’s Counts control has no pressed option: money spent waits to be chosen', async () => {
+    // The stored legacy basis is read-only text, never a `.rs-seg`, and money spent stays
+    // unselected so an unrelated save sends no basis and never converts the budget silently.
+    const legacy: BudgetDto = {
+      id: 'b-legacy',
+      name: 'Legacy cap',
+      scope: 'global',
+      agentId: null,
+      window: 'month',
+      action: 'alert',
+      meteringBasis: 'notional',
+      amount: 100,
+      notifyChannelIds: [],
+      enabled: true,
+      createdAt: '2026-10-08T00:00:00.000Z',
+    };
+    const h = await mount();
+    try {
+      h.store.go('limits');
+      await flush();
+      h.store.openBudget(legacy);
+      await flush();
+      const options = (): HTMLElement[] =>
+        all(h.host, '[role="group"][aria-label="What this budget counts"] .rs-seg');
+      expect(options().map((b) => labelText(b))).toEqual(['Money spent']);
+      expect(options()[0]!.getAttribute('aria-pressed')).toBe('false');
+      // Choosing it is what converts: the one option takes the Selected state.
+      options()[0]!.click();
+      await flush();
+      exactlyOneSelected(options(), 'aria-pressed', 'true', 'Money spent');
     } finally {
       h.dispose();
     }

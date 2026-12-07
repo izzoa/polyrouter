@@ -873,8 +873,10 @@ refused: the provider just does not cache it. `POST /v1/batches` items are not c
   at least `BRIDGE_CACHE_ALERT_MIN_TURNS` turns that day reported usage long enough to cache and
   the share read from cache is below break-even. The break-even is the one the bridge dialog
   shows. Where a batch cache read costs no less than a live one, no share breaks even and the
-  alert is sent once the turns are reached; with a rate unknown, nothing is sent. It is advice: it
-  writes no cost and changes nothing.
+  alert is sent once the turns are reached; with a rate unknown, nothing is sent. An entry whose
+  live call is included with a plan (a subscription provider, or a custom one set to flat-rate)
+  has no per-token price to compare against, so the break-even does not apply to it and nothing
+  is sent — the dialog says the same. It is advice: it writes no cost and changes nothing.
 
 #### Settings
 

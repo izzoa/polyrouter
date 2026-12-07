@@ -5,7 +5,7 @@
  * adopt-figure-states (tasks 2.2, 2.3): the same surfaces in the figure-state vocabulary.
  * The retired `~` is gone; `· est.` marks an estimated price on the money and `· est. usage`
  * an estimated count on the tokens, and each part of a figure is drawn in its own tone:
- * `free` green, `· est.`, `· est. usage` and `unpriced` Ink 3, both not-billed halves Ink 2,
+ * `free` green, `· est.`, `· est. usage` and `unknown` Ink 3, both not-billed halves Ink 2,
  * and an amount or the `$0` before `free` with no colour of its own (the slot's Ink). */
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -134,7 +134,7 @@ function stateFixtures(): RequestRow[] {
       priceSource: 'listed',
       priceEstimated: true,
     },
-    { ...BASE, ...ok, id: 's-unpriced', createdAt: at(2), cost: null, priceSource: null },
+    { ...BASE, ...ok, id: 's-unknown', createdAt: at(2), cost: null, priceSource: null },
     { ...BASE, ...ok, id: 's-speck', createdAt: at(3), cost: 0.00004 },
     {
       ...BASE,
@@ -318,7 +318,7 @@ describe('not-billed requests on screen (zero-cost-unbilled-errors)', () => {
     // input and output at zero (`$0 free · est.`). The row records neither a count nor a
     // snapshot for either cache class, so the receipt draws no cache row at all
     // (add-route-trace-inspector, "Each token class reads as count × unit price": "no
-    // cache-write row is drawn"), where the old block listed both as `unpriced`.
+    // cache-write row is drawn"), where the old block listed both as `unknown`.
     expect(prices.map((p) => p.textContent)).toEqual(['$0 free · est.', '$0 free · est.']);
     expect(partsOf(prices[0]!)).toEqual(freeEst);
     expect(partsOf(prices[1]!)).toEqual(freeEst);
@@ -414,8 +414,8 @@ describe('each figure state renders its own words in its own tones (adopt-figure
       ['free', 'var(--green-text)'],
       ['· est.', 'var(--text3)'],
     ]);
-    // `unpriced`: the bare word in Ink 3, never a dash or `$0.0000`.
-    expect(cost(2)).toEqual([['unpriced', 'var(--text3)']]);
+    // `unknown`: the bare word in Ink 3, never a dash or `$0.0000`.
+    expect(cost(2)).toEqual([['unknown', 'var(--text3)']]);
     // A positive amount below four decimals never prints as zero; it keeps the cell's Ink.
     expect(cost(3)).toEqual([['<$0.0001', '']]);
     // An estimate-priced amount: the amount in Ink, its marker in Ink 3.

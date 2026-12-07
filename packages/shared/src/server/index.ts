@@ -162,7 +162,9 @@ export {
   variantForProvider,
 } from './models/variants';
 export type { ParsedModelVariant } from './models/variants';
+export { BILLING_MODES, PRICE_SOURCES } from './pricing/resolve';
 export type {
+  BillingMode,
   BundledPrice,
   PriceResolutionInput,
   PriceSnapshot,

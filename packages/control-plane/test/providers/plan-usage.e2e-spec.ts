@@ -969,6 +969,23 @@ describe('plan usage e2e (add-subscription-quota-display)', () => {
       output_price_snapshot: controlLog.output_price_snapshot,
     });
     expect(log.routing_reason).toBe(controlLog.routing_reason);
+    // Paid overflow is shown, not blocked or repriced (subscription-usage, corrected by
+    // stop-pricing-subscriptions): with usage credits in use the request is recorded at cost 0,
+    // `included`, against zero unit prices and its provider kind, exactly like the control
+    // request, never "with its usual cost" (the overflow cash is not in spend, which the
+    // included row's zero cost is what states).
+    for (const row of [controlLog, log]) {
+      expect(row).toMatchObject({
+        provider_kind: 'subscription',
+        price_source: 'included',
+        input_price_snapshot: 0,
+        output_price_snapshot: 0,
+      });
+      // The recorded cost is a KNOWN 0, never NULL: `Number(null)` would also read 0, so the
+      // raw stored value is asserted (subscription-usage, corrected by stop-pricing-subscriptions).
+      expect(row.cost).not.toBeNull();
+      expect(Number(row.cost)).toBe(0);
+    }
     // No plan cooldown from a snapshot. (The fake adapter cannot emit upstream headers, so the
     // header drop itself is asserted in the data-plane http-adapter spec, "clients never see
     // quota headers"; this only guards the proxy response path against copying any.)

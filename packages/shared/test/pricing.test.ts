@@ -118,15 +118,20 @@ describe('resolveModelPrice', () => {
     expect(snap).toMatchObject({ source: 'model', inputPricePer1m: 5, outputPricePer1m: 12 });
   });
 
-  it('IGNORES a model-own price on an api_key/subscription provider (E5.4) — uses the catalog', () => {
-    for (const providerKind of ['api_key', 'subscription'] as const) {
-      const snap = resolveModelPrice(
-        { ...base, providerKind, modelInputPricePer1m: 5, modelOutputPricePer1m: 12 },
-        catalogRow(),
-      );
-      // A stale/raced model price on a known provider must not override the catalog.
-      expect(snap).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
-    }
+  it('IGNORES a model-own price on an api_key provider (E5.4) — uses the catalog', () => {
+    const snap = resolveModelPrice(
+      { ...base, providerKind: 'api_key', modelInputPricePer1m: 5, modelOutputPricePer1m: 12 },
+      catalogRow(),
+    );
+    // A stale/raced model price on a known provider must not override the catalog.
+    expect(snap).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+  });
+  it('IGNORES a model-own price on a subscription provider (E5.4) — the included snapshot, never the catalog or the stale price', () => {
+    const snap = resolveModelPrice(
+      { ...base, providerKind: 'subscription', modelInputPricePer1m: 5, modelOutputPricePer1m: 12 },
+      catalogRow(),
+    );
+    expect(snap).toMatchObject({ source: 'included', inputPricePer1m: 0, outputPricePer1m: 0 });
   });
   it('treats local as free', () => {
     const snap = resolveModelPrice({ ...base, providerKind: 'local' }, null);
@@ -1220,6 +1225,373 @@ describe('resolveModelPrice — the documented 1-hour batch write rule (add-brid
       cacheWrite1hPricePer1m: 2,
       cacheWrite1hBasis: 'documented_rule',
       isFree: false,
+    });
+  });
+});
+
+describe('resolveModelPrice — plan and billing-mode rungs (stop-pricing-subscriptions D1, D13)', () => {
+  const base: PriceResolutionInput = {
+    providerKind: 'api_key',
+    modelInputPricePer1m: null,
+    modelOutputPricePer1m: null,
+    modelIsFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: false,
+  };
+  const exact = catalogRow({ id: 'v-exact', cacheWrite1hPricePer1m: 6, cacheWritePricePer1m: 3 });
+  const native = catalogRow({
+    id: 'v-native',
+    modelKey: 'minimax:minimax-m3',
+    inputPricePer1m: 0.3,
+    outputPricePer1m: 1.2,
+    source: 'refresh',
+  });
+  const listed: Partial<PriceResolutionInput> = {
+    listedInputPricePer1m: 3,
+    listedOutputPricePer1m: 15,
+    listedCacheReadPricePer1m: 0.3,
+    listedCacheWritePricePer1m: 3.75,
+  };
+  const own: Partial<PriceResolutionInput> = {
+    modelInputPricePer1m: 5,
+    modelOutputPricePer1m: 12,
+  };
+
+  /** The fixed zero snapshots, spelled out field by field: a field added to `PriceSnapshot`, or a
+   * rate that drifts to null, fails here. */
+  const zero = {
+    priceVersionId: null,
+    modelKey: null,
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    validFrom: null,
+    mode: 'sync',
+  } as const;
+  const INCLUDED = { ...zero, isFree: false, source: 'included' } as const;
+  const PROVIDER_FREE = { ...zero, isFree: true, source: 'provider' } as const;
+
+  describe('rung 1: a subscription provider is included, before every other rung', () => {
+    const sub = { ...base, providerKind: 'subscription' };
+
+    it.each([
+      ['an exact catalog row', sub, exact, null],
+      ['only a native-family row', sub, null, native],
+      ['only a captured listed price', { ...sub, ...listed }, null, null],
+      ['a model-own price', { ...sub, ...own }, null, null],
+      ['a stale model-own price beside an exact catalog row', { ...sub, ...own }, exact, native],
+      ['a free model-own price', { ...sub, ...own, modelIsFree: true }, exact, null],
+      ['every source at once', { ...sub, ...own, ...listed }, exact, native],
+      ['nothing at all', sub, null, null],
+    ] as const)('%s resolves to the included snapshot', (_label, input, row, nativeRow) => {
+      expect(resolveModelPrice(input, row, nativeRow)).toEqual(INCLUDED);
+    });
+
+    it('is the same snapshot with the mode stated, and is a fresh object each call', () => {
+      const a = resolveModelPrice(sub, exact, null, { mode: 'sync' });
+      const b = resolveModelPrice(sub, exact, null);
+      expect(a).toEqual(INCLUDED);
+      expect(b).toEqual(INCLUDED);
+      expect(a).not.toBe(b);
+    });
+
+    it('is never an estimate-source and never the free state', () => {
+      const snap = resolveModelPrice(sub, exact, null);
+      expect(snap?.isFree).toBe(false);
+      expect(snap?.source).not.toBe('native_family');
+      expect(snap?.source).not.toBe('listed');
+    });
+
+    it('a billing mode on a subscription provider changes nothing', () => {
+      for (const billingMode of ['flat_rate', 'free', 'per_token', 'bogus', null]) {
+        expect(resolveModelPrice({ ...sub, billingMode }, exact, null)).toEqual(INCLUDED);
+      }
+    });
+
+    it('a catalog row that changes its rates never changes the included snapshot', () => {
+      const repriced = catalogRow({ id: 'v-later', inputPricePer1m: 999, outputPricePer1m: 999 });
+      expect(resolveModelPrice(sub, repriced, null)).toEqual(INCLUDED);
+    });
+  });
+
+  describe('rung 4: a custom provider is billed per its billing mode', () => {
+    const custom = { ...base, providerKind: 'custom' };
+
+    it.each([
+      ['an exact catalog row', custom, exact, null],
+      ['only a native-family row', custom, null, native],
+      ['only a captured listed price', { ...custom, ...listed }, null, null],
+      ['nothing at all', custom, null, null],
+    ] as const)('flat_rate with %s is the included snapshot', (_label, input, row, nativeRow) => {
+      expect(resolveModelPrice({ ...input, billingMode: 'flat_rate' }, row, nativeRow)).toEqual(
+        INCLUDED,
+      );
+    });
+
+    it.each([
+      ['an exact catalog row', custom, exact, null],
+      ['only a native-family row', custom, null, native],
+      ['only a captured listed price', { ...custom, ...listed }, null, null],
+      ['nothing at all', custom, null, null],
+    ] as const)(
+      'free with %s is the provider-free snapshot, never the catalog price',
+      (_label, input, row, nativeRow) => {
+        expect(resolveModelPrice({ ...input, billingMode: 'free' }, row, nativeRow)).toEqual(
+          PROVIDER_FREE,
+        );
+      },
+    );
+
+    it("a model's own price beats the billing mode (a per-model statement wins)", () => {
+      for (const billingMode of ['flat_rate', 'free']) {
+        const snap = resolveModelPrice({ ...custom, ...own, billingMode }, exact, null);
+        expect(snap).toMatchObject({
+          source: 'model',
+          inputPricePer1m: 5,
+          outputPricePer1m: 12,
+          isFree: false,
+        });
+      }
+      // A per-model Free tick is a model-own 0/0 price with isFree: still the model's word.
+      const ticked = resolveModelPrice(
+        {
+          ...custom,
+          modelInputPricePer1m: 0,
+          modelOutputPricePer1m: 0,
+          modelIsFree: true,
+          billingMode: 'flat_rate',
+        },
+        exact,
+        null,
+      );
+      expect(ticked).toMatchObject({ source: 'model', isFree: true });
+    });
+
+    it('a sibling with no own price still resolves from the billing mode', () => {
+      const withOwn = { ...custom, ...own, billingMode: 'flat_rate' };
+      const sibling = { ...custom, billingMode: 'flat_rate' };
+      expect(resolveModelPrice(withOwn, exact, null)?.source).toBe('model');
+      expect(resolveModelPrice(sibling, exact, null)).toEqual(INCLUDED);
+    });
+
+    it('a half model-own price (one rate null) is not a price: the billing mode decides', () => {
+      const half = { ...custom, modelInputPricePer1m: 5, billingMode: 'flat_rate' };
+      expect(resolveModelPrice(half, exact, null)).toEqual(INCLUDED);
+    });
+
+    it('per_token, an absent mode, null and any unrecognised string fall through to the catalog', () => {
+      const before = resolveModelPrice(custom, exact, native);
+      expect(before).toMatchObject({ source: 'bundled', priceVersionId: 'v-exact' });
+      for (const billingMode of ['per_token', undefined, null, '', 'bogus', 'FLAT_RATE', 'free ']) {
+        const input = billingMode === undefined ? custom : { ...custom, billingMode };
+        expect(resolveModelPrice(input, exact, native)).toEqual(before);
+        expect(resolveModelPrice(input, null, native)?.source).toBe('native_family');
+        expect(resolveModelPrice({ ...input, ...listed }, null, null)?.source).toBe('listed');
+        expect(resolveModelPrice(input, null, null)).toBeNull();
+      }
+    });
+
+    it('the resolver never returns a fourth state for a billing mode', () => {
+      const sources = new Set<string>();
+      for (const billingMode of ['per_token', 'flat_rate', 'free', 'bogus', null, undefined]) {
+        const input = billingMode === undefined ? custom : { ...custom, billingMode };
+        const snap = resolveModelPrice(input, exact, native);
+        if (snap !== null) sources.add(snap.source);
+      }
+      expect([...sources].sort()).toEqual(['bundled', 'included', 'provider']);
+    });
+  });
+
+  describe('a billing mode is consulted for a custom provider only', () => {
+    it.each(['flat_rate', 'free'])(
+      '%s on an api_key provider still resolves from the catalog',
+      (billingMode) => {
+        const input = { ...base, billingMode };
+        expect(resolveModelPrice(input, exact, null)).toEqual(resolveModelPrice(base, exact, null));
+        expect(resolveModelPrice(input, null, native)?.source).toBe('native_family');
+        expect(resolveModelPrice({ ...input, ...listed }, null, null)?.source).toBe('listed');
+        expect(resolveModelPrice(input, null, null)).toBeNull();
+      },
+    );
+
+    it.each(['flat_rate', 'free'])(
+      '%s on a local provider is still free, source local',
+      (billingMode) => {
+        const local = { ...base, providerKind: 'local' };
+        const snap = resolveModelPrice({ ...local, billingMode }, exact, null);
+        expect(snap).toEqual(resolveModelPrice(local, exact, null));
+        expect(snap).toMatchObject({ source: 'local', isFree: true });
+        // local keeps its null cache rates: the zero cache rates belong to the two new snapshots.
+        expect(snap?.cacheReadPricePer1m).toBeNull();
+      },
+    );
+
+    it('a model-own price on a local provider still wins over local-free, billing mode or not', () => {
+      const snap = resolveModelPrice(
+        { ...base, providerKind: 'local', ...own, billingMode: 'free' },
+        null,
+        null,
+      );
+      expect(snap?.source).toBe('model');
+    });
+  });
+
+  describe('batch mode', () => {
+    const batchRow = catalogRow({
+      id: 'v-batch',
+      batchInputPricePer1m: 1.25,
+      batchOutputPricePer1m: 5,
+    });
+    const batchNative = catalogRow({
+      id: 'v-batch-native',
+      modelKey: 'minimax:minimax-m3',
+      batchInputPricePer1m: 0.5,
+      batchOutputPricePer1m: 2,
+    });
+    const twin = {
+      mode: 'batch',
+      listedBatchInputPricePer1m: 5,
+      listedBatchOutputPricePer1m: 25,
+    } as const;
+
+    it('a subscription resolves to null, whatever the catalog pair or the twin offers', () => {
+      const sub = { ...base, providerKind: 'subscription' };
+      expect(resolveModelPrice(sub, batchRow, null, { mode: 'batch' })).toBeNull();
+      expect(resolveModelPrice(sub, null, batchNative, { mode: 'batch' })).toBeNull();
+      expect(resolveModelPrice(sub, null, null, twin)).toBeNull();
+      expect(resolveModelPrice(sub, batchRow, batchNative, twin)).toBeNull();
+      // ...and neither a model-own price nor a stale one makes it a number.
+      expect(resolveModelPrice({ ...sub, ...own }, batchRow, null, twin)).toBeNull();
+      // while the very same inputs for an api_key provider are priced, so the null is the rung.
+      expect(resolveModelPrice(base, batchRow, null, { mode: 'batch' })).toMatchObject({
+        source: 'bundled',
+        mode: 'batch',
+        inputPricePer1m: 1.25,
+      });
+    });
+
+    it('never reads the billing mode for a custom provider: the batch result does not change', () => {
+      const custom = { ...base, providerKind: 'custom' };
+      const shapes = [
+        [batchRow, null, { mode: 'batch' }],
+        [null, batchNative, { mode: 'batch' }],
+        [catalogRow(), null, twin],
+        [null, null, { mode: 'batch' }],
+      ] as const;
+      for (const [row, nativeRow, opts] of shapes) {
+        const baseline = resolveModelPrice(custom, row, nativeRow, opts);
+        for (const billingMode of ['flat_rate', 'free', 'per_token', 'bogus']) {
+          const snap = resolveModelPrice({ ...custom, billingMode }, row, nativeRow, opts);
+          expect(snap).toEqual(baseline);
+          expect(snap?.source).not.toBe('included');
+          expect(snap?.source).not.toBe('provider');
+        }
+      }
+      // A custom flat_rate provider with a catalog pair is priced from the pair, as before.
+      expect(
+        resolveModelPrice({ ...custom, billingMode: 'flat_rate' }, batchRow, null, {
+          mode: 'batch',
+        }),
+      ).toMatchObject({ source: 'bundled', mode: 'batch', inputPricePer1m: 1.25 });
+    });
+  });
+
+  describe('every other resolution is byte-identical to before', () => {
+    it('pins the full shape of each pre-existing snapshot', () => {
+      expect(resolveModelPrice(base, exact, null)).toEqual({
+        priceVersionId: 'v-exact',
+        modelKey: 'openai:gpt-4o',
+        inputPricePer1m: 2.5,
+        outputPricePer1m: 10,
+        cacheReadPricePer1m: 1.25,
+        cacheWritePricePer1m: 3,
+        cacheWrite1hPricePer1m: 6,
+        cacheWrite1hBasis: null,
+        isFree: false,
+        source: 'bundled',
+        validFrom: exact.validFrom,
+        mode: 'sync',
+      });
+      expect(resolveModelPrice({ ...base, providerKind: 'local' }, null, null)).toEqual({
+        priceVersionId: null,
+        modelKey: null,
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        cacheReadPricePer1m: null,
+        cacheWritePricePer1m: null,
+        cacheWrite1hPricePer1m: null,
+        cacheWrite1hBasis: null,
+        isFree: true,
+        source: 'local',
+        validFrom: null,
+        mode: 'sync',
+      });
+      expect(resolveModelPrice({ ...base, providerKind: 'custom', ...own }, null, null)).toEqual({
+        priceVersionId: null,
+        modelKey: null,
+        inputPricePer1m: 5,
+        outputPricePer1m: 12,
+        cacheReadPricePer1m: null,
+        cacheWritePricePer1m: null,
+        cacheWrite1hPricePer1m: null,
+        cacheWrite1hBasis: null,
+        isFree: false,
+        source: 'model',
+        validFrom: null,
+        mode: 'sync',
+      });
+      expect(resolveModelPrice({ ...base, ...listed }, null, null)).toEqual({
+        priceVersionId: null,
+        modelKey: null,
+        inputPricePer1m: 3,
+        outputPricePer1m: 15,
+        cacheReadPricePer1m: 0.3,
+        cacheWritePricePer1m: 3.75,
+        cacheWrite1hPricePer1m: null,
+        cacheWrite1hBasis: null,
+        isFree: false,
+        source: 'listed',
+        validFrom: null,
+        mode: 'sync',
+      });
+    });
+
+    it('a billing mode of any value never changes a non-custom, non-subscription kind', () => {
+      const shapes = [
+        [exact, null, {}],
+        [null, native, {}],
+        [null, null, listed],
+        [exact, native, own],
+        [null, null, {}],
+      ] as const;
+      for (const kind of ['api_key', 'local', 'bogus-kind']) {
+        for (const [row, nativeRow, extra] of shapes) {
+          const plain = { ...base, providerKind: kind, ...extra };
+          const baseline = resolveModelPrice(plain, row, nativeRow);
+          for (const billingMode of ['flat_rate', 'free', 'per_token', 'bogus', null]) {
+            expect(resolveModelPrice({ ...plain, billingMode }, row, nativeRow)).toEqual(baseline);
+          }
+        }
+      }
+    });
+
+    it('an unknown kind is not a subscription: it resolves from the catalog, as before', () => {
+      expect(
+        resolveModelPrice({ ...base, providerKind: 'Subscription' }, exact, null),
+      ).toMatchObject({
+        source: 'bundled',
+      });
+      expect(
+        resolveModelPrice({ ...base, providerKind: 'subscription ' }, exact, null),
+      ).toMatchObject({
+        source: 'bundled',
+      });
     });
   });
 });

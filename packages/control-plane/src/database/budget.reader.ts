@@ -4,9 +4,15 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { isCashLike, microsSum, microsSumIf, subscriptionMicrosSum } from './cost-sql';
 
 /** What a budget meters (split-subscription-spend). `cash` counts money owed — the
- * cash + unknown components; `notional` additionally counts subscription traffic priced
- * at the vendor's API rate. Existing budgets are `notional` so upgrading changes nobody's
- * enforcement; new budgets default to `cash`. */
+ * cash + unknown components. `notional` additionally counts the subscription component,
+ * which now holds only the recorded API-equivalent value of rows recorded BEFORE
+ * subscriptions stopped being priced (stop-pricing-subscriptions: a plan row recorded since
+ * is cost 0 and adds nothing, so for new traffic `notional` meters what `cash` meters).
+ * `notional` is DEPRECATED: `NotionalBudgetConversion` converts every budget on it to
+ * `cash` at boot (seeding the cash counter first), the API stores a write that carries it as
+ * `cash`, and the dashboard no longer offers it. The enum value, the column and its
+ * `DEFAULT 'notional'` stay so a rollback and an old client remain valid; until a budget
+ * is converted it meters exactly as it did. New budgets are written as `cash`. */
 export type MeteringBasis = 'cash' | 'notional';
 
 /** DI token for the budget reconcile reader (a narrow, scheduler-only capability). */
@@ -41,10 +47,12 @@ export function buildBudgetReader(db: NodePgDatabase): BudgetReader {
       return db.select().from(budgets).where(eq(budgets.enabled, true));
     },
     async spendMicrosFor(ownerUserId, agentId, start, endExclusive, basis) {
-      // `notional` meters everything (today's behaviour); `cash` drops the prepaid
+      // `notional` meters everything (today's behaviour); `cash` drops the
       // subscription component. Unknown rows are metered under BOTH — a row we cannot
       // classify keeps its prior treatment rather than silently loosening a budget.
-      const metered = (kindCol: Parameters<typeof isCashLike>[0]): ReturnType<typeof isCashLike> | null =>
+      const metered = (
+        kindCol: Parameters<typeof isCashLike>[0],
+      ): ReturnType<typeof isCashLike> | null =>
         basis === 'notional' ? null : isCashLike(kindCol);
       const logWhere = [
         eq(requestLogs.ownerUserId, ownerUserId),

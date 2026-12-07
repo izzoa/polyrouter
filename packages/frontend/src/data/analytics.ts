@@ -20,6 +20,7 @@ import {
   EST_USAGE_PARTS,
   fmtLatency,
   isEstimateSource,
+  isIncludedRow,
   money,
   partsText,
   priceLabelParts,
@@ -170,21 +171,21 @@ export function rowCostParts(row: RequestRow): readonly FigurePart[] {
 }
 
 /** The table's cost cell as text (`partsText` of `rowCostParts`): `$0 · not billed`,
- * `unpriced`, `$0 free`, `$0 free · est.`, `<$0.0001`, or the micros-exact total at four
- * decimals with `· est.` when its price was estimated. */
+ * `unknown`, `included`, `$0 free`, `$0 free · est.`, `<$0.0001`, or the micros-exact total at
+ * four decimals with `· est.` when its price was estimated. */
 export function rowCostLabel(row: RequestRow): string {
   return partsText(rowCostParts(row));
 }
 
 export interface PriceSnapshotView {
   label: string;
-  /** `$0 free` (snapshot 0) vs `unpriced` (snapshot null) — kept distinct. */
+  /** `$0 free` (snapshot 0) vs `unknown` (snapshot null) — kept distinct. */
   value: string;
-  /** `value` as parts: `$0` in the row's ink, `free` green, `· est.` and `unpriced` in
+  /** `value` as parts: `$0` in the row's ink, `free` green, `· est.` and `unknown` in
    * Ink 3 (adopt-figure-states design D1). `value` is their joined text. */
   parts: readonly FigurePart[];
   free: boolean;
-  unpriced: boolean;
+  unknown: boolean;
 }
 
 function priceView(
@@ -197,14 +198,14 @@ function priceView(
   const estimated = isEstimateSource(source);
   const parts = priceLabelParts(
     v === null
-      ? { kind: 'unpriced' }
+      ? { kind: 'unknown' }
       : v === 0
         ? { kind: 'free', estimated }
         : // Display precision (zero-cost-unbilled-errors): raw `String(v)` printed float
           // artifacts such as `$0.09999999999999999 / 1M`. The stored snapshot is untouched.
           { kind: 'priced', text: `${fmtUsd(v)} / 1M`, estimated },
   );
-  return { label, value: partsText(parts), parts, free: v === 0, unpriced: v === null };
+  return { label, value: partsText(parts), parts, free: v === 0, unknown: v === null };
 }
 
 export interface InspectorView {
@@ -252,12 +253,15 @@ export interface InspectorView {
   outputTokens: number;
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
+  /** The four unit-price snapshots as view parts; empty for an included receipt, which states
+   * no per-token price and so must never carry a `$0 free` for its fixed zeros
+   * (stop-pricing-subscriptions D6). */
   prices: PriceSnapshotView[];
   /** The served call's cost state (`requestCostState` over the served call alone):
-   * `$0 · not billed` for a `billed = false` row, whatever its attempt cost; `unpriced`
-   * when served `cost` is null; `$0 free` for a zero cost at zero prices; otherwise the
-   * four-decimal amount, `<$0.0001` below it. `· est.` follows exactly when the SERVED price
-   * was estimated (`native_family` or `listed`). */
+   * `$0 · not billed` for a `billed = false` row, whatever its attempt cost; `unknown`
+   * when served `cost` is null; `included` for plan traffic recorded at zero; `$0 free` for a
+   * zero cost at zero prices; otherwise the four-decimal amount, `<$0.0001` below it. `· est.`
+   * follows exactly when the SERVED price was estimated (`native_family` or `listed`). */
   servedCost: string;
   servedParts: readonly FigurePart[];
   /** The attempt ledger at four decimals. `· est.` follows when the rolled-up flag can only
@@ -270,16 +274,26 @@ export interface InspectorView {
   attemptsRowParts: readonly FigurePart[] | null;
   /** The `Price snapshot` caption: when the snapshot was taken, by `priceMode` (sync or
    * null → recorded with the request; batch → at submission). Null when the served cost is
-   * null: an unpriced request makes no snapshot claim. */
+   * null: an unknown-cost request makes no snapshot claim. */
   receiptCaption: string | null;
   /** One receipt row per token class, as count × unit price: input and output always, a
-   * cache class when its count or its snapshot is recorded. */
+   * cache class when its count or its snapshot is recorded. An included receipt keeps the
+   * counts and drops the unit prices (`priceParts` null), and draws a cache class only for a
+   * recorded count. */
   tokenRows: readonly ReceiptTokenRow[];
   /** The receipt's source row (`priceSourceLabel`, after `batch · ` on a batch-priced row);
    * null when the price source is null. */
   receiptSource: string | null;
-  /** The one note under the receipt: not billed, or estimated usage; null otherwise. */
+  /** The one note under the receipt, by precedence: not billed, then included (`INCLUDED_NOTE`),
+   * then estimated usage; null otherwise. */
   receiptNote: string | null;
+  /** The served call is plan traffic (stop-pricing-subscriptions D4, D6): its receipt states no
+   * per-token price, whatever the row's billed or attempt state says about its total. True when
+   * the recorded price source is `included` (a fixed zero by construction), or the served call
+   * is billed plan traffic recorded at zero (`isIncludedRow`, which catches a subscription row
+   * recorded before the change). False for a legacy subscription row with a recorded amount,
+   * which keeps its unit-price rows. */
+  includedReceipt: boolean;
   /** `requestCostState(row)` — the same state, in the same words, as the table's cost cell
    * (invariant 4 — no recompute). `· est.` exactly when `priceEstimated` is set. */
   totalCost: string;
@@ -333,10 +347,11 @@ export interface ReceiptTokenRow {
    * report usage. Null for a cache class whose count is null: the row shows the unit price
    * alone, never a `0` count. */
   readonly countParts: readonly FigurePart[] | null;
-  /** The price group: the snapshot's display parts (`$15 / 1M`, `$0 free`, `unpriced`, each
-   * with `· est.` when the price was estimated). */
-  readonly priceParts: readonly FigurePart[];
-  /** The row's plain text: `<count> × <price>`, or the price alone. */
+  /** The price group: the snapshot's display parts (`$15 / 1M`, `$0 free`, `unknown`, each
+   * with `· est.` when the price was estimated). Null on an included receipt, which states the
+   * count alone: there is no per-token price to multiply by. */
+  readonly priceParts: readonly FigurePart[] | null;
+  /** The row's plain text: `<count> × <price>`, the price alone, or the count alone. */
   readonly text: string;
 }
 
@@ -886,7 +901,7 @@ function keptQuality(
 
 /** Design D4: drawn for an escalated row that records a `quality_gate` source or a non-zero
  * attempt cost. A non-zero attempt cost proves a superseded call ran, even on a row that
- * predates `escalation_source`; a legacy escalation of a free or unpriced cheap call
+ * predates `escalation_source`; a legacy escalation of a free or unknown-cost cheap call
  * therefore draws nothing, which is what was recorded. */
 function supersededNode(
   r: RequestRow,
@@ -1415,14 +1430,38 @@ export const NOT_BILLED_NOTE =
   'Not billed — the served call was never sent or was rejected by the provider, so nothing was charged for it.';
 /** The note under a receipt whose provider omitted usage (adopt-figure-states). */
 export const USAGE_ESTIMATED_NOTE = 'Provider omitted usage — token counts are estimated.';
+/** The one note under an included receipt (stop-pricing-subscriptions D6): the counts stay, the
+ * price does not, and the receipt says why. The same words for a subscription provider and a
+ * flat-rate custom endpoint, whose owner pays for the plan by subscription. */
+export const INCLUDED_NOTE = 'Included with the subscription — no per-token price applies';
+/** The receipt's source row for an included receipt, with no `· est.`. */
+export const INCLUDED_SOURCE_LABEL = 'included with subscription';
+/** The receipt's source row for a request priced by the owner's per-provider `free` billing
+ * setting (`price_source = 'provider'`): the figures read `$0 free`, and this says whose
+ * statement they rest on. */
+export const PROVIDER_FREE_SOURCE_LABEL = 'free — set on this provider';
+
+/** Whether the SERVED call's receipt is an included one: no per-token price is stated, so no
+ * unit-price row, no `$0 free` for a fixed zero, and a source row that names the plan.
+ *
+ * Decided on the served call alone (an attempt cost does not change what the served call was),
+ * from the recorded columns only (invariant 4; D4): the price source `included` always, because
+ * its snapshots are the resolver's fixed zeros whatever the row's billed state; otherwise the
+ * served call being billed plan traffic recorded at zero (`isIncludedRow`), which also covers a
+ * subscription row recorded before the change at zero. A subscription row recorded with a real
+ * amount is not, and keeps its unit-price rows, its source and its amount exactly as recorded. */
+function isIncludedReceipt(r: RequestRow): boolean {
+  return r.priceSource === 'included' || isIncludedRow({ ...r, attemptCostMicros: 0 });
+}
 
 /** One token row: the count group (the exact count with digit grouping, then `· est. usage`
  * when usage was estimated, since every count on such a row is an estimate) and the price
- * group (the snapshot's own parts). */
+ * group (the snapshot's own parts). An included receipt passes no price: the row is the count
+ * alone, and a class with no count has no row (the caller skips it). */
 function tokenRow(
   label: ReceiptTokenRow['label'],
   count: number | null,
-  price: PriceSnapshotView,
+  price: PriceSnapshotView | null,
   usageEstimated: boolean,
 ): ReceiptTokenRow {
   const countParts: readonly FigurePart[] | null =
@@ -1432,6 +1471,14 @@ function tokenRow(
           { text: count.toLocaleString(), tone: 'slot' },
           ...(usageEstimated ? EST_USAGE_PARTS : []),
         ];
+  if (price === null) {
+    return {
+      label,
+      countParts,
+      priceParts: null,
+      text: countParts === null ? '' : partsText(countParts),
+    };
+  }
   return {
     label,
     countParts,
@@ -1444,7 +1491,7 @@ function tokenRow(
 }
 
 /** RequestRow → the inspector view-model. Reads snapshots only; a null served
- * `cost` surfaces as "unpriced" (never $0.00). */
+ * `cost` surfaces as "unknown" (never $0.00). */
 export function toInspectorView(r: RequestRow): InspectorView {
   const servedParts = costParts(
     requestCostState({
@@ -1455,6 +1502,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
   );
   const attemptParts = attemptCostParts(r);
   const totalParts = rowCostParts(r);
+  const includedReceipt = isIncludedReceipt(r);
   const prices = [
     priceView('input', r.inputPriceSnapshot, r.priceSource),
     priceView('output', r.outputPriceSnapshot, r.priceSource),
@@ -1462,28 +1510,50 @@ export function toInspectorView(r: RequestRow): InspectorView {
     priceView('cache write', r.cacheWritePriceSnapshot, r.priceSource),
   ] as const;
   const [inputPrice, outputPrice, cacheReadPrice, cacheWritePrice] = prices;
+  // An included receipt states the counts and no price (stop-pricing-subscriptions D6): the
+  // unit-price rows are dropped, never printed as `$0 free` for the plan's fixed zeros.
+  const priceOf = (p: PriceSnapshotView): PriceSnapshotView | null => (includedReceipt ? null : p);
   const tokenRows: ReceiptTokenRow[] = [
-    tokenRow('input', r.inputTokens, inputPrice, r.usageEstimated),
-    tokenRow('output', r.outputTokens, outputPrice, r.usageEstimated),
+    tokenRow('input', r.inputTokens, priceOf(inputPrice), r.usageEstimated),
+    tokenRow('output', r.outputTokens, priceOf(outputPrice), r.usageEstimated),
   ];
   // A cache class renders when its count OR its snapshot is recorded, so no recorded
-  // snapshot disappears; with neither there is nothing to state (design D8 item 2).
-  if (r.cacheReadTokens !== null || r.cacheReadPriceSnapshot !== null) {
-    tokenRows.push(tokenRow('cache read', r.cacheReadTokens, cacheReadPrice, r.usageEstimated));
+  // snapshot disappears; with neither there is nothing to state (design D8 item 2). Without a
+  // price to state, an included receipt draws a cache class for a recorded count alone.
+  if (r.cacheReadTokens !== null || (!includedReceipt && r.cacheReadPriceSnapshot !== null)) {
+    tokenRows.push(
+      tokenRow('cache read', r.cacheReadTokens, priceOf(cacheReadPrice), r.usageEstimated),
+    );
   }
-  if (r.cacheWriteTokens !== null || r.cacheWritePriceSnapshot !== null) {
-    tokenRows.push(tokenRow('cache write', r.cacheWriteTokens, cacheWritePrice, r.usageEstimated));
+  if (r.cacheWriteTokens !== null || (!includedReceipt && r.cacheWritePriceSnapshot !== null)) {
+    tokenRows.push(
+      tokenRow('cache write', r.cacheWriteTokens, priceOf(cacheWritePrice), r.usageEstimated),
+    );
   }
-  const priceSourceLabel =
-    r.priceSource === null
+  const priceSourceLabel = includedReceipt
+    ? INCLUDED_SOURCE_LABEL
+    : r.priceSource === null
       ? null
       : r.priceSource === 'native_family'
         ? 'native family · estimate'
         : r.priceSource === 'listed'
           ? 'provider-listed · estimate'
-          : r.priceSource;
+          : r.priceSource === 'provider'
+            ? PROVIDER_FREE_SOURCE_LABEL
+            : r.priceSource;
   const batchPriced = r.priceMode === 'batch';
   const notBilledNote = bridgedOutcomeLabel(r)?.detail ?? NOT_BILLED_NOTE;
+  // The one note, by precedence: the served call was not billed, then it is included, then the
+  // provider omitted usage. An included receipt whose usage is estimated still marks each count
+  // `· est. usage`, so the usage note adds nothing the counts do not already say.
+  const receiptNote =
+    r.billed === false
+      ? notBilledNote
+      : includedReceipt
+        ? INCLUDED_NOTE
+        : r.usageEstimated
+          ? USAGE_ESTIMATED_NOTE
+          : null;
   return {
     title: labelOf(r.modelLabel, r.modelId),
     id: r.id,
@@ -1518,7 +1588,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
     outputTokens: r.outputTokens,
     cacheReadTokens: r.cacheReadTokens,
     cacheWriteTokens: r.cacheWriteTokens,
-    prices: [...prices],
+    prices: includedReceipt ? [] : [...prices],
     servedCost: partsText(servedParts),
     servedParts,
     attemptCost: partsText(attemptParts),
@@ -1530,11 +1600,11 @@ export function toInspectorView(r: RequestRow): InspectorView {
     receiptSource:
       priceSourceLabel === null
         ? null
-        : batchPriced
+        : batchPriced && !includedReceipt
           ? `batch · ${priceSourceLabel}`
           : priceSourceLabel,
-    receiptNote:
-      r.billed === false ? notBilledNote : r.usageEstimated ? USAGE_ESTIMATED_NOTE : null,
+    receiptNote,
+    includedReceipt,
     totalCost: partsText(totalParts),
     totalParts,
     totalMicros: totalCostMicros(r),

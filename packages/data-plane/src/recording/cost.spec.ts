@@ -1,5 +1,9 @@
-import { computeCost, estimateTokens, resolveUsage } from './cost';
-import type { PriceSnapshot } from '@polyrouter/shared/server';
+import { computeCost, estimateTokens, resolveUsage, type ResolvedUsage } from './cost';
+import {
+  resolveModelPrice,
+  type PriceResolutionInput,
+  type PriceSnapshot,
+} from '@polyrouter/shared/server';
 
 // The wire protocol of the UPSTREAM that reported the usage (never the client's).
 const ANTHROPIC = 'anthropic_compatible';
@@ -368,5 +372,147 @@ describe('resolveUsage', () => {
     const r = resolveUsage({ requestChars: 40, outputChars: 40 });
     expect(r.outputTokens).toBe(10);
     expect(r.estimated).toBe(true);
+  });
+});
+
+// stop-pricing-subscriptions D2: the plan and the free-billed snapshots carry ALL FIVE rates as 0 (never
+// null), so the one cost formula yields 0 for every usage component with no branch of its own. A
+// subscription's cached reads and 1-hour writes are routine on an Anthropic-protocol plan, and a null cache
+// rate would record them as an unknown cost. These cases price the REAL resolver output, so a rate that
+// drifts to null in the resolver fails here, and `cost.ts` stays exactly as it was.
+describe('computeCost — the included and provider-free snapshots (stop-pricing-subscriptions D2)', () => {
+  const input = (over: Partial<PriceResolutionInput>): PriceResolutionInput => ({
+    providerKind: 'api_key',
+    modelInputPricePer1m: null,
+    modelOutputPricePer1m: null,
+    modelIsFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: false,
+    ...over,
+  });
+  const snapshotOf = (over: Partial<PriceResolutionInput>): PriceSnapshot => {
+    const snap = resolveModelPrice(input(over), null);
+    if (snap === null) throw new Error('the resolver returned no snapshot');
+    return snap;
+  };
+  // The two snapshots, each from the rung that produces it.
+  const SNAPSHOTS: ReadonlyArray<readonly [string, PriceSnapshot]> = [
+    ['included (subscription)', snapshotOf({ providerKind: 'subscription' })],
+    [
+      'included (flat-rate custom)',
+      snapshotOf({ providerKind: 'custom', billingMode: 'flat_rate' }),
+    ],
+    [
+      'provider-free (free-billed custom)',
+      snapshotOf({ providerKind: 'custom', billingMode: 'free' }),
+    ],
+  ];
+  const PROTOCOLS = [
+    ['anthropic_compatible', ANTHROPIC],
+    ['openai_compatible', OPENAI],
+    ['openai_responses', RESPONSES],
+  ] as const;
+  const usage = (over: Partial<ResolvedUsage>): ResolvedUsage => ({
+    inputTokens: 0,
+    outputTokens: 0,
+    estimated: false,
+    ...over,
+  });
+  /** One usage per priced component, then everything at once, then the estimated-usage path. */
+  const COMPONENTS: ReadonlyArray<readonly [string, ResolvedUsage]> = [
+    ['input', usage({ inputTokens: 1_234_567 })],
+    ['output', usage({ outputTokens: 987_654 })],
+    ['cache read', usage({ cacheReadTokens: 2_000_000 })],
+    ['cache write (default TTL)', usage({ cacheWriteTokens: 750_000 })],
+    ['1-hour cache write', usage({ cacheWriteTokens: 400_000, cacheWrite1hTokens: 400_000 })],
+    [
+      'a write split across both TTLs',
+      usage({ cacheWriteTokens: 400_000, cacheWrite1hTokens: 150_000 }),
+    ],
+    [
+      'every component at once',
+      usage({
+        inputTokens: 2048,
+        outputTokens: 503,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+      }),
+    ],
+    [
+      'estimated usage (no provider figures)',
+      resolveUsage({ requestChars: 40_000, outputChars: 4_000 }),
+    ],
+    [
+      'estimated usage beside reported cache tokens',
+      resolveUsage({
+        providerUsage: { cacheReadTokens: 800, cacheWriteTokens: 200, cacheWrite1hTokens: 50 },
+        requestChars: 40_000,
+        outputChars: 4_000,
+      }),
+    ],
+  ];
+
+  it.each(SNAPSHOTS)('%s carries every one of its five rates as 0, never null', (_label, snap) => {
+    expect(snap.inputPricePer1m).toBe(0);
+    expect(snap.outputPricePer1m).toBe(0);
+    expect(snap.cacheReadPricePer1m).toBe(0);
+    expect(snap.cacheWritePricePer1m).toBe(0);
+    expect(snap.cacheWrite1hPricePer1m).toBe(0);
+  });
+
+  it('the estimated-usage cases really are flagged estimated', () => {
+    for (const [label, u] of COMPONENTS) {
+      if (label.startsWith('estimated')) expect(u.estimated).toBe(true);
+    }
+  });
+
+  describe.each(SNAPSHOTS)('%s', (_label, snap) => {
+    describe.each(PROTOCOLS)('on %s', (_protocolLabel, protocol) => {
+      it.each(COMPONENTS)('costs 0, never null, for %s', (_component, u) => {
+        const cost = computeCost(u, snap, protocol);
+        expect(cost).not.toBeNull();
+        expect(cost).toBe(0);
+      });
+    });
+  });
+
+  // The cost of an included row is a KNOWN zero, and the formula is what yields it (not a branch):
+  // only the provider-free snapshot is `isFree`, so only it can short-circuit.
+  it('the included snapshot is priced by the formula, not by the free short-circuit', () => {
+    const included = snapshotOf({ providerKind: 'subscription' });
+    expect(included.isFree).toBe(false);
+    expect(snapshotOf({ providerKind: 'custom', billingMode: 'free' }).isFree).toBe(true);
+    // Control: the same usage on an identical snapshot with ONE cache rate null is an unknown cost,
+    // so the zero above is the rate's doing and the null trap is real.
+    const cached = usage({ inputTokens: 10, outputTokens: 10, cacheReadTokens: 5_000 });
+    expect(computeCost(cached, { ...included, cacheReadPricePer1m: null }, ANTHROPIC)).toBeNull();
+    const written = usage({ cacheWriteTokens: 5_000 });
+    expect(computeCost(written, { ...included, cacheWritePricePer1m: null }, ANTHROPIC)).toBeNull();
+    const hour = usage({ cacheWriteTokens: 5_000, cacheWrite1hTokens: 5_000 });
+    expect(computeCost(hour, { ...included, cacheWrite1hPricePer1m: null }, ANTHROPIC)).toBeNull();
+  });
+
+  it('a subscription that carries a catalog row, a model-own price and a listed price still costs 0', () => {
+    const snap = resolveModelPrice(
+      input({
+        providerKind: 'subscription',
+        modelInputPricePer1m: 5,
+        modelOutputPricePer1m: 12,
+        listedInputPricePer1m: 3,
+        listedOutputPricePer1m: 15,
+      }),
+      null,
+    );
+    expect(
+      computeCost(
+        usage({ inputTokens: 5_000_000, outputTokens: 5_000_000, cacheReadTokens: 5_000_000 }),
+        snap,
+        ANTHROPIC,
+      ),
+    ).toBe(0);
   });
 });

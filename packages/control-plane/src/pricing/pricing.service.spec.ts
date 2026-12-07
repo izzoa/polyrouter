@@ -1511,3 +1511,183 @@ describe('PricingService — resolveBatchPricing synchronous snapshot (add-bridg
     },
   );
 });
+
+// stop-pricing-subscriptions D1/D3/D13: a price that no catalog row can change is returned without
+// reading the catalog, so a catalog read failure cannot fail the row that carries it.
+describe('PricingService — resolveForModel never reads the catalog when the rung does not need it (stop-pricing-subscriptions)', () => {
+  type ModelContext = Parameters<PricingService['resolveForModel']>[0];
+  const OPENAI_URL = 'https://api.openai.com/v1';
+  const OPENROUTER_URL = 'https://openrouter.ai/api/v1';
+  const modelOf = (externalModelId: string, over: Partial<ModelContext> = {}): ModelContext => ({
+    externalModelId,
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    isFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: null,
+    ...over,
+  });
+  const ZERO = {
+    priceVersionId: null,
+    modelKey: null,
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    validFrom: null,
+    mode: 'sync',
+  } as const;
+  const INCLUDED = { ...ZERO, isFree: false, source: 'included' } as const;
+  const PROVIDER_FREE = { ...ZERO, isFree: true, source: 'provider' } as const;
+
+  /** A seeded catalog behind a spy, so a "never read" claim is a real assertion. `pricing.priceAt`
+   * is what `resolveForModel` reads, exact and native-family alike. */
+  async function setup() {
+    const store = makeStore();
+    const svc = new PricingService(store.port, store.facilities, runtime, noFetch);
+    await svc.seed();
+    const real = store.port.pricing.priceAt.bind(store.port.pricing);
+    const priceAt = jest.fn(real);
+    store.port.pricing.priceAt = priceAt;
+    return { svc, priceAt, port: store.port };
+  }
+  const boom = new Error('pricing db down');
+
+  it('a subscription provider never calls the catalog reader, though its model has a catalog row', async () => {
+    const { svc, priceAt } = await setup();
+    const snap = await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'subscription', AT);
+    expect(snap).toEqual(INCLUDED);
+    expect(priceAt).not.toHaveBeenCalled();
+    // The aggregator shape (exact + native-family reads) is skipped as well.
+    const routed = await svc.resolveForModel(
+      modelOf('minimax/minimax-m3'),
+      OPENROUTER_URL,
+      'subscription',
+      AT,
+    );
+    expect(routed).toEqual(INCLUDED);
+    expect(priceAt).not.toHaveBeenCalled();
+  });
+
+  it('a flat-rate or free-billed custom provider with no model-own price never calls the reader', async () => {
+    const { svc, priceAt } = await setup();
+    expect(
+      await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, 'flat_rate'),
+    ).toEqual(INCLUDED);
+    expect(await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, 'free')).toEqual(
+      PROVIDER_FREE,
+    );
+    expect(priceAt).not.toHaveBeenCalled();
+  });
+
+  it('a throwing catalog reader still yields the included snapshot, and the provider-free one', async () => {
+    const { svc, port } = await setup();
+    port.pricing.priceAt = () => Promise.reject(boom);
+    expect(await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'subscription', AT)).toEqual(
+      INCLUDED,
+    );
+    expect(
+      await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, 'flat_rate'),
+    ).toEqual(INCLUDED);
+    expect(await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, 'free')).toEqual(
+      PROVIDER_FREE,
+    );
+  });
+
+  it('a provider whose price depends on the catalog still reads it, and a failing reader still surfaces', async () => {
+    const { svc, priceAt, port } = await setup();
+    // api_key reads the catalog (and a billing mode on it is not consulted).
+    expect(await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'api_key', AT)).toMatchObject({
+      source: 'bundled',
+      inputPricePer1m: 2.5,
+    });
+    expect(priceAt).toHaveBeenCalledTimes(1);
+    priceAt.mockClear();
+    expect(
+      await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'api_key', AT, 'flat_rate'),
+    ).toMatchObject({ source: 'bundled' });
+    expect(priceAt).toHaveBeenCalledTimes(1);
+    // custom billed per_token, absent or unrecognised reads it as before.
+    for (const mode of [undefined, null, 'per_token', 'bogus'] as const) {
+      priceAt.mockClear();
+      expect(
+        await svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, mode),
+      ).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+      expect(priceAt).toHaveBeenCalledTimes(1);
+    }
+    // The native-family fallback is still consulted for an aggregator miss.
+    priceAt.mockClear();
+    await svc.resolveForModel(modelOf('minimax/minimax-m3'), OPENROUTER_URL, 'api_key', AT);
+    expect(priceAt.mock.calls.length).toBeGreaterThanOrEqual(1);
+    // ...and a failing reader still fails those, never degrading to a guess.
+    port.pricing.priceAt = () => Promise.reject(boom);
+    await expect(svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'api_key', AT)).rejects.toBe(
+      boom,
+    );
+    await expect(
+      svc.resolveForModel(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, 'per_token'),
+    ).rejects.toBe(boom);
+  });
+
+  it("a model's own price on a flat-rate custom provider still wins, as the resolver decides", async () => {
+    const { svc } = await setup();
+    const own = modelOf('gpt-4o', { inputPricePer1m: 7, outputPricePer1m: 9 });
+    expect(await svc.resolveForModel(own, OPENAI_URL, 'custom', AT, 'flat_rate')).toMatchObject({
+      source: 'model',
+      inputPricePer1m: 7,
+      outputPricePer1m: 9,
+    });
+    expect(await svc.resolveForModel(own, OPENAI_URL, 'custom', AT, 'free')).toMatchObject({
+      source: 'model',
+    });
+  });
+
+  it('a subscription never takes a stale model-own or listed price: the included snapshot decides', async () => {
+    const { svc, priceAt } = await setup();
+    const stale = modelOf('gpt-4o', {
+      inputPricePer1m: 7,
+      outputPricePer1m: 9,
+      listedInputPricePer1m: 3,
+      listedOutputPricePer1m: 15,
+    });
+    expect(await svc.resolveForModel(stale, OPENAI_URL, 'subscription', AT)).toEqual(INCLUDED);
+    expect(priceAt).not.toHaveBeenCalled();
+  });
+
+  it('the batch path never passes a billing mode: a batch job cannot record included or provider', async () => {
+    const { svc } = await setup();
+    const twin = {
+      inputPricePer1m: 5,
+      outputPricePer1m: 25,
+      cacheReadPricePer1m: null,
+      cacheWritePricePer1m: null,
+    };
+    // `resolveBatchPricing` has no billing-mode parameter at all: a custom provider's batch and
+    // synchronous snapshots are exactly what they were before the setting existed.
+    const custom = await svc.resolveBatchPricing(modelOf('gpt-4o'), OPENAI_URL, 'custom', AT, twin);
+    for (const snap of [custom.snapshot, custom.syncSnapshot]) {
+      expect(snap?.source).not.toBe('included');
+      expect(snap?.source).not.toBe('provider');
+    }
+    expect(custom.syncSnapshot).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+    expect(custom.snapshot).not.toBeNull(); // so the subscription's null below is the rung's doing
+    // A subscription has no batch price, whatever the catalog pair or the twin offers.
+    const sub = await svc.resolveBatchPricing(
+      modelOf('gpt-4o'),
+      OPENAI_URL,
+      'subscription',
+      AT,
+      twin,
+    );
+    expect(sub.snapshot).toBeNull();
+    // ...and its synchronous settlement snapshot is withheld too, so a subscription can never hand
+    // a job the included label that `batch_job_sync_price_source_valid` refuses (D13). It does not
+    // rest on the one upstream refusal of a seam for this kind.
+    expect(sub.syncSnapshot).toBeNull();
+  });
+});

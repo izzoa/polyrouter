@@ -12,6 +12,7 @@ import {
 import { fakeBudgetProgress } from './budgetProgressFixture';
 import type {
   ActionResult,
+  EffectivePrice,
   AdminInviteDto,
   BatchesQuery,
   BatchJobDto,
@@ -218,6 +219,7 @@ export const DEFAULT_SUMMARY: AnalyticsSummary = {
   estimatedCount: 3,
   batchRequests: 0,
   freeRequests: 8,
+  includedRequests: 0,
   notBilledRequests: 0,
   paidRequests: 20,
   unpricedRequests: 2,
@@ -331,8 +333,8 @@ export function buildRequestRows(n: number): RequestRow[] {
   for (let i = 0; i < n; i += 1) {
     const layer = layers[i % layers.length] ?? 'explicit';
     const status = statuses[i % statuses.length] ?? 'success';
-    const unpriced = i % 6 === 0;
-    const free = !unpriced && i % 5 === 0;
+    const unknownCost = i % 6 === 0;
+    const free = !unknownCost && i % 5 === 0;
     rows.push({
       id: `req-${String(i).padStart(3, '0')}`,
       createdAt: new Date(base - i * 60_000).toISOString(),
@@ -361,11 +363,11 @@ export function buildRequestRows(n: number): RequestRow[] {
       outputTokens: 40 + i,
       cacheReadTokens: i % 4 === 0 ? null : i,
       cacheWriteTokens: i % 3 === 0 ? null : i * 2,
-      inputPriceSnapshot: unpriced ? null : free ? 0 : 1.5,
-      outputPriceSnapshot: unpriced ? null : free ? 0 : 6,
+      inputPriceSnapshot: unknownCost ? null : free ? 0 : 1.5,
+      outputPriceSnapshot: unknownCost ? null : free ? 0 : 6,
       cacheReadPriceSnapshot: i % 4 === 0 ? null : 0.3,
       cacheWritePriceSnapshot: i % 3 === 0 ? null : 0.6,
-      cost: unpriced ? null : free ? 0 : 0.001 * (i + 1),
+      cost: unknownCost ? null : free ? 0 : 0.001 * (i + 1),
       attemptCostMicros: i % 7 === 0 ? 250 : 0,
       durationMs: 500 + i * 10,
       usageEstimated: i % 8 === 0,
@@ -373,6 +375,8 @@ export function buildRequestRows(n: number): RequestRow[] {
       // specific recorded state, so the tests that need one build it explicitly.
       billed: true,
       priceSource: null,
+      // The serving provider's kind snapshot; no painted word reads it yet.
+      providerKind: 'api_key',
       priceEstimated: false,
       batchId: null,
       priceMode: null,
@@ -703,7 +707,35 @@ function okResult(synced?: number): ActionResult {
     : { ok: true, status: 'ok', message: 'catalog synced', traceId: 't', synced };
 }
 
-function fakeModel(providerId: string, n: number): ModelDto {
+/** The price the server's resolver answers for a model on a plan (stop-pricing-subscriptions D7):
+ * a `subscription` provider, or a `custom` one set to a flat-rate plan, is `included` (zero
+ * rates, never `isFree`), and a `custom` one set to `free` is its own labelled free `provider`.
+ * Any other provider has no price of its own here, so its model stays unknown (`null`). The
+ * browser tests carry the marker the real wire does, instead of a priced or unknown model on a
+ * plan. */
+export function planPriceFor(provider: ProviderDto | undefined): EffectivePrice | null {
+  const source =
+    provider?.kind === 'subscription' ||
+    (provider?.kind === 'custom' && provider.billingMode === 'flat_rate')
+      ? 'included'
+      : provider?.kind === 'custom' && provider.billingMode === 'free'
+        ? 'provider'
+        : null;
+  if (source === null) return null;
+  return {
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    isFree: source === 'provider',
+    source,
+    estimated: false,
+  };
+}
+
+function fakeModel(providerId: string, n: number, plan: EffectivePrice | null = null): ModelDto {
   return {
     id: `model-${providerId}-${String(n)}`,
     providerId,
@@ -716,7 +748,7 @@ function fakeModel(providerId: string, n: number): ModelDto {
     isFree: false,
     inputPricePer1m: null,
     outputPricePer1m: null,
-    effectivePrice: null,
+    effectivePrice: plan,
     listedPrice: null,
     variant: null,
     baseExternalModelId: null,
@@ -1231,6 +1263,10 @@ export class FakeApiClient implements ApiClient {
       autoPruneUnlisted: true,
       checkPlanUsage: true,
       termsRiskAcknowledgedAt: null,
+      // The server stores the billing choice a custom provider's create body names
+      // (stop-pricing-subscriptions D13); a body that names none leaves the field off here, as
+      // every earlier fixture has it.
+      ...(input.billingMode !== undefined ? { billingMode: input.billingMode } : {}),
       createdAt: NOW,
       ...UNRECORDED_HEALTH,
     };
@@ -1568,7 +1604,9 @@ export class FakeApiClient implements ApiClient {
     if (result.ok && (result.synced ?? 0) > 0 && this.models[id] === undefined) {
       this.models[id] =
         this.syncSeed === null
-          ? Array.from({ length: result.synced ?? 0 }, (_v, i) => fakeModel(id, i))
+          ? Array.from({ length: result.synced ?? 0 }, (_v, i) =>
+              fakeModel(id, i, planPriceFor(this.providers.find((p) => p.id === id))),
+            )
           : this.syncSeed(id);
     }
     return Promise.resolve(result);
@@ -1710,11 +1748,11 @@ export class FakeApiClient implements ApiClient {
         'the one-hour cache lifetime needs a batch entry on a provider whose batch API takes a cache lifetime (Anthropic): reserve such a model for batch first',
       );
     }
-    const unpriced = levered.find((m) => m.batchEffectivePrice === null);
-    return unpriced === undefined
+    const noBatchPrice = levered.find((m) => m.batchEffectivePrice === null);
+    return noBatchPrice === undefined
       ? null
       : refuse(
-          `the batch price of "${unpriced.displayName ?? unpriced.externalModelId}" is unknown, so its one-hour cache write cannot be priced: supply it as described in docs/batch-bridge.md under "Cache lifetime"`,
+          `the batch price of "${noBatchPrice.displayName ?? noBatchPrice.externalModelId}" is unknown, so its one-hour cache write cannot be priced: supply it as described in docs/batch-bridge.md under "Cache lifetime"`,
         );
   }
 

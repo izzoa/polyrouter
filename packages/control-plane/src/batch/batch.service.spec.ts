@@ -33,6 +33,7 @@ import { keysOf } from '../admission/admission.rules';
 import { BudgetEnforcementUnavailableError } from '../budgets/budget-service';
 import { AdapterBuildError, type AdapterBuildFailure } from '../providers/adapter-builder';
 import { ProxyMetrics } from '../observability/proxy-metrics';
+import { PricingService } from '../pricing/pricing.service';
 import { ProxyError, bridgeError } from '../proxy/proxy-errors';
 import { TEXT_ONLY_RULE } from './batch-ingress';
 import * as cacheStep from './bridge-cache-step';
@@ -720,6 +721,12 @@ interface ProviderFake {
   readonly protocol?: string;
   /** Why no adapter can be built for this provider. */
   readonly build?: AdapterBuildFailure | 'unresolvable';
+  /** The provider row's kind; `local` by default. */
+  readonly kind?: string;
+  /** The provider row's billing mode (stop-pricing-subscriptions D13); `per_token` by default. */
+  readonly billingMode?: string;
+  /** The model's own price pair, as a `custom` or `local` provider's model carries one. */
+  readonly own?: { readonly input: number; readonly output: number };
 }
 
 interface WalkRigOptions {
@@ -744,6 +751,8 @@ interface WalkRigOptions {
   /** What the hop answers instead of the new row: a value (lost, refused) or a throw. */
   readonly hopAnswer?: unknown;
   readonly hopError?: Error;
+  /** A REAL pricing service in place of the fake one, so the resolver itself prices the job. */
+  readonly pricing?: Pick<PricingService, 'resolveBatchPricing'>;
 }
 
 function walkRig(opts: WalkRigOptions) {
@@ -755,7 +764,13 @@ function walkRig(opts: WalkRigOptions) {
   const models = Object.entries(opts.providers).map(([p, spec]) =>
     spec.twin === true
       ? { ...model(`m-${p}`, `x-${p}:batch`, 'batch'), providerId: p }
-      : { ...model(`m-${p}`, `x-${p}`), providerId: p },
+      : {
+          ...model(`m-${p}`, `x-${p}`),
+          providerId: p,
+          ...(spec.own !== undefined
+            ? { inputPricePer1m: spec.own.input, outputPricePer1m: spec.own.output }
+            : {}),
+        },
   );
   if (opts.collision === true) {
     models.push({ ...model('m-collide', 'night'), providerId: Object.keys(opts.providers)[0]! });
@@ -779,7 +794,8 @@ function walkRig(opts: WalkRigOptions) {
       findById: (_p: unknown, id: string) =>
         Promise.resolve({
           id,
-          kind: 'local',
+          kind: specOf(id).kind ?? 'local',
+          billingMode: specOf(id).billingMode ?? 'per_token',
           protocol: specOf(id).protocol ?? 'openai_compatible',
           baseUrl: `http://127.0.0.1:1/${id}`,
           firstByteTimeoutMs: null,
@@ -818,7 +834,7 @@ function walkRig(opts: WalkRigOptions) {
       },
     },
   };
-  const pricing = {
+  const pricing = opts.pricing ?? {
     resolveBatchPricing: (m: { providerId: string }) => {
       const spec = specOf(m.providerId);
       return Promise.resolve({
@@ -1060,13 +1076,17 @@ describe('a job snapshots the synchronous price beside its batch rates (add-brid
 
   /** One job of each kind the shared path serves: `POST /v1/batches`, a plain `submitOne`, a
    * bridged claim and a hop. */
-  async function everyPath(entry: ProviderFake): Promise<unknown[]> {
+  async function everyPath(
+    entry: ProviderFake,
+    pricing?: WalkRigOptions['pricing'],
+  ): Promise<unknown[]> {
     const r = walkRig({
       providers: { a: entry, b: entry },
       chain: [
         ['a', 0],
         ['b', 2],
       ],
+      ...(pricing !== undefined ? { pricing } : {}),
     });
     await r.svc.submit(PRINCIPAL, AGENT, Readable.from([wire]), { setProtocol: () => undefined });
     await r.svc.submitOne(PRINCIPAL, AGENT, input({ modelField: 'night' }));
@@ -1120,6 +1140,105 @@ describe('a job snapshots the synchronous price beside its batch rates (add-brid
         (job) => (job as { reservedCeilingMicros: number }).reservedCeilingMicros,
       );
     expect(await ceilings({ sync: SYNC })).toEqual(await ceilings({}));
+  });
+
+  // stop-pricing-subscriptions task 1.7 (design D13): a `custom` provider's billing mode is the
+  // owner's statement about INTERACTIVE use. The batch path never reads it, so a flat-rate or free
+  // provider's job can never carry `included` or `provider` (the two `batch_job` CHECKs stay
+  // unwidened and would refuse the insert). The REAL pricing service prices these jobs, so the
+  // chain from the provider row to the stored columns is the whole thing under test; a custom
+  // provider has no batch seam in production, so the fake seam stands in for one on purpose.
+  describe('a flat-rate or free custom provider never puts a plan label on its job (D13)', () => {
+    const realPricing = (): Pick<PricingService, 'resolveBatchPricing'> =>
+      new PricingService(
+        { pricing: { priceAt: () => Promise.resolve(null) } } as never,
+        {} as never,
+        {} as never,
+        (() => Promise.reject(new Error('no network in a unit spec'))) as never,
+      );
+    const PLAN = ['included', 'provider'];
+    const labels = (job: unknown): unknown[] => [
+      (job as { priceSource: unknown }).priceSource,
+      (job as { syncPriceSource: unknown }).syncPriceSource,
+    ];
+
+    it.each([['flat_rate'], ['free']])(
+      'a %s provider with no price of its own: both snapshots are unknown, never a plan label',
+      async (billingMode) => {
+        const jobs = await everyPath({ kind: 'custom', billingMode }, realPricing());
+        expect(jobs).toHaveLength(4);
+        for (const job of jobs) {
+          expect(job).toMatchObject({ providerKind: 'custom' });
+          expect(labels(job)).toEqual([null, null]);
+          expect(syncOf(job)).toStrictEqual({
+            syncInputPriceSnapshot: null,
+            syncOutputPriceSnapshot: null,
+            syncCacheReadPriceSnapshot: null,
+            syncCacheWritePriceSnapshot: null,
+            syncCacheWrite1hPriceSnapshot: null,
+            syncPriceSource: null,
+          });
+        }
+      },
+    );
+
+    it.each([['flat_rate'], ['free']])(
+      'a %s provider whose model has a price of its own: the synchronous snapshot is that price, labelled model',
+      async (billingMode) => {
+        const own = { input: 2, output: 8 };
+        const jobs = await everyPath({ kind: 'custom', billingMode, own }, realPricing());
+        for (const job of jobs) {
+          // Batch mode never resolves a model-own price (the batch pair is unknown) and the
+          // synchronous one is the owner's explicit number, not the billing mode's zero.
+          expect(labels(job)).toEqual([null, 'model']);
+          expect(job).toMatchObject({ syncInputPriceSnapshot: 2, syncOutputPriceSnapshot: 8 });
+        }
+      },
+    );
+
+    it('every job of every mode is identical to the per-token one: the setting changes nothing', async () => {
+      const wire = (billingMode: string, own?: { input: number; output: number }) =>
+        everyPath(
+          { kind: 'custom', billingMode, ...(own !== undefined ? { own } : {}) },
+          realPricing(),
+        );
+      for (const own of [undefined, { input: 2, output: 8 }]) {
+        const baseline = await wire('per_token', own);
+        for (const billingMode of ['flat_rate', 'free']) {
+          const jobs = await wire(billingMode, own);
+          for (const [i, job] of jobs.entries()) {
+            const { id: _a, ...left } = job as Record<string, unknown>;
+            const { id: _b, ...right } = baseline[i] as Record<string, unknown>;
+            void _a;
+            void _b;
+            expect(left).toEqual(right);
+            expect(labels(job).some((label) => PLAN.includes(label as string))).toBe(false);
+          }
+        }
+      }
+    });
+
+    it('the service hands the pricing call the model, the base URL and the KIND only', async () => {
+      const calls: unknown[][] = [];
+      const spy: Pick<PricingService, 'resolveBatchPricing'> = {
+        resolveBatchPricing: (...args: Parameters<PricingService['resolveBatchPricing']>) => {
+          calls.push(args);
+          return Promise.resolve({ snapshot: null, syncSnapshot: null, maxOutputTokens: null });
+        },
+      };
+      await everyPath({ kind: 'custom', billingMode: 'flat_rate' }, spy);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const args of calls) {
+        // (model, providerBaseUrl, providerKind, at, listedTwin): no sixth argument, and no
+        // argument is the billing mode, so a later signature change cannot smuggle it in.
+        expect(args).toHaveLength(5);
+        expect(args[2]).toBe('custom');
+        expect(args).not.toContain('flat_rate');
+        for (const arg of args) {
+          expect(JSON.stringify(arg) ?? '').not.toContain('flat_rate');
+        }
+      }
+    });
   });
 
   it('a job insert without the synchronous fields does not compile', () => {

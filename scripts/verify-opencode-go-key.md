@@ -74,9 +74,11 @@ curl -sSN http://localhost:3001/v1/chat/completions \
 ```
 
 (Adjust the host and port to your dev stack.) Expected: a normal completion and a normal SSE
-stream ending in `[DONE]`. Check the request log row: provider kind **subscription**, cost
-shown as **notional / unknown** (OpenCode Go serves several vendors' models, so its cost is
-null and flagged by design). Record any non-2xx and the typed error.
+stream ending in `[DONE]`. Check the request log row: provider kind **subscription**, price
+source **included** and cost **0** (the Requests table's cost cell reads `included`, never
+`unknown`). OpenCode Go serves several vendors' models and no catalog row prices them, but a
+subscription's cost is a fixed zero rather than a lookup, so this holds for every model; there
+is no catalog or notional price. Record any non-2xx and the typed error.
 
 ## 6. Capped completion (decides `maxTokensSpelling`)
 

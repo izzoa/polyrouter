@@ -141,6 +141,24 @@ describe('budget reconcile + enforcement — real infra (#16)', () => {
       );
     }
   }
+  /** Rows for plan traffic recorded since subscriptions stopped being priced
+   * (stop-pricing-subscriptions): cost 0, `price_source = 'included'`, billed, and the heavy
+   * estimated token count a long request carries. `custom` is a flat-rate custom endpoint. */
+  async function seedIncluded(
+    owner: string,
+    count: number,
+    kind: 'subscription' | 'custom',
+    at: Date,
+  ): Promise<void> {
+    for (let i = 0; i < count; i++) {
+      await pool.query(
+        `INSERT INTO request_log
+          (id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens, duration_ms, status, cost, usage_estimated, price_source, provider_kind, billed, created_at)
+         VALUES ($1,$2,'default','test',900000,40000,1,'success',0,true,'included',$3,true,$4)`,
+        [randomUUID(), owner, kind, at],
+      );
+    }
+  }
   /** One billed, exactly-priced success row: the real spend a burst must not move. */
   async function seedExact(owner: string, cost: number, at: Date): Promise<void> {
     await pool.query(
@@ -386,6 +404,69 @@ describe('budget reconcile + enforcement — real infra (#16)', () => {
       // The legacy shape of the same burst still says the figure is an estimate.
       expect(alertFor(legacy)).toHaveLength(1);
       expect(alertFor(legacy)[0]!.fields).toMatchObject({ spendEstimated: 'true' });
+    });
+  });
+
+  describe('included requests (stop-pricing-subscriptions)', () => {
+    const service = (producers: NotificationProducers): BudgetService =>
+      new BudgetService(
+        new BudgetCache(port, CFG(true)),
+        counter,
+        producers,
+        METRICS,
+        reader,
+        CFG(true),
+      );
+
+    it('heavy plan traffic leaves the reconciled counter unchanged and the next request admitted', async () => {
+      const owner = await makeUser('included-burst');
+      const principal = userPrincipal(owner);
+      const now = new Date();
+      // $3 of real spend under a $3.50 block cap, then a heavy run of plan traffic (a
+      // subscription and a flat-rate custom endpoint) whose tokens would trip the cap at any
+      // API rate. Each is recorded at cost 0, so the counter must not move.
+      await seedExact(owner, 3, now);
+      await globalBudget(owner, 'block', 3.5);
+      const producers = capturingProducers();
+      await runBudgetOccurrence(reader, counter, producers, Date.now(), STALE_MS);
+      expect((await counter.read([globalKey(owner, 'month')]))[0]).toBe(3_000_000);
+
+      await seedIncluded(owner, 5, 'subscription', now);
+      await seedIncluded(owner, 5, 'custom', now);
+      await runBudgetOccurrence(reader, counter, producers, Date.now(), STALE_MS);
+
+      expect((await counter.read([globalKey(owner, 'month')]))[0]).toBe(3_000_000);
+      for (const basis of ['cash', 'notional'] as const) {
+        const spend = await reader.spendMicrosFor(
+          owner,
+          null,
+          new Date(now.getTime() - 60_000),
+          new Date(Date.now() + 60_000),
+          basis,
+        );
+        expect(spend).toMatchObject({ micros: 3_000_000, estimatedMicros: 0 });
+      }
+      expect(await service(producers).checkBlocked(principal, null)).toBeNull();
+    });
+
+    it('the alert is not flagged as estimated when its only estimates are included rows', async () => {
+      const owner = await makeUser('alert-included');
+      const now = new Date();
+      await seedExact(owner, 10, now);
+      await seedIncluded(owner, 4, 'subscription', now);
+      await seedIncluded(owner, 4, 'custom', now);
+      await globalBudget(owner, 'alert', 5);
+      const { svc, events } = capture();
+      const producers = new NotificationProducers(svc, redis, PRODUCERS_CFG);
+      await runBudgetOccurrence(reader, counter, producers, Date.now(), STALE_MS);
+
+      const alerts = events.filter(
+        (e) => e.type === 'budget_alert' && e.scope.ownerUserId === owner,
+      );
+      expect(alerts).toHaveLength(1);
+      // The producer carries `spendEstimated` only when true or unknown: absent = exact.
+      expect(alerts[0]!.fields).toMatchObject({ spent: '$10.00', threshold: '$5.00' });
+      expect(alerts[0]!.fields).not.toHaveProperty('spendEstimated');
     });
   });
 

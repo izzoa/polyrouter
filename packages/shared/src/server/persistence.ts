@@ -236,7 +236,9 @@ export interface ModelAccessor {
   ): Promise<number>;
   /** Clear all of a provider's models' user-set unit prices (owner-scoped),
    * returning the count cleared. Used when a provider's kind leaves custom/local
-   * so a stale price can't be displayed for a now-catalog-priced provider. */
+   * so a stale price is not kept for a provider that no longer takes one: an
+   * api_key provider is priced from the catalog, a subscription provider is
+   * included (stop-pricing-subscriptions). */
   clearPricingForProvider(principal: Principal, providerId: string): Promise<number>;
   /** Clear all of a provider's models' provider-listed DISPLAY estimates (`listed_*`)
    * AND their derived `variant` classification (owner-scoped), returning the count
@@ -957,6 +959,12 @@ export interface AnalyticsRange {
 export type AnalyticsBucket = 'hour' | 'day' | 'week' | 'month';
 export type AnalyticsDimension = 'model' | 'provider' | 'agent' | 'tier';
 
+/** `GET /summary` aggregates. The field NAMES are a stable public contract that did not change
+ * when subscriptions stopped being priced (stop-pricing-subscriptions D5); only the WORDS the
+ * dashboard paints for them differ, and this is the one place the mapping is written:
+ * a row with a NULL cost is rendered **unknown** (`unpricedRequests`, on the listing
+ * `unpricedAttempts`, and budget progress `unpricedRows`), and the NULL-provider-kind
+ * component (`unknownSpend`) is rendered **unclassified**. */
 export interface AnalyticsSummary {
   /** USD, both ledgers, µ$-rounded (matches budgets). */
   spend: number;
@@ -976,10 +984,19 @@ export interface AnalyticsSummary {
    * population every latency figure must exclude (a job's wall time is hours). */
   batchRequests: number;
   /** Served-request classification by served cost: 0 / >0 / null. A zero-cost request
-   * that was billed (`billed` true or NULL), so a free-model or legacy row; a
-   * `billed = false` request is counted in `notBilledRequests` instead
-   * (zero-cost-unbilled-errors). */
+   * that was billed (`billed` true or NULL) and is NOT included (below): a free model, a
+   * `local` or provider-free row, or a legacy row whose kind and source were never
+   * recorded. A `billed = false` request is counted in `notBilledRequests` instead
+   * (zero-cost-unbilled-errors), a plan row in `includedRequests`. */
   freeRequests: number;
+  /** Zero-cost requests that ran and were served by a plan: their `provider_kind` snapshot is
+   * `subscription` OR their `price_source` is `included` (a flat-rate custom endpoint), the
+   * second arm also catching a subscription row recorded at 0 before subscriptions stopped
+   * being priced. Additive beside `freeRequests`, which no longer counts them, so
+   * free + notBilled + paid + unpriced + included = requests. A NULL-cost row stays
+   * unpriced and a row with neither a kind nor a source is never inferred included
+   * (stop-pricing-subscriptions D4). */
+  includedRequests: number;
   /** Requests no provider ran (`billed = false`): pre-commit errors or cancels that
    * were never sent or were rejected. Additive beside `freeRequests`; they are inside
    * `requests`, `errorCount` and the token totals as before, and contribute $0 spend. */
@@ -988,7 +1005,9 @@ export interface AnalyticsSummary {
    * the subscription/cash split below is additive beside it. */
   paidRequests: number;
   unpricedRequests: number;
-  /** Priced requests served by a `subscription`-kind provider. */
+  /** Priced requests served by a `subscription`-kind provider: recorded BEFORE subscriptions
+   * stopped being priced (a plan row recorded since is cost 0 and adds none; it is in
+   * `includedRequests`). */
   subscriptionPricedRequests: number;
   /** Priced requests that are money owed (includes unclassified rows). */
   cashPricedRequests: number;
@@ -1002,7 +1021,13 @@ export interface AnalyticsSummary {
    * meters); these expose the partition so any basis can be reconstructed and so a
    * presentation layer can show a pure-cash figure without inferring one. */
   cashSpend: number;
+  /** The API-equivalent value of subscription rows recorded BEFORE subscriptions stopped being
+   * priced. A plan row recorded since is cost 0 and adds nothing, so this figure stops growing
+   * and is never recomputed, backfilled or zeroed at read time (invariant 4). Not part of
+   * `spend`. */
   subscriptionSpend: number;
+  /** Spend on rows with a NULL provider kind (recorded before the snapshot existed): inside
+   * `spend`, never described as cash. Rendered `unclassified`; NOT the null-cost count. */
   unknownSpend: number;
 }
 
@@ -1153,6 +1178,10 @@ export interface AutoSavingsTotals {
   /** Monetary totals are null (unknown, never $0) when zero rows were costable
    * — coverage (`rows`/`uncostedRows`) is still reported (r3-High-2). */
   rows: number;
+  /** Quality-passed rows left out of the saving because they cannot be costed: a null
+   * recorded cost, cache tokens against a basis with no cache rate, or (stop-pricing-
+   * subscriptions D9) a cheap leg served at the included state (a plan: its fee is sunk, so the
+   * true saving is unknowable), on the row or an attempt linked to it. */
   uncostedRows: number;
   netMicros: number | null;
   grossMicros: number | null;

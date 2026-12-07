@@ -275,6 +275,15 @@ export const providers = pgTable(
     // (kind-derived: local→max_tokens, else max_completion_tokens). openai_compatible
     // only; inert on other protocols. NOT NULL so the resolver never sees a fourth state.
     maxTokensSpelling: text('max_tokens_spelling').default('auto').notNull(),
+    // How a `custom` endpoint is billed (stop-pricing-subscriptions, D13): `per_token`
+    // (default, today's behaviour) | `flat_rate` (records included, cost 0) | `free`
+    // (records a labelled zero, source `provider`). Validated by the DTO, NO CHECK (the
+    // `max_tokens_spelling` precedent), and the resolver treats any other string as
+    // `per_token`. Meaningful for `kind = 'custom'` only; the service refuses any other
+    // value on another kind and resets it on a kind change away from `custom`. NOT NULL
+    // DEFAULT so a constant-default `ADD COLUMN` stays metadata-only on PostgreSQL 16.
+    // Holds no secret.
+    billingMode: text('billing_mode').default('per_token').notNull(),
     // Subscription-OAuth display/state metadata (add-subscription-oauth). NON-SECRET:
     // tokens live only inside encrypted_credentials (invariant 8). `oauth_preset` names
     // the bundled preset for an OAuth-connected provider; `credential_expires_at` mirrors
@@ -661,7 +670,11 @@ export const modelPrices = pgTable(
     batchCacheReadPricePer1m: doublePrecision('batch_cache_read_price_per_1m'),
     batchCacheWritePricePer1m: doublePrecision('batch_cache_write_price_per_1m'),
     batchCacheWrite1hPricePer1m: doublePrecision('batch_cache_write_1h_price_per_1m'),
-    source: text('source').notNull(), // bundled | refresh | manual
+    // bundled | refresh | manual. A plain text column with NO CHECK, so it would accept any value;
+    // the resolver's other labels (`included`, `provider`, `model`, `local`, `native_family`,
+    // `listed`) are never stored here: they describe how a price was reached, not a catalog row
+    // (stop-pricing-subscriptions D1: the two plan labels are synthesized, never a catalog row).
+    source: text('source').notNull(),
     validFrom: timestamp('valid_from', { withTimezone: true }).notNull(),
     createdAt: createdAt(),
   },
@@ -756,9 +769,14 @@ export const requestLogs = pgTable(
     cacheWrite1hBasis: text('cache_write_1h_basis'),
     cacheWrite1hBasisUrl: text('cache_write_1h_basis_url'),
     priceVersionId: text('price_version_id'),
-    // Snapshot provenance verbatim (add-native-price-fallback):
-    // model|local|bundled|refresh|manual|native_family; null = unpriced or predates
-    // the column. 'native_family' is the estimate marker.
+    // Snapshot provenance verbatim, one of the resolver's nine labels (`PRICE_SOURCES`):
+    // model|local|bundled|refresh|manual|native_family|listed|included|provider; null = unknown
+    // price or predates the column. 'native_family' and 'listed' are the estimate markers.
+    // `included` (stop-pricing-subscriptions) marks plan traffic, a `subscription` kind or a
+    // flat-rate `custom` provider: a KNOWN zero against zero snapshots, never an estimate;
+    // `provider` marks a `custom` provider the owner billed `free`, its own labelled zero. NO
+    // CHECK here (nor on `request_attempt` or `model_price`), so neither label needed a migration;
+    // `batch_job`'s two source CHECKs deliberately admit neither.
     priceSource: text('price_source'),
     // Which pricing rule the snapshot came from (add-batch-inference): 'sync' —
     // resolved when the request completed — or 'batch' — the job's submit-time
@@ -773,8 +791,11 @@ export const requestLogs = pgTable(
     batchId: text('batch_id'),
     // The SERVING provider's kind, snapshotted immutably (split-subscription-spend).
     // Decides whether this row's cost is money owed (`api_key`/`custom`/`local` → cash)
-    // or traffic already paid for at a flat rate (`subscription` → notional, excluded
-    // from reported spend). NULL = unknown, i.e. predates this column.
+    // or traffic already paid for at a flat rate (`subscription` → the subscription
+    // component, excluded from reported spend). A subscription row recorded since
+    // stop-pricing-subscriptions is cost 0 (`price_source = 'included'`); only rows recorded
+    // BEFORE that change carry a recorded API-equivalent value in that component.
+    // NULL = unknown, i.e. predates this column.
     //
     // Do NOT "simplify" this by joining `providers`: `provider_id` above is denormalized
     // with no FK, the provider may be deleted, and `kind` is mutable — a join would let
@@ -1034,7 +1055,9 @@ export const requestAttempts = pgTable(
     cacheWrite1hBasisUrl: text('cache_write_1h_basis_url'),
     priceVersionId: text('price_version_id'),
     // Same provenance on the attempt ledger — an estimate hiding in a superseded
-    // attempt must be discoverable (add-native-price-fallback).
+    // attempt must be discoverable (add-native-price-fallback). The same nine labels, `included` and
+    // `provider` among them, and no CHECK (stop-pricing-subscriptions): a superseded cascade leg
+    // served by a plan provider records the same labelled zero its parent row would.
     priceSource: text('price_source'),
     // Same snapshot on the attempt ledger — a superseded attempt can be served by a
     // provider of a different kind than the one that finally served the request, so each
@@ -1110,11 +1133,17 @@ export const budgets = pgTable(
     window: text('window').notNull(), // day | week | month
     action: text('action').notNull(), // alert | block
     // What this budget meters (split-subscription-spend). `cash` counts money owed
-    // (the cash + unknown components); `notional` additionally counts subscription
-    // traffic priced at the vendor's API rate — an imperfect but real proxy for a
-    // flat-rate plan's finite capacity, and the ONLY usage throttle the product has.
-    // Existing budgets are backfilled to `notional` so upgrading changes nobody's
-    // enforcement; new budgets default to `cash` at the application layer.
+    // (the cash + unknown components); `notional` additionally counts the subscription
+    // component, which now holds only the recorded API-equivalent value of rows recorded
+    // BEFORE subscriptions stopped being priced (stop-pricing-subscriptions: a plan row
+    // recorded since is cost 0 and adds nothing, so `notional` meters what `cash` meters
+    // for new traffic).
+    // `notional` is DEPRECATED. Every budget on it is converted to `cash` at boot, after its
+    // current period's cash counter is seeded (the control plane's NotionalBudgetConversion),
+    // and the API stores a write that carries it as `cash`. The enum value, this column and its
+    // DEFAULT stay unchanged so a rollback to the previous image and any old client remain
+    // valid (the column default is the backfill that once preserved existing budgets'
+    // enforcement, and no new budget is ever written onto it: the application writes `cash`).
     meteringBasis: text('metering_basis').default('notional').notNull(),
     amount: doublePrecision('amount').notNull(), // USD threshold
     notifyChannelIds: text('notify_channel_ids').default('').notNull(), // csv
@@ -1441,7 +1470,7 @@ export const batchJobs = pgTable(
     protocol: text('protocol').notNull(),
     // The serving provider's KIND at submission, snapshotted for the same reason
     // `request_log.provider_kind` is: it decides whether each settled item's cost is
-    // money owed or flat-rate notional, and settlement lands up to a day later —
+    // money owed or part of a flat-rate plan, and settlement lands up to a day later —
     // reading the provider row then would let a config change reclassify past spend
     // (invariant 4). Null = predates the column.
     providerKind: text('provider_kind'),
@@ -1478,7 +1507,9 @@ export const batchJobs = pgTable(
     // The SYNCHRONOUS price of the model at submission (add-bridge-dashboard D4), beside the
     // batch rates the job is charged at: it prices an estimate only, never a cost. NULL = the
     // synchronous price was unknown, or the row predates the columns (never backfilled). The
-    // source is the price resolver's label, recorded verbatim.
+    // source is the price resolver's label, recorded verbatim: one of the seven a batch or bridge
+    // job can carry, never `included` or `provider` (the CHECK refuses them: a subscription has no
+    // batch seam, and the billing mode is never passed on the batch path).
     syncInputPriceSnapshot: doublePrecision('sync_input_price_snapshot'),
     syncOutputPriceSnapshot: doublePrecision('sync_output_price_snapshot'),
     syncCacheReadPriceSnapshot: doublePrecision('sync_cache_read_price_snapshot'),
@@ -1598,7 +1629,10 @@ export const batchJobs = pgTable(
       'batch_job_price_pair',
       sql`(${t.inputPriceSnapshot} IS NULL) = (${t.outputPriceSnapshot} IS NULL) AND (${t.inputPriceSnapshot} IS NULL) = (${t.priceSource} IS NULL)`,
     ),
-    // Batch mode never resolves a model-own or local price (pricing-catalog).
+    // Batch mode never resolves a model-own or local price (pricing-catalog), and never `included` or
+    // `provider` (stop-pricing-subscriptions: a plan covers interactive use, not the batch API). Five
+    // values: `PriceSource` minus `included`, `provider`, `model` and `local`; pinned against the
+    // resolver's vocabulary by `batch-jobs.queries.spec.ts`.
     check(
       'batch_job_price_source_valid',
       sql`${t.priceSource} IS NULL OR ${t.priceSource} IN ('bundled', 'refresh', 'manual', 'native_family', 'listed')`,
@@ -1608,9 +1642,13 @@ export const batchJobs = pgTable(
       'batch_job_sync_price_pair',
       sql`(${t.syncInputPriceSnapshot} IS NULL) = (${t.syncOutputPriceSnapshot} IS NULL) AND (${t.syncInputPriceSnapshot} IS NULL) = (${t.syncPriceSource} IS NULL)`,
     ),
-    // Every label the price resolver can report (`PriceSource`): a synchronous price, unlike a
-    // batch one, can be the model's own or a local one. A member this list lacked would fail
-    // that submission's insert.
+    // `PriceSource` minus `included` and `provider` (stop-pricing-subscriptions): a synchronous price,
+    // unlike a batch one, can be the model's own or a local one, so this list is the batch pair's five
+    // plus `model` and `local`. It is NOT every label the resolver can report: the two plan labels
+    // are deliberately refused, because a subscription never batches and the billing mode is never
+    // passed on the batch path (the CHECKs are not widened; `batch-jobs.queries.spec.ts` pins both
+    // lists against the resolver's vocabulary, so a label added there fails until a decision is made
+    // here). A resolver label this list lacked by accident would fail that submission's insert.
     check(
       'batch_job_sync_price_source_valid',
       sql`${t.syncPriceSource} IS NULL OR ${t.syncPriceSource} IN ('bundled', 'refresh', 'manual', 'native_family', 'listed', 'model', 'local')`,

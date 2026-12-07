@@ -16,10 +16,20 @@ export function budgetMoney(micros: number): string {
 
 /** A failed progress read with no retained snapshot (adopt-figure-states D5, D6). */
 export const PROGRESS_FAILED = 'Budget progress couldn’t be loaded.';
+/** What a budget counts, in the card's scope line and its caption. Decided on the stored basis
+ * alone (stop-pricing-subscriptions D8): a cash budget counts money spent, `cash + unclassified`
+ * (the spend whose provider kind was not recorded; never `unknown`, which means a null cost);
+ * a budget still on the legacy `notional` basis, one the boot conversion has not reached, says
+ * so. `LEGACY_BASIS_NOTE` states what that basis counts. */
 export const budgetBasis = (b: BudgetDto): string =>
   b.meteringBasis === 'notional'
-    ? 'Includes subscription value at API rates'
-    : 'Money spent · cash + unknown';
+    ? 'Legacy basis · includes subscription usage recorded at API rates'
+    : 'Money spent · cash + unclassified';
+/** The sentence a legacy `notional` card carries, and a `cash` card never does: it also counts
+ * subscription usage recorded at API rates before subscriptions stopped being priced, so its
+ * total is not all cash paid, and subscription traffic served since adds nothing. */
+export const LEGACY_BASIS_NOTE =
+  'This budget also counts subscription usage recorded at API rates before subscriptions stopped being priced. Subscription traffic served since adds nothing.';
 const utc = (iso: string) => `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
 /** A snapshot's UTC hours and minutes, for the stale caption: the freshness line it sits on
  * states the reset time in UTC, so the zone is named there. */
@@ -101,6 +111,13 @@ export function BudgetProgress(props: {
       }}
       data-testid="budget-progress"
     >
+      {/* The legacy basis says what it counts in every state of the card, loading and failed
+          included: it is a fact of the budget, not of its data. */}
+      <Show when={props.budget.meteringBasis === 'notional'}>
+        <p data-testid="budget-legacy-basis" style="margin:0 0 8px;color:var(--text3)">
+          {LEGACY_BASIS_NOTE}
+        </p>
+      </Show>
       <Show
         when={usable()}
         fallback={
@@ -190,8 +207,7 @@ export function BudgetProgress(props: {
             </Show>
             <Show when={snapshot()!.provenance.unpricedRows > 0}>
               {' '}
-              {snapshot()!.provenance.unpricedRows} metered rows are unpriced; their cost is
-              unknown.
+              {snapshot()!.provenance.unpricedRows} metered rows have an unknown cost.
             </Show>
             <Show when={snapshot()!.provenance.meteredRows === 0}>
               {' '}

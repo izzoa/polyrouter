@@ -147,6 +147,7 @@ interface Member {
     tierKey: string | null;
     providerBaseUrl: string | null;
     providerKind: string;
+    providerBillingMode: string;
     providerProtocol: string;
     model: {
       externalModelId: string;
@@ -183,6 +184,7 @@ function chain(prefix: string, behaviours: readonly Behaviour[], client: AbortCo
         tierKey: prefix,
         providerBaseUrl: 'https://api.example.test/v1',
         providerKind: 'api_key',
+        providerBillingMode: 'per_token',
         providerProtocol: 'openai_compatible',
         model: {
           externalModelId: model,

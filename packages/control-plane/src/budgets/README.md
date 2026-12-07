@@ -7,10 +7,47 @@ includes earlier recorded spend in that period. The accent line stops at the
 snapshot; its neutral dashed ceiling extends to reset. An overage expands the
 vertical scale and can exceed 100%.
 
-`cash` includes cash and unknown provider-kind snapshots; `notional` also includes
-subscription usage valued at API prices. Neither basis recomputes historical cost.
-Estimated usage/pricing, unclassified spend, and unpriced metered activity remain
-visible even when a monetary total is zero. Unavailable data has no fabricated zero
+## What a budget counts
+
+A budget meters **money spent**: the `cash` basis, which includes cash and unknown
+provider-kind snapshots. **No budget is a subscription throttle.** Traffic served by a
+subscription-kind provider records cost 0 (price source `included`), so it adds nothing
+to any budget, whatever its tokens, and a plan's usage windows are display data only (the
+provider's own quota still applies).
+
+`notional`, the older basis that also counted subscription usage valued at API prices, is
+**deprecated and converted**:
+
+- **On boot** `NotionalBudgetConversion` converts every budget still metering `notional`,
+  disabled ones included, to `cash`, after seeding that budget's current-period `cash`
+  counter with the complete cash total (the basis-change rule: reconcile onto the new key
+  before the change takes effect, so no budget is read as zero spend). It runs from
+  `onApplicationBootstrap`, so it completes before the server listens, and the scheduler's
+  first reconcile waits for it. It is idempotent and safe across concurrent boots (the
+  switch is a conditional `UPDATE`). It goes through `BUDGET_CONVERSION_PORT`, a narrow
+  cross-owner port beside the scheduler's reader and used by nothing else; every request
+  handler stays owner-scoped.
+- **A failed seed fails safe, per budget.** If Redis is unavailable or one budget's seed
+  fails, that budget stays `notional` (it still enforces what it meters, so a `block`
+  budget is never opened by a failed conversion), a warning names the budget id only,
+  boot is not failed, and the next boot retries.
+- **What changes for an owner.** A `block` budget that was held by pre-upgrade subscription
+  value stops being blocked (its cash total is lower), and an `alert` budget that watched
+  subscription use never fires on it again. Block and alert dedupe markers are keyed by
+  budget and period only, so converting re-fires nothing.
+- **The API** still accepts `meteringBasis: "notional"` (deprecated) but stores any write
+  that carries it as `cash`, through the same seeded basis change. An update that omits the
+  basis leaves a legacy budget as stored. The enum value, the column and its
+  `DEFAULT 'notional'` are unchanged, so a rollback to the previous image and any old client
+  stay valid; removing them is a later change. A budget still on `notional` says in its
+  alert and block notices that it also counts subscription usage recorded at API rates
+  before subscriptions stopped being priced; a `cash` budget never does.
+
+Neither basis recomputes historical cost: a subscription row recorded before the upgrade
+keeps its API-equivalent cost, and a `notional` budget meters it until it is converted.
+Estimated usage/pricing, unclassified spend, and metered rows with an unknown cost remain
+visible even when a monetary total is zero (an included, cost-0 plan row raises none of
+them). Unavailable data has no fabricated zero
 balance, and a failed same-period refresh retains its original timestamp. Data older
 than 45 seconds is stale; expired-period balances disappear while awaiting refresh.
 Create, edit and delete remain usable while progress is unavailable.

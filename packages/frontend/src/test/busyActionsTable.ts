@@ -332,6 +332,11 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the Terms-risk notice’s × glyph (add-dismissible-terms-risk): the progressive label is its accessible name; a success removes the notice, and focus goes to the card’s Test',
   },
   {
+    key: 'pages/Providers.tsx app.setProviderBilling',
+    cls: 'not-a-button',
+    why: 'the Billing select on a custom provider’s card saves on change (stop-pricing-subscriptions D13): a select, natively disabled while its request is in flight with focus handed back (createBusy), and a refusal puts the stored mode back',
+  },
+  {
     key: 'pages/Providers.tsx app.removeUnlistedModel#1',
     cls: 'destructive',
     why: 'Remove on an unlisted model: the store counts its impact, then opens the shared confirmation, whose commit is busy',

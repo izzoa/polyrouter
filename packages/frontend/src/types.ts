@@ -1,5 +1,6 @@
 import type { HarnessType } from '@polyrouter/shared';
 import type {
+  ApiBillingMode,
   BudgetAction,
   BudgetScope,
   BudgetWindow,
@@ -67,6 +68,9 @@ export interface Provider {
   baseUrl: string | null;
   status: ProviderStatus;
   hasCredential: boolean;
+  /** How a `custom` provider is billed (stop-pricing-subscriptions D13); `per_token` for every
+   * other kind. Decided by the server, never inferred here. */
+  billingMode: ApiBillingMode;
   /** Subscription-OAuth state (non-secret): the connected preset, the token's display
    * expiry, and the durable 'reauthorize_required' condition. */
   oauthPreset: string | null;
@@ -156,6 +160,10 @@ export interface ProviderForm {
    * inherit the instance default (shown as the field placeholder). */
   firstByteTimeoutS: string;
   idleTimeoutS: string;
+  /** How a `custom` provider is billed (stop-pricing-subscriptions D13). Absent (onboarding's
+   * form carries none) reads `per_token`; the create body names it only for a `custom` kind
+   * and only when it is not `per_token`. */
+  billingMode?: ApiBillingMode;
 }
 
 /** The create/edit budget form (#20 Limits page). `id` null = create. `amount`
@@ -170,9 +178,15 @@ export interface BudgetForm {
   agentId: string;
   window: BudgetWindow;
   action: BudgetAction;
-  /** What the budget meters: `cash` (money owed) or `notional` (also counts prepaid
-   * subscription usage at API rates). */
+  /** What the budget meters as the owner has it picked: `cash` (money owed), or the
+   * DEPRECATED `notional` (also counts subscription usage recorded at API rates before
+   * subscriptions stopped being priced), which only a budget the server's boot conversion has
+   * not reached yet still carries (stop-pricing-subscriptions D8). */
   meteringBasis: MeteringBasis;
+  /** The basis the budget was loaded with (`cash` for a new one). `meteringBasis` is sent on
+   * save only when it differs from this, so an unrelated edit of a legacy budget never
+   * converts it silently (`data/budgetForm.ts`). */
+  loadedBasis: MeteringBasis;
   amount: string;
   notifyChannelIds: string[];
   enabled: boolean;

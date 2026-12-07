@@ -173,6 +173,19 @@ function openaiJson(res: ServerResponse, model: string): void {
   );
 }
 
+/** `*cached*` (stop-pricing-subscriptions task 1.5) → an Anthropic usage that carries cache reads and
+ * writes with the 1-hour split (4000 read; 248 written, 100 of them 1-hour), the shape under which a
+ * plan row must cost 0 and never NULL. Every other model reports the plain pair. */
+function anthropicCacheUsage(model: string): Record<string, unknown> {
+  return model.includes('cached')
+    ? {
+        cache_read_input_tokens: 4000,
+        cache_creation_input_tokens: 248,
+        cache_creation: { ephemeral_5m_input_tokens: 148, ephemeral_1h_input_tokens: 100 },
+      }
+    : {};
+}
+
 function anthropicJson(res: ServerResponse, model: string): void {
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(
@@ -183,7 +196,7 @@ function anthropicJson(res: ServerResponse, model: string): void {
       model,
       content: [{ type: 'text', text: 'Hello from stub' }],
       stop_reason: 'end_turn',
-      usage: { input_tokens: 3, output_tokens: 2 },
+      usage: { input_tokens: 3, output_tokens: 2, ...anthropicCacheUsage(model) },
     }),
   );
 }
@@ -207,7 +220,7 @@ function anthropicStream(res: ServerResponse, model: string): void {
       model,
       content: [],
       stop_reason: null,
-      usage: { input_tokens: 3, output_tokens: 0 },
+      usage: { input_tokens: 3, output_tokens: 0, ...anthropicCacheUsage(model) },
     },
   });
   frame('content_block_start', {

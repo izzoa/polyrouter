@@ -947,12 +947,21 @@ ids, the models come from the provider's own listing, and Test is that listing.
   connect it, or later in Edit (off by default either way; it warns and asks you to confirm,
   and likely violates the provider's terms). If a region only
   works with imitation, its list entry and detail say so and the preset is rated high risk.
-- **Cost.** Subscription rows are counted as notional spend, never cash. Z.ai (international)
-  and MiniMax (international) map to the bundled price catalog, so a model the catalog prices
-  records a catalog-based notional cost; any other model falls back to a marked listed-price
-  estimate, or to unknown cost. OpenCode Go, Kimi and the China hosts have no catalog
-  mapping, so their cost is recorded as unknown and flagged, never guessed (unless the
-  provider's own listing carried a price, in which case a marked estimate is recorded).
+- **Cost.** A plan is a flat fee, so polyrouter does not price its requests. Every request
+  served by a subscription provider (these four plans, Claude and ChatGPT, and **Other
+  subscription**) is recorded at **cost 0** against zero unit prices, labelled `included`,
+  whatever the model, the host or the cache use. It is never priced from the bundled catalog
+  or a listed price, never an API-equivalent figure and never an unknown cost, and it adds
+  nothing to cash spend or cash budgets. It reads as the bare word `included` in the Requests
+  table, the request inspector and the Providers card, and the API-equivalent value of plan use
+  is no longer recorded for new rows (a "what is my plan worth" figure is a separate
+  follow-up that does not exist yet). Requests recorded **before** you upgraded keep their
+  API-rate cost and price source, are never recomputed, and still count in `subscriptionSpend`
+  on the API. **A key pasted into "Other subscription" records 0 whatever it actually
+  bills**, so a metered key mislabelled as a subscription understates your spend: use an
+  API-key provider for anything billed per token. Subscription use has no budget either: a
+  cash budget never counts it, and the plan-usage windows ([below](#plan-usage-on-the-card))
+  are display only.
 - **Every plan is listed, and none has had a live run yet.** All four presets and their
   regions are offered on every install. Their pinned endpoints follow each provider's
   documentation, but some details (a listing path, a token-cap field, the China hosts) have not
@@ -1105,8 +1114,10 @@ no usage line, no chart and offer no refresh.
 - **"Now billing extra usage."** When a reply says the plan has spilled into paid overflow
   (Claude usage credits, OpenCode Go's balance) the line says so; for ChatGPT, where this is an
   inference from a full window and credits on the account, it says credits _may_ be in use. The
-  billing state comes from replies only; a usage read never changes it. That spend is not metered
-  by your cash budgets.
+  billing state comes from replies only; a usage read never changes it. A request served while
+  the plan overflows is still recorded at cost 0 and `included`, so that overflow cash is not
+  in your reported spend, not metered by your cash budgets and not in the weekly spend summary:
+  polyrouter does not record it, and the provider's own billing is where it shows.
 - **Rotating a key or reconnecting starts from unknown.** Changing the credential, or reconnecting
   an OAuth provider, discards its snapshot (the new credential may belong to another account) and
   ignores any read still in flight from the old one. The refresh cooldown is kept, so re-sending
@@ -1122,6 +1133,38 @@ no usage line, no chart and offer no refresh.
 - **Z.ai's terms.** Z.ai's terms forbid aggregate and proxy use without a separate written
   agreement. The usage read is a single account-level `GET`, on a press or about every 15 minutes,
   and the high-risk acknowledgement that Connect asks for still applies.
+
+### Custom endpoints and billing
+
+A **Custom endpoint** is an OpenAI- or Anthropic-compatible endpoint you add yourself. Its models
+are priced one of three ways, chosen once on the provider (the **Billing** control on its card
+and **Edit** form, or `billingMode` on `POST /api/providers` and `PATCH /api/providers/:id`) and
+applied to **every** model it has, including a model a later sync adds, with no per-model action:
+
+| Billing                 | Choose it when                                                                      | What a request records                                                                                       | Reads as                |
+| ----------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------- |
+| **Per token** (default) | The endpoint bills per token                                                        | As before: the model's own price if you set one, else the catalog price, else an estimate or an unknown cost | Its price, or `unknown` |
+| **Flat-rate plan**      | The endpoint sells a flat-rate token plan, a fixed fee that does not bill per token | Cost 0 against zero unit prices, price source `included`; never priced from the catalog                      | `included`              |
+| **Free**                | The endpoint charges nothing                                                        | Cost 0 against a labelled zero, price source `provider`                                                      | `$0 free`               |
+
+- **A flat-rate custom plan reads `included`, a free one reads `$0 free`.** They are different
+  statements, so `GET /api/models?isFree=true` matches the free provider's models and not the
+  flat-rate one's.
+- **A model's own price still wins.** A model with a price you saved or its **Free** tick keeps it
+  under every setting, records price source `model`, and says so on its row. The Free tick and
+  **Save price** stay for per-model exceptions.
+- **Choose Flat-rate plan only if your plan does not bill per token.** A metered endpoint marked
+  flat-rate records 0 and understates your spend. The setting defaults to Per token, so nothing
+  changes for an existing provider until you choose.
+- **It applies from the moment you save it.** The mode is read when a request is dispatched, and
+  a row already recorded keeps its price snapshot and cost. Setting a provider back to Per token
+  restores each model's price state as if the mode had never been set, because no model row is
+  rewritten by a change of mode.
+- **Synchronous requests only.** Batch jobs (`/v1/batches` and a bridged tier) are priced as
+  before: they never read the billing setting and never record `included` or `provider`.
+- **Custom endpoints only.** The API refuses a billing mode other than `per_token` on any other
+  kind (`422`), and changing a provider's kind away from Custom resets it to Per token in the
+  same save.
 
 ### Model lists stay current
 

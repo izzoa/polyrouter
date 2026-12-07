@@ -1,4 +1,5 @@
-import { totalCostMicros, type RequestRow } from './api';
+import { totalCostMicros, type EffectivePrice, type RequestRow } from './api';
+import { fmtUsd } from './format';
 
 /** The figure-state vocabulary (adopt-figure-states design D1, D2, D4, D8; DESIGN.md
  * Components → Figures and their states).
@@ -23,10 +24,15 @@ export const NOT_BILLED = '$0 · not billed';
 export const NOT_BILLED_LABEL = NOT_BILLED;
 /** A zero-priced figure. `free` is its green word; the `$0` keeps the slot's ink. */
 export const FREE = '$0 free';
-/** An unknown price or cost. A bare word: never a dash, never `$0.00`. */
-export const UNPRICED = 'unpriced';
-/** An unknown measurement, such as a null signal-quality score. */
+/** An unknown price, cost or measurement: a bare word, never a dash, never `$0.00`. One word
+ * for all three since stop-pricing-subscriptions (D5): a null cost, a model with no price and a
+ * null signal-quality score each read `unknown`. The retired spelling `unpriced` is guarded
+ * out of every painted text (`figureStrings.test.ts`). */
 export const UNKNOWN = 'unknown';
+/** Traffic included with a plan: a subscription provider's, or a flat-rate custom endpoint's
+ * (stop-pricing-subscriptions D6). A bare word in Ink 2, never green (green is `free`'s), never
+ * with a `$0` (so it is not a sibling of `$0 free`), never `· est.`. */
+export const INCLUDED = 'included';
 /** A ratio whose denominator is zero. Never `0%`, `NaN%` or a dash. */
 export const NOT_APPLICABLE = 'not applicable';
 /** The only meaning of a lone dash in a figure slot: work still in flight. */
@@ -57,14 +63,18 @@ const NOT_BILLED_HALVES = ['$0 ·', 'not billed'] as const;
 
 /** How a part of a figure is coloured. `slot` has no colour of its own and inherits the
  * slot's ink (an amount, the `$0` before `free`); `green` is the `free` word; `ink3` the
- * estimate markers and `unpriced`; `ink2` both halves of `$0 · not billed`. Colour only
- * repeats the words: every state is named in the text. */
+ * estimate markers and `unknown`; `ink2` both halves of `$0 · not billed` and the word
+ * `included`. Colour only repeats the words: every state is named in the text. */
 export type FigureTone = 'slot' | 'ink2' | 'ink3' | 'green';
 
 /** One no-wrap unit of a figure. A figure wraps only between its parts. */
 export interface FigurePart {
   readonly text: string;
   readonly tone: FigureTone;
+  /** What assistive technology reads in place of `text` when the visible words are too terse
+   * to stand alone (`· 4 unknown` reads "4 requests with an unknown cost"). Never painted, and
+   * never part of the figure's string form (`partsText` joins `text`). */
+  readonly assistive?: string;
 }
 
 /** A figure's string form: its parts' texts joined by single spaces. Plain-text sinks (a
@@ -170,12 +180,21 @@ export function microsOfUsd(usd: number): number {
 
 /* ---- aggregate disclosures (design D3, D11) --------------------------------------- */
 
-/** A partly priced aggregate's qualifier, `· 4 unpriced`, in Ink 3, from the count of
- * unpriced components its aggregation reports. No parts at zero: a fully priced sum carries
- * no qualifier. It follows the figure outside the Display role, so the Display figure's text
- * stays the amount alone. */
-export function unpricedCountParts(count: number): readonly FigurePart[] {
-  return count > 0 ? [toned(`· ${String(count)} ${UNPRICED}`, 'ink3')] : [];
+/** A partly priced aggregate's qualifier, `· 4 unknown`, in Ink 3, from the count of
+ * components with an unknown cost that its aggregation reports (the wire field is still
+ * `unpricedRequests`; the word it paints is `unknown`, stop-pricing-subscriptions D5). No parts
+ * at zero: a fully priced sum carries no qualifier. It follows the figure outside the Display
+ * role, so the Display figure's text stays the amount alone. The words are terse, so assistive
+ * technology reads the expansion, `4 requests with an unknown cost`. */
+export function unknownCountParts(count: number): readonly FigurePart[] {
+  if (count <= 0) return [];
+  return [
+    {
+      text: `· ${String(count)} ${UNKNOWN}`,
+      tone: 'ink3',
+      assistive: `${String(count)} ${count === 1 ? 'request' : 'requests'} with an unknown cost`,
+    },
+  ];
 }
 
 /** An aggregate's estimated-usage disclosure, `12 requests with estimated usage`, or null at
@@ -202,13 +221,16 @@ export type CostStateRow = Pick<
   | 'inputPriceSnapshot'
   | 'outputPriceSnapshot'
   | 'priceEstimated'
+  | 'providerKind'
+  | 'priceSource'
 >;
 
 /** What a request's cost reads as. `free` and `amount` carry `priceEstimated`, so a zero
  * price taken from `listed` or `native_family` still reads as an estimate. */
 export type RequestCostState =
   | { readonly kind: 'not-billed' }
-  | { readonly kind: 'unpriced' }
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'included' }
   | { readonly kind: 'free'; readonly priceEstimated: boolean }
   | {
       readonly kind: 'amount';
@@ -217,20 +239,45 @@ export type RequestCostState =
       readonly priceEstimated: boolean;
     };
 
+/** Whether a row is plan traffic that reads `included` (stop-pricing-subscriptions D4): billed
+ * (`billed` is not `false`; a legacy `null` reads as billed as recorded), a cost of exactly
+ * zero with no attempt cost, and its provider-kind SNAPSHOT is `subscription` or its recorded
+ * price source is `included`. The kind arm catches a subscription row recorded before the
+ * change at zero; the source arm a flat-rate custom endpoint, whose kind is `custom`.
+ *
+ * Never a zero price snapshot alone (a `$0 free` row carries that too), never a looked-up
+ * provider kind (a row's kind is the one recorded with it), and never a row whose kind and
+ * source were not recorded (`null` on both). The server's `includedRequests` aggregate decides
+ * the same way over the same columns (`cost-sql.ts`). */
+export function isIncludedRow(
+  row: Pick<CostStateRow, 'billed' | 'cost' | 'attemptCostMicros' | 'providerKind' | 'priceSource'>,
+): boolean {
+  return (
+    row.billed !== false &&
+    row.cost === 0 &&
+    row.attemptCostMicros === 0 &&
+    (row.providerKind === 'subscription' || row.priceSource === 'included')
+  );
+}
+
 /** Resolves a request's cost state, in this order:
  * 1. `not-billed`: `billed === false` and no attempt-ledger cost. A cascade whose
  *    superseded cheap call cost real money keeps its normal total.
- * 2. `unpriced`: the served cost is null, whatever the attempt cost. A single request's
- *    total is not an aggregate, so it is never a priced sum with a `· 1 unpriced` qualifier.
- * 3. `free`: a zero cost, zero input and output price snapshots, and no attempt cost.
- * 4. `amount`: everything else, at four decimals. A zero cost with non-zero prices (no
+ * 2. `unknown`: the served cost is null, whatever the attempt cost. A single request's
+ *    total is not an aggregate, so it is never a priced sum with a `· 1 unknown` qualifier.
+ * 3. `included`: plan traffic recorded at zero (`isIncludedRow`). A positive attempt cost
+ *    makes the total an amount, so a superseded cascade attempt on a plan reads its cost.
+ * 4. `free`: a zero cost, zero input and output price snapshots, and no attempt cost.
+ * 5. `amount`: everything else, at four decimals. A zero cost with non-zero prices (no
  *    tokens consumed) is a measured `$0.0000`, and a legacy row with null snapshots cannot
- *    prove its model was free, so it reads the same.
+ *    prove its model was free, so it reads the same. A subscription row recorded before the
+ *    change at an API-equivalent cost keeps its amount, plainly.
  *
  * The table's cost cell and the inspector's total both render this, so they cannot drift. */
 export function requestCostState(row: CostStateRow): RequestCostState {
   if (row.billed === false && row.attemptCostMicros === 0) return { kind: 'not-billed' };
-  if (row.cost === null) return { kind: 'unpriced' };
+  if (row.cost === null) return { kind: 'unknown' };
+  if (isIncludedRow(row)) return { kind: 'included' };
   if (
     row.cost === 0 &&
     row.inputPriceSnapshot === 0 &&
@@ -248,15 +295,18 @@ export function requestCostState(row: CostStateRow): RequestCostState {
   };
 }
 
-/** A cost state's parts: `$0 · not billed` in Ink 2 throughout, `unpriced` in Ink 3,
- * `$0 free` with only `free` green, and an amount in the slot's ink, each followed by an
- * Ink 3 `· est.` when its price was estimated. `$0 · not billed` never carries `· est.`. */
+/** A cost state's parts: `$0 · not billed` in Ink 2 throughout, `unknown` in Ink 3, the bare
+ * word `included` in Ink 2, `$0 free` with only `free` green, and an amount in the slot's ink,
+ * each followed by an Ink 3 `· est.` when its price was estimated. `$0 · not billed` and
+ * `included` never carry `· est.`, and `included` never carries a `$0`. */
 export function costParts(state: RequestCostState): readonly FigurePart[] {
   switch (state.kind) {
     case 'not-billed':
       return NOT_BILLED_HALVES.map((t) => toned(t, 'ink2'));
-    case 'unpriced':
-      return [toned(UNPRICED, 'ink3')];
+    case 'unknown':
+      return [toned(UNKNOWN, 'ink3')];
+    case 'included':
+      return [toned(INCLUDED, 'ink2')];
     case 'free':
       return priceLabelParts({ kind: 'free', estimated: state.priceEstimated });
     case 'amount':
@@ -280,17 +330,20 @@ export function isEstimateSource(source: string | null): boolean {
 /** A price label: a unit price, the chain editor's and picker's model price, a Providers
  * price line. `priced` carries its already-formatted text (`$0.1 / 1M`). */
 export type PriceLabel =
-  | { readonly kind: 'unpriced' }
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'included' }
   | { readonly kind: 'free'; readonly estimated: boolean }
   | { readonly kind: 'priced'; readonly text: string; readonly estimated: boolean };
 
-/** A price label's parts: `unpriced` in Ink 3, or `$0 free` (only `free` green) or the
- * priced text in the slot's ink, followed by an Ink 3 `· est.` when the price was
- * estimated. `free` is never a whole label on its own. */
+/** A price label's parts: `unknown` in Ink 3, the bare word `included` in Ink 2 (no `$0`, no
+ * `· est.`), or `$0 free` (only `free` green) or the priced text in the slot's ink, followed by
+ * an Ink 3 `· est.` when the price was estimated. `free` is never a whole label on its own. */
 export function priceLabelParts(label: PriceLabel): readonly FigurePart[] {
   switch (label.kind) {
-    case 'unpriced':
-      return [toned(UNPRICED, 'ink3')];
+    case 'unknown':
+      return [toned(UNKNOWN, 'ink3')];
+    case 'included':
+      return [toned(INCLUDED, 'ink2')];
     case 'free':
       return withEstimate([toned(FREE_AMOUNT, 'slot'), toned(FREE_WORD, 'green')], label.estimated);
     case 'priced':
@@ -301,6 +354,26 @@ export function priceLabelParts(label: PriceLabel): readonly FigurePart[] {
 /** A price label's string form, for plain-text sinks such as a native `<option>`. */
 export function priceLabelText(label: PriceLabel): string {
   return partsText(priceLabelParts(label));
+}
+
+/** A model's resolved price (`GET /api/models`' `effectivePrice` or `batchEffectivePrice`) as a
+ * price label: the one rule the Providers price line, the chain editor and the picker share
+ * (stop-pricing-subscriptions D7).
+ *
+ * The label comes from the SERVER's explicit `source`, never from an inference: `included` (a
+ * plan model, a subscription provider's or a flat-rate custom one's) reads `included`, decided
+ * BEFORE `isFree` because its zero is not a free one; `provider` (a model of a custom provider
+ * the owner billed free) reads `$0 free`; an absent price reads `unknown`. A missing price is
+ * never `included`, and no provider kind is looked up here. */
+export function effectivePriceLabel(ep: EffectivePrice | null | undefined): PriceLabel {
+  if (ep === null || ep === undefined) return { kind: 'unknown' };
+  if (ep.source === 'included') return { kind: 'included' };
+  if (ep.source === 'provider' || ep.isFree) return { kind: 'free', estimated: ep.estimated };
+  return {
+    kind: 'priced',
+    text: `${fmtUsd(ep.inputPricePer1m)} / ${fmtUsd(ep.outputPricePer1m)} per 1M`,
+    estimated: ep.estimated,
+  };
 }
 
 /* ---- shares, durations and token counts (design D5, D8) --------------------------- */

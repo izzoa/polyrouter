@@ -7,11 +7,12 @@
  * screen in those tones. */
 import { BRIDGE_ESTIMATE_PRICE_SOURCES } from '@polyrouter/shared';
 import { describe, expect, it } from 'vitest';
-import type { RequestRow } from './api';
+import type { EffectivePrice, RequestRow } from './api';
 import {
   ceilingMoney,
   costParts,
   costText,
+  effectivePriceLabel,
   EST,
   EST_USAGE,
   EST_USAGE_PARTS,
@@ -19,7 +20,9 @@ import {
   FREE,
   fmtLatency,
   fmtTokensCompact,
+  INCLUDED,
   isEstimateSource,
+  isIncludedRow,
   money,
   NOT_APPLICABLE,
   NOT_BILLED,
@@ -32,7 +35,7 @@ import {
   RESERVED_LABEL,
   share,
   UNKNOWN,
-  UNPRICED,
+  unknownCountParts,
   type CostStateRow,
   type FigurePart,
   type PriceLabel,
@@ -45,8 +48,8 @@ describe('the contract strings', () => {
     expect(EST_USAGE).toBe('· est. usage');
     expect(NOT_BILLED).toBe('$0 · not billed');
     expect(FREE).toBe('$0 free');
-    expect(UNPRICED).toBe('unpriced');
     expect(UNKNOWN).toBe('unknown');
+    expect(INCLUDED).toBe('included');
     expect(NOT_APPLICABLE).toBe('not applicable');
     expect(PENDING).toBe('—');
     expect(RESERVED_LABEL).toBe('reserved, not spent');
@@ -190,6 +193,8 @@ const BASE: CostStateRow = {
   inputPriceSnapshot: 1.5,
   outputPriceSnapshot: 6,
   priceEstimated: false,
+  providerKind: 'api_key',
+  priceSource: 'bundled',
 };
 
 /** The precedence fixtures the task names, plus the amounts the spec strings need. */
@@ -217,8 +222,8 @@ const CASES: readonly {
   {
     name: 'a null cost with attempt cost',
     row: { ...BASE, cost: null, attemptCostMicros: 250, priceEstimated: true },
-    state: { kind: 'unpriced' },
-    text: 'unpriced',
+    state: { kind: 'unknown' },
+    text: 'unknown',
     tones: ['ink3'],
   },
   {
@@ -275,6 +280,166 @@ const CASES: readonly {
     text: '$0.0042 · est.',
     tones: ['slot', 'ink3'],
   },
+  // stop-pricing-subscriptions D4, D6: the included state and the rows around it.
+  {
+    name: 'a subscription request recorded at zero (included source, zero snapshots)',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'subscription',
+      priceSource: 'included',
+    },
+    state: { kind: 'included' },
+    text: 'included',
+    tones: ['ink2'],
+  },
+  {
+    name: 'a flat-rate custom request recorded at zero (kind custom, included source)',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'custom',
+      priceSource: 'included',
+    },
+    state: { kind: 'included' },
+    text: 'included',
+    tones: ['ink2'],
+  },
+  {
+    name: 'a zero-cost subscription row recorded before the change (catalog source, non-zero snapshots)',
+    row: { ...BASE, cost: 0, providerKind: 'subscription', priceSource: 'bundled' },
+    state: { kind: 'included' },
+    text: 'included',
+    tones: ['ink2'],
+  },
+  {
+    name: 'an included row carries no estimate marker even when the rolled-up flag is set',
+    row: {
+      ...BASE,
+      cost: 0,
+      providerKind: 'subscription',
+      priceSource: 'included',
+      priceEstimated: true,
+    },
+    state: { kind: 'included' },
+    text: 'included',
+    tones: ['ink2'],
+  },
+  {
+    name: 'an included row with a positive attempt cost reads the amount',
+    row: {
+      ...BASE,
+      cost: 0,
+      providerKind: 'subscription',
+      priceSource: 'included',
+      attemptCostMicros: 3_100,
+    },
+    state: { kind: 'amount', micros: 3_100, text: '$0.0031', priceEstimated: false },
+    text: '$0.0031',
+    tones: ['slot'],
+  },
+  {
+    name: 'a subscription row recorded before the change at an API-equivalent amount keeps its amount',
+    row: { ...BASE, cost: 0.0042, providerKind: 'subscription', priceSource: 'bundled' },
+    state: { kind: 'amount', micros: 4_200, text: '$0.0042', priceEstimated: false },
+    text: '$0.0042',
+    tones: ['slot'],
+  },
+  {
+    name: 'a subscription row with a null cost still reads unknown',
+    row: { ...BASE, cost: null, providerKind: 'subscription', priceSource: 'included' },
+    state: { kind: 'unknown' },
+    text: 'unknown',
+    tones: ['ink3'],
+  },
+  {
+    name: 'a not-billed subscription row reads not billed, never included',
+    row: { ...BASE, billed: false, cost: 0, providerKind: 'subscription', priceSource: 'included' },
+    state: { kind: 'not-billed' },
+    text: '$0 · not billed',
+    tones: ['ink2', 'ink2'],
+  },
+  {
+    name: 'a billed-null legacy subscription row at zero reads included',
+    row: { ...BASE, billed: null, cost: 0, providerKind: 'subscription', priceSource: null },
+    state: { kind: 'included' },
+    text: 'included',
+    tones: ['ink2'],
+  },
+  {
+    name: 'a provider-free request (custom kind, `provider` source, zero snapshots) reads free',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'custom',
+      priceSource: 'provider',
+    },
+    state: { kind: 'free', priceEstimated: false },
+    text: '$0 free',
+    tones: ['slot', 'green'],
+  },
+  {
+    name: 'a zero model price on a flat-rate endpoint (`model` source) reads free, not included',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'custom',
+      priceSource: 'model',
+    },
+    state: { kind: 'free', priceEstimated: false },
+    text: '$0 free',
+    tones: ['slot', 'green'],
+  },
+  {
+    name: 'a zero-cost row with neither kind nor source recorded is never included (free by its snapshots)',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: null,
+      priceSource: null,
+    },
+    state: { kind: 'free', priceEstimated: false },
+    text: '$0 free',
+    tones: ['slot', 'green'],
+  },
+  {
+    name: 'a zero-cost row with neither kind nor source and no snapshots is a measured zero, never included',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: null,
+      outputPriceSnapshot: null,
+      providerKind: null,
+      priceSource: null,
+    },
+    state: { kind: 'amount', micros: 0, text: '$0.0000', priceEstimated: false },
+    text: '$0.0000',
+    tones: ['slot'],
+  },
+  {
+    name: 'a free-model request on an api_key provider reads free beside a plan row',
+    row: {
+      ...BASE,
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'api_key',
+      priceSource: 'local',
+    },
+    state: { kind: 'free', priceEstimated: false },
+    text: '$0 free',
+    tones: ['slot', 'green'],
+  },
 ];
 
 describe('the request cost state (design D4)', () => {
@@ -283,7 +448,7 @@ describe('the request cost state (design D4)', () => {
     expect(costText(requestCostState(row))).toBe(text);
   });
 
-  it('resolves not-billed, then unpriced, then free, then amount', () => {
+  it('resolves not-billed, then unknown, then included, then free, then amount', () => {
     // Every condition at once: not-billed wins.
     const all: CostStateRow = {
       billed: false,
@@ -292,16 +457,24 @@ describe('the request cost state (design D4)', () => {
       inputPriceSnapshot: 0,
       outputPriceSnapshot: 0,
       priceEstimated: true,
+      providerKind: 'subscription',
+      priceSource: 'included',
     };
     expect(requestCostState(all).kind).toBe('not-billed');
-    // Billed, null cost: unpriced beats free's zero snapshots.
-    expect(requestCostState({ ...all, billed: true, cost: null }).kind).toBe('unpriced');
+    // Billed, null cost: unknown beats included's kind and source and free's zero snapshots.
+    expect(requestCostState({ ...all, billed: true, cost: null }).kind).toBe('unknown');
+    // Billed, cost 0, the plan's kind and source: included beats free's zero snapshots.
+    expect(requestCostState({ ...all, billed: true }).kind).toBe('included');
+    // Without the plan's kind and source, the same zero snapshots read free.
+    const unplanned: CostStateRow = { ...all, providerKind: 'api_key', priceSource: 'bundled' };
+    expect(requestCostState({ ...unplanned, billed: true }).kind).toBe('free');
     // Legacy `billed = null` reads as billed as recorded.
-    expect(requestCostState({ ...all, billed: null }).kind).toBe('free');
+    expect(requestCostState({ ...unplanned, billed: null }).kind).toBe('free');
+    expect(requestCostState({ ...all, billed: null }).kind).toBe('included');
     // A legacy row with null snapshots cannot prove it was free: a measured zero.
     expect(
       requestCostState({
-        ...all,
+        ...unplanned,
         billed: true,
         inputPriceSnapshot: null,
         outputPriceSnapshot: null,
@@ -312,6 +485,142 @@ describe('the request cost state (design D4)', () => {
   it('never marks money for estimated usage alone: the state reads no usage flag at all', () => {
     const usageOnly = { ...BASE, usageEstimated: true } as CostStateRow;
     expect(costText(requestCostState(usageOnly))).toBe('$0.0042');
+  });
+});
+
+describe('the included predicate (stop-pricing-subscriptions D4)', () => {
+  const plan = { ...BASE, cost: 0, providerKind: 'subscription', priceSource: 'included' };
+  const flags = (r: CostStateRow): boolean => isIncludedRow(r);
+
+  it('holds for kind subscription or source included, billed, at exactly zero', () => {
+    expect(flags(plan)).toBe(true);
+    expect(flags({ ...plan, priceSource: 'bundled' })).toBe(true); // the kind arm alone
+    expect(flags({ ...plan, providerKind: 'custom' })).toBe(true); // the source arm alone
+    expect(flags({ ...plan, providerKind: null })).toBe(true);
+    expect(flags({ ...plan, billed: null })).toBe(true);
+  });
+
+  it('fails on every other leg: not billed, a non-zero or null cost, an attempt cost, neither kind nor source', () => {
+    expect(flags({ ...plan, billed: false })).toBe(false);
+    expect(flags({ ...plan, cost: 0.0042 })).toBe(false);
+    expect(flags({ ...plan, cost: null })).toBe(false);
+    expect(flags({ ...plan, attemptCostMicros: 1 })).toBe(false);
+    expect(flags({ ...plan, providerKind: null, priceSource: null })).toBe(false);
+    expect(flags({ ...plan, providerKind: 'api_key', priceSource: 'provider' })).toBe(false);
+    expect(flags({ ...plan, providerKind: 'custom', priceSource: 'model' })).toBe(false);
+  });
+
+  it('is never decided by a zero price snapshot alone', () => {
+    for (const snap of [0, 1.5, null]) {
+      const r = {
+        ...BASE,
+        cost: 0,
+        inputPriceSnapshot: snap,
+        outputPriceSnapshot: snap,
+        providerKind: 'api_key',
+        priceSource: 'bundled',
+      };
+      expect(flags(r)).toBe(false);
+    }
+  });
+
+  it('renders the bare word in Ink 2, with no `$0`, no green and no `· est.`', () => {
+    const parts = costParts(requestCostState(plan));
+    expect(parts).toEqual([{ text: 'included', tone: 'ink2' }]);
+    for (const p of parts) {
+      expect(p.text).not.toContain('$');
+      expect(p.text).not.toContain(EST);
+      expect(p.tone).not.toBe('green');
+    }
+    expect(partsText(priceLabelParts({ kind: 'included' }))).toBe('included');
+  });
+});
+
+describe('a model price label reads the server’s source (stop-pricing-subscriptions D7)', () => {
+  const ep = (over: Partial<EffectivePrice>): EffectivePrice => ({
+    inputPricePer1m: 3,
+    outputPricePer1m: 15,
+    cacheReadPricePer1m: null,
+    cacheWritePricePer1m: null,
+    cacheWrite1hPricePer1m: null,
+    cacheWrite1hBasis: null,
+    isFree: false,
+    source: 'bundled',
+    estimated: false,
+    ...over,
+  });
+
+  it('reads included for the `included` source, before the free branch, with no per-token figure', () => {
+    const label = effectivePriceLabel(
+      ep({ inputPricePer1m: 0, outputPricePer1m: 0, source: 'included' }),
+    );
+    expect(label).toEqual({ kind: 'included' });
+    expect(priceLabelText(label)).toBe('included');
+    // Even a stray free flag cannot turn the plan's zero into a free one.
+    expect(effectivePriceLabel(ep({ source: 'included', isFree: true }))).toEqual({
+      kind: 'included',
+    });
+  });
+
+  it('reads `$0 free` for the `provider` source and for a free price, estimated only as stated', () => {
+    expect(
+      effectivePriceLabel(
+        ep({ inputPricePer1m: 0, outputPricePer1m: 0, isFree: true, source: 'provider' }),
+      ),
+    ).toEqual({ kind: 'free', estimated: false });
+    expect(
+      effectivePriceLabel(
+        ep({
+          inputPricePer1m: 0,
+          outputPricePer1m: 0,
+          isFree: true,
+          source: 'listed',
+          estimated: true,
+        }),
+      ),
+    ).toEqual({ kind: 'free', estimated: true });
+  });
+
+  it('reads the `provider` source as free by its source alone, not by the free flag', () => {
+    expect(
+      effectivePriceLabel(
+        ep({ inputPricePer1m: 0, outputPricePer1m: 0, isFree: false, source: 'provider' }),
+      ),
+    ).toEqual({ kind: 'free', estimated: false });
+  });
+
+  it('leaves a catalog price as it was: the per-1M pair, estimated when the source says so', () => {
+    expect(priceLabelText(effectivePriceLabel(ep({})))).toBe('$3 / $15 per 1M');
+    expect(
+      priceLabelText(effectivePriceLabel(ep({ source: 'native_family', estimated: true }))),
+    ).toBe('$3 / $15 per 1M · est.');
+  });
+
+  it('never infers `included` from a missing price: absent reads unknown', () => {
+    expect(effectivePriceLabel(null)).toEqual({ kind: 'unknown' });
+    expect(effectivePriceLabel(undefined)).toEqual({ kind: 'unknown' });
+    expect(priceLabelText(effectivePriceLabel(null))).toBe('unknown');
+  });
+});
+
+describe('the unknown-count qualifier (stop-pricing-subscriptions D5)', () => {
+  it('reads `· 4 unknown` in Ink 3, and says what it counts to assistive technology', () => {
+    const parts = unknownCountParts(4);
+    expect(parts).toEqual([
+      {
+        text: '· 4 unknown',
+        tone: 'ink3',
+        assistive: '4 requests with an unknown cost',
+      },
+    ]);
+    // The string form is the visible words alone.
+    expect(partsText(parts)).toBe('· 4 unknown');
+  });
+
+  it('is singular for one and absent at zero', () => {
+    expect(unknownCountParts(1)[0]?.assistive).toBe('1 request with an unknown cost');
+    expect(unknownCountParts(0)).toEqual([]);
+    expect(unknownCountParts(-1)).toEqual([]);
   });
 });
 
@@ -333,7 +642,8 @@ describe('figure parts and their tones (design D1)', () => {
   });
 
   const LABELS: readonly { label: PriceLabel; text: string; parts: readonly FigurePart[] }[] = [
-    { label: { kind: 'unpriced' }, text: 'unpriced', parts: [{ text: 'unpriced', tone: 'ink3' }] },
+    { label: { kind: 'unknown' }, text: 'unknown', parts: [{ text: 'unknown', tone: 'ink3' }] },
+    { label: { kind: 'included' }, text: 'included', parts: [{ text: 'included', tone: 'ink2' }] },
     {
       label: { kind: 'free', estimated: false },
       text: '$0 free',

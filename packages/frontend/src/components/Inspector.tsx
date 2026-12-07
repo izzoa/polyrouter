@@ -873,14 +873,17 @@ export function Inspector() {
 
                 {/* The price receipt (add-route-trace-inspector design D8; DESIGN.md Price
                     Receipt): what the request cost and on what terms. The caption says when the
-                    snapshot was taken — at completion, or at a batch's submission — and an
-                    unpriced request makes no snapshot claim. Token counts, prices and costs are
-                    figures (tabular Geist, `.kv-box--figures`); the one identifier, the price
-                    source, keeps Mono. Each token row is count × unit price, its count group
-                    and its price group each one no-wrap unit, so the row wraps only at the ` × `
-                    and an estimate marker never leaves its own figure. Every money figure and
-                    price renders its parts through `FigureText` (adopt-figure-states D1); the
-                    total is the table cost cell's own state (`requestCostState`). */}
+                    snapshot was taken — at completion, or at a batch's submission — and a
+                    request with an unknown cost makes no snapshot claim. Token counts, prices
+                    and costs are figures (tabular Geist, `.kv-box--figures`); the one
+                    identifier, the price source, keeps Mono. Each token row is count × unit
+                    price, its count group and its price group each one no-wrap unit, so the row
+                    wraps only at the ` × ` and an estimate marker never leaves its own figure.
+                    An included receipt (stop-pricing-subscriptions D6) keeps the counts and
+                    draws no unit price, so its rows are the count alone and carry no ` × `.
+                    Every money figure and price renders its parts through `FigureText`
+                    (adopt-figure-states D1); the total is the table cost cell's own state
+                    (`requestCostState`). */}
                 <div data-testid="inspector-receipt">
                   <div class="t-section" style="color:var(--text)">
                     Price snapshot
@@ -911,17 +914,21 @@ export function Inspector() {
                                   <span class="rt-nowrap" data-testid={countTestId(t.label)}>
                                     <FigureText parts={count} />
                                   </span>
-                                  {' × '}
+                                  <Show when={t.priceParts !== null}>{' × '}</Show>
                                 </>
                               )}
                             </Show>
-                            <span
-                              class="rt-nowrap"
-                              style="color:var(--text)"
-                              data-testid="inspector-price"
-                            >
-                              <FigureText parts={t.priceParts} />
-                            </span>
+                            <Show when={t.priceParts} keyed>
+                              {(price) => (
+                                <span
+                                  class="rt-nowrap"
+                                  style="color:var(--text)"
+                                  data-testid="inspector-price"
+                                >
+                                  <FigureText parts={price} />
+                                </span>
+                              )}
+                            </Show>
                           </span>
                         </div>
                       )}
@@ -979,11 +986,18 @@ export function Inspector() {
                     </div>
                   </div>
                   {/* The one note under the receipt: not billed (about the SERVED call only, so
-                      it stays true beside a real attempt cost), or estimated usage. */}
+                      it stays true beside a real attempt cost), included with the plan, or
+                      estimated usage. */}
                   <Show when={view().receiptNote} keyed>
                     {(note) => (
                       <div
-                        data-testid={view().notBilled ? 'not-billed-note' : undefined}
+                        data-testid={
+                          view().notBilled
+                            ? 'not-billed-note'
+                            : view().includedReceipt
+                              ? 'included-note'
+                              : undefined
+                        }
                         class="t-caption"
                         style="color:var(--text3);margin-top:8px"
                       >

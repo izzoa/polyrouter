@@ -1,4 +1,5 @@
 import { BATCH_JOB_NON_TERMINAL_STATUSES } from '@polyrouter/shared';
+import { PRICE_SOURCES } from '@polyrouter/shared/server';
 import type {
   BatchJobInsertInput,
   BatchJobsCursor,
@@ -291,6 +292,9 @@ describe('batch_job (add-batch-inference, task 2.1): metadata only, invariants i
       ['price_pair', { price_source: null }], // pair without provenance
       ['price_source_valid', { price_source: 'model' }], // batch never prices model-own
       ['price_source_valid', { price_source: 'local' }],
+      // stop-pricing-subscriptions: a plan label is never a batch price either.
+      ['price_source_valid', { price_source: 'included' }],
+      ['price_source_valid', { price_source: 'provider' }],
       ['reserved_nonneg', { reserved_ceiling_micros: -1 }],
       ['settled_nonneg', { settled_cost_micros: -1 }],
       ['completion_window_positive', { completion_window_ms: 0 }],
@@ -321,6 +325,77 @@ describe('batch_job (add-batch-inference, task 2.1): metadata only, invariants i
         failed_count: 0,
       }),
     ).resolves.toBeDefined();
+  });
+
+  // stop-pricing-subscriptions task 1.7 (database-schema, "The batch-job source CHECKs are not
+  // widened"): the resolver reports nine labels and the two CHECKs deliberately do not admit the two
+  // plan ones. Judged against the resolver's own list, so a label added there is tested here.
+  it('refuses included and provider on both source columns, and admits the other labels it lists', async () => {
+    const BATCH = ['bundled', 'refresh', 'manual', 'native_family', 'listed'];
+    const PLAN = ['included', 'provider'];
+    const pair = { sync_input_price_snapshot: 3, sync_output_price_snapshot: 15 };
+    for (const source of PRICE_SOURCES) {
+      // batch_job.price_source: the five catalog-backed labels only.
+      const batch = insertJob({ price_source: source });
+      if (BATCH.includes(source)) await expect(batch).resolves.toBeDefined();
+      else await violates(batch, 'batch_job_price_source_valid');
+      // batch_job.sync_price_source: those five plus `model` and `local`; never a plan label.
+      const sync = insertJob({ ...pair, sync_price_source: source });
+      if (PLAN.includes(source)) await violates(sync, 'batch_job_sync_price_source_valid');
+      else await expect(sync).resolves.toBeDefined();
+    }
+    // Both plan labels refused on both columns, by the CHECK's own name.
+    expect(PLAN.every((label) => (PRICE_SOURCES as readonly string[]).includes(label))).toBe(true);
+  });
+
+  // ...while the three tables that never constrained their source column took the labels with no
+  // migration (the same section's "The price-source columns ... admit the new values").
+  it('the ledgers and the catalog accept included and provider with no constraint in the way', async () => {
+    const ledgerOwner = await harness.createTestPrincipal('plan-labels');
+    const modelKeys = ['included', 'provider'].map((label) => `${label}:plan-label-e2e`);
+    try {
+      let n = 0;
+      for (const source of ['included', 'provider']) {
+        const log = logRow({
+          providerKind: source === 'included' ? 'subscription' : 'custom',
+          priceSource: source,
+          inputPriceSnapshot: 0,
+          outputPriceSnapshot: 0,
+          priceVersionId: null,
+          cost: 0,
+        });
+        await harness.port.requestLogs.insertMany(ledgerOwner.principal, [log]);
+        const stored = await harness.port.requestLogs.findById(ledgerOwner.principal, log.id);
+        expect(stored).toMatchObject({ priceSource: source, cost: 0, inputPriceSnapshot: 0 });
+        // The attempt ledger, by raw SQL (its accessor is the recorder's, not under test).
+        await harness.pool.query(
+          `INSERT INTO request_attempt
+             (id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens, cost,
+              status, usage_estimated, provider_kind, price_source)
+           VALUES ($1, $2, $3, 0, 3, 2, 0, 'success', false, $4, $5)`,
+          [crypto.randomUUID(), log.id, ledgerOwner.userId, log.providerKind, source],
+        );
+        n += 1;
+      }
+      const attempts = await harness.pool.query<{ price_source: string }>(
+        `SELECT price_source FROM request_attempt WHERE owner_user_id = $1 ORDER BY price_source`,
+        [ledgerOwner.userId],
+      );
+      expect(attempts.rows.map((r) => r.price_source)).toEqual(['included', 'provider']);
+      expect(n).toBe(2);
+      // The catalog column is plain text too (the resolver never writes either, but nothing refuses it).
+      for (const key of modelKeys) {
+        await harness.pool.query(
+          `INSERT INTO model_price (id, model_key, input_price_per_1m, output_price_per_1m, source, valid_from)
+           VALUES ($1, $2, 0, 0, $3, now())`,
+          [crypto.randomUUID(), key, key.split(':')[0]],
+        );
+      }
+    } finally {
+      await harness.pool.query(`DELETE FROM model_price WHERE model_key = ANY($1::text[])`, [
+        modelKeys,
+      ]);
+    }
   });
 
   /** A column name that could hold a body, prose or a client-authored id. */

@@ -7,13 +7,46 @@
  * Every rate is read from its source, with one labelled exception computed here and
  * nowhere else: the batch 1-hour cache-write rate of an `anthropic:` catalog row that
  * states none (add-bridge-cache-policy, `documented-rule`).
+ *
+ * Plan traffic carries no price (stop-pricing-subscriptions): a `subscription` kind, and a
+ * `custom` provider the owner billed `flat_rate`, resolve to the fixed INCLUDED snapshot, and a
+ * `custom` provider billed `free` to the fixed PROVIDER-FREE snapshot. Both are synthesized here
+ * like the `local` one (all five unit prices 0, so the one cost formula yields 0 for every usage
+ * component and no cache token ever makes a cost unknown) and are never catalog rows.
  */
 import { DOCUMENTED_1H_WRITE_RULE, type CacheWrite1hBasis } from '../../pricing-rules';
 import type { ModelPriceRow } from '../db/schema';
 import { documentedBatch1hWrite } from './documented-rule';
 
-export type PriceSource =
-  'model' | 'local' | 'bundled' | 'refresh' | 'manual' | 'native_family' | 'listed';
+/** The ONE runtime list of every label the resolver can report as a price's provenance, in the order
+ * of the resolver's rungs (stop-pricing-subscriptions task 1.7). `PriceSource` is derived from it,
+ * so a label added to the type is added here, and the two `batch_job` source CHECKs are pinned
+ * against it (`batch-jobs.queries.spec.ts`): a widened vocabulary fails that drift guard until the
+ * CHECKs are consciously changed.
+ *   - `model` / `local`: a model's own price, a local model's free price (sync mode only);
+ *   - `bundled` / `refresh` / `manual`: a versioned catalog row; `native_family`: a native-family
+ *     catalog row borrowed after an exact miss; `listed`: the provider's own listed estimate;
+ *   - `included`: plan traffic, a `subscription` kind or a flat-rate `custom` provider (a known zero);
+ *   - `provider`: a `custom` provider the owner billed `free` (a known, labelled zero). */
+export const PRICE_SOURCES = [
+  'model',
+  'local',
+  'bundled',
+  'refresh',
+  'manual',
+  'native_family',
+  'listed',
+  'included',
+  'provider',
+] as const;
+export type PriceSource = (typeof PRICE_SOURCES)[number];
+
+/** How a `custom` provider is billed (stop-pricing-subscriptions D13): the owner's own statement
+ * about the endpoint, one setting for every model. `per_token` is today's behaviour. The column is
+ * plain text with no CHECK, so the resolver treats ANY other string as `per_token` and never sees a
+ * fourth state. */
+export const BILLING_MODES = ['per_token', 'flat_rate', 'free'] as const;
+export type BillingMode = (typeof BILLING_MODES)[number];
 
 /** A resolved unit-price snapshot. `priceVersionId`/`validFrom` are set for a
  * catalog hit so #11 can record exactly which version priced the request. */
@@ -85,6 +118,12 @@ export interface PriceResolutionInput {
   readonly listedCacheReadPricePer1m: number | null;
   readonly listedCacheWritePricePer1m: number | null;
   readonly listedIsFree: boolean;
+  /** The provider's billing mode (stop-pricing-subscriptions D13), read by a `custom` provider in
+   * SYNC mode only: `flat_rate` → the included snapshot, `free` → the provider-free snapshot, after
+   * a model's own price and before any catalog row. OPTIONAL on purpose: absent, null or any
+   * unrecognised string behaves as `per_token`, so a caller that has no such setting (the batch and
+   * bridge pricing paths never pass one) is unchanged. */
+  readonly billingMode?: string | null;
 }
 
 /** A catalog row ready to seed/append (no id/createdAt). */
@@ -223,23 +262,56 @@ export function deriveModelKey(providerBaseUrl: string, externalModelId: string)
   return canonicalModelKey(family, externalModelId);
 }
 
-/** Resolve unit prices by precedence: Model-own → local-free → exact catalog →
- * native-family catalog (flagged `native_family`) → null. A null return means
- * "price unknown" — distinct from `usage_estimated` (missing token usage); the
- * caller records it and never guesses a cost. `nativeCatalogRow` is supplied by
- * the caller ONLY for aggregator channels (per `deriveNativeFamilyKey`) and is
- * consulted ONLY when the exact row missed. */
+/** The two fixed zero snapshots (stop-pricing-subscriptions D1/D2): ALL FIVE unit prices are 0 (never
+ * null, so cache reads and 1-hour writes on an Anthropic-protocol plan cost 0 instead of an
+ * unknown), no version, no model key, not an estimate. The INCLUDED one has `isFree: false`, so it
+ * is never the `$0 free` state; the PROVIDER-FREE one is identical but `isFree: true` with source
+ * `provider`. Synthesized here, never a `model_price` row. */
+function zeroSnapshot(source: 'included' | 'provider'): PriceSnapshot {
+  return {
+    priceVersionId: null,
+    modelKey: null,
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    isFree: source === 'provider',
+    source,
+    validFrom: null,
+    mode: 'sync',
+  };
+}
+
+/** Resolve unit prices by precedence: subscription-included → Model-own → local-free → custom
+ * billing mode (included / provider-free) → exact catalog → native-family catalog (flagged
+ * `native_family`) → provider-listed estimate → null. A null return means "price unknown" —
+ * distinct from `usage_estimated` (missing token usage); the caller records it and never guesses a
+ * cost. `nativeCatalogRow` is supplied by the caller ONLY for aggregator channels (per
+ * `deriveNativeFamilyKey`) and is consulted ONLY when the exact row missed. In batch mode a
+ * subscription is null and the billing mode is never read. */
 export function resolveModelPrice(
   input: PriceResolutionInput,
   catalogRow: ModelPriceRow | null,
   nativeCatalogRow: ModelPriceRow | null = null,
   opts: PriceResolutionOptions = {},
 ): PriceSnapshot | null {
-  if (opts.mode === 'batch') return resolveBatchPrice(catalogRow, nativeCatalogRow, opts);
+  if (opts.mode === 'batch') {
+    // A plan covers interactive use, not the batch API (D1/D13): a subscription has no batch
+    // price, so neither a catalog batch pair, a twin's listed rate nor the included snapshot is
+    // ever returned for it. `billingMode` is never read here.
+    if (input.providerKind === 'subscription') return null;
+    return resolveBatchPrice(catalogRow, nativeCatalogRow, opts);
+  }
+  // Rung 1 (stop-pricing-subscriptions D1): a subscription model has no price of its own to state,
+  // and nothing below this line may price it — no model-own price (stale or not), catalog row,
+  // native-family row or captured listed price. Returned BEFORE every other rung.
+  if (input.providerKind === 'subscription') return zeroSnapshot('included');
   // A model-own price is honored ONLY for a custom/local provider — the API forbids
-  // setting one on an api_key/subscription provider (its price comes from the
-  // catalog), so a stale price left after a kind change, or one restored by a
-  // request racing that change, must never override the catalog (§7.7, invariant 4).
+  // setting one on an api_key provider (its price comes from the catalog), so a stale
+  // price left after a kind change, or one restored by a request racing that change,
+  // must never override the catalog (§7.7, invariant 4). A subscription never gets here.
   const kindHonorsModelPrice = input.providerKind === 'custom' || input.providerKind === 'local';
   if (
     kindHonorsModelPrice &&
@@ -276,6 +348,13 @@ export function resolveModelPrice(
       validFrom: null,
       mode: 'sync',
     };
+  }
+  // Rung 4 (D13): the owner's statement of how a custom endpoint is billed. After a model's own
+  // price (an explicit per-model statement wins) and before any catalog row (the owner's word
+  // beats a catalog guess). An absent or unrecognised mode is `per_token` and falls through.
+  if (input.providerKind === 'custom') {
+    if (input.billingMode === 'flat_rate') return zeroSnapshot('included');
+    if (input.billingMode === 'free') return zeroSnapshot('provider');
   }
   if (catalogRow !== null) {
     return {

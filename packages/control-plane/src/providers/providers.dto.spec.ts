@@ -91,6 +91,57 @@ describe('maxTokensSpelling DTO validation (add-max-tokens-spelling)', () => {
   });
 });
 
+describe('billingMode DTO validation (stop-pricing-subscriptions D13)', () => {
+  const VALUES = ['per_token', 'flat_rate', 'free'];
+
+  it('accepts each of the three values and an omitted field on create', async () => {
+    for (const v of VALUES) {
+      expect(
+        await propsWithErrors(CreateProviderDto, { ...validCreate, billingMode: v }),
+      ).not.toContain('billingMode');
+    }
+    expect(await propsWithErrors(CreateProviderDto, { ...validCreate })).not.toContain(
+      'billingMode',
+    );
+  });
+
+  it('rejects an unknown value, a near-miss spelling and an explicit null on create (400)', async () => {
+    for (const v of [
+      'bogus',
+      'FLAT_RATE',
+      'flat-rate',
+      'flat_rate ',
+      '',
+      'included',
+      'notional',
+      0,
+      true,
+    ]) {
+      expect(
+        await propsWithErrors(CreateProviderDto, { ...validCreate, billingMode: v }),
+      ).toContain('billingMode');
+    }
+    expect(
+      await propsWithErrors(CreateProviderDto, { ...validCreate, billingMode: null }),
+    ).toContain('billingMode');
+  });
+
+  it('on update, an omitted field is fine, the three values are accepted, null and bogus are rejected', async () => {
+    expect(await propsWithErrors(UpdateProviderDto, {})).not.toContain('billingMode');
+    for (const v of VALUES) {
+      expect(await propsWithErrors(UpdateProviderDto, { billingMode: v })).not.toContain(
+        'billingMode',
+      );
+    }
+    expect(await propsWithErrors(UpdateProviderDto, { billingMode: null })).toContain(
+      'billingMode',
+    );
+    expect(await propsWithErrors(UpdateProviderDto, { billingMode: 'bogus' })).toContain(
+      'billingMode',
+    );
+  });
+});
+
 describe('autoPruneUnlisted DTO validation (add-auto-prune-unlisted-models)', () => {
   it('accepts true, false and an omitted field on create and update', async () => {
     for (const v of [true, false]) {

@@ -12,10 +12,18 @@
  *   string, template and JSX text, so a bitwise `~` in code is not text. Any tilde is caught,
  *   not only one beside a figure or `est`: a `~` that means "about" is itself an estimate mark.
  * - **`< $`**, the spaced below-precision form. The vocabulary's is `<$0.0001` / `<$0.01`.
- * - **`— unpriced`**. An unpriced figure is the bare word.
+ * - **`— unknown` and `— included`** (stop-pricing-subscriptions task 6.2, retargeted from
+ *   `— unpriced`). An unknown figure and an included one are each a bare word, never a dash
+ *   paired with it.
+ * - **`unpriced`**, the retired spelling of a missing price or cost (stop-pricing-subscriptions
+ *   D5: one word, `unknown`, for all three of a null cost, a model with no price and a null
+ *   measurement). Read from every string, template and JSX text in the shipped sources, the
+ *   accessible names included (a screen reader says the word too), and from the prose files
+ *   `PROSE` skips for the other rules. Comments, identifiers and wire-field names
+ *   (`unpricedRequests`, `unpricedRows`) are not text, so none is an offence.
  * - **`up to $`**. A reserved ceiling reads `≤ $x`.
  * - **A bare `'—'` returned from a cost or share formatter.** A lone dash means pending only
- *   (`PENDING`); a zero denominator reads `not applicable` and a null cost `unpriced`. "A cost
+ *   (`PENDING`); a zero denominator reads `not applicable` and a null cost `unknown`. "A cost
  *   or share formatter" is read from the names around the literal: the expression it is a
  *   branch of (`spend === null ? '—' : spend`), the property or variable it initialises
  *   (`share: …`, `const rate = …`), or the function it is returned from (`shareOf`). The figure
@@ -28,6 +36,14 @@
  * - **A worded `· estimate` on a price label**, checked at the same sites. An estimated price
  *   label carries `· est.` (`priceLabelParts`); provenance prose beside it, such as
  *   `provider-listed · estimate`, is not a price-label site.
+ * - **The retired subscription-usage basis wording** (stop-pricing-subscriptions D8, task 5.4):
+ *   the budget form's `+ subscription usage` option and its `priced at the provider’s API rate`
+ *   caption described subscription usage as a basis a budget could count. A budget now counts
+ *   money spent alone. Read from every string, template and JSX text in the shipped sources,
+ *   the accessible names included, as `unpriced` is. Scoped to the two retired phrasings, so the
+ *   true sentences about a LEGACY budget ("subscription usage recorded at API rates before
+ *   subscriptions stopped being priced") and the bridge's "priced at the provider’s synchronous
+ *   rates" are not offences.
  *
  * The text is exactly what `glyphCoverage.test.ts` reads (`test/renderedText.ts`): shipped
  * sources, comments removed, accessible names blanked. Prose components are skipped through
@@ -45,7 +61,9 @@ const SRC = findSrc();
 type Rule =
   | 'tilde'
   | 'spaced-below-precision'
-  | 'dash-before-unpriced'
+  | 'dash-before-state'
+  | 'retired-unpriced'
+  | 'retired-usage-basis'
   | 'up-to-ceiling'
   | 'bare-dash'
   | 'whole-free'
@@ -55,10 +73,15 @@ const RULE_TEXT: Readonly<Record<Rule, string>> = {
   tilde:
     '`~` is the retired estimate marker: a price estimate reads `· est.`, a usage estimate `· est. usage`',
   'spaced-below-precision': 'below display precision reads `<$0.0001` / `<$0.01`, with no space',
-  'dash-before-unpriced': 'an unpriced figure is the bare word `unpriced`, never `— unpriced`',
+  'dash-before-state':
+    'an unknown figure is the bare word `unknown` and an included one the bare word `included`, never `— unknown` or `— included`',
+  'retired-unpriced':
+    '`unpriced` is a retired spelling: a missing price or cost reads `unknown` (`UNKNOWN`), and plan traffic reads `included`',
+  'retired-usage-basis':
+    'a budget counts money spent alone: the `+ subscription usage` option and its `priced at the provider’s API rate` caption are retired wording',
   'up-to-ceiling': 'a reserved ceiling reads `≤ $x`, never `up to $x`',
   'bare-dash':
-    'a cost or share formatter never returns a bare `—`: a lone dash means pending (`PENDING`), a zero denominator reads `not applicable`, a null cost `unpriced`',
+    'a cost or share formatter never returns a bare `—`: a lone dash means pending (`PENDING`), a zero denominator reads `not applicable`, a null cost `unknown`',
   'whole-free':
     '`free` is never a whole price label: a free price reads `$0 free` (`priceLabelParts`)',
   'worded-estimate':
@@ -118,7 +141,7 @@ const FIGURE_WORDS: ReadonlySet<string> = new Set([
  * text and its interpolation (`` `up to ${money(x)}` ``), so they are read as source text. */
 const LINE_RULES: readonly { readonly rule: Rule; readonly pattern: RegExp }[] = [
   { rule: 'spaced-below-precision', pattern: /<\s+\$/ },
-  { rule: 'dash-before-unpriced', pattern: /—\s*unpriced/ },
+  { rule: 'dash-before-state', pattern: /—\s*(?:unknown|included)\b/ },
   { rule: 'up-to-ceiling', pattern: /\bup to\s+\$/i },
 ];
 
@@ -251,6 +274,45 @@ function textNodes(root: ts.Node): TextNode[] {
   return out;
 }
 
+/** The retired spelling of a missing price or cost, as a whole word (`unpricedRequests` and the
+ * other wire fields are one word with their suffix, so they never match). */
+const RETIRED_UNPRICED = /\bunpriced\b/i;
+
+/** The budget form's retired basis wording: its `+ subscription usage` option, and the caption
+ * that described it. The leading `+` and the words `API rate` anchor each phrase, so the true
+ * sentences about a LEGACY budget ("subscription usage recorded at API rates before
+ * subscriptions stopped being priced") and the bridge's "priced at the provider’s synchronous
+ * rates" never match. Either apostrophe. */
+const RETIRED_USAGE_BASIS = /\+\s*subscription usage|priced at the provider[’']s API rate/i;
+
+/** Retired phrasings read from the raw source, each with its rule. */
+const RETIRED_PHRASES: readonly { readonly rule: Rule; readonly pattern: RegExp }[] = [
+  { rule: 'retired-unpriced', pattern: RETIRED_UNPRICED },
+  { rule: 'retired-usage-basis', pattern: RETIRED_USAGE_BASIS },
+];
+
+/** Every retired phrasing in a string, template or JSX text of one file (`unpriced`,
+ * stop-pricing-subscriptions task 6.2; the budget form's usage-basis wording, its task 5.4).
+ * Parsed from the RAW source, not the rendered text: the TypeScript tree has no comment nodes, so
+ * a comment is never an offence, and an accessible name (`aria-label`, `title`) is still a string
+ * a screen reader says, so it is one. An identifier or a wire-field name is not a text node. */
+function retiredWords(rel: string, source: string): Offence[] {
+  const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true, scriptKind(rel));
+  const out: Offence[] = [];
+  for (const n of textNodes(sf)) {
+    for (const { rule, pattern } of RETIRED_PHRASES) {
+      if (!pattern.test(n.text)) continue;
+      out.push({
+        file: rel,
+        line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
+        rule,
+        text: n.getText(sf).trim(),
+      });
+    }
+  }
+  return out;
+}
+
 /** A top-level function or variable declaration of `sf`, by name. */
 function topLevel(sf: ts.SourceFile, name: string): ts.Node | null {
   for (const s of sf.statements) {
@@ -318,6 +380,7 @@ function scanFile(rel: string, source: string): Offence[] {
       }
     }
   }
+  offences.push(...retiredWords(rel, source));
   return offences;
 }
 
@@ -333,8 +396,11 @@ describe('the retired figure spellings cannot return (adopt-figure-states D9)', 
     const offences: Offence[] = [];
     for (const file of shippedSources(SRC)) {
       const rel = relOf(file);
-      if (PROSE.has(rel)) continue;
-      offences.push(...scanFile(rel, readFileSync(file, 'utf8')));
+      const source = readFileSync(file, 'utf8');
+      // Prose is outside the figure rules, not outside the vocabulary: a retired spelling is
+      // read in a prose file too.
+      if (PROSE.has(rel)) offences.push(...retiredWords(rel, source));
+      else offences.push(...scanFile(rel, source));
     }
     expect(offences, `retired figure spellings:\n${describeOffences(offences)}`).toEqual([]);
   });
@@ -393,19 +459,104 @@ describe('the guard can fail (each rule, on a planted sample)', () => {
     );
   });
 
-  it('flags the spaced below-precision form, a dash before unpriced and `up to $`', () => {
+  it('flags the spaced below-precision form, a dash before unknown or included and `up to $`', () => {
     expect(rules('a.ts', `const s = '< $0.0001';`)).toEqual(['spaced-below-precision']);
-    expect(rules('a.ts', `const s = 'batch rate — unpriced';`)).toEqual(['dash-before-unpriced']);
+    expect(rules('a.ts', `const s = 'batch rate — unknown';`)).toEqual(['dash-before-state']);
+    expect(rules('a.ts', `const s = 'cost — included';`)).toEqual(['dash-before-state']);
+    expect(rules('a.tsx', `const e = <td>— unknown</td>;`)).toEqual(['dash-before-state']);
+    // The old target of the rule is now the retired word, and only that.
+    expect(rules('a.ts', `const s = 'batch rate — unpriced';`)).toEqual(['retired-unpriced']);
     expect(rules('a.ts', 'const s = `up to ${fmtMoney(c)}`;')).toEqual(['up-to-ceiling']);
     expect(rules('a.ts', `const s = 'up to $3.00';`)).toEqual(['up-to-ceiling']);
+  });
+
+  it('flags the retired word `unpriced` in a string, a template, JSX text and an accessible name, and names the line', () => {
+    expect(scanFile('data/x.ts', `const a = 1;\nconst s = 'unpriced';`)).toEqual([
+      { file: 'data/x.ts', line: 2, rule: 'retired-unpriced', text: `'unpriced'` },
+    ]);
+    expect(rules('a.tsx', 'const v = `${String(n)} unpriced`;')).toEqual(['retired-unpriced']);
+    expect(rules('a.tsx', `const e = <td>unpriced</td>;`)).toEqual(['retired-unpriced']);
+    expect(
+      rules('a.tsx', `const e = <p>{n} rows are unpriced; their cost is not tracked</p>;`),
+    ).toEqual(['retired-unpriced']);
+    expect(rules('a.ts', `const s = 'Unpriced — cost not tracked';`)).toEqual(['retired-unpriced']);
+    // A screen reader says an accessible name, so the retired word is an offence there too.
+    expect(
+      rules('a.tsx', `const e = <b aria-label="unpriced request" title="Unpriced">x</b>;`),
+    ).toEqual(['retired-unpriced', 'retired-unpriced']);
+  });
+
+  it('leaves a comment, an identifier and a wire-field name alone', () => {
+    expect(
+      rules(
+        'a.ts',
+        `// an unpriced figure\n/** unpriced rows, a JSDoc */\n` +
+          `const unpriced = s.unpricedRequests + s.unpricedAttempts;\n` +
+          `const view = { unpricedRows: 1, unpricedNote: null, UNPRICED_PARTS: [] };\n` +
+          `const k = 'unpricedRequests'; const j = \`\${s.unpricedRows} rows\`;`,
+      ),
+    ).toEqual([]);
+  });
+
+  it('reads the retired word in a prose file too, which the other rules skip', () => {
+    // BatchModeHelp is in PROSE: the figure rules skip it, the vocabulary does not.
+    const prose = `const sync = sp ? 'free' : 'unpriced';`;
+    expect(retiredWords('components/BatchModeHelp.tsx', prose).map((o) => o.rule)).toEqual([
+      'retired-unpriced',
+    ]);
+    expect(retiredWords('components/BatchModeHelp.tsx', `const sync = 'unknown';`)).toEqual([]);
+  });
+
+  it('flags the budget form’s retired usage-basis wording, and not the true legacy sentences', () => {
+    // The retired option and its caption, in a string, a template, JSX text and a data-label.
+    expect(
+      retiredWords('components/Modals.tsx', `const o = '+ subscription usage';`).map((o) => o.rule),
+    ).toEqual(['retired-usage-basis']);
+    expect(
+      scanFile(
+        'components/Modals.tsx',
+        `const e = <button data-label="+ subscription usage">+ subscription usage</button>;`,
+      )
+        .filter((o) => o.rule === 'retired-usage-basis')
+        .map((o) => o.text),
+    ).toEqual(['"+ subscription usage"', '+ subscription usage']);
+    expect(
+      scanFile(
+        'components/Modals.tsx',
+        `const c = \`Also counts subscription requests priced at the provider’s API rate\`;`,
+      ).map((o) => o.rule),
+    ).toEqual(['retired-usage-basis']);
+    expect(
+      retiredWords('components/Modals.tsx', `const c = "priced at the provider's API rate";`).map(
+        (o) => o.rule,
+      ),
+    ).toEqual(['retired-usage-basis']);
+    // The true sentences about a legacy budget, and the bridge's own "priced at" phrase.
+    expect(
+      retiredWords(
+        'data/budgetForm.ts',
+        `'This budget still counts subscription usage recorded at API rates before subscriptions stopped being priced.'`,
+      ),
+    ).toEqual([]);
+    expect(
+      retiredWords(
+        'data/figures.ts',
+        `'priced at the provider’s synchronous rates when the job was submitted'`,
+      ),
+    ).toEqual([]);
+    // A comment is never an offence.
+    expect(
+      retiredWords('components/Modals.tsx', `// the old "+ subscription usage" option is gone`),
+    ).toEqual([]);
   });
 
   it('accepts the vocabulary’s own spellings', () => {
     expect(
       rules(
         'a.ts',
-        `const a = '<$0.0001'; const b = 'unpriced'; const c = \`≤ \${ceilingMoney(m)}\`;\n` +
-          `const d = 'unpriced — cost not tracked'; const e = '· est.'; const f = '· est. usage';`,
+        `const a = '<$0.0001'; const b = 'unknown'; const c = \`≤ \${ceilingMoney(m)}\`;\n` +
+          `const d = 'unknown — cost not tracked'; const e = '· est.'; const f = '· est. usage';\n` +
+          `const g = 'included'; const h = 'included with the subscription';`,
       ),
     ).toEqual([]);
   });

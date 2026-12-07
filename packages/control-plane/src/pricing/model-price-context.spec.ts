@@ -483,3 +483,271 @@ describe("toEffectivePrice — each price carries its own mode's cache rates (ad
     }
   });
 });
+
+// stop-pricing-subscriptions D1/D13: plan traffic carries no price. The display price resolves through
+// the SAME pure resolver the recorded cost does, so a subscription model (and one on a flat-rate or
+// free-billed custom provider) reads a known zero here exactly as it records one.
+describe('toEffectivePrice — plan and billing-mode rungs (stop-pricing-subscriptions)', () => {
+  const model = (over: Partial<ModelRow> = {}): ModelRow =>
+    ({
+      id: 'm1',
+      providerId: 'pr1',
+      externalModelId: 'MiniMax-M2',
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      isFree: false,
+      listedInputPricePer1m: null,
+      listedOutputPricePer1m: null,
+      listedCacheReadPricePer1m: null,
+      listedCacheWritePricePer1m: null,
+      listedIsFree: false,
+      ...over,
+    }) as unknown as ModelRow;
+
+  // A catalog row that carries sync rates, cache rates AND a batch pair, so every "unchanged" and
+  // "never substituted" case below is observable.
+  const catalog = (over: Partial<ModelPriceRow> = {}): ModelPriceRow =>
+    priceRow({
+      id: 'p1',
+      modelKey: 'minimax:minimax-m2',
+      inputPricePer1m: 0.3,
+      outputPricePer1m: 1.2,
+      cacheReadPricePer1m: 0.03,
+      cacheWritePricePer1m: 0.375,
+      cacheWrite1hPricePer1m: null,
+      contextWindow: 204_800,
+      supportsTools: true,
+      batchInputPricePer1m: 0.15,
+      batchOutputPricePer1m: 0.6,
+      ...over,
+    });
+
+  const INCLUDED = {
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    isFree: false,
+    source: 'included',
+    estimated: false,
+  } as const;
+  const PROVIDER_FREE = { ...INCLUDED, isFree: true, source: 'provider' } as const;
+
+  beforeEach(() => {
+    mockResolverCalls.length = 0;
+  });
+
+  it('a subscription provider with a catalog row resolves to the included zero, not the catalog price', () => {
+    expect(toEffectivePrice(model(), 'subscription', catalog())).toEqual(INCLUDED);
+  });
+
+  it('a subscription model is included whatever else would have priced it', () => {
+    const native = catalog({ id: 'p2' });
+    const listed = model({ listedInputPricePer1m: 3, listedOutputPricePer1m: 15 });
+    const own = model({ inputPricePer1m: 5, outputPricePer1m: 12 });
+    expect(toEffectivePrice(model(), 'subscription', null, native)).toEqual(INCLUDED);
+    expect(toEffectivePrice(listed, 'subscription', null)).toEqual(INCLUDED);
+    expect(toEffectivePrice(own, 'subscription', catalog())).toEqual(INCLUDED);
+    expect(toEffectivePrice(model(), 'subscription', null)).toEqual(INCLUDED);
+  });
+
+  it('a subscription model has no BATCH price: null, never the catalog pair or a twin', () => {
+    expect(toEffectivePrice(model(), 'subscription', catalog(), null, { twin: null })).toBeNull();
+    const twin = model({ listedInputPricePer1m: 5, listedOutputPricePer1m: 25 });
+    expect(toEffectivePrice(model(), 'subscription', null, null, { twin })).toBeNull();
+    // ...while the identical inputs on an api_key provider are priced, so the null is the rung.
+    expect(toEffectivePrice(model(), 'api_key', catalog(), null, { twin: null })).toMatchObject({
+      inputPricePer1m: 0.15,
+      source: 'bundled',
+    });
+  });
+
+  it('api_key and custom providers with the same catalog row are unchanged', () => {
+    const expected = {
+      inputPricePer1m: 0.3,
+      outputPricePer1m: 1.2,
+      cacheReadPricePer1m: 0.03,
+      cacheWritePricePer1m: 0.375,
+      cacheWrite1hPricePer1m: null,
+      cacheWrite1hBasis: null,
+      isFree: false,
+      source: 'bundled',
+      estimated: false,
+    };
+    expect(toEffectivePrice(model(), 'api_key', catalog())).toEqual(expected);
+    expect(toEffectivePrice(model(), 'custom', catalog())).toEqual(expected);
+    // An absent, per_token or unrecognised billing mode changes nothing either.
+    for (const mode of [undefined, null, 'per_token', 'bogus']) {
+      expect(toEffectivePrice(model(), 'custom', catalog(), null, null, mode)).toEqual(expected);
+    }
+    // A billing mode on a non-custom provider is not consulted.
+    for (const mode of ['flat_rate', 'free']) {
+      expect(toEffectivePrice(model(), 'api_key', catalog(), null, null, mode)).toEqual(expected);
+    }
+  });
+
+  it('a flat-rate custom provider reads the included zero and a free-billed one the provider-free zero', () => {
+    expect(toEffectivePrice(model(), 'custom', catalog(), null, null, 'flat_rate')).toEqual(
+      INCLUDED,
+    );
+    expect(toEffectivePrice(model(), 'custom', catalog(), null, null, 'free')).toEqual(
+      PROVIDER_FREE,
+    );
+    // Neither is ever an estimate, with or without a catalog row to lean on.
+    expect(toEffectivePrice(model(), 'custom', null, null, null, 'flat_rate')?.estimated).toBe(
+      false,
+    );
+    expect(toEffectivePrice(model(), 'custom', null, null, null, 'free')?.estimated).toBe(false);
+  });
+
+  it("a model's own price beats the provider's billing mode, and a sibling still follows it", () => {
+    const own = model({ inputPricePer1m: 5, outputPricePer1m: 12 });
+    expect(toEffectivePrice(own, 'custom', catalog(), null, null, 'flat_rate')).toMatchObject({
+      source: 'model',
+      inputPricePer1m: 5,
+      outputPricePer1m: 12,
+    });
+    expect(toEffectivePrice(model(), 'custom', catalog(), null, null, 'flat_rate')).toEqual(
+      INCLUDED,
+    );
+  });
+
+  it("a custom provider's billing mode never reaches a batch price", () => {
+    for (const mode of ['flat_rate', 'free']) {
+      expect(
+        toEffectivePrice(model(), 'custom', catalog(), null, { twin: null }, mode),
+      ).toMatchObject({ inputPricePer1m: 0.15, source: 'bundled' });
+    }
+  });
+
+  it('hands the billing mode to the resolver only when one is given', () => {
+    toEffectivePrice(model(), 'custom', catalog());
+    expect(mockResolverCalls[0]![0]).not.toHaveProperty('billingMode');
+    mockResolverCalls.length = 0;
+    toEffectivePrice(model(), 'custom', catalog(), null, null, 'flat_rate');
+    expect(mockResolverCalls[0]![0]).toMatchObject({
+      providerKind: 'custom',
+      billingMode: 'flat_rate',
+    });
+  });
+
+  it('the two new sources are assignable to the display source type', () => {
+    // A compile-time guard as much as a runtime one: `EffectivePrice['source']` must admit exactly
+    // what the resolver can report, or `toEffectivePrice` would not type-check.
+    const sources: EffectivePrice['source'][] = ['included', 'provider'];
+    for (const source of sources) {
+      expect([INCLUDED, PROVIDER_FREE].some((price) => price.source === source)).toBe(true);
+    }
+  });
+});
+
+describe('loadPriceContext — the catalog is still read for a subscription model (stop-pricing-subscriptions)', () => {
+  const principal = { userId: 'u1' } as unknown as Principal;
+  const BASE = 'https://api.minimax.io/v1';
+  const model = {
+    id: 'm1',
+    providerId: 'pr1',
+    externalModelId: 'MiniMax-M2',
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    isFree: false,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedCacheReadPricePer1m: null,
+    listedCacheWritePricePer1m: null,
+    listedIsFree: false,
+  } as unknown as ModelRow;
+  const row = priceRow({
+    id: 'p1',
+    modelKey: 'minimax:minimax-m2',
+    inputPricePer1m: 0.3,
+    outputPricePer1m: 1.2,
+    contextWindow: 204_800,
+    maxOutputTokens: 8192,
+    supportsTools: true,
+  });
+
+  const makePort = (provider: Record<string, unknown>) => {
+    const calls = { priceAtMany: 0 };
+    const port = {
+      providers: { list: () => Promise.resolve([provider]) },
+      pricing: {
+        priceAtMany: (keys: readonly string[]) => {
+          calls.priceAtMany += 1;
+          return Promise.resolve([row].filter((r) => keys.includes(r.modelKey)));
+        },
+      },
+    } as unknown as PersistencePort;
+    return { port, calls };
+  };
+
+  it('catalogRowOf still returns the row, so capabilities and output caps still use it, while the price is included', async () => {
+    const { port, calls } = makePort({ id: 'pr1', baseUrl: BASE, kind: 'subscription' });
+    const ctx = await loadPriceContext(port, principal, [model]);
+    expect(calls.priceAtMany).toBe(1);
+    expect(ctx.kindOf(model)).toBe('subscription');
+    expect(ctx.catalogRowOf(model)).toBe(row);
+    expect(ctx.catalogRowOf(model)?.maxOutputTokens).toBe(8192);
+    expect(toEffectiveCapabilities(ctx.catalogRowOf(model), ctx.nativeRowOf(model))).toMatchObject({
+      supportsTools: true,
+      contextWindow: 204_800,
+      estimated: false,
+    });
+    const price = toEffectivePrice(
+      model,
+      ctx.kindOf(model),
+      ctx.catalogRowOf(model),
+      ctx.nativeRowOf(model),
+      null,
+      ctx.billingModeOf(model),
+    );
+    expect(price).toMatchObject({
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      isFree: false,
+      source: 'included',
+      estimated: false,
+    });
+    // The same provider as an api_key provider prices from the very same row.
+    const keyed = await loadPriceContext(
+      makePort({ id: 'pr1', baseUrl: BASE, kind: 'api_key' }).port,
+      principal,
+      [model],
+    );
+    expect(
+      toEffectivePrice(model, keyed.kindOf(model), keyed.catalogRowOf(model), null),
+    ).toMatchObject({ inputPricePer1m: 0.3, source: 'bundled' });
+  });
+
+  it('billingModeOf reads the provider row, and is undefined for a provider with none or an odd value', async () => {
+    const mode = async (provider: Record<string, unknown>) => {
+      const ctx = await loadPriceContext(makePort(provider).port, principal, [model]);
+      return ctx.billingModeOf(model);
+    };
+    expect(await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom', billingMode: 'flat_rate' })).toBe(
+      'flat_rate',
+    );
+    expect(await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom', billingMode: 'free' })).toBe(
+      'free',
+    );
+    expect(await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom', billingMode: 'bogus' })).toBe(
+      'bogus',
+    ); // stored as is; the RESOLVER treats an unrecognised string as per_token
+    expect(await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom' })).toBeUndefined();
+    expect(
+      await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom', billingMode: null }),
+    ).toBeUndefined();
+    expect(
+      await mode({ id: 'pr1', baseUrl: BASE, kind: 'custom', billingMode: 7 }),
+    ).toBeUndefined();
+    // A model whose provider is not in the set reads no mode (and kindOf keeps its fallback).
+    const ctx = await loadPriceContext(
+      makePort({ id: 'other', baseUrl: BASE, kind: 'custom', billingMode: 'free' }).port,
+      principal,
+      [model],
+    );
+    expect(ctx.billingModeOf(model)).toBeUndefined();
+  });
+});

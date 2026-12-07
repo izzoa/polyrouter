@@ -22,6 +22,7 @@ import { buildPersistenceFacilities, buildPersistencePort } from './port';
 import { buildIdentityPort } from './port-identity';
 import { WEEKLY_SPEND_READER, buildWeeklySpendReader } from './weekly-spend.reader';
 import { BUDGET_READER, buildBudgetReader } from './budget.reader';
+import { BUDGET_CONVERSION_PORT, buildBudgetConversionPort } from './budget-conversion.port';
 import type { DatabaseConfig } from './database.config';
 
 /** Applies migrations during app init — before `listen()` ever runs — so a
@@ -90,6 +91,14 @@ class PoolLifecycle implements OnApplicationShutdown {
       inject: [DRIZZLE],
     },
     {
+      // Narrow, cross-owner port for the boot conversion of `notional` budgets to `cash`
+      // (stop-pricing-subscriptions D8), beside the reader: it lists disabled budgets too
+      // and writes by id, neither of which the reader or the owner-scoped repository can.
+      provide: BUDGET_CONVERSION_PORT,
+      useFactory: (db: NodePgDatabase) => buildBudgetConversionPort(db),
+      inject: [DRIZZLE],
+    },
+    {
       // LAZY factory: closes over the private handle so the auth plane needs
       // no raw handle of its own, but imports the ESM better-auth package only
       // when actually called — non-auth consumers of this module never do.
@@ -107,6 +116,7 @@ class PoolLifecycle implements OnApplicationShutdown {
     AUTH_ADAPTER_FACTORY,
     WEEKLY_SPEND_READER,
     BUDGET_READER,
+    BUDGET_CONVERSION_PORT,
   ],
 })
 export class DatabaseModule {}

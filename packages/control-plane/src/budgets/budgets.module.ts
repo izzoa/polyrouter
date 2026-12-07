@@ -8,6 +8,7 @@ import { BudgetsCrudService } from './budgets.crud';
 import { BudgetCache } from './budget-cache';
 import { BudgetProgressService } from './budget-progress.service';
 import { BudgetService } from './budget-service';
+import { NotionalBudgetConversion } from './notional-conversion';
 import { SpendCounter } from './spend-counter';
 import { BUDGETS_CONFIG, resolveBudgetsConfig } from './budgets.config';
 
@@ -19,7 +20,10 @@ import { BUDGETS_CONFIG, resolveBudgetsConfig } from './budgets.config';
  * ledgers via `DatabaseModule`'s narrow `BUDGET_READER`; budget events go through
  * `ProducersModule`'s `NotificationProducers`. No writer/`SPEND_SINK` coupling —
  * `RecordingModule` is untouched. The scheduler itself is registered by
- * `BudgetSchedulerModule` (see there).
+ * `BudgetSchedulerModule` (see there). `NotionalBudgetConversion` converts every budget
+ * metering `notional` to `cash` from this module's `onApplicationBootstrap`, before the
+ * server listens (stop-pricing-subscriptions D8), through `DatabaseModule`'s narrow
+ * cross-owner `BUDGET_CONVERSION_PORT`.
  */
 @Module({
   imports: [DatabaseModule, RedisModule, ProducersModule, ObservabilityModule],
@@ -31,10 +35,12 @@ import { BUDGETS_CONFIG, resolveBudgetsConfig } from './budgets.config';
     BudgetService,
     BudgetsCrudService,
     BudgetProgressService,
+    NotionalBudgetConversion,
   ],
   // The reconcile `BudgetScheduler` lives in `BudgetSchedulerModule` (controller-
   // free, so it may import the persistence maintenance half — add-batch-inference
-  // D19); it consumes these through the exports below.
-  exports: [BudgetService, SpendCounter, BudgetCache, BUDGETS_CONFIG],
+  // D19); it consumes these through the exports below, including the conversion, which its
+  // first reconcile awaits.
+  exports: [BudgetService, SpendCounter, BudgetCache, BUDGETS_CONFIG, NotionalBudgetConversion],
 })
 export class BudgetsModule {}

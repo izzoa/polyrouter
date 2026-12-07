@@ -144,6 +144,11 @@ interface AttemptMeta {
   readonly tierKey: string | null;
   readonly providerBaseUrl: string | null;
   readonly providerKind: string;
+  /** The serving provider's billing mode AT DISPATCH (stop-pricing-subscriptions D3/D13), captured
+   * beside the kind from the same row so a row's kind, mode and recorded price source always agree
+   * and an edit made mid-flight cannot write `included` against the wrong values. Priced for a
+   * `custom` provider only; every other kind carries `per_token`. */
+  readonly providerBillingMode: string;
   /** The serving provider's WIRE protocol — the upstream's, never the client's
    * (`Prepared.protocol`). Cost prices a cache write by it (add-batch-cache-pricing D5). */
   readonly providerProtocol: string;
@@ -693,6 +698,8 @@ export class ProxyService {
           prices.kindOf(r),
           prices.catalogRowOf(r),
           prices.nativeRowOf(r),
+          null,
+          prices.billingModeOf(r),
         ),
         // Capability and context window come from the CATALOG, never the model
         // row. The row's `supports_*`/`context_window` columns had no writer in
@@ -1967,6 +1974,7 @@ export class ProxyService {
         tierKey: decision.tierKey,
         providerBaseUrl: provider.baseUrl,
         providerKind: provider.kind,
+        providerBillingMode: provider.billingMode,
         providerProtocol: provider.protocol,
         model: {
           externalModelId: model.externalModelId,
@@ -2172,7 +2180,12 @@ export class ProxyService {
       // cascade context (metaContext) never carries one by construction.
       ...(p.decision.matchedHeader !== null ? { routingHeader: p.decision.matchedHeader } : {}),
       ...(p.capture !== undefined ? { capture: p.capture.state } : {}),
-      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind, protocol: m.providerProtocol },
+      provider: {
+        baseUrl: m.providerBaseUrl,
+        kind: m.providerKind,
+        billingMode: m.providerBillingMode,
+        protocol: m.providerProtocol,
+      },
       model: m.model,
       startedAt: p.startedAt,
       requestChars: p.requestChars,
@@ -2246,7 +2259,12 @@ export class ProxyService {
       routingReason: reason,
       ...verdictFields(p),
       ...(p.capture !== undefined ? { capture: p.capture.state } : {}),
-      provider: { baseUrl: m.providerBaseUrl, kind: m.providerKind, protocol: m.providerProtocol },
+      provider: {
+        baseUrl: m.providerBaseUrl,
+        kind: m.providerKind,
+        billingMode: m.providerBillingMode,
+        protocol: m.providerProtocol,
+      },
       model: m.model,
       startedAt: p.startedAt,
       requestChars: p.requestChars,

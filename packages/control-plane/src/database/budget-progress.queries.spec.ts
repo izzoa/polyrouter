@@ -60,6 +60,11 @@ async function aggregatesFor(
 
 const NOT_BILLED = /"billed" is distinct from false/g;
 
+/** The included-row exclusion (stop-pricing-subscriptions D4): cost exactly 0 on a plan row
+ * (kind `subscription`, or price source `included`), compared with `is not true` so a NULL
+ * result (a null-cost row, or a row with neither kind nor source) keeps raising provenance. */
+const NOT_INCLUDED = `("cost" = 0 and ("provider_kind" = 'subscription' or "price_source" = 'included')) is not true`;
+
 describe('budget progress provenance SQL (zero-cost-unbilled-errors)', () => {
   it.each([
     ['agent', 'cash'],
@@ -71,10 +76,10 @@ describe('budget progress provenance SQL (zero-cost-unbilled-errors)', () => {
     async (scope, basis) => {
       const { log } = await aggregatesFor(scope, basis);
       expect(log).toContain(
-        `bool_or("usage_estimated") filter (where "billed" is distinct from false)`,
+        `bool_or("usage_estimated") filter (where "billed" is distinct from false and ${NOT_INCLUDED})`,
       );
       expect(log).toContain(
-        `bool_or("price_source" in ('native_family', 'listed')) filter (where "billed" is distinct from false)`,
+        `bool_or("price_source" in ('native_family', 'listed')) filter (where "billed" is distinct from false and ${NOT_INCLUDED})`,
       );
       // Exactly those two: nothing else in the aggregate may start ignoring the marker.
       expect(log.match(NOT_BILLED)).toHaveLength(2);
@@ -92,10 +97,48 @@ describe('budget progress provenance SQL (zero-cost-unbilled-errors)', () => {
     'leaves the attempt ledger alone: request_attempt has no marker (%s, %s)',
     async (scope, basis) => {
       const { attempt } = await aggregatesFor(scope, basis);
-      // A superseded cascade attempt always ran, so its provenance always counts.
+      // A superseded cascade attempt always ran, so its provenance always counts, except an
+      // included one (below): no not-billed marker exists on this ledger.
       expect(attempt).not.toMatch(/billed/);
       expect(attempt).toContain('bool_or("usage_estimated")');
       expect(attempt).toContain(`bool_or("price_source" in ('native_family', 'listed'))`);
     },
   );
+});
+
+describe('budget progress provenance SQL (stop-pricing-subscriptions)', () => {
+  it.each([
+    ['agent', 'cash'],
+    ['agent', 'notional'],
+    ['global', 'cash'],
+    ['global', 'notional'],
+  ] as const)(
+    'an included row raises no estimate caveat on either ledger (%s, %s)',
+    async (scope, basis) => {
+      const { log, attempt } = await aggregatesFor(scope, basis);
+      // Both estimate flags, on both ledgers, skip an included row; the attempt ledger has
+      // no billed marker, so its filter is the included exclusion alone.
+      expect(attempt).toContain(`bool_or("usage_estimated") filter (where ${NOT_INCLUDED})`);
+      expect(attempt).toContain(
+        `bool_or("price_source" in ('native_family', 'listed')) filter (where ${NOT_INCLUDED})`,
+      );
+      expect(log.split(NOT_INCLUDED)).toHaveLength(3); // two flags
+      expect(attempt.split(NOT_INCLUDED)).toHaveLength(3);
+    },
+  );
+
+  it('keeps an included row in the metered count, the cost sum and the null-cost count', async () => {
+    const { log, attempt } = await aggregatesFor('global', 'notional');
+    for (const sql of [log, attempt]) {
+      // Still metered activity, and still summed (a recorded 0, never a skipped row).
+      expect(sql).toMatch(/count\(\*\)::int,/);
+      expect(sql).toContain('coalesce(sum(round(coalesce("cost", 0) * 1000000)), 0)');
+      // The null-cost count and the unclassified component read no included predicate: an
+      // included row has a cost of exactly 0, so neither can count it.
+      expect(sql).toContain('count(*) filter (where "cost" is null)::int');
+      expect(sql).toContain(
+        `coalesce(sum(case when "provider_kind" IS NULL then round(coalesce("cost", 0) * 1000000) else 0 end), 0)`,
+      );
+    }
+  });
 });

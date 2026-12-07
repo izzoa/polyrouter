@@ -115,6 +115,11 @@ export type ApiProviderProtocol = 'openai_compatible' | 'anthropic_compatible';
 /** Outbound token-cap spelling (add-max-tokens-spelling): `auto` (kind-derived) or the
  * literal OpenAI wire field the cap is emitted under. openai_compatible only. */
 export type ApiMaxTokensSpelling = 'auto' | 'max_completion_tokens' | 'max_tokens';
+/** How a `custom` provider is billed (stop-pricing-subscriptions D13): `per_token` (the default:
+ * a model's price comes from its own setting, the catalog or its provider's listing),
+ * `flat_rate` (a plan: requests are recorded at $0 and read `included`) or `free` (every model
+ * is free). The server accepts anything but `per_token` for a `custom` provider only (422). */
+export type ApiBillingMode = 'per_token' | 'flat_rate' | 'free';
 export type ProviderStatus = 'unknown' | 'ok' | 'error';
 
 /** add-provider-health-signals: the provider's DISPLAYED health, computed by the
@@ -211,6 +216,10 @@ export interface ProviderDto {
   status: string;
   /** Outbound token-cap spelling (add-max-tokens-spelling); `auto` or a literal wire field. */
   maxTokensSpelling: ApiMaxTokensSpelling;
+  /** How a `custom` provider is billed (stop-pricing-subscriptions D13): always `per_token` for
+   * every other kind. The server always sends it; optional here, like `autoPruneUnlisted`, so
+   * older test doubles still type-check, and read as `per_token` (the default) when absent. */
+  billingMode?: ApiBillingMode;
   hasCredential: boolean;
   /** Subscription-OAuth display/state metadata (non-secret; add-subscription-oauth). */
   oauthPreset: string | null;
@@ -338,6 +347,8 @@ export interface CreateProviderInput {
   credential?: string;
   /** Optional; server defaults to `auto` (kind-derived) when omitted. */
   maxTokensSpelling?: ApiMaxTokensSpelling;
+  /** `custom` only (the server answers 422 for any other kind); omitted is `per_token`. */
+  billingMode?: ApiBillingMode;
   firstByteTimeoutMs?: number | null;
   idleTimeoutMs?: number | null;
 }
@@ -350,6 +361,10 @@ export interface UpdateProviderInput {
   credential?: string;
   /** Omitted preserves the stored value; the server rejects an explicit null. */
   maxTokensSpelling?: ApiMaxTokensSpelling;
+  /** Sent only for a provider whose RESULTING kind is `custom`, and only when it changed (the
+   * server answers 422 otherwise, 400 for an explicit null or an unknown value); omitted
+   * preserves. A kind change away from `custom` resets it server-side. */
+  billingMode?: ApiBillingMode;
   /** Explicit null clears back to inherit; omitted preserves. */
   firstByteTimeoutMs?: number | null;
   idleTimeoutMs?: number | null;
@@ -363,9 +378,21 @@ export interface UpdateProviderInput {
 }
 
 /** Provenance of a model's effective display price. `listed` is the display-only
- * provider-listed estimate; the rest are billing-resolver sources. */
+ * provider-listed estimate; the rest are billing-resolver sources. `included` and `provider`
+ * are the two fixed zeros of stop-pricing-subscriptions: `included` is a plan model (a
+ * subscription provider's, or a flat-rate custom provider's), `provider` a model of a
+ * custom provider the owner billed `free`. Hand-copied from the server's resolver; a null
+ * `effectivePrice` still means the price is unknown. */
 export type EffectivePriceSource =
-  'model' | 'local' | 'bundled' | 'refresh' | 'manual' | 'native_family' | 'listed';
+  | 'model'
+  | 'local'
+  | 'bundled'
+  | 'refresh'
+  | 'manual'
+  | 'native_family'
+  | 'listed'
+  | 'included'
+  | 'provider';
 
 /** A model's current effective price for display (backend-resolved). `estimated` is
  * true for the `listed` provider estimate and the `native_family` fallback
@@ -586,8 +613,9 @@ export interface BudgetDto {
   agentId: string | null;
   window: string;
   action: string;
-  /** `cash` meters money owed; `notional` also counts prepaid subscription usage priced
-   * at API rates. Budgets predating this field were migrated to `notional`. */
+  /** `cash` meters money owed. `notional` is DEPRECATED (stop-pricing-subscriptions D8): it also
+   * counts subscription usage recorded at API rates before subscriptions stopped being priced,
+   * and only a budget the server's boot conversion has not reached yet still reports it. */
   meteringBasis: string;
   amount: number;
   notifyChannelIds: string[];
@@ -601,6 +629,8 @@ export interface CreateBudgetInput {
   agentId?: string;
   window: BudgetWindow;
   action: BudgetAction;
+  /** Optional. The API still accepts the deprecated `notional` and stores it as `cash`; the SPA
+   * sends this only when the owner changed it (`data/budgetForm.ts`). */
   meteringBasis?: 'cash' | 'notional';
   amount: number;
   notifyChannelIds?: string[];
@@ -864,16 +894,21 @@ export interface AnalyticsSummary {
   /** Settled batch items in the range (add-batch-inference) — part of `requests`
    * and `spend`, surfaced so their share is visible rather than silent. */
   batchRequests: number;
-  /** Zero-cost requests that were billed (billed true or legacy null); a
-   * `billed = false` row is NOT free (zero-cost-unbilled-errors). */
+  /** Zero-cost requests that were billed (billed true or legacy null) and are not included;
+   * a `billed = false` row is NOT free (zero-cost-unbilled-errors). */
   freeRequests: number;
+  /** Zero-cost requests served by a plan (kind `subscription`, or price source `included`):
+   * not free, not unpriced (stop-pricing-subscriptions D4). Additive; free + notBilled + paid
+   * + unpriced + included = requests. */
+  includedRequests: number;
   /** Requests no provider ran (zero-cost-unbilled-errors): recorded cost 0 and
    * `billed = false`. Part of `requests`, in none of the four mix categories. */
   notBilledRequests: number;
   /** Priced total, retained for compatibility; the split below is additive. */
   paidRequests: number;
   unpricedRequests: number;
-  /** Priced requests served by a `subscription`-kind provider (prepaid). */
+  /** Priced requests served by a `subscription`-kind provider, recorded BEFORE subscriptions
+   * stopped being priced (a plan row recorded since is cost 0, in `includedRequests`). */
   subscriptionPricedRequests: number;
   /** Priced requests that are money owed (includes unclassified rows). */
   cashPricedRequests: number;
@@ -881,10 +916,12 @@ export interface AnalyticsSummary {
   nativeFamilySpend: number;
   /** Strictly-known cash spend — `spend` itself is cash + unclassified. */
   cashSpend: number;
-  /** Notional value served by subscription providers. NOT part of `spend`. */
+  /** The API-equivalent value of subscription rows recorded BEFORE subscriptions stopped being
+   * priced; a plan row recorded since adds 0. NOT part of `spend`. */
   subscriptionSpend: number;
-  /** Spend on rows recorded before subscription tracking; inside `spend`, but not
-   * classifiable, so never presented as known cash. */
+  /** Spend on rows recorded before subscription tracking (NULL provider kind); inside `spend`,
+   * but not classifiable, so never presented as known cash. Not the null-cost count (the
+   * unknown/unclassified wording is written once, on the server `AnalyticsSummary`). */
   unknownSpend: number;
 }
 
@@ -974,8 +1011,14 @@ export interface RequestRow {
    * token counts are estimates; `true` = billed; `null` = the row predates the
    * marker and reads as billed as recorded. Verbatim from the listing. */
   billed: boolean | null;
-  /** Served row's snapshot provenance; null = unpriced or predates the column. */
+  /** Served row's snapshot provenance; null = unpriced or predates the column. `included`
+   * (a plan: a subscription-kind provider or a flat-rate custom one) and `provider` (a custom
+   * provider billed free) are exact zero prices, never estimates. */
   priceSource: string | null;
+  /** The serving provider's kind SNAPSHOT (`api_key`, `subscription`, `custom`, `local`); null
+   * predates the column. Verbatim from the listing: with `priceSource` it decides whether a
+   * zero-cost row is included (stop-pricing-subscriptions D4). Never looked up live. */
+  providerKind: string | null;
   /** add-batch-inference: the batch job this item settled under; null = a
    * synchronous request. */
   batchId: string | null;
@@ -1096,6 +1139,7 @@ export interface AutoPerformance {
     grossUsd: number | null;
     excessUsd: number | null;
     rows: number;
+    /** Rows left out of the saving as uncostable (a plan-served cheap leg included). */
     uncostedRows: number;
     basis: {
       kind: 'tier' | 'model';

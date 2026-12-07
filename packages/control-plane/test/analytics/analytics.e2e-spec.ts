@@ -1726,7 +1726,10 @@ describe('analytics API (#17)', () => {
     it('classifies cost before component: null is unpriced, zero is free', async () => {
       const res = await q('summary', S, RANGE).expect(200);
       expect(res.body.unpricedRequests).toBe(1); // the null-cost subscription row
-      expect(res.body.freeRequests).toBe(1); // the zero-cost subscription row
+      // The zero-cost subscription row is a plan row: included, no longer free
+      // (stop-pricing-subscriptions D4), recorded before the change with no price source.
+      expect(res.body.freeRequests).toBe(0);
+      expect(res.body.includedRequests).toBe(1);
       // Only POSITIVE-cost rows split by kind: $5 subscription, $2 cash + $3 unclassified.
       expect(res.body.subscriptionPricedRequests).toBe(1);
       expect(res.body.cashPricedRequests).toBe(2);
@@ -1769,6 +1772,767 @@ describe('analytics API (#17)', () => {
       // Provenance is a separate axis and must not move the row between components.
       expect(res.body.subscriptionSpend).toBeCloseTo(7, 9);
       expect(res.body.nativeFamilySpend).toBeCloseTo(0, 9);
+    });
+  });
+
+  // ── stop-pricing-subscriptions (tasks 4.1 to 4.4) ────────────────────────────────────────
+  describe('included requests and the plan cost state (stop-pricing-subscriptions)', () => {
+    let I: string;
+    let J: string;
+    const id: Record<string, string> = {};
+
+    beforeAll(async () => {
+      I = await mkUser();
+      J = await mkUser();
+      // Every kind of served row the request mix must tell apart, interleaved on purpose.
+      id['cash'] = await seedLog(I, {
+        cost: 2,
+        at: DAY1,
+        providerKind: 'api_key',
+        priceSource: 'bundled',
+        billed: true,
+      });
+      // Recorded BEFORE subscriptions stopped being priced: an API-equivalent cost.
+      id['legacySubPaid'] = await seedLog(I, {
+        cost: 5,
+        at: DAY1,
+        providerKind: 'subscription',
+        priceSource: 'bundled',
+        billed: true,
+      });
+      // A legacy subscription row whose model the catalog did not price: unknown, as recorded.
+      id['legacySubNull'] = await seedLog(I, {
+        cost: null,
+        at: DAY1,
+        providerKind: 'subscription',
+        billed: true,
+      });
+      // A legacy zero-cost subscription row: included by its KIND (no price source recorded).
+      id['legacySubZero'] = await seedLog(I, {
+        cost: 0,
+        at: DAY1B,
+        providerKind: 'subscription',
+        billed: true,
+      });
+      // Recorded since: the labelled zero.
+      id['newIncluded'] = await seedLog(I, {
+        cost: 0,
+        at: DAY1B,
+        providerKind: 'subscription',
+        priceSource: 'included',
+        billed: true,
+      });
+      // A flat-rate custom endpoint: included by its SOURCE (its kind is `custom`).
+      id['flatRate'] = await seedLog(I, {
+        cost: 0,
+        at: DAY2,
+        providerKind: 'custom',
+        priceSource: 'included',
+        billed: true,
+      });
+      // A custom provider billed free records its own labelled zero: free, not included.
+      id['providerFree'] = await seedLog(I, {
+        cost: 0,
+        at: DAY2,
+        providerKind: 'custom',
+        priceSource: 'provider',
+        billed: true,
+      });
+      // No provider ran it: not billed, whatever its kind.
+      id['notBilled'] = await seedLog(I, {
+        cost: 0,
+        at: DAY2,
+        status: 'error',
+        providerKind: 'subscription',
+        priceSource: 'included',
+        billed: false,
+      });
+      id['freeModel'] = await seedLog(I, {
+        cost: 0,
+        at: DAY2,
+        providerKind: 'api_key',
+        priceSource: 'bundled',
+        billed: true,
+      });
+      // Neither a kind nor a source recorded: never inferred included, so it stays free.
+      id['legacyBare'] = await seedLog(I, { cost: 0, at: DAY2, billed: null });
+      // The kind is unknown but the source says `included`: the source arm decides.
+      id['sourceOnly'] = await seedLog(I, {
+        cost: 0,
+        at: DAY2,
+        providerKind: null,
+        priceSource: 'included',
+        billed: true,
+      });
+      // Another tenant's plan rows must never move I's counters.
+      await seedLog(J, {
+        cost: 0,
+        at: DAY1,
+        providerKind: 'subscription',
+        priceSource: 'included',
+      });
+      await seedLog(J, { cost: 0, at: DAY2, providerKind: 'custom', priceSource: 'included' });
+    }, 30_000);
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[I, J]]);
+    });
+
+    it('counts a zero-cost plan row as included and the request mix partitions the requests', async () => {
+      const res = await q('summary', I, RANGE).expect(200);
+      expect(res.body.requests).toBe(11);
+      // included: the legacy zero subscription (kind), the new subscription (kind + source),
+      // the flat-rate custom (source) and the kind-less `included` row (source).
+      expect(res.body.includedRequests).toBe(4);
+      // free: the provider-free custom row, the free model and the bare legacy row.
+      expect(res.body.freeRequests).toBe(3);
+      expect(res.body.notBilledRequests).toBe(1);
+      // paid: the cash row and the legacy subscription row at its recorded API-equivalent.
+      expect(res.body.paidRequests).toBe(2);
+      // unpriced: the legacy NULL-cost subscription row, never included.
+      expect(res.body.unpricedRequests).toBe(1);
+      expect(
+        res.body.freeRequests +
+          res.body.includedRequests +
+          res.body.notBilledRequests +
+          res.body.paidRequests +
+          res.body.unpricedRequests,
+      ).toBe(res.body.requests);
+      // The other counts keep their definitions.
+      expect(res.body.subscriptionPricedRequests).toBe(1);
+      expect(res.body.cashPricedRequests).toBe(1);
+    });
+
+    it('a row with neither a kind nor a source is free, never included; a null cost is unpriced', async () => {
+      // Exactly one of the three bare/legacy rows is each, so removing the row from either
+      // count (or counting it in both) moves a figure above.
+      const res = await q('summary', I, RANGE).expect(200);
+      expect(res.body.freeRequests).toBe(3);
+      expect(res.body.includedRequests).toBe(4);
+      expect(res.body.unpricedRequests).toBe(1);
+    });
+
+    it('keeps spend and the subscription component exactly as recorded: a plan row adds 0', async () => {
+      const res = await q('summary', I, RANGE).expect(200);
+      // Reported spend is the cash row alone; the $5 legacy subscription row is the
+      // subscription component, and no included row (a subscription's or a flat-rate
+      // custom endpoint's) contributes to it, to cash or to unclassified spend.
+      expect(res.body.spend).toBeCloseTo(2, 9);
+      expect(res.body.cashSpend).toBeCloseTo(2, 9);
+      expect(res.body.subscriptionSpend).toBeCloseTo(5, 9);
+      expect(res.body.unknownSpend).toBeCloseTo(0, 9);
+    });
+
+    it("is tenant-isolated: another owner's plan rows never count here", async () => {
+      const theirs = await q('summary', J, RANGE).expect(200);
+      expect(theirs.body).toMatchObject({
+        requests: 2,
+        includedRequests: 2,
+        freeRequests: 0,
+        paidRequests: 0,
+      });
+    });
+
+    it('the summary key set gained includedRequests and nothing else', async () => {
+      const res = await q('summary', I, RANGE).expect(200);
+      expect(Object.keys(res.body).sort()).toEqual(
+        [
+          'spend',
+          'requests',
+          'inputTokens',
+          'outputTokens',
+          'cacheReadTokens',
+          'cacheWriteTokens',
+          'successCount',
+          'fallbackCount',
+          'errorCount',
+          'escalatedCount',
+          'estimatedCount',
+          'batchRequests',
+          'freeRequests',
+          'includedRequests',
+          'notBilledRequests',
+          'paidRequests',
+          'unpricedRequests',
+          'subscriptionPricedRequests',
+          'cashPricedRequests',
+          'nativeFamilySpend',
+          'cashSpend',
+          'subscriptionSpend',
+          'unknownSpend',
+        ].sort(),
+      );
+    });
+
+    it('a new subscription request leaves subscriptionSpend unchanged while a legacy range keeps it', async () => {
+      // Two legacy plan rows at a recorded API-equivalent cost on DAY1, three rows recorded
+      // since at cost 0 on DAY2 (a subscription, a cascade attempt's parent and a flat-rate
+      // custom endpoint), in one tenant so a range can straddle the upgrade.
+      const S = await mkUser();
+      try {
+        await seedLog(S, {
+          cost: 4,
+          at: DAY1,
+          providerKind: 'subscription',
+          priceSource: 'bundled',
+          billed: true,
+        });
+        await seedLog(S, {
+          cost: 1.5,
+          at: DAY1B,
+          providerKind: 'subscription',
+          priceSource: 'native_family',
+          billed: true,
+        });
+        for (const kind of ['subscription', 'subscription', 'custom']) {
+          await seedLog(S, {
+            cost: 0,
+            at: DAY2,
+            providerKind: kind,
+            priceSource: 'included',
+            billed: true,
+          });
+        }
+        const straddle = await q('summary', S, RANGE).expect(200);
+        // Only the two earlier rows' recorded cost; the three new rows add nothing to it.
+        expect(straddle.body.subscriptionSpend).toBeCloseTo(5.5, 9);
+        expect(straddle.body.subscriptionPricedRequests).toBe(2);
+        expect(straddle.body.includedRequests).toBe(3);
+        expect(straddle.body.freeRequests).toBe(0);
+        // Reported spend excludes all five; nothing was reclassified.
+        expect(straddle.body.spend).toBeCloseTo(0, 9);
+        expect(
+          straddle.body.freeRequests +
+            straddle.body.includedRequests +
+            straddle.body.notBilledRequests +
+            straddle.body.paidRequests +
+            straddle.body.unpricedRequests,
+        ).toBe(straddle.body.requests);
+        // The legacy range alone keeps its value, and a range of new rows alone has none.
+        const legacy = await q('summary', S, {
+          from: '2025-03-10T00:00:00.000Z',
+          to: '2025-03-11T00:00:00.000Z',
+        }).expect(200);
+        expect(legacy.body.subscriptionSpend).toBeCloseTo(5.5, 9);
+        expect(legacy.body.includedRequests).toBe(0);
+        const since = await q('summary', S, {
+          from: '2025-03-11T00:00:00.000Z',
+          to: '2025-03-12T00:00:00.000Z',
+        }).expect(200);
+        expect(since.body.subscriptionSpend).toBeCloseTo(0, 9);
+        expect(since.body.subscriptionPricedRequests).toBe(0);
+        expect(since.body.includedRequests).toBe(3);
+        // A flat-rate custom row is decided by its `custom` kind: in cash, adding 0.
+        expect(since.body.cashSpend).toBeCloseTo(0, 9);
+        expect(since.body.spend).toBeCloseTo(0, 9);
+      } finally {
+        await pool.query('DELETE FROM "user" WHERE id = $1', [S]);
+      }
+    });
+
+    describe('the request listing (task 4.3)', () => {
+      let L: string;
+      const lid: Record<string, string> = {};
+
+      beforeAll(async () => {
+        L = await mkUser();
+        lid['included'] = await seedLog(L, {
+          cost: 0,
+          at: DAY1,
+          providerKind: 'subscription',
+          priceSource: 'included',
+          billed: true,
+        });
+        lid['legacy'] = await seedLog(L, {
+          cost: 5,
+          at: DAY1B,
+          providerKind: 'subscription',
+          priceSource: 'bundled',
+          billed: true,
+        });
+        lid['providerFree'] = await seedLog(L, {
+          cost: 0,
+          at: DAY2,
+          providerKind: 'custom',
+          priceSource: 'provider',
+          billed: true,
+        });
+        // A served row priced `bundled`, whose superseded cascade attempt was served by a plan.
+        lid['attemptIncluded'] = await seedLog(L, {
+          cost: 1,
+          at: DAY2,
+          providerKind: 'api_key',
+          priceSource: 'bundled',
+          billed: true,
+        });
+        await seedAttempt(lid['attemptIncluded']!, L, {
+          cost: 0,
+          at: DAY2,
+          priceSource: 'included',
+          providerKind: 'subscription',
+        });
+        // The control: an attempt priced by an estimate still makes the row estimated.
+        lid['attemptNative'] = await seedLog(L, {
+          cost: 1,
+          at: DAY2,
+          providerKind: 'api_key',
+          priceSource: 'bundled',
+          billed: true,
+        });
+        await seedAttempt(lid['attemptNative']!, L, {
+          cost: 0.5,
+          at: DAY2,
+          priceSource: 'native_family',
+          providerKind: 'api_key',
+        });
+      });
+
+      afterAll(async () => {
+        await pool.query('DELETE FROM "user" WHERE id = $1', [L]);
+      });
+
+      const listed = async (): Promise<Map<string, Record<string, unknown>>> => {
+        const res = await q('requests', L, { ...RANGE, limit: 50 }).expect(200);
+        return new Map(
+          (res.body.rows as Record<string, unknown>[]).map((r) => [r['id'] as string, r]),
+        );
+      };
+
+      it('lists an included row with its source and cost 0, never an estimate', async () => {
+        const row = (await listed()).get(lid['included']!)!;
+        expect(row).toMatchObject({
+          priceSource: 'included',
+          cost: 0,
+          priceEstimated: false,
+          providerKind: 'subscription',
+          billed: true,
+        });
+      });
+
+      it('lists a row recorded before at its recorded source and positive cost, verbatim', async () => {
+        const row = (await listed()).get(lid['legacy']!)!;
+        expect(row).toMatchObject({
+          priceSource: 'bundled',
+          cost: 5,
+          priceEstimated: false,
+          providerKind: 'subscription',
+        });
+      });
+
+      it('lists a provider-free row with its source and is not an estimate', async () => {
+        const row = (await listed()).get(lid['providerFree']!)!;
+        expect(row).toMatchObject({ priceSource: 'provider', cost: 0, priceEstimated: false });
+      });
+
+      it('an included attempt does not make a request estimated; a native_family one still does', async () => {
+        const rows = await listed();
+        expect(rows.get(lid['attemptIncluded']!)).toMatchObject({
+          priceSource: 'bundled',
+          priceEstimated: false,
+        });
+        expect(rows.get(lid['attemptNative']!)).toMatchObject({
+          priceSource: 'bundled',
+          priceEstimated: true,
+        });
+      });
+    });
+
+    describe('the auto savings basis and plan-served cheap legs (task 4.4)', () => {
+      let P: string;
+      let pa: ReturnType<typeof userPrincipal>;
+      let providerId: string;
+      let modelId: string;
+      const SAVINGS_RANGE = { from: '2025-06-01T00:00:00.000Z', to: '2025-07-01T00:00:00.000Z' };
+      const AT6 = '2025-06-10T10:00:00.000Z';
+
+      /** A quality-passed cascade row: its cheap leg IS the served row (never escalated). */
+      const passed = (over: Partial<LogSeed> & { cost: number | null }): Promise<string> =>
+        seedLog(P, {
+          at: AT6,
+          providerId,
+          modelId,
+          structuralBand: 'ambiguous',
+          structuralScore: 0.4,
+          structuralBandSource: 'threshold',
+          layer: 'cascade',
+          qualitySignal: 1,
+          tin: 1000,
+          tout: 500,
+          billed: true,
+          ...over,
+        });
+
+      const pointAutoHighAt = async (target: string): Promise<void> => {
+        await pool.query(
+          `UPDATE routing_rule SET target = $1 WHERE owner_user_id = $2 AND match_type = 'auto_high'`,
+          [target, P],
+        );
+      };
+
+      beforeAll(async () => {
+        P = await mkUser();
+        pa = userPrincipal(P);
+        // The metered strong basis: a custom model with its own fractional pair, so the
+        // counterfactual is deterministic (1000 in × 1.4 + 500 out × 4.4 = 3600 µ$ per row).
+        providerId = (
+          await port.providers.insert(pa, {
+            name: 'Metered',
+            kind: 'custom',
+            protocol: 'openai_compatible',
+            baseUrl: 'https://1.1.1.1/v1',
+          })
+        ).id;
+        modelId = (await port.models.createForProvider(pa, providerId, {
+          externalModelId: 'strong',
+        }))!.id;
+        await pool.query(
+          `UPDATE model SET input_price_per_1m = 1.4, output_price_per_1m = 4.4 WHERE id = $1`,
+          [modelId],
+        );
+        await port.routingRules.insert(pa, {
+          matchType: 'auto_high',
+          headerName: 'x-polyrouter-tier',
+          headerValue: null,
+          target: `model:${modelId}`,
+          priority: 0,
+        });
+      }, 30_000);
+
+      afterAll(async () => {
+        await pool.query('DELETE FROM "user" WHERE id = $1', [P]);
+      });
+
+      it('leaves plan-served cheap legs out of the saving and counts them as uncosted', async () => {
+        // Three cheap legs served by a plan (a subscription, a flat-rate custom endpoint)
+        // and costed legs (a metered one, a legacy subscription row recorded at its
+        // API-equivalent cost, a provider-free one and a bare legacy row at a real zero).
+        await passed({ cost: 0, providerKind: 'subscription', priceSource: 'included' });
+        await passed({ cost: 0, providerKind: 'custom', priceSource: 'included' });
+        await passed({ cost: 0.001, providerKind: 'api_key', priceSource: 'bundled' }); // +2600
+        await passed({ cost: 0.002, providerKind: 'subscription', priceSource: 'bundled' }); // +1600
+        await passed({ cost: 0, providerKind: 'custom', priceSource: 'provider' }); // +3600
+        await passed({ cost: 0 }); // neither kind nor source: a real zero, +3600
+
+        const res = await q('auto', P, { ...SAVINGS_RANGE, bucket: 'day' }).expect(200);
+        expect(res.body.cascade.qualityPassed).toBe(6);
+        // Two plan rows are left out and counted; the other four are costed as recorded.
+        expect(res.body.savings).toMatchObject({
+          rows: 4,
+          uncostedRows: 2,
+          netUsd: 0.0114,
+          grossUsd: 0.0114,
+          excessUsd: 0,
+        });
+      });
+
+      it('costs a cheap leg served by a metered provider unchanged', async () => {
+        const M = await mkUser();
+        try {
+          const mp = userPrincipal(M);
+          const prov = (
+            await port.providers.insert(mp, {
+              name: 'MeteredOnly',
+              kind: 'custom',
+              protocol: 'openai_compatible',
+              baseUrl: 'https://1.1.1.1/v1',
+            })
+          ).id;
+          const model = (await port.models.createForProvider(mp, prov, { externalModelId: 'm' }))!
+            .id;
+          await pool.query(
+            `UPDATE model SET input_price_per_1m = 1.4, output_price_per_1m = 4.4 WHERE id = $1`,
+            [model],
+          );
+          await port.routingRules.insert(mp, {
+            matchType: 'auto_high',
+            headerName: 'x-polyrouter-tier',
+            headerValue: null,
+            target: `model:${model}`,
+            priority: 0,
+          });
+          for (let i = 0; i < 2; i += 1) {
+            await seedLog(M, {
+              at: AT6,
+              providerId: prov,
+              modelId: model,
+              structuralBand: 'ambiguous',
+              structuralScore: 0.4,
+              structuralBandSource: 'threshold',
+              layer: 'cascade',
+              qualitySignal: 1,
+              tin: 1000,
+              tout: 500,
+              cost: 0.001,
+              providerKind: 'api_key',
+              priceSource: 'bundled',
+              billed: true,
+            });
+          }
+          const res = await q('auto', M, { ...SAVINGS_RANGE, bucket: 'day' }).expect(200);
+          expect(res.body.savings).toMatchObject({
+            rows: 2,
+            uncostedRows: 0,
+            netUsd: 0.0052,
+            grossUsd: 0.0052,
+            excessUsd: 0,
+          });
+        } finally {
+          await pool.query('DELETE FROM "user" WHERE id = $1', [M]);
+        }
+      });
+
+      it('prices the basis from the catalog on an API-key provider and still leaves plan-served legs out', async () => {
+        // The same cheap-leg rule over a CATALOG-priced strong target (an `api_key` provider on
+        // a known host), not a model-own pair: the legs' recorded kind and source decide, never
+        // the basis provider's kind. Counts only: a catalog figure is not pinned in this file.
+        const K = await mkUser();
+        try {
+          const kp = userPrincipal(K);
+          const prov = (
+            await port.providers.insert(kp, {
+              name: 'CatalogBasis',
+              kind: 'api_key',
+              protocol: 'openai_compatible',
+              baseUrl: 'https://api.openai.com/v1',
+            })
+          ).id;
+          const model = (await port.models.createForProvider(kp, prov, {
+            externalModelId: 'gpt-4o',
+          }))!.id;
+          await port.routingRules.insert(kp, {
+            matchType: 'auto_high',
+            headerName: 'x-polyrouter-tier',
+            headerValue: null,
+            target: `model:${model}`,
+            priority: 0,
+          });
+          const leg = (over: Partial<LogSeed> & { cost: number | null }): Promise<string> =>
+            seedLog(K, {
+              at: AT6,
+              providerId: prov,
+              modelId: model,
+              structuralBand: 'ambiguous',
+              structuralScore: 0.4,
+              structuralBandSource: 'threshold',
+              layer: 'cascade',
+              qualitySignal: 1,
+              tin: 1000,
+              tout: 500,
+              billed: true,
+              ...over,
+            });
+          await leg({ cost: 0, providerKind: 'subscription', priceSource: 'included' });
+          await leg({ cost: 0, providerKind: 'custom', priceSource: 'included' });
+          await leg({ cost: 0.0001, providerKind: 'api_key', priceSource: 'bundled' });
+          const res = await q('auto', K, { ...SAVINGS_RANGE, bucket: 'day' }).expect(200);
+          // The basis resolved (a catalog price exists), so savings is NOT null: the two plan legs
+          // are uncosted and only the metered one is costed.
+          expect(res.body.savings).not.toBeNull();
+          expect(res.body.savings).toMatchObject({ rows: 1, uncostedRows: 2 });
+          expect(res.body.savings.netUsd).not.toBeNull();
+        } finally {
+          await pool.query('DELETE FROM "user" WHERE id = $1', [K]);
+        }
+      });
+
+      it('an attempt served by a plan makes its row uncosted, only an owner-scoped one', async () => {
+        const R = await mkUser();
+        try {
+          const rp = userPrincipal(R);
+          const prov = (
+            await port.providers.insert(rp, {
+              name: 'AttemptBasis',
+              kind: 'custom',
+              protocol: 'openai_compatible',
+              baseUrl: 'https://1.1.1.1/v1',
+            })
+          ).id;
+          const model = (await port.models.createForProvider(rp, prov, { externalModelId: 'a' }))!
+            .id;
+          await pool.query(
+            `UPDATE model SET input_price_per_1m = 1.4, output_price_per_1m = 4.4 WHERE id = $1`,
+            [model],
+          );
+          await port.routingRules.insert(rp, {
+            matchType: 'auto_high',
+            headerName: 'x-polyrouter-tier',
+            headerValue: null,
+            target: `model:${model}`,
+            priority: 0,
+          });
+          const row = (over: Partial<LogSeed> & { cost: number | null }): Promise<string> =>
+            seedLog(R, {
+              at: AT6,
+              providerId: prov,
+              modelId: model,
+              structuralBand: 'ambiguous',
+              structuralScore: 0.4,
+              structuralBandSource: 'threshold',
+              layer: 'cascade',
+              qualitySignal: 1,
+              tin: 1000,
+              tout: 500,
+              providerKind: 'api_key',
+              priceSource: 'bundled',
+              billed: true,
+              ...over,
+            });
+          // 1: served by a metered provider, but an attempt linked to it was a plan call.
+          const withPlanAttempt = await row({ cost: 0.001 });
+          await seedAttempt(withPlanAttempt, R, {
+            cost: 0,
+            at: AT6,
+            priceSource: 'included',
+            providerKind: 'subscription',
+          });
+          // 2: a metered attempt does not make it uncosted.
+          const withMeteredAttempt = await row({ cost: 0.001 });
+          await seedAttempt(withMeteredAttempt, R, {
+            cost: 0.0005,
+            at: AT6,
+            priceSource: 'bundled',
+            providerKind: 'api_key',
+          });
+          // 3: an attempt OWNED BY ANOTHER TENANT, hung on this row (a state the recorder never
+          // produces): the owner predicate keeps it from deciding this tenant's row.
+          const withForeignAttempt = await row({ cost: 0.001 });
+          await seedAttempt(withForeignAttempt, B, {
+            cost: 0,
+            at: AT6,
+            priceSource: 'included',
+            providerKind: 'subscription',
+          });
+          const res = await q('auto', R, { ...SAVINGS_RANGE, bucket: 'day' }).expect(200);
+          expect(res.body.savings).toMatchObject({ rows: 2, uncostedRows: 1 });
+          // 2 costed rows at +2600 µ$ each.
+          expect(res.body.savings.netUsd).toBeCloseTo(0.0052, 9);
+        } finally {
+          await pool.query('DELETE FROM "user" WHERE id = $1', [R]);
+        }
+      });
+
+      it('leaves the monetary values null, with the coverage disclosed, when every cheap leg was a plan', async () => {
+        const O = await mkUser();
+        try {
+          const op = userPrincipal(O);
+          const prov = (
+            await port.providers.insert(op, {
+              name: 'OnlyPlan',
+              kind: 'custom',
+              protocol: 'openai_compatible',
+              baseUrl: 'https://1.1.1.1/v1',
+            })
+          ).id;
+          const model = (await port.models.createForProvider(op, prov, { externalModelId: 'o' }))!
+            .id;
+          await pool.query(
+            `UPDATE model SET input_price_per_1m = 1.4, output_price_per_1m = 4.4 WHERE id = $1`,
+            [model],
+          );
+          await port.routingRules.insert(op, {
+            matchType: 'auto_high',
+            headerName: 'x-polyrouter-tier',
+            headerValue: null,
+            target: `model:${model}`,
+            priority: 0,
+          });
+          for (const [kind, source] of [
+            ['subscription', 'included'],
+            ['subscription', 'included'],
+            ['custom', 'included'],
+          ] as const) {
+            await seedLog(O, {
+              at: AT6,
+              providerId: prov,
+              modelId: model,
+              structuralBand: 'ambiguous',
+              structuralScore: 0.4,
+              structuralBandSource: 'threshold',
+              layer: 'cascade',
+              qualitySignal: 1,
+              tin: 1000,
+              tout: 500,
+              cost: 0,
+              providerKind: kind,
+              priceSource: source,
+              billed: true,
+            });
+          }
+          const res = await q('auto', O, { ...SAVINGS_RANGE, bucket: 'day' }).expect(200);
+          expect(res.body.savings).toMatchObject({
+            rows: 0,
+            uncostedRows: 3,
+            netUsd: null,
+            grossUsd: null,
+            excessUsd: null,
+          });
+        } finally {
+          await pool.query('DELETE FROM "user" WHERE id = $1', [O]);
+        }
+      });
+
+      it('makes the whole savings figure null when the strong basis is a plan, and restores it when repointed', async () => {
+        // The same quality-passed rows as the first case (the tenant P fixture), with the
+        // strong target moved onto a subscription provider's model, then a flat-rate custom
+        // one, then back onto the metered one.
+        const planProvider = (
+          await port.providers.insert(pa, {
+            name: 'PlanBasis',
+            kind: 'subscription',
+            protocol: 'openai_compatible',
+            baseUrl: 'https://1.1.1.1/v1',
+          })
+        ).id;
+        const planModel = (await port.models.createForProvider(pa, planProvider, {
+          externalModelId: 'plan',
+        }))!.id;
+        const flatProvider = (
+          await port.providers.insert(pa, {
+            name: 'FlatBasis',
+            kind: 'custom',
+            protocol: 'openai_compatible',
+            baseUrl: 'https://1.1.1.1/v1',
+          })
+        ).id;
+        await pool.query(`UPDATE provider SET billing_mode = 'flat_rate' WHERE id = $1`, [
+          flatProvider,
+        ]);
+        const flatModel = (await port.models.createForProvider(pa, flatProvider, {
+          externalModelId: 'flat',
+        }))!.id;
+        const range = { ...SAVINGS_RANGE, bucket: 'day' };
+
+        // The stable non-savings aggregates for the SAME fixture and range on a metered basis:
+        // the plan bases must leave every one of them unchanged (analytics-api, "every non-savings
+        // figure of the aggregation SHALL be unchanged"), so the whole non-savings surface is
+        // compared, not one count. Read after the rows above exist, so it is the same population.
+        const metered = (await q('auto', P, range).expect(200)).body as Record<string, unknown>;
+        const stableOf = (body: Record<string, unknown>): unknown => {
+          const { savings: _savings, ...rest } = body;
+          return rest;
+        };
+        const meteredStable = stableOf(metered);
+        // Non-vacuity: the fixture really is the six quality-passed rows.
+        expect((metered as { cascade: { qualityPassed: number } }).cascade.qualityPassed).toBe(6);
+
+        await pointAutoHighAt(`model:${planModel}`);
+        const onPlan = await q('auto', P, range).expect(200);
+        // Not zero and not a negative saving equal to the billed spend: unavailable as a whole.
+        expect(onPlan.body.savings).toBeNull();
+        // Every non-savings figure of the aggregation is unchanged.
+        expect(onPlan.body.cascade.qualityPassed).toBe(6);
+        expect(stableOf(onPlan.body as Record<string, unknown>)).toEqual(meteredStable);
+
+        await pointAutoHighAt(`model:${flatModel}`);
+        const onFlat = await q('auto', P, range).expect(200);
+        expect(onFlat.body.savings).toBeNull();
+        expect(stableOf(onFlat.body as Record<string, unknown>)).toEqual(meteredStable);
+
+        await pointAutoHighAt(`model:${modelId}`);
+        const restored = await q('auto', P, range).expect(200);
+        expect(restored.body.savings).toMatchObject({ rows: 4, uncostedRows: 2, netUsd: 0.0114 });
+        expect(stableOf(restored.body as Record<string, unknown>)).toEqual(meteredStable);
+      });
     });
   });
 
@@ -3106,9 +3870,13 @@ describe('analytics API (#17)', () => {
       expect(res.body.unpricedRequests).toBe(1);
       expect(res.body.subscriptionPricedRequests).toBe(1);
       expect(res.body.cashPricedRequests).toBe(3);
-      // The four categories plus not-billed partition every request exactly once.
+      // The five categories plus not-billed partition every request exactly once (this
+      // fixture holds no zero-cost plan row that ran, so included is 0 here; the included
+      // describe below asserts the partition with every kind of plan row).
+      expect(res.body.includedRequests).toBe(0);
       expect(
         res.body.freeRequests +
+          res.body.includedRequests +
           res.body.notBilledRequests +
           res.body.paidRequests +
           res.body.unpricedRequests,

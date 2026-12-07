@@ -20,6 +20,7 @@ import { BUDGET_READER, type BudgetReader } from '../database/budget.reader';
 import { NotificationProducers } from '../producers/notification-producers';
 import type { MeteringBasis } from '../database/budget.reader';
 import { SpendCounter } from './spend-counter';
+import { NotionalBudgetConversion } from './notional-conversion';
 import { periodInfo, toMicros, type BudgetWindow } from './period';
 import { BUDGETS_CONFIG, type BudgetsConfig } from './budgets.config';
 
@@ -203,6 +204,9 @@ export class BudgetScheduler implements OnApplicationBootstrap, OnApplicationShu
     // own controller-free module; optional so a harness without the batch surface
     // still runs the spend reconcile.
     @Optional() @Inject(PERSISTENCE_MAINTENANCE) maintenance?: PersistenceMaintenance,
+    // The boot conversion of notional budgets (stop-pricing-subscriptions D8): the first
+    // reconcile awaits it. Optional so a harness without the budgets module still runs.
+    @Optional() private readonly conversion?: NotionalBudgetConversion,
   ) {
     this.reservations = maintenance?.reservations ?? null;
     this.enabled = cfg.schedEnabled;
@@ -241,6 +245,12 @@ export class BudgetScheduler implements OnApplicationBootstrap, OnApplicationShu
     if (this.reconciled || this.reconciling || this.shuttingDown) return;
     this.reconciling = true;
     try {
+      // Ordered AFTER the conversion of notional budgets to cash (stop-pricing-subscriptions
+      // D8): Nest runs the two modules' bootstrap hooks in no promised order, so the
+      // scheduler waits for the conversion (memoized, never rejects, and instant once it
+      // has run) rather than relying on provider order. Not inside the deadline below,
+      // which bounds the queue calls only.
+      await this.conversion?.run();
       await withDeadline(this.applySchedule(), RECONCILE_TIMEOUT_MS, 'reconcile_timeout');
       this.reconciled = true;
     } catch (err) {

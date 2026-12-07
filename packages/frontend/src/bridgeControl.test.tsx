@@ -480,6 +480,69 @@ describe('turning the bridge on discloses its terms before anything is saved', (
   });
 });
 
+describe('a plan-zero entry states that no break-even applies (stop-pricing-subscriptions D14)', () => {
+  const planPrice = (source: 'included' | 'provider'): EffectivePrice =>
+    price({
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      cacheReadPricePer1m: 0,
+      cacheWritePricePer1m: 0,
+      source,
+      isFree: source === 'provider',
+    });
+
+  it('says so for a plan entry, with neither a percentage nor "never"', async () => {
+    const fake = makeFake({
+      tiers: [tierRow('default'), tierRow('nightly')],
+      chains: {
+        default: chain('default', [['a1', 'any']]),
+        nightly: chain('nightly', [['plan', 'batch']]),
+      },
+      models: [priced('plan', { effectivePrice: planPrice('included') }), priced('a1')],
+    });
+    const h = await mount(fake);
+    bridgeSwitch(h.host, 'nightly').click();
+    await flush();
+    const line = term(h.host, 'break-even');
+    expect(line).toBe(
+      'Break-even cache-read share: does not apply. A live call on this entry is included with its plan and has no per-token price, so a batch turn has nothing to break even against.',
+    );
+    expect(line).not.toContain('never');
+    expect(line).not.toMatch(/\d+%/);
+    // The batch rates still read as they are: the entry's status is untouched.
+    expect(term(h.host, 'rates')).toContain('plan: complete');
+  });
+
+  it('leaves a free-billed entry and a metered entry at their own verdict', async () => {
+    const fake = makeFake({
+      tiers: [tierRow('default'), tierRow('free'), tierRow('metered')],
+      chains: {
+        default: chain('default', [['a1', 'any']]),
+        free: chain('free', [['free', 'batch']]),
+        metered: chain('metered', [['b1', 'batch']]),
+      },
+      models: [
+        priced('free', { effectivePrice: planPrice('provider') }),
+        priced('b1'),
+        priced('a1'),
+      ],
+    });
+    const h = await mount(fake);
+    bridgeSwitch(h.host, 'free').click();
+    await flush();
+    // A real zero: the batch cache-read rate is not below it, so no share gets there.
+    expect(term(h.host, 'break-even')).toBe(
+      'Break-even cache-read share: never. This entry’s batch cache-read rate isn’t below its live cache-read rate, so a batch turn never matches a fully cached live one.',
+    );
+    cancel(h.host).click();
+    await flush();
+    expect(dialogOf(h.host)).toBeNull();
+    bridgeSwitch(h.host, 'metered').click();
+    await flush();
+    expect(term(h.host, 'break-even')).toContain('Break-even cache-read share: 89%');
+  });
+});
+
 describe('incomplete batch rates are named before opt-in', () => {
   it('names a missing cache-read rate, an unknown entry and an unknown break-even', async () => {
     const fake = makeFake({

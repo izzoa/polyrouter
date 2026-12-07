@@ -1,0 +1,1 @@
+ALTER TABLE "provider" ADD COLUMN "billing_mode" text DEFAULT 'per_token' NOT NULL;

@@ -180,10 +180,20 @@ test.describe('a usage graph reflows when the viewport narrows', () => {
     const wide = (await boxOf(canvas)).width;
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 800 });
-      // The chart's ResizeObserver redraws at the new width.
+      // The chart's ResizeObserver redraws at the new width. A bar of "narrower than at 1440"
+      // alone is already met at 320 by the canvas still drawn for 390 (326 wide against a card
+      // 304 wide), so that read ran before the 320 redraw and failed on an idle box; the wait is
+      // for the redrawn canvas to be narrower than at 1440 AND to sit inside its card.
       await expect
-        .poll(async () => (await boxOf(canvas)).width, { message: `canvas at ${String(width)}` })
-        .toBeLessThan(wide);
+        .poll(
+          async () => {
+            const drawn = await boxOf(canvas);
+            const inCard = await boxOf(c);
+            return drawn.width < wide && drawn.x + drawn.width <= inCard.x + inCard.width + 0.5;
+          },
+          { message: `canvas at ${String(width)} redrawn inside its card` },
+        )
+        .toBe(true);
       within(await boxOf(canvas), await boxOf(c), `the canvas at ${String(width)}`);
       within(
         await boxOf(c.locator('figure[data-usage-graph] .pu-graph-plot').first()),

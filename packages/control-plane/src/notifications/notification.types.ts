@@ -149,13 +149,23 @@ const CACHE_LIFETIMES: Readonly<Record<string, string>> = {
 /** Render the human title/body from the structured fields (in the worker). */
 /** Spend-provenance sentence (add-native-price-fallback): 'true' = includes
  * estimates; 'unknown' = the lookup failed — say so rather than implying exact. */
-/** A `notional`-basis budget meters prepaid subscription traffic priced at the vendor's
- * API rate, so its figure is NOT money spent — say so rather than letting a dollar
- * amount imply it (split-subscription-spend). */
+/** What a budget's notice says about what it meters (stop-pricing-subscriptions D8).
+ *
+ * A budget still metering `notional` (the deprecated basis the boot conversion has not reached
+ * yet) also counts subscription usage recorded at API rates BEFORE subscriptions stopped being
+ * priced, so its figure is not all money spent — say so rather than letting a dollar amount imply
+ * it. Decided on the budget's metering basis ALONE: the payload carries no subscription component
+ * and no lookup is made, so the sentence appears whether or not the period holds any such value.
+ *
+ * A `cash` budget states its basis too ("counts money spent"), because a notice that says nothing
+ * cannot be distinguished from one that merely omits the legacy sentence — and the `spend-limits`
+ * cash-notice scenario requires the notice to state its basis. It carries no subscription wording
+ * at all. The producer omits the field for a cash budget by design (an absent field IS cash), so
+ * the renderer treats absent and `cash` identically: no new payload field and no lookup. */
 function basisNote(v: unknown): string {
   return v === 'notional'
-    ? ' This budget meters subscription usage at API rates as well as money spent.'
-    : '';
+    ? ' This budget also counts subscription usage recorded at API rates before subscriptions stopped being priced.'
+    : ' This budget counts money spent.';
 }
 
 function estimateNote(v: unknown): string {

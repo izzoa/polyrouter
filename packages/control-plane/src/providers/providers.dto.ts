@@ -13,6 +13,7 @@ import {
   MinLength,
   ValidateIf,
 } from 'class-validator';
+import { BILLING_MODES, type BillingMode } from '@polyrouter/shared/server';
 
 export const PROVIDER_KINDS = ['api_key', 'subscription', 'custom', 'local'] as const;
 export const PROVIDER_PROTOCOLS = ['openai_compatible', 'anthropic_compatible'] as const;
@@ -99,6 +100,15 @@ export class CreateProviderDto {
   @IsIn(MAX_TOKENS_SPELLINGS)
   maxTokensSpelling?: MaxTokensSpelling;
 
+  /** How a `custom` endpoint is billed (stop-pricing-subscriptions D13): `per_token` (the default,
+   * today's behaviour), `flat_rate` (records included) or `free` (records a labelled zero). Omitted
+   * takes the schema default. `ValidateIf(!undefined)` with NO `IsOptional`, like `maxTokensSpelling`:
+   * an explicit `null` is a fourth state the NOT NULL column and the resolver cannot take, so it is
+   * a 400. Anything other than `per_token` is a 422 in the service unless the kind is `custom`. */
+  @ValidateIf((_, v) => v !== undefined)
+  @IsIn(BILLING_MODES)
+  billingMode?: BillingMode;
+
   /** add-auto-prune-unlisted-models: whether a successful sync deletes this provider's
    * unreferenced models after they have stayed unlisted for seven days. Omitted keeps the
    * default (create: on) or the stored value (update). `ValidateIf(!undefined)` with NO
@@ -153,6 +163,13 @@ export class UpdateProviderDto {
   @ValidateIf((_, v) => v !== undefined)
   @IsIn(MAX_TOKENS_SPELLINGS)
   maxTokensSpelling?: MaxTokensSpelling;
+
+  /** stop-pricing-subscriptions D13. Omitted preserves the stored value; an explicit `null` is
+   * rejected (400), like `maxTokensSpelling`. Anything other than `per_token` is a 422 in the
+   * service when the RESULTING kind (the patch merged over the stored row) is not `custom`. */
+  @ValidateIf((_, v) => v !== undefined)
+  @IsIn(BILLING_MODES)
+  billingMode?: BillingMode;
 
   /** add-auto-prune-unlisted-models: whether a successful sync deletes this provider's
    * unreferenced models after they have stayed unlisted for seven days. Omitted keeps the

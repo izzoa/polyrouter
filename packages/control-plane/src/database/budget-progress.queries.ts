@@ -14,7 +14,7 @@ import {
   type BudgetRow,
   type Principal,
 } from '@polyrouter/shared/server';
-import { and, eq, gte, inArray, isNotNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNotNull, lt, notInArray, sql, type SQL } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool, PoolClient } from 'pg';
@@ -24,7 +24,7 @@ import {
   progressAllowance,
   progressBucketSeconds,
 } from '../budgets/progress-math';
-import { isCashLike, microsSum, unknownMicrosSum } from './cost-sql';
+import { isCashLike, isIncluded, microsSum, unknownMicrosSum } from './cost-sql';
 
 export const BUDGET_PROGRESS_WORK_MS = 3000;
 
@@ -180,7 +180,25 @@ async function aggregateProgress(
     // the provenance caveat only; the row still counts in `meteredRows` and `micros`.
     // `IS DISTINCT FROM` (not `<>`) is load-bearing: a legacy NULL row must keep
     // raising provenance exactly as recorded.
-    const counted = row.billed ? sql` filter (where ${row.billed} is distinct from false)` : sql``;
+    //
+    // An INCLUDED row (cost 0, kind `subscription` or price source `included`;
+    // stop-pricing-subscriptions D4) is a known fixed $0 too: its tokens and its price
+    // source describe nothing the budget counted, so it raises no estimate caveat either
+    // (the same exclusion, extended). It still counts in `meteredRows` and `micros`.
+    // `is not true`, not `not (…)`: `isIncluded` is NULL for a NULL cost or a row with
+    // neither kind nor source, and a negated NULL would drop exactly the rows (a
+    // null-cost row, a legacy row) that must keep raising provenance. `unpricedRows` and
+    // `unknownSpendMicros` need no change: an included row has a cost of exactly 0 (not
+    // null) and adds 0 to the unclassified component.
+    // (`billed` is left out of the predicate: the filter below already requires it not false.)
+    const notIncluded = sql`(${isIncluded({
+      cost: row.cost,
+      providerKind: row.providerKind,
+      priceSource: row.priceSource,
+    })}) is not true`;
+    const counted = row.billed
+      ? sql` filter (where ${row.billed} is distinct from false and ${notIncluded})`
+      : sql` filter (where ${notIncluded})`;
     return {
       bucket: sql<number>`floor(extract(epoch from (${row.createdAt} - ${start.toISOString()}::timestamptz)) / ${bucketSeconds})::int`,
       micros: microsSum(row.cost),
@@ -191,6 +209,22 @@ async function aggregateProgress(
       priceEstimated: sql<boolean>`coalesce(bool_or(${row.priceSource} in ('native_family', 'listed'))${counted}, false)`,
     };
   };
+  // The CASH basis excludes the subscription component from SPEND, not from ACTIVITY: a period
+  // holding only billed subscription requests recorded `included` at cost 0 is still a period
+  // with metered activity (spend-limits, "An included request meters zero and raises no estimate
+  // caveat": it still counts as metered activity; dashboard-config, "a period holding only such
+  // traffic SHALL NOT be described as having no activity"). Dropping those rows before
+  // `meteredRows` is counted made such a period report zero rows and paint "No metered activity
+  // this period." So the cash read keeps an INCLUDED row in the population — its recorded cost is
+  // exactly 0, so it adds nothing to `micros`, `unknownSpendMicros` or the estimate flags (which
+  // already exclude it via `notIncluded`) — and a null-cost subscription row stays excluded, as
+  // the cash basis requires.
+  const cashActivity = (kindCol: AnyPgColumn, costCol: AnyPgColumn, sourceCol: AnyPgColumn): SQL =>
+    sql`(${isCashLike(kindCol)} or ${isIncluded({
+      cost: costCol,
+      providerKind: kindCol,
+      priceSource: sourceCol,
+    })})`;
   const logFields = fields(requestLogs);
   const logs = await db
     .select(logFields)
@@ -201,7 +235,9 @@ async function aggregateProgress(
         gte(requestLogs.createdAt, start),
         lt(requestLogs.createdAt, asOf),
         agent !== null ? eq(requestLogs.agentId, agent) : undefined,
-        budget.meteringBasis === 'cash' ? isCashLike(requestLogs.providerKind) : undefined,
+        budget.meteringBasis === 'cash'
+          ? cashActivity(requestLogs.providerKind, requestLogs.cost, requestLogs.priceSource)
+          : undefined,
       ),
     )
     .groupBy(sql`1`);
@@ -211,7 +247,13 @@ async function aggregateProgress(
     ownershipPredicate(requestAttempts, principal),
     gte(requestAttempts.createdAt, start),
     lt(requestAttempts.createdAt, asOf),
-    budget.meteringBasis === 'cash' ? isCashLike(requestAttempts.providerKind) : undefined,
+    budget.meteringBasis === 'cash'
+      ? cashActivity(
+          requestAttempts.providerKind,
+          requestAttempts.cost,
+          requestAttempts.priceSource,
+        )
+      : undefined,
   );
   const attempts =
     agent !== null

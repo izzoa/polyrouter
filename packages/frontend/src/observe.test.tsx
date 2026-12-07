@@ -66,18 +66,20 @@ describe('Observe pages render real analytics', () => {
     }
   });
 
-  it('Costs shows real spend and the free/paid/unpriced split', async () => {
+  it('Costs shows real spend and the free, included, paid and unknown split', async () => {
     const { host, dispose } = mount(createAppStore(new FakeApiClient()));
     try {
       await flush();
       clickNav(host, 'Costs');
       await flush();
       expect(host.textContent).toContain('$12.50');
-      // Four-way mix with counts beside percentages (split-subscription-spend).
+      // Four-way mix with counts beside percentages (split-subscription-spend), plan traffic
+      // painted `included` (stop-pricing-subscriptions D4, D6).
+      expect(host.textContent).toContain('Free, included and paid');
       expect(host.textContent).toContain('free 80% (8)');
-      expect(host.textContent).toContain('subscription');
+      expect(host.textContent).toContain('included 0% (0)');
       expect(host.textContent).toContain('other priced');
-      expect(host.textContent).toContain('unpriced 20% (2)');
+      expect(host.textContent).toContain('unknown 20% (2)');
       // The headline says what it excludes rather than presenting an unqualified total.
       expect(host.textContent).toContain('excludes subscription');
     } finally {
@@ -228,7 +230,9 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
       // Tokens are compact through the one formatter (adopt-figure-states 3.2), not `0.17M`.
       expect(cells.map((c) => c.figure)).toEqual(['$12.50', '30', '169.5k', '80.0%']);
       // `3 flagged ~estimated` became words (adopt-figure-states 3.2).
-      expect(cells[0]!.sub).toBe('3 requests with estimated usage');
+      expect(cells[0]!.sub).toBe(
+        'both ledgers, excludes subscription · 3 requests with estimated usage',
+      );
       expect(cells[1]!.sub, 'no placeholder once the summary has loaded').toBe('');
       // The arrows are for the eye and the words for a screen reader; `cached` keeps its word.
       expect(cells[2]!.sub).toBe('120k↑ 45k↓120k tokens in, 45k out · 4.5k cached');
@@ -272,8 +276,9 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
       ]);
       expect(panels[0]!.querySelector('.readout-secondary')).toBeNull();
       expect(cells[1]!.sub).toBe('');
-      // No estimated-usage caption at zero, where DS-1 pinned `0 flagged ~estimated`.
-      expect(cells[0]!.sub).toBe('');
+      // No estimated-usage caption at zero, where DS-1 pinned `0 flagged ~estimated`. The
+      // qualification of what the headline excludes is still stated.
+      expect(cells[0]!.sub).toBe('both ledgers, excludes subscription');
       expect(panels[0]!.querySelector('.readout-qualifier')).toBeNull();
       expect(panels[0]!.textContent).not.toMatch(/NaN|undefined|Infinity|~|—|no requests yet/);
       expect(sizedRoots(host, '26px')).toHaveLength(1);
@@ -326,7 +331,7 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
     }
   });
 
-  it('a partly priced spend is followed by its unpriced count in Ink 3, outside the Display figure', async () => {
+  it('a partly priced spend is followed by its unknown count in Ink 3, outside the Display figure', async () => {
     const { host, dispose } = await openPage('Overview', { spend: 12.5, unpricedRequests: 4 });
     try {
       const cell = strip(host).panels[0]!.querySelector<HTMLElement>('[data-readout="spend"]')!;
@@ -334,7 +339,7 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
       expect(sizedRoots(host, '26px').map((e) => e.textContent?.trim())).toEqual(['$12.50']);
       // …and the qualifier follows it in the same cell, in Ink 3, at caption size.
       const q = cell.querySelector<HTMLElement>('.readout-qualifier');
-      expect(q?.textContent).toBe('· 4 unpriced');
+      expect(q?.textContent).toBe('· 4 unknown');
       expect(q?.querySelector<HTMLElement>('span')?.style.color).toBe('var(--text3)');
       expect(size(q!)).toBe('11px');
       expect(cell.querySelector('.readout-figure')?.contains(q)).toBe(false);
@@ -345,7 +350,7 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
     try {
       expect(fully.host.querySelector('.readout-qualifier')).toBeNull();
       expect(fully.host.querySelector('[data-readout-strip]')?.textContent).not.toContain(
-        'unpriced',
+        'unknown',
       );
     } finally {
       fully.dispose();
@@ -356,7 +361,7 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
     const both = await openPage('Overview', { nativeFamilySpend: 0.0042, estimatedCount: 12 });
     try {
       expect(strip(both.host).cells[0]!.sub).toBe(
-        'includes $0.0042 estimate-priced · 12 requests with estimated usage',
+        'both ledgers, excludes subscription · includes $0.0042 estimate-priced · 12 requests with estimated usage',
       );
       expect(both.host.querySelector('[data-readout-strip]')?.textContent).not.toMatch(/~|—/);
     } finally {
@@ -364,21 +369,26 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
     }
     const priced = await openPage('Overview', { nativeFamilySpend: 0.0042, estimatedCount: 0 });
     try {
-      expect(strip(priced.host).cells[0]!.sub).toBe('includes $0.0042 estimate-priced');
+      expect(strip(priced.host).cells[0]!.sub).toBe(
+        'both ledgers, excludes subscription · includes $0.0042 estimate-priced',
+      );
     } finally {
       priced.dispose();
     }
     const usage = await openPage('Overview', { nativeFamilySpend: 0, estimatedCount: 1 });
     try {
-      expect(strip(usage.host).cells[0]!.sub).toBe('1 request with estimated usage');
+      expect(strip(usage.host).cells[0]!.sub).toBe(
+        'both ledgers, excludes subscription · 1 request with estimated usage',
+      );
     } finally {
       usage.dispose();
     }
   });
 
-  // redesign-readout-strip 2.1: Overview states the value served on subscription beside spend,
-  // in Costs' words, and the requests row its subscription share (design D2, D3).
-  it('Overview states the subscription value beside spend', async () => {
+  // stop-pricing-subscriptions 6.5 (dashboard-analytics "A range holding subscriptionSpend renders
+  // neither the cell nor the line"): Overview states no subscription dollar figure, whatever
+  // `subscriptionSpend` the range holds, and its requests row states the plan share in counts.
+  it('Overview states no subscription dollar line, and the requests row states the plan share', async () => {
     const { host, dispose } = await openPage('Overview', {
       spend: 0,
       cashSpend: 0,
@@ -393,18 +403,50 @@ describe('Overview states its headline figures in one readout strip (task 12.1)'
       const { cells, panels } = strip(host);
       expect(cells[0]!.figure).toBe('$0.00');
       const focal = panels[0]!.querySelector<HTMLElement>('[data-readout="spend"]')!;
-      expect(focal.querySelector('.readout-secondary')?.textContent).toBe(
-        '$3.12 served on subscription, at API rates · excluded from spend',
+      // The removed line: no secondary element and no sentence that states subscription value.
+      expect(focal.querySelector('.readout-secondary')).toBeNull();
+      expect(panels[0]!.textContent).not.toMatch(/served on subscription|API rates|\$3\.12/i);
+      // The qualification states what the headline excludes and its estimated usage.
+      expect(cells[0]!.sub).toBe(
+        'both ledgers, excludes subscription · 1 request with estimated usage',
       );
-      // The secondary line is not the qualification: that still states estimated usage.
-      expect(cells[0]!.sub).toBe('1 request with estimated usage');
       expect(cells[1]!.sub).toBe('all on subscription plans');
       // No word beside the figure calls it billed or cash.
       expect(focal.textContent).not.toMatch(/billed|cash/i);
-      // Still the one Display figure: the subscription value is Body text, not a second.
       expect(sizedRoots(host, '26px').map((e) => e.textContent?.trim())).toEqual(['$0.00']);
     } finally {
       dispose();
+    }
+  });
+
+  it('the requests row counts plan traffic recorded at zero and recorded before the upgrade together', async () => {
+    const { host, dispose } = await openPage('Overview', {
+      requests: 41,
+      successCount: 40,
+      includedRequests: 7,
+      subscriptionPricedRequests: 5,
+      cashPricedRequests: 29,
+      subscriptionSpend: 0,
+    });
+    try {
+      expect(strip(host).cells[1]!.sub).toBe('12 on subscription plans');
+    } finally {
+      dispose();
+    }
+    const all = await openPage('Overview', {
+      requests: 41,
+      successCount: 40,
+      includedRequests: 41,
+      subscriptionPricedRequests: 0,
+      cashPricedRequests: 0,
+      subscriptionSpend: 0,
+    });
+    try {
+      // New traffic alone, at cost 0: the count says so, and no dollar line appears for it.
+      expect(strip(all.host).cells[1]!.sub).toBe('all on subscription plans');
+      expect(all.host.textContent).not.toMatch(/served on subscription|\$0\.00 on subscription/i);
+    } finally {
+      all.dispose();
     }
   });
 
@@ -655,7 +697,7 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
     delete document.documentElement.dataset['theme'];
   });
 
-  it('a range holding subscription, estimate-priced and pre-snapshot spend states each in its place', async () => {
+  it('a range holding subscription, estimate-priced and pre-snapshot spend states each in its place, and no subscription dollar cell', async () => {
     const { host, dispose } = await openPage('Costs', {
       spend: 2,
       estimatedCount: 4,
@@ -666,13 +708,14 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
     try {
       const { panels, cells } = strip(host);
       expect(panels).toHaveLength(1);
-      // Subscription at cents (`$5.00`, where DS-1 pinned `$5.0000`); the estimate-priced
-      // portion keeps four decimals (adopt-figure-states 3.3, D2).
+      // The `Served on subscription` cell is gone though the range holds `subscriptionSpend`
+      // (stop-pricing-subscriptions D10); the estimate-priced portion keeps four decimals
+      // (adopt-figure-states 3.3, D2).
       expect(cells.map((c) => [c.id, c.label, c.figure, c.figureSize])).toEqual([
         ['spend', 'Spend · 24h', '$2.00', '26px'],
-        ['subscription', 'Served on subscription', '$5.00', '15px'],
         ['estimate-priced', 'Estimate-priced', '$0.7500', '15px'],
       ]);
+      expect(panels[0]!.textContent).not.toMatch(/served on subscription|\$5\.00/i);
       const spend = cells[0]!.sub;
       expect(spend).toContain('both ledgers');
       expect(spend).toContain('excludes subscription');
@@ -682,17 +725,19 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
         'both ledgers, excludes subscription · 4 requests with estimated usage' +
           'includes $1.25 recorded before subscription tracking — cannot be classified',
       );
-      expect(panels[0]!.textContent).not.toMatch(/~|—\s*unpriced/);
-      // The two figures left the spend sub-line: their own cells state them now.
+      expect(panels[0]!.textContent).not.toMatch(/~|—\s*unknown/);
+      // The estimate-priced figure is not on the spend sub-line: its own cell states it. Its
+      // relation to the headline reads `counted in spend`, since the request mix on this screen
+      // paints `included` for plan traffic and the two senses never share a word.
       expect(spend).not.toMatch(/served on subscription|estimate-priced|^\+/i);
-      expect(cells[1]!.sub).toBe('excluded from spend');
-      expect(cells[2]!.sub).toBe('included in spend');
+      expect(cells[1]!.sub).toBe('counted in spend');
+      expect(host.textContent).not.toContain('included in spend');
       // The pre-snapshot sentence is its own line under the qualification.
       const pre = panels[0]!.querySelector('[data-readout="spend"] .readout-sub div');
       expect(pre?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
         'includes $1.25 recorded before subscription tracking — cannot be classified',
       );
-      // The subscription value lost its indigo text: its own labelled cell distinguishes it.
+      // The strip carries no indigo text.
       expect(panels[0]!.outerHTML).not.toMatch(/--accent/);
       // The request mix and the cost-integrity note stay panels, outside the strip.
       expect(panels[0]!.querySelector('[data-testid="mix-bar"]')).toBeNull();
@@ -719,7 +764,9 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
       expect(cells[0]!.sub).toBe('both ledgers, excludes subscription');
       // Absent, not a zero or a placeholder.
       expect(panels[0]!.textContent).not.toMatch(/\$0\.0000|subscription value|estimate-priced/i);
-      expect(panels[0]!.textContent).not.toMatch(/served on subscription|included in spend/i);
+      expect(panels[0]!.textContent).not.toMatch(
+        /served on subscription|included in spend|counted in spend/i,
+      );
       expect(sizedRoots(host, '26px').map((e) => e.textContent?.trim())).toEqual(['$12.50']);
     } finally {
       dispose();
@@ -738,7 +785,7 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
     }
   });
 
-  it('a partly priced spend is followed by its unpriced count in Ink 3, and the spend sub-line names estimated usage', async () => {
+  it('a partly priced spend is followed by its unknown count in Ink 3, and the spend sub-line names estimated usage', async () => {
     const { host, dispose } = await openPage('Costs', {
       spend: 0.004,
       unpricedRequests: 4,
@@ -752,7 +799,7 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
       // A sub-cent spend reads below precision, and the 26px figure is the amount alone.
       expect(sizedRoots(host, '26px').map((e) => e.textContent?.trim())).toEqual(['<$0.01']);
       const q = panels[0]!.querySelector<HTMLElement>('[data-readout="spend"] .readout-qualifier');
-      expect(q?.textContent).toBe('· 4 unpriced');
+      expect(q?.textContent).toBe('· 4 unknown');
       expect(q?.querySelector<HTMLElement>('span')?.style.color).toBe('var(--text3)');
       expect(cells[0]!.sub).toBe(
         'both ledgers, excludes subscription · 12 requests with estimated usage',
@@ -814,11 +861,7 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
     });
     const m = await openPage('Costs', undefined, fake);
     try {
-      expect(strip(m.host).cells.map((c) => c.id)).toEqual([
-        'spend',
-        'subscription',
-        'estimate-priced',
-      ]);
+      expect(strip(m.host).cells.map((c) => c.id)).toEqual(['spend', 'estimate-priced']);
       expect(m.host.querySelector('[data-testid="mix-bar"]')).not.toBeNull();
       expect(m.host.textContent).toContain('free 80% (8)');
       expect(m.host.textContent).toContain('3 requests with estimated usage.');
@@ -863,7 +906,7 @@ describe('Costs states its spend in the readout strip, keeping every qualificati
       expect(m.host.textContent).not.toMatch(/\d+% \(\d+\)/);
       fake.release();
       await flush();
-      expect(strip(m.host).cells.map((c) => c.figure)).toEqual(['$2.00', '$5.00', '$0.7500']);
+      expect(strip(m.host).cells.map((c) => c.figure)).toEqual(['$2.00', '$0.7500']);
       expect(m.host.textContent).toContain('free 80% (8)');
       expect(document.activeElement).toBe(panel);
     } finally {

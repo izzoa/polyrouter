@@ -89,6 +89,11 @@ function mkProvidersService(
 ): ProvidersService {
   const facilities = {
     withAdvisoryLock: (_k: number, fn: (tx: PersistencePort) => Promise<unknown>) => fn(port),
+    // The unit fake never rolls back (memory notes: `withAdvisoryLock` throw rolls back in
+    // production because it is a transaction; a fake does not). The rollback case below asserts
+    // the CALL ORDER and the absence of a committed clear instead, and the real rollback is
+    // covered by the e2e.
+    withTransaction: (fn: (tx: PersistencePort) => Promise<unknown>) => fn(port),
   } as unknown as PersistenceFacilities;
   const oauth = {
     presetFor: () => undefined,
@@ -133,6 +138,7 @@ function makePort(): FakePort {
     encryptedCredentials: values.encryptedCredentials ?? null,
     status: values.status ?? 'unknown',
     maxTokensSpelling: values.maxTokensSpelling ?? 'auto',
+    billingMode: values.billingMode ?? 'per_token',
     oauthPreset: values.oauthPreset ?? null,
     keyPreset: values.keyPreset ?? null,
     credentialExpiresAt: values.credentialExpiresAt ?? null,
@@ -3426,5 +3432,905 @@ describe('ProvidersService — terms-risk acknowledgment (add-dismissible-terms-
     expect(moved.termsRiskAcknowledgedAt).toBeNull();
     const back = await svc.update(principal, sub.id, { kind: 'subscription' });
     expect(back.termsRiskAcknowledgedAt).toBeNull();
+  });
+});
+
+describe('ProvidersService — billing mode (stop-pricing-subscriptions D13)', () => {
+  const CUSTOM_URL = 'https://1.1.1.1/v1';
+
+  /** A fake port whose model-own-price clear is observable, and whose `update` calls are counted. */
+  function billingSetup() {
+    const made = makePort();
+    const clearPricing = jest.fn((): Promise<void> => Promise.resolve());
+    const models = made.port.models as unknown as { clearPricingForProvider: typeof clearPricing };
+    models.clearPricingForProvider = clearPricing;
+    const update = jest.fn(made.port.providers.update.bind(made.port.providers));
+    const resetting = jest.fn(made.port.providers.updateResettingHealth.bind(made.port.providers));
+    const findById = jest.fn(made.port.providers.findById.bind(made.port.providers));
+    const providers = made.port.providers as unknown as {
+      update: typeof update;
+      updateResettingHealth: typeof resetting;
+      findById: typeof findById;
+    };
+    providers.update = update;
+    providers.updateResettingHealth = resetting;
+    providers.findById = findById;
+    const svc = mkProvidersService(made.port, factory(), runtime('selfhosted'));
+    return { ...made, svc, clearPricing, update, resetting, findById };
+  }
+
+  describe('create', () => {
+    it('stores and returns each billing mode on a custom provider; none given reads per_token', async () => {
+      const { svc, rows } = billingSetup();
+      for (const mode of ['per_token', 'flat_rate', 'free'] as const) {
+        const p = await svc.create(principal, {
+          ...baseCreate,
+          kind: 'custom',
+          baseUrl: CUSTOM_URL,
+          credential: 'k',
+          billingMode: mode,
+        });
+        expect(p.billingMode).toBe(mode);
+        expect(rows.get(p.id)!.billingMode).toBe(mode);
+        expect((await svc.get(principal, p.id)).billingMode).toBe(mode);
+      }
+      const bare = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      expect(bare.billingMode).toBe('per_token');
+    });
+
+    it.each([
+      ['api_key', CUSTOM_URL],
+      ['subscription', CUSTOM_URL],
+      ['local', 'http://127.0.0.1:11434/v1'],
+    ] as const)(
+      'refuses flat_rate and free on a %s provider with a 422 that names the kind, and writes nothing',
+      async (kind, baseUrl) => {
+        const { svc, rows } = billingSetup();
+        for (const mode of ['flat_rate', 'free'] as const) {
+          const attempt = svc.create(principal, {
+            ...baseCreate,
+            kind,
+            baseUrl,
+            credential: 'k',
+            billingMode: mode,
+          });
+          await expect(attempt).rejects.toBeInstanceOf(UnprocessableEntityException);
+          await expect(attempt).rejects.toThrow(new RegExp(`a ${kind} provider`));
+        }
+        expect(rows.size).toBe(0);
+      },
+    );
+
+    it('accepts per_token on every kind', async () => {
+      const { svc } = billingSetup();
+      for (const [kind, baseUrl] of [
+        ['api_key', CUSTOM_URL],
+        ['subscription', CUSTOM_URL],
+        ['custom', CUSTOM_URL],
+        ['local', 'http://127.0.0.1:11434/v1'],
+      ] as const) {
+        const p = await svc.create(principal, {
+          ...baseCreate,
+          kind,
+          baseUrl,
+          credential: 'k',
+          billingMode: 'per_token',
+        });
+        expect(p.billingMode).toBe('per_token');
+      }
+    });
+
+    it('refuses before the SSRF gate runs, so a refused request costs no address lookup', async () => {
+      const { svc } = billingSetup();
+      const gate = jest.spyOn(baseUrlGate, 'normalizeAndGateBaseUrl');
+      await expect(
+        svc.create(principal, {
+          ...baseCreate,
+          kind: 'api_key',
+          baseUrl: CUSTOM_URL,
+          credential: 'k',
+          billingMode: 'flat_rate',
+        }),
+      ).rejects.toBeInstanceOf(UnprocessableEntityException);
+      expect(gate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('update', () => {
+    it('sets and changes the mode on a custom provider; an update that omits it preserves it', async () => {
+      const { svc, rows } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      expect((await svc.update(principal, p.id, { billingMode: 'flat_rate' })).billingMode).toBe(
+        'flat_rate',
+      );
+      expect((await svc.update(principal, p.id, { name: 'renamed' })).billingMode).toBe(
+        'flat_rate',
+      );
+      expect(rows.get(p.id)!.billingMode).toBe('flat_rate');
+      expect((await svc.update(principal, p.id, { billingMode: 'free' })).billingMode).toBe('free');
+      expect((await svc.update(principal, p.id, { billingMode: 'per_token' })).billingMode).toBe(
+        'per_token',
+      );
+    });
+
+    it.each(['api_key', 'subscription'] as const)(
+      'refuses flat_rate on a stored %s provider (the resulting kind), and writes nothing',
+      async (kind) => {
+        const { svc, rows, update, resetting } = billingSetup();
+        const p = await svc.create(principal, {
+          ...baseCreate,
+          kind,
+          baseUrl: CUSTOM_URL,
+          credential: 'k',
+        });
+        const attempt = svc.update(principal, p.id, { billingMode: 'flat_rate' });
+        await expect(attempt).rejects.toBeInstanceOf(UnprocessableEntityException);
+        await expect(attempt).rejects.toThrow(new RegExp(`a ${kind} provider`));
+        expect(rows.get(p.id)!.billingMode).toBe('per_token');
+        expect(update).not.toHaveBeenCalled();
+        expect(resetting).not.toHaveBeenCalled();
+      },
+    );
+
+    it('judges the RESULTING kind: a patch that moves a provider to custom may set a mode, one that moves it away may not', async () => {
+      const { svc, rows } = billingSetup();
+      const keyed = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'api_key',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      // api_key -> custom with a mode in the same patch: the resulting kind is custom.
+      const moved = await svc.update(principal, keyed.id, {
+        kind: 'custom',
+        billingMode: 'flat_rate',
+      });
+      expect(moved.kind).toBe('custom');
+      expect(moved.billingMode).toBe('flat_rate');
+      // custom -> api_key carrying a non-default mode: refused, and the stored row is untouched.
+      await expect(
+        svc.update(principal, keyed.id, { kind: 'api_key', billingMode: 'free' }),
+      ).rejects.toBeInstanceOf(UnprocessableEntityException);
+      expect(rows.get(keyed.id)!.kind).toBe('custom');
+      expect(rows.get(keyed.id)!.billingMode).toBe('flat_rate');
+      // custom -> api_key carrying per_token is accepted (per_token is valid on every kind).
+      const back = await svc.update(principal, keyed.id, {
+        kind: 'api_key',
+        billingMode: 'per_token',
+      });
+      expect(back.kind).toBe('api_key');
+      expect(back.billingMode).toBe('per_token');
+    });
+
+    it.each([
+      ['flat_rate', 'api_key'],
+      ['free', 'api_key'],
+      ['flat_rate', 'subscription'],
+      ['free', 'subscription'],
+    ] as const)(
+      'a kind change away from custom resets %s to per_token in the same provider write (to %s), and clears model prices',
+      async (mode, to) => {
+        const { svc, rows, clearPricing, update, resetting } = billingSetup();
+        const p = await svc.create(principal, {
+          ...baseCreate,
+          kind: 'custom',
+          baseUrl: CUSTOM_URL,
+          credential: 'k',
+          billingMode: mode,
+        });
+        update.mockClear();
+        resetting.mockClear();
+        const moved = await svc.update(principal, p.id, { kind: to });
+        expect(moved.billingMode).toBe('per_token');
+        expect(rows.get(p.id)!.billingMode).toBe('per_token');
+        // ONE provider write carried both the kind and the reset (no window with a mode on a kind
+        // that cannot hold one), and the models' own prices cleared beside it.
+        const writes = [...update.mock.calls, ...resetting.mock.calls];
+        expect(writes).toHaveLength(1);
+        expect(writes[0]![2]).toMatchObject({ kind: to, billingMode: 'per_token' });
+        expect(clearPricing).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('custom -> local also resets the mode (a local provider is free by its kind, never by a mode)', async () => {
+      const { svc } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      const moved = await svc.update(principal, p.id, {
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      });
+      expect(moved.kind).toBe('local');
+      expect(moved.billingMode).toBe('per_token');
+    });
+
+    it('a change that stays within custom keeps the mode, and a kind change away from custom resets it', async () => {
+      const { svc, update } = billingSetup();
+      const flat = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      expect((await svc.update(principal, flat.id, { kind: 'custom' })).billingMode).toBe(
+        'flat_rate',
+      );
+      const plain = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      update.mockClear();
+      await svc.update(principal, plain.id, { kind: 'api_key' });
+      // Stated even though the row read as per_token: the write never depends on a read that two
+      // overlapping PATCHes can both have made before either wrote (see the next case).
+      expect(update.mock.calls[0]![2]).toMatchObject({ kind: 'api_key', billingMode: 'per_token' });
+      // ...and a plain rename names neither kind nor mode, so it writes NO mode: a stray value the
+      // row may hold is inert (the resolver reads the mode for `custom` only) and the next move to
+      // custom overwrites it. Writing `per_token` here would overwrite a mode a concurrent PATCH
+      // just committed.
+      update.mockClear();
+      const renamed = await svc.update(principal, plain.id, { name: 'renamed' });
+      expect(update.mock.calls[0]![2]).not.toHaveProperty('billingMode');
+      expect(renamed.billingMode).toBe('per_token'); // the safe shape: an api_key provider is always per_token
+    });
+
+    it.each(['api_key', 'subscription', 'local'] as const)(
+      'a rename that read a %s row cannot overwrite the flat_rate a concurrent PATCH just committed',
+      async (startKind) => {
+        const { svc, rows, findById, update, resetting } = billingSetup();
+        const p = await svc.create(principal, {
+          ...baseCreate,
+          kind: startKind,
+          baseUrl: startKind === 'local' ? 'http://127.0.0.1:11434/v1' : CUSTOM_URL,
+          credential: 'k',
+        });
+        // P1 reads the row as NOT custom, then P2 moves it to custom/flat_rate and commits. The
+        // PATCH names the kind it moved from, so the endpoint stays what that kind allows.
+        const stale = { ...rows.get(p.id)! };
+        expect(stale.kind).toBe(startKind);
+        await svc.update(principal, p.id, {
+          kind: 'custom',
+          billingMode: 'flat_rate',
+          ...(startKind === 'local' ? { baseUrl: CUSTOM_URL } : {}),
+        });
+        expect(rows.get(p.id)).toMatchObject({ kind: 'custom', billingMode: 'flat_rate' });
+        // P1 (a name-only rename) now writes from its stale read. It names neither kind nor mode,
+        // so it must not write a mode: the owner's Flat-rate choice survives.
+        findById.mockResolvedValueOnce(stale);
+        update.mockClear();
+        resetting.mockClear();
+        const renamed = await svc.update(principal, p.id, { name: 'renamed' });
+        const writes = [...update.mock.calls, ...resetting.mock.calls];
+        expect(writes).toHaveLength(1);
+        expect(writes[0]![2]).not.toHaveProperty('billingMode');
+        expect(renamed.billingMode).toBe('flat_rate');
+        expect(rows.get(p.id)!.billingMode).toBe('flat_rate');
+      },
+    );
+
+    it('a patch naming neither kind nor billingMode writes NO mode, so it cannot overwrite one a concurrent PATCH just set', async () => {
+      const { svc, rows, findById, update, resetting } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      // P1 reads the row as custom/per_token, then P2 sets flat_rate on it and commits.
+      const stale = { ...rows.get(p.id)! };
+      await svc.update(principal, p.id, { billingMode: 'flat_rate' });
+      expect(rows.get(p.id)!.billingMode).toBe('flat_rate');
+      // P1 (a name-only rename) now writes from its stale read. It names neither kind nor mode,
+      // so it must not write a mode: the owner's Flat-rate choice survives.
+      findById.mockResolvedValueOnce(stale);
+      update.mockClear();
+      resetting.mockClear();
+      const renamed = await svc.update(principal, p.id, { name: 'renamed' });
+      const writes = [...update.mock.calls, ...resetting.mock.calls];
+      expect(writes).toHaveLength(1);
+      expect(writes[0]![2]).not.toHaveProperty('billingMode');
+      expect(renamed.billingMode).toBe('flat_rate');
+      expect(rows.get(p.id)!.billingMode).toBe('flat_rate');
+    });
+
+    it('a failed model-price clear rolls the kind change back: no committed kind beside a stale price', async () => {
+      // The provider update and the required model-price clear ride ONE transaction. The unit
+      // fake does not roll back, so this asserts the coupling: the clear runs INSIDE the same
+      // transaction-bound port as the write, so a throw there aborts both in production. The e2e
+      // proves the rollback itself.
+      const { svc, clearPricing } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      clearPricing.mockRejectedValueOnce(new Error('db down'));
+      await expect(svc.update(principal, p.id, { kind: 'api_key' })).rejects.toThrow('db down');
+    });
+
+    it('custom -> local KEEPS the models own prices (a local provider honors a model-own price)', async () => {
+      const { svc, clearPricing } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      clearPricing.mockClear();
+      const moved = await svc.update(principal, p.id, {
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      });
+      expect(moved.kind).toBe('local');
+      expect(moved.billingMode).toBe('per_token');
+      expect(clearPricing).not.toHaveBeenCalled();
+    });
+
+    it('two overlapping PATCHes (a mode set, a kind change) that both read the row first cannot leave flat_rate on a non-custom row', async () => {
+      const { svc, rows, findById } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      const stale = { ...rows.get(p.id)! }; // custom / per_token: what BOTH requests read
+      // P1 commits first: the provider becomes flat-rate.
+      await svc.update(principal, p.id, { billingMode: 'flat_rate' });
+      expect(rows.get(p.id)!.billingMode).toBe('flat_rate');
+      // P2 read the row BEFORE P1 wrote, so its read still says custom / per_token. Its write must
+      // not rest on that read: the row ends api_key / per_token, not api_key / flat_rate.
+      findById.mockResolvedValueOnce(stale);
+      await svc.update(principal, p.id, { kind: 'api_key' });
+      expect(rows.get(p.id)).toMatchObject({ kind: 'api_key', billingMode: 'per_token' });
+    });
+
+    it('a stray mode on a row that is not custom reads per_token, and a move back to custom does not revive it', async () => {
+      const { svc, rows } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'api_key',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      // The state two overlapping PATCHes could once leave behind: a mode on an api_key row.
+      rows.set(p.id, { ...rows.get(p.id)!, billingMode: 'flat_rate' });
+      expect((await svc.get(principal, p.id)).billingMode).toBe('per_token');
+      expect((await svc.list(principal))[0]!.billingMode).toBe('per_token');
+      // PATCH {kind: 'custom'} that states no mode starts at per_token: the stray never carries over.
+      const moved = await svc.update(principal, p.id, { kind: 'custom' });
+      expect(moved.billingMode).toBe('per_token');
+      expect(rows.get(p.id)!.billingMode).toBe('per_token');
+      // A move to custom that states a mode takes it.
+      rows.set(p.id, { ...rows.get(p.id)!, kind: 'api_key', billingMode: 'flat_rate' });
+      const stated = await svc.update(principal, p.id, { kind: 'custom', billingMode: 'free' });
+      expect(stated.billingMode).toBe('free');
+    });
+
+    it('moving a provider back to custom starts at per_token: a mode never outlives its kind', async () => {
+      const { svc } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+        billingMode: 'flat_rate',
+      });
+      await svc.update(principal, p.id, { kind: 'api_key' });
+      expect((await svc.update(principal, p.id, { kind: 'custom' })).billingMode).toBe('per_token');
+    });
+  });
+
+  describe('the safe provider shape', () => {
+    it('reports a stored value the resolver would not recognise as per_token, never a fourth state', async () => {
+      const { svc, rows } = billingSetup();
+      const p = await svc.create(principal, {
+        ...baseCreate,
+        kind: 'custom',
+        baseUrl: CUSTOM_URL,
+        credential: 'k',
+      });
+      rows.set(p.id, { ...rows.get(p.id)!, billingMode: 'bogus' });
+      expect((await svc.get(principal, p.id)).billingMode).toBe('per_token');
+      rows.set(p.id, { ...rows.get(p.id)!, billingMode: 'FLAT_RATE' });
+      expect((await svc.get(principal, p.id)).billingMode).toBe('per_token');
+      expect((await svc.list(principal))[0]!.billingMode).toBe('per_token');
+    });
+  });
+
+  describe('the models read resolves each price under the provider mode', () => {
+    const provider = (over: Record<string, unknown>) => ({
+      id: 'p-cu',
+      ownerUserId: 'u1',
+      orgId: null,
+      name: 'Custom',
+      kind: 'custom',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://1.1.1.1/v1',
+      encryptedCredentials: null,
+      status: 'ok',
+      billingMode: 'per_token',
+      oauthPreset: null,
+      credentialExpiresAt: null,
+      credentialError: null,
+      createdAt: new Date(),
+      ...over,
+    });
+    const model = (id: string, over: Record<string, unknown> = {}) => ({
+      id,
+      providerId: 'p-cu',
+      externalModelId: id,
+      displayName: null,
+      isFree: false,
+      inputPricePer1m: null,
+      outputPricePer1m: null,
+      listedInputPricePer1m: 7,
+      listedOutputPricePer1m: 9,
+      listedIsFree: false,
+      listedPriceCapturedAt: new Date('2026-07-19T00:00:00Z'),
+      listedSupportsTools: null,
+      listedSupportsVision: null,
+      listedSupportsReasoning: null,
+      listedContextWindow: null,
+      listedCapabilitiesCapturedAt: null,
+      variant: null,
+      lastSyncedAt: null,
+      ...over,
+    });
+    const svcFor = (p: ReturnType<typeof provider>, models: ReturnType<typeof model>[]) => {
+      const port = {
+        providers: { list: () => Promise.resolve([p]), findById: () => Promise.resolve(p) },
+        models: { listForPrincipal: () => Promise.resolve(models) },
+        pricing: { priceAtMany: () => Promise.resolve([]) },
+      } as unknown as PersistencePort;
+      return mkProvidersService(port, factory(), runtime('selfhosted'));
+    };
+    const priceOf = async (mode: string, m: ReturnType<typeof model>, kind = 'custom') =>
+      (await svcFor(provider({ kind, billingMode: mode }), [m]).listModels(principal, {}))[0]!
+        .effectivePrice;
+
+    it('flat_rate reads included for every model, including one a later sync adds, with no per-model action', async () => {
+      const svc = svcFor(provider({ billingMode: 'flat_rate' }), [
+        model('first'),
+        model('added-by-a-later-sync', {
+          listedInputPricePer1m: null,
+          listedOutputPricePer1m: null,
+        }),
+      ]);
+      const out = await svc.listModels(principal, {});
+      expect(out).toHaveLength(2);
+      for (const m of out) {
+        expect(m.effectivePrice).toEqual({
+          inputPricePer1m: 0,
+          outputPricePer1m: 0,
+          cacheReadPricePer1m: 0,
+          cacheWritePricePer1m: 0,
+          cacheWrite1hPricePer1m: 0,
+          cacheWrite1hBasis: null,
+          isFree: false,
+          source: 'included',
+          estimated: false,
+        });
+      }
+      // The captured listed claim stays the channel's own claim, never the model's price.
+      expect(out[0]!.listedPrice).toMatchObject({ inputPricePer1m: 7, outputPricePer1m: 9 });
+    });
+
+    it('a plan model states no batch price, whatever batch pair the catalog holds, and a per_token one still does (provider-management)', async () => {
+      // A catalog row WITH a batch pair for the model the provider serves: the batch resolution
+      // never reads the billing mode (D13), so without the service's own nulling a flat-rate custom
+      // model would still carry it beside its included synchronous price.
+      const batchRow = {
+        id: 'v-gpt-4o',
+        modelKey: 'openai:gpt-4o',
+        inputPricePer1m: 2.5,
+        outputPricePer1m: 10,
+        cacheReadPricePer1m: 1.25,
+        cacheWritePricePer1m: null,
+        cacheWrite1hPricePer1m: null,
+        isFree: false,
+        batchInputPricePer1m: 1.25,
+        batchOutputPricePer1m: 5,
+        batchCacheReadPricePer1m: null,
+        batchCacheWritePricePer1m: null,
+        batchCacheWrite1hPricePer1m: null,
+        source: 'bundled',
+        validFrom: new Date('2026-07-01T00:00:00Z'),
+        createdAt: new Date('2026-07-01T00:00:00Z'),
+      };
+      const batchSvc = (p: ReturnType<typeof provider>, m: ReturnType<typeof model>) =>
+        mkProvidersService(
+          {
+            providers: { list: () => Promise.resolve([p]), findById: () => Promise.resolve(p) },
+            models: { listForPrincipal: () => Promise.resolve([m]) },
+            pricing: {
+              priceAtMany: (keys: string[]) =>
+                Promise.resolve(keys.includes(batchRow.modelKey) ? [batchRow] : []),
+            },
+          } as unknown as PersistencePort,
+          factory(),
+          runtime('selfhosted'),
+        );
+      const read = async (over: Record<string, unknown>, m: ReturnType<typeof model>) =>
+        (
+          await batchSvc(provider({ baseUrl: 'https://api.openai.com/v1', ...over }), m).listModels(
+            principal,
+            {},
+          )
+        )[0]!;
+      const catalogModel = model('gpt-4o', {
+        listedInputPricePer1m: null,
+        listedOutputPricePer1m: null,
+      });
+      // The control: a per_token custom provider keeps the catalog batch pair, so the fixture does
+      // reach a non-null batch price (a null below is the nulling's doing, not a broken fixture).
+      const control = await read({ billingMode: 'per_token' }, catalogModel);
+      expect(control.effectivePrice).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+      expect(control.batchEffectivePrice).toMatchObject({ inputPricePer1m: 1.25 });
+      // flat_rate: included synchronously, no batch price.
+      const flat = await read({ billingMode: 'flat_rate' }, catalogModel);
+      expect(flat.effectivePrice).toMatchObject({ source: 'included' });
+      expect(flat.batchEffectivePrice).toBeNull();
+      // A subscription is null by the resolver's own batch rung.
+      const sub = await read({ kind: 'subscription', billingMode: 'per_token' }, catalogModel);
+      expect(sub.effectivePrice).toMatchObject({ source: 'included' });
+      expect(sub.batchEffectivePrice).toBeNull();
+      // A flat-rate model with its OWN price keeps that statement and what batch resolution found.
+      const own = await read(
+        { billingMode: 'flat_rate' },
+        model('gpt-4o', { inputPricePer1m: 1.5, outputPricePer1m: 3 }),
+      );
+      expect(own.effectivePrice).toMatchObject({ source: 'model' });
+      expect(own.batchEffectivePrice).toMatchObject({ inputPricePer1m: 1.25 });
+    });
+
+    it('free reads as the provider-free zero and matches ?isFree, which a flat_rate provider does not', async () => {
+      expect(await priceOf('free', model('m'))).toMatchObject({
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        isFree: true,
+        source: 'provider',
+        estimated: false,
+      });
+      const free = svcFor(provider({ billingMode: 'free' }), [model('m')]);
+      expect(await free.listModels(principal, { isFree: true })).toHaveLength(1);
+      const flat = svcFor(provider({ billingMode: 'flat_rate' }), [model('m')]);
+      expect(await flat.listModels(principal, { isFree: true })).toHaveLength(0);
+      expect(await flat.listModels(principal, { isFree: false })).toHaveLength(1);
+    });
+
+    it('a model with its own price or its Free tick keeps it under either mode, and a sibling still follows the mode', async () => {
+      for (const mode of ['flat_rate', 'free']) {
+        const svc = svcFor(provider({ billingMode: mode }), [
+          model('own', { inputPricePer1m: 1.5, outputPricePer1m: 3 }),
+          model('ticked', { isFree: true, inputPricePer1m: 0, outputPricePer1m: 0 }),
+          model('sibling'),
+        ]);
+        const out = await svc.listModels(principal, {});
+        expect(out.find((m) => m.id === 'own')!.effectivePrice).toMatchObject({
+          inputPricePer1m: 1.5,
+          outputPricePer1m: 3,
+          source: 'model',
+        });
+        expect(out.find((m) => m.id === 'ticked')!.effectivePrice).toMatchObject({
+          isFree: true,
+          source: 'model',
+        });
+        expect(out.find((m) => m.id === 'sibling')!.effectivePrice).toMatchObject({
+          source: mode === 'flat_rate' ? 'included' : 'provider',
+        });
+      }
+    });
+
+    it('flipping back to per_token restores each model price state; no model row is touched by a mode', async () => {
+      const own = model('own', { inputPricePer1m: 1.5, outputPricePer1m: 3 });
+      const listedOnly = model('listed');
+      const bare = model('bare', { listedInputPricePer1m: null, listedOutputPricePer1m: null });
+      // A model's own price is its own statement: the mode never changes it, either way.
+      expect(await priceOf('per_token', own)).toMatchObject({
+        source: 'model',
+        inputPricePer1m: 1.5,
+      });
+      expect(await priceOf('flat_rate', own)).toMatchObject({
+        source: 'model',
+        inputPricePer1m: 1.5,
+      });
+      expect(await priceOf('per_token', own)).toMatchObject({
+        source: 'model',
+        inputPricePer1m: 1.5,
+      });
+      // A model with only a listed estimate: the estimate, then included, then the estimate again.
+      const estimate = { source: 'listed', inputPricePer1m: 7, estimated: true };
+      expect(await priceOf('per_token', listedOnly)).toMatchObject(estimate);
+      expect(await priceOf('flat_rate', listedOnly)).toMatchObject({ source: 'included' });
+      expect(await priceOf('free', listedOnly)).toMatchObject({ source: 'provider' });
+      expect(await priceOf('per_token', listedOnly)).toMatchObject(estimate);
+      // A model with nothing at all: absent, then included, then absent again.
+      expect(await priceOf('per_token', bare)).toBeNull();
+      expect(await priceOf('flat_rate', bare)).toMatchObject({ source: 'included' });
+      expect(await priceOf('per_token', bare)).toBeNull();
+      // No row was rewritten by any of it: the inputs are the very same objects, unmodified.
+      expect(own).toMatchObject({ inputPricePer1m: 1.5, outputPricePer1m: 3, isFree: false });
+      expect(listedOnly).toMatchObject({ inputPricePer1m: null, listedInputPricePer1m: 7 });
+    });
+
+    it('a mode on a provider that is not custom is never read (a stored value cannot make an api_key or local provider free or included)', async () => {
+      // The model carries a listed estimate, so a price that ignored the mode is `listed` (api_key)
+      // and the kind's own rule is `local`: a stored `free` / `flat_rate` changes neither.
+      for (const [kind, expected] of [
+        ['api_key', { source: 'listed', inputPricePer1m: 7, isFree: false }],
+        ['local', { source: 'local', isFree: true }],
+      ] as const) {
+        for (const billingMode of ['free', 'flat_rate']) {
+          expect(await priceOf(billingMode, model('m'), kind)).toMatchObject(expected);
+        }
+      }
+    });
+
+    it('the PATCH /models pricing response resolves under the mode too, and the own price wins', async () => {
+      const p = provider({ billingMode: 'flat_rate' });
+      const m = model('own');
+      const updated = { ...m, inputPricePer1m: 2, outputPricePer1m: 4 };
+      const port = {
+        providers: { findById: () => Promise.resolve(p) },
+        models: { findById: () => Promise.resolve(m), update: () => Promise.resolve(updated) },
+        pricing: { priceAt: () => Promise.resolve(null) },
+      } as unknown as PersistencePort;
+      const svc = mkProvidersService(port, factory(), runtime('selfhosted'));
+      const out = await svc.updateModelPricing(principal, 'own', {
+        inputPricePer1m: 2,
+        outputPricePer1m: 4,
+      });
+      expect(out.effectivePrice).toMatchObject({ source: 'model', inputPricePer1m: 2 });
+      // A model with no own price on the same provider reads included on this path as well.
+      const bare = { ...m, inputPricePer1m: null, outputPricePer1m: null, isFree: false };
+      const port2 = {
+        providers: { findById: () => Promise.resolve(p) },
+        models: { findById: () => Promise.resolve(m), update: () => Promise.resolve(bare) },
+        pricing: { priceAt: () => Promise.resolve(null) },
+      } as unknown as PersistencePort;
+      const svc2 = mkProvidersService(port2, factory(), runtime('selfhosted'));
+      const cleared = await svc2.updateModelPricing(principal, 'own', {
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+      });
+      expect(cleared.effectivePrice).toMatchObject({ source: 'included' });
+    });
+  });
+});
+
+// stop-pricing-subscriptions (provider-management, task 3.2): a subscription model carries the
+// included zero on `/api/models`, never a catalog, native-family or captured-listing figure, and a
+// price cannot be set on it. The fixtures hold EVERY source a price could have come from before this
+// change at once (a catalog row with a batch pair, a native-family row, a captured listing and a
+// stale model-own price), so a zero that came from "nothing resolved" cannot pass.
+describe('ProvidersService — a subscription model carries the included price (stop-pricing-subscriptions)', () => {
+  const CATALOG_KEY = 'openai:gpt-4o';
+  const catalogRow = {
+    id: 'v-gpt-4o',
+    modelKey: CATALOG_KEY,
+    inputPricePer1m: 2.5,
+    outputPricePer1m: 10,
+    cacheReadPricePer1m: 1.25,
+    cacheWritePricePer1m: 3.75,
+    cacheWrite1hPricePer1m: null,
+    contextWindow: 128_000,
+    supportsTools: true,
+    supportsVision: false,
+    supportsReasoning: null,
+    isFree: false,
+    batchInputPricePer1m: 1.25,
+    batchOutputPricePer1m: 5,
+    batchCacheReadPricePer1m: null,
+    batchCacheWritePricePer1m: null,
+    batchCacheWrite1hPricePer1m: null,
+    source: 'bundled',
+    validFrom: new Date('2026-07-01T00:00:00Z'),
+    createdAt: new Date('2026-07-01T00:00:00Z'),
+  };
+  const provider = (over: Record<string, unknown> = {}) => ({
+    id: 'p-sub',
+    ownerUserId: 'u1',
+    orgId: null,
+    name: 'Plan',
+    kind: 'subscription',
+    protocol: 'openai_compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    encryptedCredentials: null,
+    status: 'ok',
+    billingMode: 'per_token',
+    oauthPreset: null,
+    credentialExpiresAt: null,
+    credentialError: null,
+    createdAt: new Date(),
+    ...over,
+  });
+  const model = (id: string, over: Record<string, unknown> = {}) => ({
+    id: `m-${id}`,
+    providerId: 'p-sub',
+    externalModelId: id,
+    displayName: null,
+    isFree: false,
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    listedInputPricePer1m: 7,
+    listedOutputPricePer1m: 9,
+    listedIsFree: false,
+    listedPriceCapturedAt: new Date('2026-07-19T00:00:00Z'),
+    listedSupportsTools: null,
+    listedSupportsVision: null,
+    listedSupportsReasoning: null,
+    listedContextWindow: null,
+    listedCapabilitiesCapturedAt: null,
+    variant: null,
+    lastSyncedAt: null,
+    ...over,
+  });
+  const svcFor = (providers: ReturnType<typeof provider>[], models: ReturnType<typeof model>[]) =>
+    mkProvidersService(
+      {
+        providers: {
+          list: () => Promise.resolve(providers),
+          findById: (_p: unknown, id: string) =>
+            Promise.resolve(providers.find((p) => p.id === id) ?? null),
+        },
+        models: { listForPrincipal: () => Promise.resolve(models) },
+        pricing: {
+          priceAtMany: (keys: string[]) =>
+            Promise.resolve(keys.includes(CATALOG_KEY) ? [catalogRow] : []),
+        },
+      } as unknown as PersistencePort,
+      factory(),
+      runtime('selfhosted'),
+    );
+  const INCLUDED = {
+    inputPricePer1m: 0,
+    outputPricePer1m: 0,
+    cacheReadPricePer1m: 0,
+    cacheWritePricePer1m: 0,
+    cacheWrite1hPricePer1m: 0,
+    cacheWrite1hBasis: null,
+    isFree: false,
+    source: 'included',
+    estimated: false,
+  };
+
+  it('reads the included zero, with zero cache rates and no batch price, beside a catalog row, a captured listing and a stale own price', async () => {
+    const out = await svcFor(
+      [provider()],
+      [
+        model('gpt-4o'), // exact catalog row (2.5 / 10, batch 1.25 / 5) AND a captured listing (7 / 9)
+        model('stale-own', { inputPricePer1m: 11, outputPricePer1m: 12 }), // restored own price
+        model('listed-only'), // no catalog row, a captured listing
+      ],
+    ).listModels(principal, {});
+    expect(out).toHaveLength(3);
+    for (const m of out) {
+      expect(m.effectivePrice).toEqual(INCLUDED);
+      expect(m.batchEffectivePrice).toBeNull();
+    }
+    // The captured listing stays the channel's own claim and is never the model's price.
+    expect(out[0]!.listedPrice).toMatchObject({ inputPricePer1m: 7, outputPricePer1m: 9 });
+    // The catalog still DESCRIBES the model (capabilities and context window), only the price left it.
+    expect(out[0]).toMatchObject({ contextWindow: 128_000, supportsTools: true });
+    // The control: the same rows on an api_key provider are priced from the catalog, with a batch pair.
+    const control = (
+      await svcFor([provider({ kind: 'api_key' })], [model('gpt-4o')]).listModels(principal, {})
+    )[0]!;
+    expect(control.effectivePrice).toMatchObject({ source: 'bundled', inputPricePer1m: 2.5 });
+    expect(control.batchEffectivePrice).toMatchObject({ inputPricePer1m: 1.25 });
+  });
+
+  it('?isFree=true never matches an included model and does match a model of a free-billed provider', async () => {
+    const plan = provider({ id: 'p-sub' });
+    const free = provider({ id: 'p-free', kind: 'custom', billingMode: 'free' });
+    const flat = provider({ id: 'p-flat', kind: 'custom', billingMode: 'flat_rate' });
+    const all = [
+      model('on-plan'),
+      model('on-free', { providerId: 'p-free' }),
+      model('on-flat', { providerId: 'p-flat' }),
+    ];
+    const svc = svcFor([plan, free, flat], all);
+    const free1 = await svc.listModels(principal, { isFree: true });
+    expect(free1.map((m) => m.externalModelId)).toEqual(['on-free']);
+    expect(free1[0]!.effectivePrice).toMatchObject({ source: 'provider', isFree: true });
+    // The other side of the filter: plan models are the not-free ones, never dropped from it.
+    const notFree = await svc.listModels(principal, { isFree: false });
+    expect(notFree.map((m) => m.externalModelId).sort()).toEqual(['on-flat', 'on-plan']);
+    for (const m of notFree) expect(m.effectivePrice).toMatchObject({ source: 'included' });
+  });
+
+  it("a custom provider's own Free tick and per-model price are unchanged, and still match as before", async () => {
+    // Default (per_token) mode: the explicit per-model statement is what it always was.
+    const custom = provider({ id: 'p-cu', kind: 'custom', baseUrl: 'https://1.1.1.1/v1' });
+    const svc = svcFor(
+      [custom],
+      [
+        model('ticked', {
+          providerId: 'p-cu',
+          isFree: true,
+          inputPricePer1m: 0,
+          outputPricePer1m: 0,
+        }),
+        model('priced', { providerId: 'p-cu', inputPricePer1m: 1.5, outputPricePer1m: 3 }),
+      ],
+    );
+    const out = await svc.listModels(principal, {});
+    expect(out.find((m) => m.externalModelId === 'ticked')!.effectivePrice).toMatchObject({
+      source: 'model',
+      isFree: true,
+    });
+    expect(out.find((m) => m.externalModelId === 'priced')!.effectivePrice).toMatchObject({
+      source: 'model',
+      inputPricePer1m: 1.5,
+      outputPricePer1m: 3,
+      isFree: false,
+    });
+    expect(
+      (await svc.listModels(principal, { isFree: true })).map((m) => m.externalModelId),
+    ).toEqual(['ticked']);
+  });
+
+  describe('a price cannot be set on a plan model', () => {
+    const setup = (kind: string) => {
+      const p = provider({ kind, baseUrl: 'https://1.1.1.1/v1' });
+      const update = jest.fn(() => Promise.resolve(null));
+      const svc = mkProvidersService(
+        {
+          providers: { findById: () => Promise.resolve(p) },
+          models: { findById: () => Promise.resolve(model('m1')), update },
+          pricing: { priceAt: () => Promise.resolve(null) },
+        } as unknown as PersistencePort,
+        factory(),
+        runtime('selfhosted'),
+      );
+      return { svc, update };
+    };
+    const body = { inputPricePer1m: 1, outputPricePer1m: 2 };
+
+    it('a subscription model refuses a price and a Free tick with a 422 that says why, and writes nothing', async () => {
+      const { svc, update } = setup('subscription');
+      for (const dto of [body, { isFree: true }]) {
+        const err = await svc.updateModelPricing(principal, 'm-m1', dto).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(UnprocessableEntityException);
+        const message = (err as UnprocessableEntityException).message;
+        // It names the plan, and does not tell the owner the price "comes from the catalog".
+        expect(message).toMatch(/subscription model has no per-token price/);
+        expect(message).toMatch(/included with the plan/);
+        expect(message).not.toMatch(/catalog/);
+      }
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('an api_key model still says its price comes from the catalog, and writes nothing', async () => {
+      const { svc, update } = setup('api_key');
+      const err = await svc.updateModelPricing(principal, 'm-m1', body).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UnprocessableEntityException);
+      expect((err as UnprocessableEntityException).message).toMatch(
+        /known-provider prices come from the catalog/,
+      );
+      expect(update).not.toHaveBeenCalled();
+    });
   });
 });

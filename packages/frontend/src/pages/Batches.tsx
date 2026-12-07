@@ -144,8 +144,8 @@ const pulses = (job: BatchJobDto): boolean =>
   job.status === 'cancelling' ||
   job.status === 'submission_unknown';
 
-/** A terminal job's null settled cost: the bare word `unpriced` in Ink 3, never a dash. */
-const UNPRICED_PARTS = costParts({ kind: 'unpriced' });
+/** A terminal job's null settled cost: the bare word `unknown` in Ink 3, never a dash. */
+const UNKNOWN_PARTS = costParts({ kind: 'unknown' });
 const fmtDate = (iso: string): string =>
   new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 const fmtDateTime = (iso: string): string =>
@@ -522,13 +522,13 @@ function Row(props: { job: BatchJobDto; superseded: boolean; onCancel: () => voi
             }
           >
             {/* The settled cost at four decimals, so it reconciles with its items in the
-                Requests table (adopt-figure-states D2); a null one is `unpriced`. */}
+                Requests table (adopt-figure-states D2); a null one is `unknown`. */}
             <span class="figure" style="font-size:0.6875rem;color:var(--text)">
               {(() => {
-                // A measured zero settles as `$0.0000`; only null is unpriced.
+                // A measured zero settles as `$0.0000`; only null is unknown.
                 const micros = job().settledCostMicros;
                 return micros === null ? (
-                  <FigureText parts={UNPRICED_PARTS} />
+                  <FigureText parts={UNKNOWN_PARTS} />
                 ) : (
                   money(micros, 'four')
                 );

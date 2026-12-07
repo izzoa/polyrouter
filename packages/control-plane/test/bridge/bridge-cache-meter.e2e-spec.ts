@@ -575,7 +575,14 @@ describe('the bridge cache counters and alert (add-bridge-cache-policy tasks 10.
                 rows.some(
                   (m) => m.providerId === provider.id && h.anthropicModels.has(m.externalModelId),
                 )
-                  ? { ...provider, kind: 'api_key', baseUrl: 'https://api.anthropic.com' }
+                  ? {
+                      ...provider,
+                      baseUrl: 'https://api.anthropic.com',
+                      // The harness's providers are `local` (free by their kind, which would hide
+                      // the catalog row); a kind a test set on the row itself is left alone, so a
+                      // provider converted to a plan is read as that.
+                      ...(provider.kind === 'local' ? { kind: 'api_key' } : {}),
+                    }
                   : provider,
               ),
           },
@@ -716,6 +723,44 @@ describe('the bridge cache counters and alert (add-bridge-cache-policy tasks 10.
         expect.objectContaining({ breakEvenPercent: 'never', readPercent: 100 }),
       ]);
     });
+
+    // "A plan-zero synchronous price is silent" (stop-pricing-subscriptions D14): the model's
+    // provider is changed AFTER the job was submitted, so the job's own batch snapshots are real
+    // and the live synchronous price is now a plan zero. Before this change the bucket compared
+    // against a rate of 0 and alerted at the minimum with "never".
+    it.each([
+      ['a subscription provider', 'subscription', 'per_token'],
+      ['a custom provider set to flat_rate', 'custom', 'flat_rate'],
+    ])(
+      'is silent when the provider became %s after submission, and counts on',
+      async (_label, kind, billingMode) => {
+        const b = await bucket(`plan-${kind}`);
+        await turns(19, turn(b));
+        await h.pool.query(`UPDATE provider SET kind = $2, billing_mode = $3 WHERE id = $1`, [
+          b.t.providers!.ant,
+          kind,
+          billingMode,
+        ]);
+        await turns(6, turn(b));
+        expect(alertsOf(b)).toEqual([]);
+        expect(await alertedOf(b)).toBeNull();
+        // The counters are untouched by the silence.
+        expect(
+          await h.redis.hget(
+            bucketKey(b.t.userId, b.t.agentId, b.tier.modelId, '1h', utcDay(new Date())),
+            'turns',
+          ),
+        ).toBe('25');
+
+        // Back to a metered provider: the same bucket is judged again and alerts as usual.
+        await h.pool.query(
+          `UPDATE provider SET kind = 'api_key', billing_mode = 'per_token' WHERE id = $1`,
+          [b.t.providers!.ant],
+        );
+        await turns(1, turn(b));
+        expect(alertsOf(b)).toEqual([expect.objectContaining({ breakEvenPercent: 95, turns: 26 })]);
+      },
+    );
 
     // "The kill switch silences only the alert"; "The kill switch stops the alert and not the
     // counters".

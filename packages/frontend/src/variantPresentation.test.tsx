@@ -234,7 +234,7 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
     expect(h.host.textContent).toContain('local model — free');
   });
 
-  it('a free batch rate reads `batch rate · $0 free`, an unknown one `batch rate · unpriced`', async () => {
+  it('a free batch rate reads `batch rate · $0 free`, an unknown one `batch rate · unknown`', async () => {
     const twin = (id: string, base: string, price: ModelDto['effectivePrice']): ModelDto =>
       mkModel({
         id,
@@ -254,8 +254,8 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
         batchEffectivePrice: freePrice(false),
       }),
       twin('t1', 'org/free-base', null),
-      mkModel({ id: 'b2', externalModelId: 'org/unpriced-base', batchEffectivePrice: null }),
-      twin('t2', 'org/unpriced-base', freePrice(false)),
+      mkModel({ id: 'b2', externalModelId: 'org/unknown-base', batchEffectivePrice: null }),
+      twin('t2', 'org/unknown-base', freePrice(false)),
     ]);
     const free = h.host.querySelector('[data-batch-rate="org/free-base"]')!;
     expect(free.textContent).toContain('batch rate · $0 free · not routable');
@@ -264,16 +264,16 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
       ['$0', ''],
       ['free', 'var(--green-text)'],
     ]);
-    const unpriced = h.host.querySelector('[data-batch-rate="org/unpriced-base"]')!;
-    expect(unpriced.textContent).toContain('batch rate · unpriced · not routable');
-    expect(parts(unpriced)).toEqual([
+    const unknown = h.host.querySelector('[data-batch-rate="org/unknown-base"]')!;
+    expect(unknown.textContent).toContain('batch rate · unknown · not routable');
+    expect(parts(unknown)).toEqual([
       ['batch rate ·', ''],
-      ['unpriced', 'var(--text3)'],
+      ['unknown', 'var(--text3)'],
     ]);
     // The retired dash forms are gone.
     expect(h.host.textContent).not.toMatch(/batch rate — /);
-    // Provenance prose for an unpriced model is unchanged.
-    expect(h.host.textContent).toContain('unpriced — cost not tracked');
+    // Provenance prose for an unknown model is unchanged.
+    expect(h.host.textContent).toContain('unknown — cost not tracked');
   });
 
   // A priced batch rate is a price label like any other (dashboard-core "An estimate is
@@ -305,7 +305,7 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
       });
     h = await openModels([
       // An exact catalog batch pair on the base, and a twin with no synchronous price of its
-      // own: the line shows the exact rate, unmarked, never `unpriced`.
+      // own: the line shows the exact rate, unmarked, never `unknown`.
       mkModel({
         id: 'b-exact',
         externalModelId: 'org/exact-base',
@@ -328,7 +328,7 @@ describe('Providers page — a free price names itself in words (adopt-figure-st
       ['batch rate ·', ''],
       ['$5 / $25 per 1M', ''],
     ]);
-    expect(exact.textContent).not.toMatch(/est|unpriced/);
+    expect(exact.textContent).not.toMatch(/est|unknown/);
     const est = h.host.querySelector('[data-batch-rate="org/est-base"]')!;
     expect(est.textContent).toContain('batch rate · $1 / $4 per 1M · est. · not routable');
     expect(parts(est)).toEqual([

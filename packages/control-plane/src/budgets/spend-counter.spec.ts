@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { Redis } from 'ioredis';
 import { SpendCounter } from './spend-counter';
 import type { BudgetsConfig } from './budgets.config';
@@ -189,5 +190,68 @@ describe('SpendCounter — batch reservations (add-batch-inference D8)', () => {
     expect(conn.store.get(counter.pendingKeyFor('k'))).toBe('7');
     await counter.reconcilePending('k', 2, 1000); // pending FALLS as jobs settle — not monotonic
     expect(await counter.readWithPending(['k'])).toEqual([{ spend: 0, pending: 2 }]);
+  });
+});
+
+/** A connection that is still coming up: `ready` is emitted when the test says so. */
+class LateConn extends EventEmitter {
+  status = 'connecting';
+  connect(): Promise<void> {
+    return Promise.resolve();
+  }
+  disconnect(): void {}
+  becomeReady(): void {
+    this.status = 'ready';
+    this.emit('ready');
+  }
+}
+
+describe('SpendCounter.waitWriteReady (stop-pricing-subscriptions: the boot conversion seeds through it)', () => {
+  /** The counter opens its READ connection first and its WRITE connection second. */
+  const lateCounter = (): { counter: SpendCounter; read: LateConn; write: LateConn } => {
+    const conns: LateConn[] = [];
+    const redis = {
+      duplicate: () => {
+        const c = new LateConn();
+        conns.push(c);
+        return c;
+      },
+    } as unknown as Redis;
+    const counter = new SpendCounter(redis, CFG);
+    return { counter, read: conns[0]!, write: conns[1]! };
+  };
+
+  it('resolves true at once when the write connection is ready', async () => {
+    const { counter } = make(); // FakeConn is ready
+    expect(await counter.waitWriteReady(10)).toBe(true);
+  });
+
+  it('waits for the WRITE connection, not the read one, then resolves true', async () => {
+    const { counter, read, write } = lateCounter();
+    let settled = false;
+    const waiting = counter.waitWriteReady(5_000).then((v) => {
+      settled = true;
+      return v;
+    });
+    read.becomeReady(); // the read connection coming up proves nothing about the write one
+    await new Promise((r) => setTimeout(r, 10));
+    expect(settled).toBe(false);
+    write.becomeReady();
+    expect(await waiting).toBe(true);
+    expect(write.listenerCount('ready')).toBe(0); // no listener left behind
+  });
+
+  it('resolves false (never throws) when the connection never comes up, leaving no listener', async () => {
+    const { counter, write } = lateCounter();
+    expect(await counter.waitWriteReady(20)).toBe(false);
+    expect(write.listenerCount('ready')).toBe(0);
+  });
+
+  it('waitReady keeps its contract on the read connection', async () => {
+    const { counter, read, write } = lateCounter();
+    const waiting = counter.waitReady(5_000);
+    read.becomeReady();
+    expect(await waiting).toBe(true);
+    expect(write.status).toBe('connecting');
   });
 });

@@ -295,8 +295,9 @@ export function RequestRow(props: { r: RequestRow }) {
       <Cell label="Cost">
         {/* The request's cost state (adopt-figure-states D1, D4), the one the inspector's
             total renders: each part is a no-wrap unit in its own tone. An amount and the `$0`
-            before `free` keep this cell's Ink, `free` is green, `· est.` and `unpriced` are
-            Ink 3, and both halves of `$0 · not billed` are Ink 2, so that label still wraps
+            before `free` keep this cell's Ink, `free` is green, `· est.` and `unknown` are
+            Ink 3, `included` (plan traffic, stop-pricing-subscriptions D6) is the bare word in
+            Ink 2, and both halves of `$0 · not billed` are Ink 2, so that label still wraps
             only at its dot. */}
         <span class="figure cell-figure" style="font-size:0.6875rem;color:var(--text)">
           <FigureText parts={rowCostParts(props.r)} />

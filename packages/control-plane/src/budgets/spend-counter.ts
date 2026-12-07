@@ -109,21 +109,34 @@ export class SpendCounter implements OnApplicationShutdown {
     );
   }
 
-  /** Resolve once the dedicated connection is usable (or the timeout lapses). The
+  /** Resolve once the dedicated READ connection is usable (or the timeout lapses). The
    * hot path never calls this — it's for operational readiness checks and
    * deterministic tests (`enableOfflineQueue:false` rejects commands before ready). */
   async waitReady(timeoutMs = 2_000): Promise<boolean> {
-    if (this.readConn.status === 'ready') return true;
+    return this.waitConn(this.readConn, timeoutMs);
+  }
+
+  /** The same for the WRITE connection, which `reconcileMax` (the seed) goes through. A
+   * boot-time caller must wait on THIS one: both connections are opened in the
+   * constructor, but nothing orders the write one before a lifecycle hook, and a write
+   * attempted before it is ready is rejected at once (`enableOfflineQueue:false`)
+   * (stop-pricing-subscriptions: the boot conversion's seeds). */
+  async waitWriteReady(timeoutMs = 2_000): Promise<boolean> {
+    return this.waitConn(this.writeConn, timeoutMs);
+  }
+
+  private waitConn(conn: Redis, timeoutMs: number): Promise<boolean> {
+    if (conn.status === 'ready') return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       const done = (v: boolean): void => {
         clearTimeout(t);
-        this.readConn.removeListener('ready', onReady);
+        conn.removeListener('ready', onReady);
         resolve(v);
       };
       const onReady = (): void => done(true);
       const t = setTimeout(() => done(false), timeoutMs);
       if (typeof t.unref === 'function') t.unref();
-      this.readConn.once('ready', onReady);
+      conn.once('ready', onReady);
     });
   }
 

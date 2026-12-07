@@ -122,7 +122,7 @@ product decision, including:
 
 **Terminology.** Use these terms consistently: agent, provider, model, tier, `auto`, layer
 (L1/L2/L3), workload, band (strong/cheap), cascade, budget (block/alert), reservation,
-spend basis (cash/notional).
+spend basis (cash; `notional` is a legacy basis, converted to cash).
 
 **Open decisions.**
 
@@ -151,7 +151,7 @@ must publish their modified source.
 - **Voice, as observed in shipped copy.** Shipped copy is plain, direct and literal. It
   states limits and risks rather than hiding them, for example the subscription ToS warning
   and the estimated-cost flags. The voice is honest about uncertainty: when a state is
-  unverified, unpriced or estimated, the copy says so in text.
+  unverified, unknown, included or estimated, the copy says so in text.
 
 ## Evidence on Hand
 
@@ -173,7 +173,7 @@ must publish their modified source.
 1. **Explicit is the floor, and smart is opt-in.** Every automatic feature degrades to
    explicit or default routing. Nothing smart may fail or stall a request.
 2. **Numbers never lie.** Cost, savings and counts show what was recorded. The UI names
-   estimated, unpriced, unknown and unverified states in text, and never draws them as
+   estimated, unknown, included and unverified states in text, and never draws them as
    zeros or as exact figures.
 3. **Your keys, your box.** Privacy and ownership are the default: data is metadata-only,
    credentials are encrypted, there is no third-party proxy and no per-call fee.

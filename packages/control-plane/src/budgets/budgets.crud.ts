@@ -14,10 +14,10 @@ import {
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
-import { BUDGET_READER, type BudgetReader, type MeteringBasis } from '../database/budget.reader';
+import { BUDGET_READER, type BudgetReader } from '../database/budget.reader';
 import { BudgetCache } from './budget-cache';
+import { seedBasisCounter } from './basis-seed';
 import type { CreateBudgetDto, UpdateBudgetDto } from './budgets.dto';
-import { periodInfo, type BudgetWindow } from './period';
 import { SpendCounter } from './spend-counter';
 
 /** The API view of a budget (no secrets to hide; channel ids as an array). */
@@ -28,8 +28,10 @@ export interface SafeBudget {
   agentId: string | null;
   window: string;
   action: string;
-  /** What this budget meters: `cash` (money owed) or `notional` (also counts prepaid
-   * subscription traffic at API rates). */
+  /** What this budget meters: `cash` (money owed), or the DEPRECATED `notional` (also counts
+   * subscription usage recorded at API rates before subscriptions stopped being priced),
+   * which only a budget the boot conversion has not reached yet still carries
+   * (stop-pricing-subscriptions D8). */
   meteringBasis: string;
   amount: number;
   notifyChannelIds: string[];
@@ -42,6 +44,15 @@ export interface SafeBudget {
 function normAgentId(a: string | null | undefined): string | null {
   const t = a?.trim();
   return t ? t : null;
+}
+
+/** The basis a write is STORED with (stop-pricing-subscriptions D8). The API still accepts
+ * `notional` (deprecated) so an old client's write does not fail, but no budget is ever
+ * written onto it again: any basis a write carries is stored as `cash`. `undefined` (the
+ * write omitted it) stays `undefined`, so an update that leaves it out keeps a legacy
+ * basis as stored. */
+function storedBasis(requested: 'cash' | 'notional' | undefined): 'cash' | undefined {
+  return requested === undefined ? undefined : 'cash';
 }
 
 function toSafe(r: BudgetRow): SafeBudget {
@@ -79,9 +90,8 @@ export class BudgetsCrudService {
   ) {}
 
   /** Populate the counter key a basis change moves this budget onto, so it is never
-   * read as an authoritative zero before the scheduler's next reconcile. Reconciliation
-   * recomputes the WHOLE period from the ledgers, so nothing is lost by the move — the
-   * seed carries the complete total for the new basis. */
+   * read as an authoritative zero before the scheduler's next reconcile (the seed itself
+   * is `seedBasisCounter`, shared with the boot conversion of notional budgets). */
   private async seedCounterForBasis(b: BudgetRow): Promise<void> {
     if (this.counter === undefined || this.reader === undefined) {
       BudgetsCrudService.log.warn('metering-basis change refused: counter seed unwired');
@@ -90,23 +100,7 @@ export class BudgetsCrudService {
       );
     }
     try {
-      const window = b.window as BudgetWindow;
-      const { periodId, startMs, endMs } = periodInfo(window, new Date());
-      const scopeId = b.scope === 'agent' ? (b.agentId ?? 'global') : 'global';
-      const owner = b.ownerUserId;
-      const basis = b.meteringBasis as MeteringBasis;
-      const spend = await this.reader.spendMicrosFor(
-        owner,
-        b.scope === 'agent' ? b.agentId : null,
-        new Date(startMs),
-        new Date(endMs),
-        basis,
-      );
-      await this.counter.reconcileMax(
-        this.counter.key(owner, b.scope, scopeId, window, periodId, basis),
-        spend.micros,
-        Math.max(1, endMs - Date.now()),
-      );
+      await seedBasisCounter(this.counter, this.reader, b);
     } catch (err) {
       // NOT best-effort. An unseeded key reads as zero spend, so letting the basis
       // change land anyway would silently disable this budget until the next reconcile.
@@ -139,10 +133,11 @@ export class BudgetsCrudService {
       agentId,
       window: dto.window,
       action: dto.action,
-      // New budgets meter money owed. The DB column defaults to `notional` so the
-      // migration could preserve EXISTING budgets' enforcement; a new one is always
-      // written explicitly so that backfill default never applies to it.
-      meteringBasis: dto.meteringBasis ?? 'cash',
+      // A new budget ALWAYS meters money owed, whatever it asked for: the deprecated
+      // `notional` is accepted and stored as `cash` (stop-pricing-subscriptions D8). The
+      // DB column still defaults to `notional` (rollback and old clients stay valid), so a
+      // new one is always written explicitly and that default never applies to it.
+      meteringBasis: storedBasis(dto.meteringBasis) ?? 'cash',
       amount: dto.amount,
       notifyChannelIds: (dto.notifyChannelIds ?? []).join(','),
       enabled: dto.enabled ?? true,
@@ -172,7 +167,10 @@ export class BudgetsCrudService {
     if (dto.scope !== undefined) patch.scope = dto.scope;
     if (dto.window !== undefined) patch.window = dto.window;
     if (dto.action !== undefined) patch.action = dto.action;
-    if (dto.meteringBasis !== undefined) patch.meteringBasis = dto.meteringBasis;
+    // A write that carries a basis stores `cash` whatever it names (the deprecated
+    // `notional` included); one that omits it leaves a legacy basis exactly as stored.
+    const requestedBasis = storedBasis(dto.meteringBasis);
+    if (requestedBasis !== undefined) patch.meteringBasis = requestedBasis;
     if (dto.amount !== undefined) patch.amount = dto.amount;
     if (dto.notifyChannelIds !== undefined) patch.notifyChannelIds = dto.notifyChannelIds.join(',');
     if (dto.enabled !== undefined) patch.enabled = dto.enabled;
@@ -183,8 +181,9 @@ export class BudgetsCrudService {
     // other budgets. So the new key must be populated BEFORE the change is visible:
     // seeding after the commit leaves a window where a concurrent request loads the new
     // basis and meters against nothing.
-    const changingBasis =
-      dto.meteringBasis !== undefined && dto.meteringBasis !== existing.meteringBasis;
+    // The only basis change left is a legacy `notional` budget moving to `cash` — by its
+    // owner's choice or by a `notional` write stored as `cash` — and it is seeded first.
+    const changingBasis = requestedBasis !== undefined && requestedBasis !== existing.meteringBasis;
     if (changingBasis) {
       await this.seedCounterForBasis({ ...existing, ...patch } as BudgetRow);
     }

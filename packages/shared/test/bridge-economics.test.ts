@@ -11,6 +11,7 @@ interface Rates extends BreakEvenRates {
 
 const rates = (over: Partial<Rates> = {}): Rates => ({
   syncCacheRead: 0.3,
+  syncIncluded: false,
   batchInput: 1.5,
   batchOutput: 7.5,
   batchCacheRead: 0.15,
@@ -59,6 +60,42 @@ describe('breakEvenShare', () => {
     expect(
       breakEvenShare({ syncCacheRead: 0.0500001, batchInput: 1, batchCacheRead: 0.05 }),
     ).toEqual({ kind: 'share', percent: 100 });
+  });
+
+  // stop-pricing-subscriptions D14: a plan's live call is included and has no per-token price,
+  // so the break-even does not apply. A real zero (a free-billed or local provider) is unchanged.
+  it('does not apply to a plan-zero synchronous price, whatever the batch rates are', () => {
+    expect(breakEvenShare(rates({ syncCacheRead: 0, syncIncluded: true }))).toEqual({
+      kind: 'unknown',
+    });
+    expect(
+      breakEvenShare(rates({ syncCacheRead: 0, syncIncluded: true, batchCacheRead: 0.05 })),
+    ).toEqual({ kind: 'unknown' });
+    // Even where the arithmetic would have answered 0%: a plan zero is not a rate.
+    expect(
+      breakEvenShare(
+        rates({ syncCacheRead: 0, syncIncluded: true, batchInput: 0, batchCacheRead: 0.05 }),
+      ),
+    ).toEqual({ kind: 'unknown' });
+    // An unresolved rate beside a plan zero is still unknown.
+    expect(breakEvenShare(rates({ syncIncluded: true, batchInput: null }))).toEqual({
+      kind: 'unknown',
+    });
+  });
+
+  it('still breaks even at a real zero, and an omitted flag is the pre-change behaviour', () => {
+    expect(breakEvenShare(rates({ syncCacheRead: 0, batchCacheRead: 0.05 }))).toEqual({
+      kind: 'never',
+    });
+    expect(
+      breakEvenShare(rates({ syncCacheRead: 0, batchInput: 0, batchCacheRead: 0.05 })),
+    ).toEqual({ kind: 'share', percent: 0 });
+    const { syncIncluded: _omitted, ...without } = rates({ syncCacheRead: 0 });
+    expect(breakEvenShare(without)).toEqual({ kind: 'never' });
+    expect(breakEvenShare({ syncCacheRead: 0.3, batchInput: 1.5, batchCacheRead: 0.15 })).toEqual({
+      kind: 'share',
+      percent: 89,
+    });
   });
 
   it('is the one function both entry points export', () => {

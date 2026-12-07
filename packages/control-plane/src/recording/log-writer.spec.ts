@@ -51,6 +51,7 @@ function draft(over: Partial<RequestLogDraft> = {}): RequestLogDraft {
       listedIsFree: false,
       providerBaseUrl: 'https://api.openai.com/v1',
       providerKind: 'api_key',
+      billingMode: 'per_token',
       providerProtocol: 'openai_compatible',
       at: new Date('2026-07-15T00:00:00Z'),
     },
@@ -82,6 +83,7 @@ function attemptDraft(over: Partial<RequestAttemptDraft> = {}): RequestAttemptDr
       listedIsFree: false,
       providerBaseUrl: 'https://api.openai.com/v1',
       providerKind: 'api_key',
+      billingMode: 'per_token',
       providerProtocol: 'openai_compatible',
       at: new Date('2026-07-15T00:00:00Z'),
     },
@@ -263,6 +265,99 @@ describe('LogWriter', () => {
     }
   });
 
+  it('hands the dispatch-time billing mode to the price lookup on BOTH ledgers, beside the kind (stop-pricing-subscriptions D13)', async () => {
+    // The writer reads the mode from the draft, never from the provider row: the draft carries the
+    // values captured at dispatch, so an edit made while the request was in flight cannot change the
+    // recorded price source. A call that dropped the argument would record a flat-rate or free
+    // custom provider as per-token on that ledger alone.
+    const resolveForModel = jest.fn().mockResolvedValue(snapshot());
+    const { writer } = makeWriter({ resolveForModel });
+    const base = draft({ id: 'B1' });
+    writer.enqueue({
+      ...base,
+      pricing: { ...base.pricing, providerKind: 'custom', billingMode: 'flat_rate' },
+    });
+    const att = attemptDraft({ id: 'BA1', requestLogId: 'B1' });
+    writer.enqueueAttempt({
+      ...att,
+      pricing: { ...att.pricing, providerKind: 'custom', billingMode: 'free' },
+    });
+    await writer.flush();
+    expect(resolveForModel).toHaveBeenCalledTimes(2);
+    const calls = resolveForModel.mock.calls as [unknown, string | null, string, Date, string][];
+    // (model, baseUrl, kind, at, billingMode): the kind and the mode of EACH draft.
+    expect(calls.map((c) => [c[2], c[4]]).sort()).toEqual([
+      ['custom', 'flat_rate'],
+      ['custom', 'free'],
+    ]);
+  });
+
+  it('records what the resolver answers for a flat-rate or free draft: included, a zero cost and the zero snapshots, on both ledgers (stop-pricing-subscriptions D1/D2)', async () => {
+    const zero = (source: 'included' | 'provider'): PriceSnapshot =>
+      snapshot({
+        priceVersionId: null,
+        modelKey: null,
+        inputPricePer1m: 0,
+        outputPricePer1m: 0,
+        cacheReadPricePer1m: 0,
+        cacheWritePricePer1m: 0,
+        cacheWrite1hPricePer1m: 0,
+        isFree: source === 'provider',
+        source,
+        validFrom: null,
+      });
+    for (const source of ['included', 'provider'] as const) {
+      const { writer, insertMany, attemptInsertMany } = makeWriter({
+        resolveForModel: jest.fn().mockResolvedValue(zero(source)),
+      });
+      const base = draft({ id: 'Z1' });
+      // Cached reads and a write on an Anthropic-protocol upstream: the null-rate trap.
+      writer.enqueue({
+        ...base,
+        usage: {
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: 400,
+          cacheWriteTokens: 30,
+          estimated: false,
+        },
+        pricing: {
+          ...base.pricing,
+          providerKind: 'custom',
+          billingMode: source === 'included' ? 'flat_rate' : 'free',
+          providerProtocol: 'anthropic_compatible',
+        },
+      });
+      const att = attemptDraft({ id: 'ZA1', requestLogId: 'Z1' });
+      writer.enqueueAttempt({
+        ...att,
+        pricing: { ...att.pricing, providerKind: 'custom', billingMode: 'flat_rate' },
+      });
+      await writer.flush();
+      const [, rows] = insertMany.mock.calls[0] as [Principal, Record<string, unknown>[]];
+      expect(rows[0]).toMatchObject({
+        priceSource: source,
+        providerKind: 'custom',
+        inputPriceSnapshot: 0,
+        outputPriceSnapshot: 0,
+        cacheReadPriceSnapshot: 0,
+        cacheWritePriceSnapshot: 0,
+        cacheWrite1hPriceSnapshot: 0,
+        cost: 0,
+      });
+      const [, attempts] = attemptInsertMany.mock.calls[0] as [
+        Principal,
+        Record<string, unknown>[],
+      ];
+      expect(attempts[0]).toMatchObject({
+        priceSource: source,
+        providerKind: 'custom',
+        inputPriceSnapshot: 0,
+        cost: 0,
+      });
+    }
+  });
+
   it('batches per principal (a deleted owner cannot poison another tenant)', async () => {
     const { writer, insertMany } = makeWriter({});
     writer.enqueue(draft({ principal: userPrincipal('u1') }));
@@ -286,6 +381,117 @@ describe('LogWriter', () => {
     await expect(writer.flush()).resolves.toBeUndefined();
     expect(resolveForModel).toHaveBeenCalledTimes(CONFIG.maxRetries + 1);
     expect(insertMany).not.toHaveBeenCalled(); // never reached insert
+  });
+
+  // pricing-catalog, "Resolution that does not depend on the catalog does not read it":
+  // a catalog read failure SHALL NOT fail a row whose price does not depend on the
+  // catalog — and that row must still be WRITTEN, not merely resolved. A plan/free row
+  // and a metered row for the same owner share one insert group, so the group must
+  // isolate the failing lookup instead of rejecting the whole insert.
+  it('a plan row is still written when a SIBLING draft in its group fails its price lookup', async () => {
+    const zero = (): PriceSnapshot => ({
+      priceVersionId: null,
+      modelKey: null,
+      inputPricePer1m: 0,
+      outputPricePer1m: 0,
+      cacheReadPricePer1m: 0,
+      cacheWritePricePer1m: 0,
+      cacheWrite1hPricePer1m: 0,
+      cacheWrite1hBasis: null,
+      isFree: false,
+      source: 'included',
+      validFrom: null,
+      mode: 'sync',
+    });
+    // The metered draft's lookup fails through the whole retry budget; the plan draft's
+    // resolves every time (its price never depends on the catalog).
+    const resolveForModel = jest.fn((model: { externalModelId: string }) =>
+      model.externalModelId === 'metered'
+        ? Promise.reject(new Error('pricing db down'))
+        : Promise.resolve(zero()),
+    );
+    const { writer, insertMany } = makeWriter({ resolveForModel });
+    writer.enqueue(
+      draft({
+        id: 'L-plan',
+        pricing: {
+          ...draft().pricing,
+          externalModelId: 'plan',
+          providerKind: 'subscription',
+        },
+      }),
+    );
+    writer.enqueue(
+      draft({ id: 'L-metered', pricing: { ...draft().pricing, externalModelId: 'metered' } }),
+    );
+    await expect(writer.flush()).resolves.toBeUndefined();
+    // The plan row landed with its included snapshot and a known zero cost.
+    const inserted = insertMany.mock.calls.flatMap(
+      (c) => (c as [Principal, { id: string; priceSource: string; cost: number }[]])[1],
+    );
+    expect(inserted.map((r) => r.id)).toEqual(['L-plan']);
+    expect(inserted[0]!.priceSource).toBe('included');
+    expect(inserted[0]!.cost).toBe(0);
+    // The metered row alone was retried to the budget and dropped; the plan row's own
+    // lookup ran once, because a retry re-resolves ONLY the drafts that failed.
+    expect(resolveForModel).toHaveBeenCalledTimes(1 + (CONFIG.maxRetries + 1));
+  });
+
+  it('a resolved ATTEMPT row is still written when a sibling attempt fails its price lookup', async () => {
+    const resolveForModel = jest.fn((model: { externalModelId: string }) =>
+      model.externalModelId === 'metered'
+        ? Promise.reject(new Error('pricing db down'))
+        : Promise.resolve(snapshot()),
+    );
+    const { writer, insertMany, attemptInsertMany } = makeWriter({ resolveForModel });
+    const parent = draft({ id: 'L1' });
+    writer.enqueue(parent);
+    writer.enqueueAttempt(
+      attemptDraft({
+        id: 'A-plan',
+        requestLogId: 'L1',
+        pricing: { ...attemptDraft().pricing, externalModelId: 'plan' },
+      }),
+    );
+    writer.enqueueAttempt(
+      attemptDraft({
+        id: 'A-metered',
+        requestLogId: 'L1',
+        pricing: { ...attemptDraft().pricing, externalModelId: 'metered' },
+      }),
+    );
+    await writer.flush();
+    expect(insertMany).toHaveBeenCalled();
+    const attempts = attemptInsertMany.mock.calls.flatMap(
+      (c) => (c as [Principal, { id: string }[]])[1],
+    );
+    expect(attempts.map((r) => r.id)).toEqual(['A-plan']);
+  });
+
+  it('emits cost once and never re-inserts a row already written before a sibling failed', async () => {
+    // The plan row is inserted on the first attempt; the metered sibling fails its lookup
+    // and is retried. The retry must not insert (or re-emit) the row that already landed.
+    let calls = 0;
+    const resolveForModel = jest.fn((model: { externalModelId: string }) => {
+      if (model.externalModelId !== 'metered') return Promise.resolve(snapshot());
+      calls += 1;
+      return calls === 1
+        ? Promise.reject(new Error('pricing db down'))
+        : Promise.resolve(snapshot());
+    });
+    const { writer, insertMany, metrics } = makeWriter({ resolveForModel });
+    writer.enqueue(draft({ id: 'L-a', pricing: { ...draft().pricing, externalModelId: 'a' } }));
+    writer.enqueue(
+      draft({ id: 'L-b', pricing: { ...draft().pricing, externalModelId: 'metered' } }),
+    );
+    await writer.flush();
+    const inserted = insertMany.mock.calls.flatMap((c) => (c as [Principal, { id: string }[]])[1]);
+    expect(inserted.map((r) => r.id).sort()).toEqual(['L-a', 'L-b']);
+    expect(inserted.filter((r) => r.id === 'L-a')).toHaveLength(1);
+    // Exactly one cost series emission per distinct row, never doubled by the retry.
+    const text = await metrics.metricsText();
+    expect(text).toContain('polyrouter_cost_microusd_total{provider="openai",model="a"} 75');
+    expect(text).toContain('polyrouter_cost_microusd_total{provider="openai",model="metered"} 75');
   });
 
   it('drops the oldest on queue overflow, still flushing the rest', async () => {

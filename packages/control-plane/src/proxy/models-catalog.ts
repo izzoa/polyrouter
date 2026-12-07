@@ -24,7 +24,14 @@ const OWNED_BY = 'polyrouter';
 /** The effective display price, already resolved by the shared resolver so this
  * surface, the dashboard, and the cost path can never report different figures.
  * `estimated` carries the resolver's own marking (invariant 4) — a `native_family`
- * or `listed` figure is an estimate and must never render as a bare number. */
+ * or `listed` figure is an estimate and must never render as a bare number.
+ *
+ * A plan model (a subscription provider's, or a flat-rate custom provider's) arrives
+ * as the known zero `0 / 0`, `isFree: false`, `source: 'included'`, and a model of a
+ * `free`-billed custom provider as `0 / 0`, `isFree: true`, `source: 'provider'`
+ * (stop-pricing-subscriptions). This builder renders them as given: it never
+ * substitutes a catalog, native-family or listed figure for a plan model, and an
+ * ABSENT price still means unknown, so a client can tell the three apart. */
 export interface CatalogPrice {
   inputPricePer1m: number;
   outputPricePer1m: number;

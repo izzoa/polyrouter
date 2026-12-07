@@ -1,9 +1,12 @@
 /** Metering basis + counter-key semantics (split-subscription-spend).
  *
- * A budget meters money owed by default. Subscription traffic is prepaid at a flat rate,
- * so counting its API-rate cost would let a budget refuse requests over money the user
- * never spent — but notional value is also the product's only usage throttle, so the
- * choice is per budget and existing budgets keep their old behaviour.
+ * A budget meters money owed. Subscription traffic is prepaid at a flat rate, so counting
+ * its API-rate cost would let a budget refuse requests over money the user never spent.
+ * `notional` was once the choice that kept that value counted, and so the product's only
+ * usage throttle; since stop-pricing-subscriptions a plan row records cost 0, no basis is a
+ * subscription throttle any more, and `notional` is deprecated and converted to `cash` at
+ * boot (see `notional-conversion.spec.ts`). The cache and counter-key cases below describe
+ * the mechanism that conversion relies on.
  */
 import { BudgetCache } from './budget-cache';
 import type { BudgetRow, PersistencePort, Principal } from '@polyrouter/shared/server';

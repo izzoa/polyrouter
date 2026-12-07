@@ -26,6 +26,8 @@ import type { Db } from './database.internal';
 import {
   cashMicrosSum,
   isCashLike,
+  isFree,
+  isIncluded,
   knownCashMicrosSum,
   microsSum,
   microsSumIf,
@@ -249,9 +251,11 @@ async function enrich(
       requestLogId: requestAttempts.requestLogId,
       // Deliberately the UNFILTERED sum: this is per-request detail for the listing and
       // inspector — what THIS request's attempts actually cost — not a range spend
-      // aggregate. A subscription request must still show its recorded notional cost
-      // here, or the inspector would claim it was free. Only aggregate spend figures
-      // exclude the subscription component (split-subscription-spend).
+      // aggregate. A subscription request recorded BEFORE subscriptions stopped being
+      // priced must still show its recorded API-equivalent cost here, or the inspector
+      // would claim it was free (a plan attempt recorded since is cost 0, `included`).
+      // Only aggregate spend figures exclude the subscription component
+      // (split-subscription-spend).
       micros: microsSum(requestAttempts.cost),
       // Any attempt priced by an ESTIMATE source — native-family OR listed
       // (record-listed-price-fallback), both non-authoritative.
@@ -352,7 +356,7 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
       const [log] = await db
         .select({
           requests: intCount(),
-          // Reported spend EXCLUDES prepaid subscription traffic (split-subscription-
+          // Reported spend EXCLUDES the subscription component (split-subscription-
           // spend) — this is what a `cash`-basis budget meters, so the two reconcile.
           spendMicros: cashMicrosSum(requestLogs.cost, requestLogs.providerKind),
           inputTokens: sql<number>`coalesce(sum(${requestLogs.inputTokens}), 0)`,
@@ -369,20 +373,29 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
           // share is visible. There is deliberately no latency aggregate on this
           // surface; if one is ever added it MUST exclude this population.
           batchRequests: intCount(sql`${requestLogs.batchId} is not null`),
-          // Cost classification runs BEFORE the component: null = unpriced, 0 = free
-          // (including a zero-cost subscription or local row). Only positive-cost rows
+          // Cost classification runs BEFORE the component: null = unpriced, 0 = included
+          // (a plan row) or free (everything else), > 0 = priced. Only positive-cost rows
           // are split by provider kind. `paidRequests` is retained as the priced TOTAL
           // so existing consumers are not broken; the split is additive beside it.
           //
           // A `billed = false` row (zero-cost-unbilled-errors) is `cost = 0` too, but
           // no provider ran it, so it is NOT free traffic: it is counted apart in
           // `notBilledRequests`. `IS DISTINCT FROM` keeps a legacy NULL row free.
-          freeRequests: intCount(
-            sql`${requestLogs.cost} = 0 and ${requestLogs.billed} is distinct from false`,
-          ),
+          //
+          // A zero-cost PLAN row (kind `subscription`, or price source `included` for a
+          // flat-rate custom endpoint) is `includedRequests`, never free: `isIncluded` and
+          // `isFree` are exact complements over the rows that ran at cost 0 (cost-sql.ts),
+          // so free + notBilled + paid + unpriced + included = requests. A row with
+          // neither a kind nor a source recorded is never inferred included.
+          freeRequests: intCount(isFree(requestLogs)),
+          includedRequests: intCount(isIncluded(requestLogs)),
           notBilledRequests: intCount(sql`${requestLogs.billed} = false`),
           paidRequests: intCount(sql`${requestLogs.cost} > 0`),
           unpricedRequests: intCount(sql`${requestLogs.cost} is null`),
+          // `subscriptionPricedRequests` / `subscriptionMicros` keep their definitions
+          // (stop-pricing-subscriptions D10): a plan row recorded since is cost 0, so it
+          // adds to neither and lands in `includedRequests` above; only rows recorded
+          // BEFORE subscriptions stopped being priced keep their API-equivalent value here.
           subscriptionPricedRequests: intCount(
             sql`${requestLogs.cost} > 0 and ${requestLogs.providerKind} = 'subscription'`,
           ),
@@ -450,6 +463,7 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
         estimatedCount: Number(log?.estimatedCount ?? 0),
         batchRequests: Number(log?.batchRequests ?? 0),
         freeRequests: Number(log?.freeRequests ?? 0),
+        includedRequests: Number(log?.includedRequests ?? 0),
         notBilledRequests: Number(log?.notBilledRequests ?? 0),
         paidRequests: Number(log?.paidRequests ?? 0),
         unpricedRequests: Number(log?.unpricedRequests ?? 0),
@@ -471,7 +485,7 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
         .select({
           bucket: logBucket,
           requests: intCount(),
-          // Reported spend EXCLUDES prepaid subscription traffic (split-subscription-
+          // Reported spend EXCLUDES the subscription component (split-subscription-
           // spend) — this is what a `cash`-basis budget meters, so the two reconcile.
           spendMicros: cashMicrosSum(requestLogs.cost, requestLogs.providerKind),
           ...tokenSums(requestLogs),
@@ -779,7 +793,21 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
         const qualityPassedCond = sql`${cascadeBase} and not ${requestLogs.escalated} and ${requestLogs.status} in ('success','fallback') and ${requestLogs.qualitySignal} is not null`;
         const crMissing = c.cacheReadPer1m === null ? sql`true` : sql`false`;
         const cwMissing = c.cacheWritePer1m === null ? sql`true` : sql`false`;
-        const uncostable = sql`(${requestLogs.cost} is null or (coalesce(${requestLogs.cacheReadTokens}, 0) > 0 and ${crMissing}) or (coalesce(${requestLogs.cacheWriteTokens}, 0) > 0 and ${cwMissing}))`;
+        // A quality-passed cascade row is never escalated, so its CHEAP leg is the served
+        // row itself; a row whose cheap leg was served at the included state (a plan fee
+        // is sunk, so what the strong model would have cost against it says nothing) is
+        // uncostable, left out of the saving and counted in `uncostedRows`
+        // (stop-pricing-subscriptions D9). The same `isIncluded` predicate the request mix
+        // uses decides it, on the row OR on an attempt linked to it (a superseded call
+        // lives in `request_attempt`; the attempt side is owner-scoped like every read).
+        // `coalesce(…, false)` is load-bearing: `isIncluded` is NULL for a row whose kind
+        // and source are both NULL, and a NULL here would drop the row from `rows` AND
+        // from `uncostedRows` (both are `filter (where …)` over this predicate and its
+        // negation).
+        const rowPlanServed = isIncluded(requestLogs);
+        const attemptPlanServed = sql`exists (select 1 from ${requestAttempts} where ${requestAttempts.requestLogId} = ${requestLogs.id} and ${ownershipPredicate(requestAttempts, principal)} and ${isIncluded(requestAttempts)})`;
+        const planServed = sql`(coalesce(${rowPlanServed}, false) or ${attemptPlanServed})`;
+        const uncostable = sql`(${requestLogs.cost} is null or (coalesce(${requestLogs.cacheReadTokens}, 0) > 0 and ${crMissing}) or (coalesce(${requestLogs.cacheWriteTokens}, 0) > 0 and ${cwMissing}) or ${planServed})`;
         // A rate is a BOUND PARAMETER, and Postgres types an untyped parameter from
         // the operator it meets: in `integer_column * $1` it resolves $1 to `integer`,
         // so the first fractional $/1M (1.4) killed the whole endpoint with 22P02

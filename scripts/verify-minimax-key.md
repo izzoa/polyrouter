@@ -72,10 +72,12 @@ curl -sSN http://localhost:3001/v1/chat/completions \
   -d '{"model":"<synced-model-id>","stream":true,"messages":[{"role":"user","content":"Say ok."}]}'
 ```
 
-Expected: a normal completion and a normal stream ending in `[DONE]`. The request log row is
-provider kind **subscription**; on `api.minimax.io` its cost is **notional**, priced at the
-`minimax` family's API rates (design D4 and Risks); on `api.minimaxi.com` the cost is null
-and flagged. Check the MiniMax balance did not drop. Record any non-2xx and its typed error.
+Expected: a normal completion and a normal stream ending in `[DONE]`. On both hosts the request
+log row is provider kind **subscription**, price source **included** and cost **0** (the
+Requests table's cost cell reads `included`): never a catalog or notional price from the
+`minimax` family on `api.minimax.io`, and never a null or unknown cost on `api.minimaxi.com`,
+because a subscription records a known zero whatever the host or the model. Check the MiniMax
+balance did not drop. Record any non-2xx and its typed error.
 
 ## 6. Capped completion (decides `maxTokensSpelling`)
 

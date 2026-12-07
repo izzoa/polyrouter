@@ -520,7 +520,7 @@ describe('toWorkloadVm (add-workload-telemetry D7)', () => {
     const w = toWorkloadVm(mix({ classes: [cls('code', 0, 0.25, { unpricedAttempts: 1 })] }));
     expect(w).not.toBeNull();
     expect(w!.attemptOnly).toBe(true);
-    expect(w!.rows[0]).toMatchObject({ class: 'code', sharePct: '0%', unpricedNote: '1 unpriced' });
+    expect(w!.rows[0]).toMatchObject({ class: 'code', sharePct: '0%', unknownNote: '1 unknown' });
   });
 
   it('rows keep the aggregation order, shares are of evaluated, none reads as plain language', () => {
@@ -536,14 +536,14 @@ describe('toWorkloadVm (add-workload-telemetry D7)', () => {
     )!;
     expect(w.rows.map((r) => r.label)).toEqual(['code', 'no specialist workload', 'structured']);
     expect(w.rows.map((r) => r.sharePct)).toEqual(['50%', '30%', '20%']);
-    expect(w.rows[2]!.unpricedNote).toBe('1 unpriced');
-    expect(w.rows[0]!.unpricedNote).toBeNull();
+    expect(w.rows[2]!.unknownNote).toBe('1 unknown');
+    expect(w.rows[0]!.unknownNote).toBeNull();
     expect(w.attemptOnly).toBe(false);
     expect(w.coverage).toBeNull();
     expect(w.revisionNote).toBeNull();
   });
 
-  it('spend honesty: null → no figure (the bare word unpriced), 0 → a $0 figure with no qualifier, attempt-side unpriced qualifies', () => {
+  it('spend honesty: null → no figure (the bare word unknown), 0 → a $0 figure with no qualifier, attempt-side unknown cost qualifies', () => {
     const w = toWorkloadVm(
       mix({
         evaluated: 3,
@@ -556,15 +556,15 @@ describe('toWorkloadVm (add-workload-telemetry D7)', () => {
     )!;
     const by = new Map(w.rows.map((r) => [r.class, r]));
     expect(by.get('vision')!.spend).toBeNull();
-    expect(by.get('vision')!.unpricedNote).toBe('1 unpriced');
+    expect(by.get('vision')!.unknownNote).toBe('1 unknown');
     // Spend is at four decimals (adopt-figure-states D2): a measured zero, then the priced sum.
     expect(by.get('code')!.spend).toBe('$0.0000');
-    expect(by.get('code')!.unpricedNote).toBeNull();
+    expect(by.get('code')!.unknownNote).toBeNull();
     expect(by.get('structured')!.spend).toBe('$1.0000');
     // A positive spend below four decimals never prints as zero.
     const speck = toWorkloadVm(mix({ evaluated: 1, classes: [cls('code', 1, 0.00004)] }))!;
     expect(speck.rows[0]!.spend).toBe('<$0.0001');
-    expect(by.get('structured')!.unpricedNote).toBe('1 unpriced');
+    expect(by.get('structured')!.unknownNote).toBe('1 unknown');
   });
 
   it('discloses coverage (structurally evaluated wording) and multi-revision ranges (request figures wording)', () => {

@@ -82,7 +82,6 @@ import {
 } from '../data/tierReservation';
 import { toCalibrationVm, toHistoryRows } from '../data/calibration';
 import { toLearningHistoryRows, toLearningVm } from '../data/semanticLearning';
-import { fmtUsd } from '../data/format';
 import { useModalSurface } from '../a11y';
 import { useApp } from '../state/context';
 import type { Model, Range, RoutingSection } from '../types';
@@ -94,6 +93,7 @@ import { FigureSkeleton } from '../components/FigureSkeleton';
 import { FigureText } from '../components/FigureText';
 import {
   costParts,
+  effectivePriceLabel,
   EST_PARTS,
   NOT_APPLICABLE,
   partsText,
@@ -101,8 +101,8 @@ import {
   type FigurePart,
 } from '../data/figures';
 
-/** An unknown spend: the bare word `unpriced` in Ink 3 — never a dash, never `$0.00`. */
-const UNPRICED_PARTS = costParts({ kind: 'unpriced' });
+/** An unknown spend: the bare word `unknown` in Ink 3 — never a dash, never `$0.00`. */
+const UNKNOWN_PARTS = costParts({ kind: 'unknown' });
 
 /** In-progress drag, keyed by MODEL IDENTITY rather than list index.
  *
@@ -123,19 +123,14 @@ export function posStyle(i: number): [string, string, string] {
     : [`Fallback ${String(i)}`, 'var(--chip)', 'var(--text3)'];
 }
 
-/** A model's price label as figure parts (adopt-figure-states D1, D4): `unpriced`, `$0 free`
- * (only `free` green) or the unit prices, each followed by an Ink 3 `· est.` when the price
- * was estimated. Rendered through `FigureText`, so the rest keeps the slot's own ink; a
- * native `<option>` takes the joined string (`partsText`). */
+/** A model's price label as figure parts (adopt-figure-states D1, D4; stop-pricing-subscriptions
+ * D6, D7): `unknown`, the bare word `included`, `$0 free` (only `free` green) or the unit
+ * prices, each followed by an Ink 3 `· est.` when the price was estimated. The label follows the
+ * server's explicit price source (`effectivePriceLabel`), never a missing price or the
+ * provider's kind. Rendered through `FigureText`, so the rest keeps the slot's own ink; a native
+ * `<option>` takes the joined string (`partsText`). */
 function modelPriceLabel(m: Model | undefined): readonly FigurePart[] {
-  const ep = m?.effectivePrice;
-  if (!ep) return priceLabelParts({ kind: 'unpriced' });
-  if (ep.isFree) return priceLabelParts({ kind: 'free', estimated: ep.estimated });
-  return priceLabelParts({
-    kind: 'priced',
-    text: `${fmtUsd(ep.inputPricePer1m)} / ${fmtUsd(ep.outputPricePer1m)} per 1M`,
-    estimated: ep.estimated,
-  });
+  return priceLabelParts(effectivePriceLabel(m?.effectivePrice));
 }
 
 /** The add-model dropdown's `<optgroup>` sections: one per provider (labelled by
@@ -2487,11 +2482,11 @@ function WorkloadMix(props: { p: AutoPerfVm }) {
                 />
                 <span class="figure t-caption" style="color:var(--text)">
                   {/* Null spend is the bare word, in Ink 3 — never a dash, never $0.00. */}
-                  <Show when={r.spend} fallback={<FigureText parts={UNPRICED_PARTS} />}>
+                  <Show when={r.spend} fallback={<FigureText parts={UNKNOWN_PARTS} />}>
                     {(spend) => spend()}
                   </Show>
-                  <Show when={r.spend !== null && r.unpricedNote !== null}>
-                    <span style="color:var(--text3)"> · {r.unpricedNote}</span>
+                  <Show when={r.spend !== null && r.unknownNote !== null}>
+                    <span style="color:var(--text3)"> · {r.unknownNote}</span>
                   </Show>
                 </span>
               </div>

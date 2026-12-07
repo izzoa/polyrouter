@@ -49,9 +49,9 @@ const role = params.get('role') === 'member' ? 'member' : 'admin';
 // carries, so the narrow-width geometry checks cover the whole contract.
 //
 // `boundary` covers, in one range: a positive routed count, a null-spend row
-// (the bare word `unpriced`, no dash), a free row (`$0.0000` with no qualifier), an
+// (the bare word `unknown`, no dash), a free row (`$0.0000` with no qualifier), an
 // ordinary priced row,
-// a partial-pricing row (`N unpriced`), and a request-zero attempt-only class
+// a partial-pricing row (`N unknown`), and a request-zero attempt-only class
 // (`0%`). Requests sum to `evaluated` so the shares read 100%.
 const BOUNDARY_WORKLOAD_MIX: WorkloadMix = {
   evaluated: 20,
@@ -68,11 +68,12 @@ const BOUNDARY_WORKLOAD_MIX: WorkloadMix = {
       spendUsd: 12.34,
       routed: 7,
     },
-    // null spend → the bare word "unpriced", with no dash (adopt-figure-states 4.2).
+    // null spend → the bare word "unknown", with no dash (adopt-figure-states 4.2).
     // Producer-reachable: the aggregation only reports `spendUsd: null` when NOTHING is
-    // costable, i.e. every request is unpriced (workload-mix.ts: costable = requests -
-    // unpricedRequests > 0 || …), so all 5 requests must be unpriced. The numeric
-    // qualifier is suppressed when spend is null, so this renders exactly "unpriced".
+    // costable, i.e. every request is of unknown cost (workload-mix.ts: costable = requests -
+    // unpricedRequests > 0 || …), so all 5 requests must be unknown. The numeric
+    // qualifier is suppressed when spend is null, so this renders exactly "unknown".
+    // (The wire fields keep the name `unpriced…`; only the painted word moved, D5.)
     {
       class: 'vision',
       requests: 5,
@@ -81,7 +82,7 @@ const BOUNDARY_WORKLOAD_MIX: WorkloadMix = {
       spendUsd: null,
       routed: 0,
     },
-    // priced but partially unpriced → "1 unpriced" qualifier beside the figure
+    // priced but partially unknown → "1 unknown" qualifier beside the figure
     {
       class: 'structured',
       requests: 3,
@@ -90,7 +91,7 @@ const BOUNDARY_WORKLOAD_MIX: WorkloadMix = {
       spendUsd: 9.99,
       routed: 2,
     },
-    // free (subscription/no-charge) → "$0.0000" with NO qualifier, never "unpriced"
+    // free (a no-charge model) → "$0.0000" with NO qualifier, never "unknown"
     {
       class: 'none',
       requests: 2,
@@ -431,7 +432,7 @@ const BATCH_JOBS: BatchJobDto[] = [
 // fixed tracks"), opt-in via `?batches=states` so the default harness stays byte-identical for
 // every other suite. It heads the list with the two Cost-cell states the vocabulary adds: an
 // active job's `≤ $3.00` ceiling above `reserved, not spent`, and a terminal job whose settled
-// cost is null, which reads `unpriced`. Both carry the long model id and provider label.
+// cost is null, which reads `unknown`. Both carry the long model id and provider label.
 const BATCH_STATE_JOBS: BatchJobDto[] = [
   {
     ...BATCH_JOBS[0]!,
@@ -441,8 +442,8 @@ const BATCH_STATE_JOBS: BatchJobDto[] = [
   },
   {
     ...BATCH_JOBS[2]!,
-    id: 'bj-unpriced',
-    upstreamBatchId: 'msgbatch_01HZX9K2QRSTUVWXYZ0UNPRICED',
+    id: 'bj-unknown',
+    upstreamBatchId: 'msgbatch_01HZX9K2QRSTUVWXYZ0UNKNOWN0',
     settledCostMicros: null,
   },
 ];
@@ -531,7 +532,7 @@ const CHAIN_MODELS = TIER_ENTRIES.map((e, i) => ({
   inputPricePer1m: 1,
   outputPricePer1m: 2,
   // Four price labels of four different widths ("$3.0000 / $15.0000 per 1M", "free",
-  // an ` · est.`-tagged pair, and "unpriced"), so a price column that is not shared
+  // an ` · est.`-tagged pair, and "unknown"), so a price column that is not shared
   // is measurably not shared.
   effectivePrice: CHAIN_PRICES[i] ?? null,
   listedPrice: null,
@@ -682,7 +683,7 @@ if (params.has('budget')) {
     {
       ...base,
       id: 'budget-progress-4',
-      name: 'Tiny threshold with unpriced and estimated usage',
+      name: 'Tiny threshold with missing and estimated usage',
       amount: 0.0000001,
     },
     { ...base, id: 'budget-progress-5', name: 'Weekly budget with no activity', window: 'week' },
@@ -751,10 +752,11 @@ if (params.get('unbilled') === '1') {
 
 // Figure-state fixture (adopt-figure-states task 2.2, design Risks 1 and 2), opt-in via
 // `?requests=states` so the default harness stays byte-identical for every other suite. One
-// row per cost-cell state the vocabulary adds, each wider than the old `$0.0000` in the
-// 0.7fr cost track, plus the usage-estimated row whose `· est. usage` marker may wrap the
-// tokens cell onto a second line (at adversarial counts, `912.3k↑ 45.7k↓ · est. usage`). They
-// are the newest rows, so they head the list, and carry the long model id and provider label.
+// row per cost-cell state the vocabulary adds (the bare word `included` among them), each wider
+// than the old `$0.0000` in the 0.7fr cost track, plus the usage-estimated row whose
+// `· est. usage` marker may wrap the tokens cell onto a second line (at adversarial counts,
+// `912.3k↑ 45.7k↓ · est. usage`). They are the newest rows, so they head the list, and carry the
+// long model id and provider label.
 if (params.get('requests') === 'states') {
   const head = client.requestRows[0]!;
   const at = (n: number): string => new Date(Date.parse(head.createdAt) + n * 1000).toISOString();
@@ -776,10 +778,10 @@ if (params.get('requests') === 'states') {
   const free = { cost: 0, inputPriceSnapshot: 0, outputPriceSnapshot: 0 };
   client.requestRows = [
     // `· est. usage` on the tokens cell, at counts that fill the track.
-    row('state-usage', 6, { usageEstimated: true, inputTokens: 912_345, outputTokens: 45_678 }),
-    row('state-free', 5, free), // `$0 free`
+    row('state-usage', 7, { usageEstimated: true, inputTokens: 912_345, outputTokens: 45_678 }),
+    row('state-free', 6, free), // `$0 free`
     // `$0 free · est.`, the widest priced state; usage estimated too, so both axes at once.
-    row('state-free-est', 4, {
+    row('state-free-est', 5, {
       ...free,
       priceSource: 'listed',
       priceEstimated: true,
@@ -787,7 +789,17 @@ if (params.get('requests') === 'states') {
       inputTokens: 912_345,
       outputTokens: 45_678,
     }),
-    row('state-unpriced', 3, { cost: null, priceSource: null }), // `unpriced`
+    // `included`, the bare word in Ink 2: plan traffic recorded at zero against zero snapshots,
+    // decided from the recorded kind and source, never from the zero alone (stop-pricing-
+    // subscriptions D4, D6). The same width as the `unknown` row below it.
+    row('state-included', 4, {
+      cost: 0,
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      providerKind: 'subscription',
+      priceSource: 'included',
+    }),
+    row('state-unknown', 3, { cost: null, priceSource: null }), // `unknown`
     row('state-speck', 2, { cost: 0.00004 }), // `<$0.0001`
     // `$0 · not billed`, the widest cost string of all.
     row('state-not-billed', 1, {
@@ -1191,9 +1203,10 @@ if (params.get('trace') === 'cascade') {
 
 // Costs-split fixture (adopt-design-tokens-v2 task 12.2), opt-in via `?costs=split` so the
 // default harness stays byte-identical for every other suite. The range holds every figure the
-// Costs readout strip can state at once — subscription value, an estimate-priced portion and
-// spend from before subscription tracking — so the strip's narrow layout is measured with all
-// three cells and the longest spend qualification, not with the spend cell alone.
+// Costs readout strip can state at once — an estimate-priced portion, spend from before
+// subscription tracking and, still held in the summary for history, `subscriptionSpend`, which
+// no cell states (stop-pricing-subscriptions D10) — so the strip's narrow layout is measured with
+// every cell and the longest spend qualification, not with the spend cell alone.
 if (params.get('costs') === 'split') {
   client.summaryResult = {
     ...client.summaryResult,

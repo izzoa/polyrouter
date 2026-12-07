@@ -55,6 +55,8 @@ import { CascadeRouter } from '../../src/proxy/cascade/cascade-router';
 import { RecordingModule } from '../../src/recording/recording.module';
 import { ObservabilityModule } from '../../src/observability/observability.module';
 import { randomUUID } from 'node:crypto';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { runMigrations } from '../../src/database/migrations-runner';
 import { RequestRecorder, type RecordingContext } from '../../src/recording/request-recorder';
 import { InflightModule } from '../../src/inflight/inflight.module';
 import { InflightRegistry } from '../../src/inflight/inflight-registry';
@@ -71,6 +73,7 @@ import { SubscriptionOauthService } from '../../src/subscription-oauth/subscript
 import { BUDGET_READER, type BudgetReader } from '../../src/database/budget.reader';
 import {
   KIMI_CODE_PRESET,
+  MINIMAX_M_PLAN_PRESET,
   OPENCODE_GO_PRESET,
   ZAI_CODING_PLAN_PRESET,
   keyPresetForRow,
@@ -83,8 +86,21 @@ const HMAC = 'a'.repeat(64);
 // config the proxy built (proving the pinned endpoint was dispatched) and then serves it from
 // the loopback stub: no request ever leaves the machine. Every other provider is built for real.
 const subscriptionConfigs: ProviderConfig[] = [];
+// stop-pricing-subscriptions (task 2.3): a `custom` provider is a public endpoint (the SSRF gate
+// would refuse the loopback stub), so it is served the same way, and the configs it was built
+// with are kept so a case can prove the dispatch reached the provider it meant to. An `api_key`
+// provider is too (task 1.5: a kind edited while a request is in flight dispatches as it now is).
+const customConfigs: ProviderConfig[] = [];
+const apiKeyConfigs: ProviderConfig[] = [];
 let stubUrl = '';
 const stubAdapterFactory: typeof createProviderAdapter = (config, deps) => {
+  if (config.kind === 'custom' || config.kind === 'api_key') {
+    (config.kind === 'custom' ? customConfigs : apiKeyConfigs).push(config);
+    return createProviderAdapter(
+      { ...config, baseUrl: stubUrl, kind: 'local', mode: 'selfhosted', credential: '' },
+      deps,
+    );
+  }
   if (config.kind !== 'subscription') return createProviderAdapter(config, deps);
   subscriptionConfigs.push(config);
   return createProviderAdapter(
@@ -93,6 +109,47 @@ const stubAdapterFactory: typeof createProviderAdapter = (config, deps) => {
   );
 };
 const PLAIN_KEY = 'sk-keypreset-e2e';
+
+/** The five unit-price snapshots of a plan or provider-free zero (never NULL: the cache rates and the
+ * 1-hour write rate are zero too, so no cache token can make a plan row's cost unknown). */
+const ZERO_SNAPSHOTS = {
+  inputPriceSnapshot: 0,
+  outputPriceSnapshot: 0,
+  cacheReadPriceSnapshot: 0,
+  cacheWritePriceSnapshot: 0,
+  cacheWrite1hPriceSnapshot: 0,
+} as const;
+
+/** What was true of the provider AT DISPATCH, the only thing a row's price source may follow
+ * (design D3). A test states it beside the row it asserts on; the closing case of this file then
+ * proves the whole ledger obeys the iff rule below. */
+interface DispatchFact {
+  readonly kind: 'api_key' | 'subscription' | 'custom' | 'local';
+  /** A `custom` provider's billing mode at dispatch; absent reads `per_token`. */
+  readonly billingMode?: string;
+  /** The dispatched model carried a price of its own (a Free tick counts). */
+  readonly ownPrice?: boolean;
+}
+
+/** The ledger rows tests have stated the dispatch-time facts of, by row id (`request_log` and
+ * `request_attempt` ids never collide). */
+const dispatchFacts = new Map<string, DispatchFact>();
+const noteDispatch = (rowId: string, fact: DispatchFact): void =>
+  void dispatchFacts.set(rowId, fact);
+
+/** The source a row MUST record for a dispatch-time fact, when the rule names one (design D3, D13):
+ * `included` iff a `subscription` provider, or a `custom` one billed `flat_rate` whose model has no
+ * price of its own; `provider` iff a `custom` one billed `free` with none; `model` when a `custom`
+ * model's own price decided. Everything else is "some other source" (`null` when unpriced, a catalog
+ * label, `local`), which is `undefined` here: it must be neither plan label. */
+function ruledSource(f: DispatchFact): 'included' | 'provider' | 'model' | undefined {
+  if (f.kind === 'subscription') return 'included';
+  if (f.kind !== 'custom') return undefined;
+  if (f.ownPrice === true) return 'model';
+  if (f.billingMode === 'flat_rate') return 'included';
+  if (f.billingMode === 'free') return 'provider';
+  return undefined;
+}
 
 /** record-route-legs D4: a leg's `endedMs` is a non-negative integer of ms from the
  * request's start, read before `duration_ms` from the same origin, so it never exceeds it. */
@@ -159,10 +216,11 @@ describe('request-logging e2e', () => {
           // no OAuth envelopes, so a call here is a wiring bug worth failing loudly.
           provide: SubscriptionOauthService,
           useValue: {
-            // Only a key-preset row (a plain pasted key) resolves here; anything else is a
+            // Only a plain pasted key resolves here: a key-preset row, or an "Other
+            // subscription" row (stop-pricing-subscriptions task 1.5). Anything else is a
             // wiring bug worth failing loudly.
             resolveCredential: (_principal: Principal, row: ProviderRow) =>
-              row.keyPreset !== null
+              row.keyPreset !== null || row.kind === 'subscription'
                 ? Promise.resolve({
                     credential: PLAIN_KEY,
                     authScheme: 'api_key' as const,
@@ -806,6 +864,7 @@ describe('request-logging e2e', () => {
       provider: {
         baseUrl: 'https://api.openai.com/v1',
         kind: 'api_key',
+        billingMode: 'per_token',
         protocol: 'openai_compatible',
       },
       model: {
@@ -876,6 +935,7 @@ describe('request-logging e2e', () => {
       provider: {
         baseUrl: 'https://openrouter.ai/api/v1',
         kind: 'api_key',
+        billingMode: 'per_token',
         protocol: 'openai_compatible',
       },
       model: {
@@ -966,6 +1026,7 @@ describe('request-logging e2e', () => {
       provider: {
         baseUrl: 'https://openrouter.ai/api/v1',
         kind: 'api_key',
+        billingMode: 'per_token',
         protocol: 'openai_compatible',
       },
       model: {
@@ -1044,6 +1105,7 @@ describe('request-logging e2e', () => {
       provider: {
         baseUrl: 'https://openrouter.ai/api/v1',
         kind: 'api_key',
+        billingMode: 'per_token',
         protocol: 'openai_compatible',
       },
       model: {
@@ -1132,6 +1194,9 @@ describe('request-logging e2e', () => {
       /** The CLIENT's protocol: a metric label that must never decide a cost. */
       clientProtocol?: 'openai' | 'anthropic';
       kind?: 'api_key' | 'custom';
+      /** The provider's billing mode captured at dispatch (stop-pricing-subscriptions D13),
+       * read for a `custom` provider only. */
+      billingMode?: 'per_token' | 'flat_rate' | 'free';
       /** A model-own price, honored for a `custom` provider only. */
       own?: { input: number; output: number };
     }): RecordingContext & { decisionLayer: string } => ({
@@ -1146,7 +1211,12 @@ describe('request-logging e2e', () => {
       // One decision layer per context, so every recorded row is found by its own label.
       decisionLayer: `cache-ttl-e2e-${String(seq++)}`,
       routingReason: 'cache ttl e2e',
-      provider: { baseUrl: o.baseUrl, kind: o.kind ?? 'api_key', protocol: o.providerProtocol },
+      provider: {
+        baseUrl: o.baseUrl,
+        kind: o.kind ?? 'api_key',
+        billingMode: o.billingMode ?? 'per_token',
+        protocol: o.providerProtocol,
+      },
       model: {
         externalModelId: o.externalModelId,
         inputPricePer1m: o.own?.input ?? null,
@@ -1886,6 +1956,7 @@ describe('request-logging e2e', () => {
         provider: {
           baseUrl: 'https://api.openai.com/v1',
           kind: 'api_key',
+          billingMode: 'per_token',
           protocol: 'openai_compatible',
         },
         model: {
@@ -1939,13 +2010,16 @@ describe('request-logging e2e', () => {
     });
   });
 
-  // add-key-subscription-presets (task 8.2): a key preset adds no host mapping, so its cost is
-  // whatever the EXISTING host-to-family map and catalog say, snapshotted immutably under
-  // provider_kind='subscription'. Real requests through the real proxy, builder, recorder and
-  // writer; the adapter factory above serves them from the stub, so nothing reaches a provider.
+  // add-key-subscription-presets (task 8.2), reversed by stop-pricing-subscriptions (task 1.5,
+  // design D1/D3): a key preset's traffic is PLAN traffic, so every request records a known zero
+  // labelled `included` against zero snapshots, on EVERY host: the host-to-family map no longer
+  // prices it (a catalog row for the model never matters) and an unmapped host is no longer an
+  // unknown cost. Real requests through the real proxy, builder, recorder and writer; the adapter
+  // factory above serves them from the stub, so nothing reaches a provider.
   // (The builder gates each pinned host with a DNS-only SSRF resolve, as the connect suite does.)
-  describe('key-preset cost (add-key-subscription-presets)', () => {
+  describe('key-preset cost (add-key-subscription-presets, stop-pricing-subscriptions)', () => {
     const PRICED = 'zai:glm-kp-priced';
+    const MM_PRICED = 'minimax:minimax-kp-priced';
     const range = (): { from: Date; to: Date } => ({
       from: new Date(0),
       to: new Date(Date.now() + 3_600_000),
@@ -1956,8 +2030,12 @@ describe('request-logging e2e', () => {
       tierKey: string,
       preset: typeof ZAI_CODING_PLAN_PRESET,
       externalModelId: string,
+      regionId?: string,
     ): Promise<ProviderRow> {
-      const region = preset.regions[0]!;
+      const region =
+        regionId === undefined
+          ? preset.regions[0]!
+          : preset.regions.find((r) => r.id === regionId)!;
       const row = await port.providers.insert(principal, {
         name: `${preset.id}-${tierKey}`,
         kind: 'subscription',
@@ -1984,6 +2062,7 @@ describe('request-logging e2e', () => {
         (r) => r.tierAssigned === tierKey,
       );
       expect(rows).toHaveLength(1);
+      noteDispatch(rows[0]!.id, { kind: 'subscription' });
       return rows[0]!;
     };
     const spend = async (): Promise<{
@@ -2003,20 +2082,50 @@ describe('request-logging e2e', () => {
           .micros,
       };
     };
+    /** A plan request adds nothing to ANY spend total: not cash, not the subscription component,
+     * not a cash budget and not a notional one (all four deltas are exactly zero). */
+    const expectNoSpend = (
+      before: Awaited<ReturnType<typeof spend>>,
+      after: Awaited<ReturnType<typeof spend>>,
+    ): void => {
+      expect(after.cash - before.cash).toBeCloseTo(0, 9);
+      expect(after.subscription - before.subscription).toBeCloseTo(0, 9);
+      expect(after.cashMicros - before.cashMicros).toBe(0);
+      expect(after.notionalMicros - before.notionalMicros).toBe(0);
+    };
+    /** The row every plan request records, whatever the host, the model or the catalog. */
+    const INCLUDED_ROW = {
+      status: 'success',
+      providerKind: 'subscription',
+      priceSource: 'included',
+      priceVersionId: null,
+      cost: 0, // a known zero, never NULL
+      billed: true,
+      ...ZERO_SNAPSHOTS,
+    } as const;
 
     beforeAll(async () => {
       // The catalog is GLOBAL: clear first so an aborted earlier run cannot hijack the key.
-      await pool.query(`DELETE FROM model_price WHERE model_key = $1`, [PRICED]);
+      await pool.query(`DELETE FROM model_price WHERE model_key = ANY($1::text[])`, [
+        [PRICED, MM_PRICED],
+      ]);
       await pricing.override(PRICED, { inputPricePer1m: 100, outputPricePer1m: 300 }, new Date());
+      await pricing.override(
+        MM_PRICED,
+        { inputPricePer1m: 100, outputPricePer1m: 300 },
+        new Date(),
+      );
     });
     afterAll(async () => {
-      await pool.query(`DELETE FROM model_price WHERE model_key = $1`, [PRICED]);
+      await pool.query(`DELETE FROM model_price WHERE model_key = ANY($1::text[])`, [
+        [PRICED, MM_PRICED],
+      ]);
     });
     beforeEach(() => {
       subscriptionConfigs.length = 0;
     });
 
-    it('a Z.ai key-preset request records snapshotted catalog prices as notional subscription cost, immutably', async () => {
+    it('a Z.ai key-preset request records included, zero cost and zero snapshots though the zai: catalog prices the model, immutably', async () => {
       await seedKeyPresetRoute('kp-zai-priced', ZAI_CODING_PLAN_PRESET, 'glm-kp-priced');
       const before = await spend();
       const res = await send('kp-zai-priced');
@@ -2029,81 +2138,760 @@ describe('request-logging e2e', () => {
       expect('extraHeaders' in subscriptionConfigs[0]!).toBe(false);
 
       const row = await logFor('kp-zai-priced');
-      expect(row).toMatchObject({
-        status: 'success',
-        providerKind: 'subscription',
-        priceSource: 'manual',
-        inputPriceSnapshot: 100,
-        outputPriceSnapshot: 300,
-      });
-      // The stub reports 3 prompt and 2 completion tokens: (3 x 100 + 2 x 300) / 1e6.
-      expect(row.cost).toBeCloseTo(0.0009, 9);
+      // The `zai:` row (100 / 300 per 1M) exists and the host map still maps api.z.ai to it, yet
+      // the subscription kind comes first: nothing from the catalog prices a plan row.
+      expect(row).toMatchObject(INCLUDED_ROW);
+      expect(row.inputTokens).toBeGreaterThan(0); // real usage, priced at a known zero
+      expect(row.cost).toBe(0);
 
-      // Notional, never cash: out of the analytics spend and a cash budget, in the subscription
-      // component and a notional budget.
-      const after = await spend();
-      expect(after.cash - before.cash).toBeCloseTo(0, 9);
-      expect(after.cashMicros - before.cashMicros).toBe(0);
-      expect(after.subscription - before.subscription).toBeCloseTo(0.0009, 9);
-      expect(after.notionalMicros - before.notionalMicros).toBe(900);
+      // Plan traffic adds nothing to any spend total: not cash, not a cash budget, and (the
+      // reversal of the notional rule) not the subscription component or a notional budget.
+      expectNoSpend(before, await spend());
 
-      // A later catalog change leaves the recorded row untouched.
+      // A later catalog change neither moves the recorded row ...
       await pricing.override(PRICED, { inputPricePer1m: 999, outputPricePer1m: 999 }, new Date());
       const again = await port.requestLogs.findById(principal, row.id);
-      expect(again!.cost).toBe(row.cost);
-      expect(again!.inputPriceSnapshot).toBe(100);
-      expect(again!.outputPriceSnapshot).toBe(300);
-      expect(again!.priceSource).toBe('manual');
-      expect(again!.providerKind).toBe('subscription');
+      expect(again).toMatchObject(INCLUDED_ROW);
+      // ... nor prices the NEXT plan request: the catalog is irrelevant to a plan.
+      expect((await send('kp-zai-priced')).status).toBe(200);
+      await writer.flush();
+      const rows = (await port.requestLogs.list(principal)).filter(
+        (r) => r.tierAssigned === 'kp-zai-priced',
+      );
+      expect(rows).toHaveLength(2);
+      for (const r of rows) {
+        expect(r).toMatchObject(INCLUDED_ROW);
+        noteDispatch(r.id, { kind: 'subscription' });
+      }
       await pricing.override(PRICED, { inputPricePer1m: 100, outputPricePer1m: 300 }, new Date());
     });
 
-    it('a Z.ai key-preset model with no zai: catalog row records unknown cost and borrows nothing', async () => {
+    it('a Z.ai key-preset model with no zai: catalog row records included too, not an unknown cost', async () => {
       await seedKeyPresetRoute('kp-zai-unpriced', ZAI_CODING_PLAN_PRESET, 'glm-kp-unpriced');
       const before = await spend();
       expect((await send('kp-zai-unpriced')).status).toBe(200);
       const row = await logFor('kp-zai-unpriced');
-      // The existing unknown signal: no cost, no provenance, no snapshot (resolveModelPrice null).
-      expect(row).toMatchObject({
-        status: 'success',
-        providerKind: 'subscription',
-        cost: null,
-        priceSource: null,
-        inputPriceSnapshot: null,
-        outputPriceSnapshot: null,
-      });
+      // The old unknown signal (cost NULL, no provenance, no snapshot) is gone for a plan row.
+      expect(row).toMatchObject(INCLUDED_ROW);
       expect(row.inputTokens).toBeGreaterThan(0);
-      const after = await spend();
-      expect(after.subscription - before.subscription).toBeCloseTo(0, 9);
-      expect(after.notionalMicros - before.notionalMicros).toBe(0);
+      expectNoSpend(before, await spend());
     });
 
-    it('an OpenCode Go request records unknown cost, and no other host family lends a price', async () => {
+    it('an OpenCode Go request records included, and no other host family lends a price', async () => {
       // The decoy is the point: a `zai:` row for the SAME model id exists, and the opencode.ai
-      // host maps to no family, so nothing may be borrowed from it.
+      // host maps to no family, so nothing could be borrowed from it; the answer is still a zero.
       const row = await seedKeyPresetRoute('kp-ocg', OPENCODE_GO_PRESET, 'glm-kp-priced');
       expect(row.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1');
+      const before = await spend();
       expect((await send('kp-ocg')).status).toBe(200);
       expect(subscriptionConfigs.map((c) => c.baseUrl)).toEqual([row.baseUrl]);
       // The preset's listing override rode the same build, and no identity (it declares none).
       expect(subscriptionConfigs[0]!.modelsUrl).toBe('https://opencode.ai/inference/go/v1/models');
       expect('extraHeaders' in subscriptionConfigs[0]!).toBe(false);
       const log = await logFor('kp-ocg');
-      expect(log).toMatchObject({
+      expect(log).toMatchObject(INCLUDED_ROW);
+      expectNoSpend(before, await spend());
+    });
+
+    it('a Kimi key-preset request records included in both regions', async () => {
+      for (const region of ['intl', 'cn']) {
+        const tier = `kp-kimi-${region}`;
+        await seedKeyPresetRoute(tier, KIMI_CODE_PRESET, 'glm-kp-priced', region);
+        const before = await spend();
+        expect((await send(tier)).status).toBe(200);
+        expect(await logFor(tier)).toMatchObject(INCLUDED_ROW);
+        expectNoSpend(before, await spend());
+      }
+    });
+
+    it('a MiniMax M Plan request records included on api.minimax.io and on the China-region host', async () => {
+      // International: the host maps to the `minimax` family and the catalog knows the model
+      // (100 / 300 per 1M), which is exactly what used to price it as notional subscription cost.
+      const intl = await seedKeyPresetRoute(
+        'kp-mm-intl',
+        MINIMAX_M_PLAN_PRESET,
+        'minimax-kp-priced',
+        'intl',
+      );
+      expect(intl.baseUrl).toBe('https://api.minimax.io/v1');
+      expect(await pricing.priceAt(MM_PRICED, new Date())).toMatchObject({
+        inputPricePer1m: 100,
+        outputPricePer1m: 300,
+      });
+      let before = await spend();
+      expect((await send('kp-mm-intl')).status).toBe(200);
+      expect(await logFor('kp-mm-intl')).toMatchObject(INCLUDED_ROW);
+      expectNoSpend(before, await spend());
+
+      // China region: an unmapped host, an unknown cost before, the same zero now.
+      const cn = await seedKeyPresetRoute(
+        'kp-mm-cn',
+        MINIMAX_M_PLAN_PRESET,
+        'minimax-kp-priced',
+        'cn',
+      );
+      expect(cn.baseUrl).toBe('https://api.minimaxi.com/v1');
+      before = await spend();
+      expect((await send('kp-mm-cn')).status).toBe(200);
+      expect(await logFor('kp-mm-cn')).toMatchObject(INCLUDED_ROW);
+      expectNoSpend(before, await spend());
+      // Both dispatches reached their pinned hosts.
+      expect(subscriptionConfigs.map((c) => c.baseUrl)).toEqual([
+        'https://api.minimax.io/v1',
+        'https://api.minimaxi.com/v1',
+      ]);
+    });
+
+    it('a China-region Z.ai request records included as well', async () => {
+      await seedKeyPresetRoute('kp-zai-cn', ZAI_CODING_PLAN_PRESET, 'glm-kp-priced', 'cn');
+      expect((await send('kp-zai-cn')).status).toBe(200);
+      expect(await logFor('kp-zai-cn')).toMatchObject(INCLUDED_ROW);
+    });
+
+    it('a key preset and an api_key provider on the same host family differ: only the api_key row borrows the catalog', async () => {
+      // The `api_key` row is recorded directly (the host map is what prices it), beside the real
+      // preset row: same family, same `zai:` row, opposite answers by KIND.
+      await seedKeyPresetRoute('kp-zai-kind', ZAI_CODING_PLAN_PRESET, 'glm-kp-priced');
+      expect((await send('kp-zai-kind')).status).toBe(200);
+      const planRow = await logFor('kp-zai-kind');
+      expect(planRow).toMatchObject(INCLUDED_ROW);
+
+      const ctx: RecordingContext = {
+        principal,
+        requestId: randomUUID(),
+        agentId: null,
+        protocol: 'openai',
+        providerId: 'p-zai-api-key',
+        providerName: 'zai-api-key',
+        modelId: gpt4oModelId,
+        tierAssigned: null,
+        decisionLayer: 'kp-zai-api-key-sibling',
+        routingReason: 'api_key sibling on the zai host family',
+        provider: {
+          baseUrl: ZAI_CODING_PLAN_PRESET.regions[0]!.baseUrl,
+          kind: 'api_key',
+          billingMode: 'per_token',
+          protocol: 'openai_compatible',
+        },
+        model: {
+          externalModelId: 'glm-kp-priced',
+          inputPricePer1m: null,
+          outputPricePer1m: null,
+          isFree: false,
+          listedInputPricePer1m: null,
+          listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
+          listedIsFree: null,
+        },
+        startedAt: Date.now(),
+        requestChars: 0,
+      };
+      recorder.record(ctx, {
         status: 'success',
-        providerKind: 'subscription',
-        cost: null,
-        priceSource: null,
-        inputPriceSnapshot: null,
-        outputPriceSnapshot: null,
+        providerUsage: { inputTokens: 1_000_000, outputTokens: 1_000_000 },
+        outputChars: 0,
+      });
+      await writer.flush();
+      const apiRow = (await port.requestLogs.list(principal)).find(
+        (r) => r.decisionLayer === 'kp-zai-api-key-sibling',
+      )!;
+      noteDispatch(apiRow.id, { kind: 'api_key' });
+      expect(apiRow).toMatchObject({
+        providerKind: 'api_key',
+        priceSource: 'manual', // the catalog row seeded for this suite
+        inputPriceSnapshot: 100,
+        outputPriceSnapshot: 300,
+      });
+      expect(apiRow.cost).toBeCloseTo(400, 6); // (100 + 300) per 1M each
+    });
+  });
+
+  // stop-pricing-subscriptions (task 2.3, design D3/D13): a `custom` provider's billing mode rides the
+  // dispatch-time provider row into the recorded price. Real requests through the real proxy,
+  // recorder, writer and pricing service against real Postgres, the endpoint served by the stub.
+  describe('billing mode (stop-pricing-subscriptions)', () => {
+    type BillingRow = Awaited<ReturnType<PersistencePort['requestLogs']['list']>>[number];
+    let seq = 0;
+    /** The dispatch-time facts of each seeded tier's provider, stated to the closing ledger case. */
+    const tierFacts = new Map<string, DispatchFact>();
+
+    /** One custom provider on its OWN fresh row (a breaker is per provider), one model, one tier. */
+    async function seedCustomRoute(opts: {
+      billingMode: string;
+      externalModelId?: string;
+      own?: { inputPricePer1m: number; outputPricePer1m: number };
+    }): Promise<{ tierKey: string; providerId: string }> {
+      seq += 1;
+      const provider = await port.providers.insert(principal, {
+        name: `cu-${String(seq)}`,
+        kind: 'custom',
+        protocol: 'openai_compatible',
+        baseUrl: 'https://1.1.1.1/v1',
+        billingMode: opts.billingMode,
+        // A non-local provider is built only with a credential; a plain paste, so the OAuth
+        // seam this harness stubs is never reached.
+        encryptedCredentials: encryptSecret(serializePlainCredential(PLAIN_KEY), 'c'.repeat(64)),
+      });
+      const model = await port.models.createForProvider(principal, provider.id, {
+        externalModelId: opts.externalModelId ?? `cu-model-${String(seq)}`,
+        ...(opts.own ?? {}),
+      });
+      const tierKey = `cu-tier-${String(seq)}`;
+      const tier = await port.tiers.insert(principal, { key: tierKey });
+      await port.routingEntries.replaceForTier(principal, tier.id, [model!.id]);
+      tierFacts.set(tierKey, {
+        kind: 'custom',
+        billingMode: opts.billingMode,
+        ownPrice: opts.own !== undefined,
+      });
+      return { tierKey, providerId: provider.id };
+    }
+    const send = (tierKey: string, stream = false) =>
+      request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${key}`)
+        .send({ model: tierKey, stream, messages: [{ role: 'user', content: 'hi' }] });
+    const logFor = async (tierKey: string): Promise<BillingRow> => {
+      await writer.flush();
+      const rows = (await port.requestLogs.list(principal)).filter(
+        (r) => r.tierAssigned === tierKey,
+      );
+      expect(rows).toHaveLength(1);
+      noteDispatch(rows[0]!.id, tierFacts.get(tierKey)!);
+      return rows[0]!;
+    };
+    const ZERO = {
+      inputPriceSnapshot: 0,
+      outputPriceSnapshot: 0,
+      cacheReadPriceSnapshot: 0,
+      cacheWritePriceSnapshot: 0,
+      cacheWrite1hPriceSnapshot: 0,
+    };
+
+    beforeEach(() => {
+      customConfigs.length = 0;
+    });
+
+    it('a flat-rate custom request records included, kind custom, zero snapshots and a zero cost (not NULL)', async () => {
+      const { tierKey } = await seedCustomRoute({ billingMode: 'flat_rate' });
+      expect((await send(tierKey)).status).toBe(200);
+      expect(customConfigs).toHaveLength(1); // dispatched to the custom provider
+      const row = await logFor(tierKey);
+      expect(row).toMatchObject({
+        status: 'success',
+        providerKind: 'custom',
+        priceSource: 'included',
+        priceVersionId: null,
+        cost: 0,
+        billed: true,
+        ...ZERO,
+      });
+      expect(row.inputTokens).toBeGreaterThan(0); // real usage, priced at a known zero
+    });
+
+    it('a free custom request records provider, kind custom, zero snapshots and a zero cost', async () => {
+      const { tierKey } = await seedCustomRoute({ billingMode: 'free' });
+      expect((await send(tierKey)).status).toBe(200);
+      const row = await logFor(tierKey);
+      expect(row).toMatchObject({
+        status: 'success',
+        providerKind: 'custom',
+        priceSource: 'provider',
+        cost: 0,
+        ...ZERO,
       });
     });
 
-    it('a Kimi key-preset request (an unmapped host) records unknown cost too', async () => {
-      await seedKeyPresetRoute('kp-kimi', KIMI_CODE_PRESET, 'glm-kp-priced');
-      expect((await send('kp-kimi')).status).toBe(200);
-      const log = await logFor('kp-kimi');
-      expect(log).toMatchObject({ providerKind: 'subscription', cost: null, priceSource: null });
+    it('a model with its own price on a flat-rate or free provider records model: the explicit statement wins', async () => {
+      for (const billingMode of ['flat_rate', 'free']) {
+        const { tierKey } = await seedCustomRoute({
+          billingMode,
+          own: { inputPricePer1m: 100, outputPricePer1m: 300 },
+        });
+        expect((await send(tierKey)).status).toBe(200);
+        const row = await logFor(tierKey);
+        expect(row).toMatchObject({
+          providerKind: 'custom',
+          priceSource: 'model',
+          inputPriceSnapshot: 100,
+          outputPriceSnapshot: 300,
+        });
+        // The stub reports 3 prompt and 2 completion tokens: (3 x 100 + 2 x 300) / 1e6.
+        expect(row.cost).toBeCloseTo(0.0009, 9);
+      }
+    });
+
+    it('a per-token custom provider (the default, and an unrecognised stored value) still records an unknown cost', async () => {
+      for (const billingMode of ['per_token', 'bogus']) {
+        const { tierKey } = await seedCustomRoute({ billingMode });
+        expect((await send(tierKey)).status).toBe(200);
+        const row = await logFor(tierKey);
+        expect(row).toMatchObject({
+          providerKind: 'custom',
+          priceSource: null,
+          cost: null,
+          inputPriceSnapshot: null,
+        });
+      }
+    });
+
+    it('is written from the DISPATCH-TIME provider row: a mode edited while the request is in flight changes nothing', async () => {
+      const reg = app.get(InflightRegistry);
+      const waitFor = async (cond: () => Promise<boolean>, ms = 4_000): Promise<boolean> => {
+        const deadline = Date.now() + ms;
+        for (;;) {
+          if (await cond()) return true;
+          if (Date.now() > deadline) return false;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      // `oai-slowtail` commits at once then finishes ~400ms later: a window in which the
+      // provider is edited AFTER dispatch and BEFORE the row is written.
+      const cases: [from: string, to: string, expected: Record<string, unknown>][] = [
+        ['flat_rate', 'per_token', { priceSource: 'included', cost: 0, ...ZERO }],
+        ['free', 'flat_rate', { priceSource: 'provider', cost: 0, ...ZERO }],
+        ['per_token', 'flat_rate', { priceSource: null, cost: null }],
+      ];
+      for (const [from, to, expected] of cases) {
+        const { tierKey, providerId } = await seedCustomRoute({
+          billingMode: from,
+          externalModelId: `cu-slowtail-${from}-${to}`,
+        });
+        const pending = send(tierKey, true).then((r) => r);
+        expect(await waitFor(async () => (await reg.list(principal)).items.length === 1)).toBe(
+          true,
+        );
+        await pool.query(`UPDATE provider SET billing_mode = $2 WHERE id = $1`, [providerId, to]);
+        expect((await pending).status).toBe(200);
+        const row = await logFor(tierKey);
+        expect(row).toMatchObject({ status: 'success', providerKind: 'custom', ...expected });
+        // The edit really landed: the stored mode is the NEW one, the row the OLD one.
+        const stored = await pool.query<{ billing_mode: string }>(
+          `SELECT billing_mode FROM provider WHERE id = $1`,
+          [providerId],
+        );
+        expect(stored.rows[0]!.billing_mode).toBe(to);
+        // And the NEXT request, dispatched after the edit, is priced by the new mode.
+        expect((await send(tierKey, true)).status).toBe(200);
+        await writer.flush();
+        const next = (await port.requestLogs.list(principal)).filter(
+          (r) => r.tierAssigned === tierKey && r.id !== row.id,
+        );
+        expect(next).toHaveLength(1);
+        expect(next[0]!.priceSource).toBe(to === 'flat_rate' ? 'included' : null);
+        noteDispatch(next[0]!.id, { kind: 'custom', billingMode: to });
+      }
+    });
+  });
+
+  // stop-pricing-subscriptions (task 1.5, design D1/D2/D3/D13): the recorder wiring of the two zero
+  // sources, through the real proxy, recorder, writer and pricing service against real Postgres, the
+  // upstream served by the stub. A plan row is a KNOWN zero (`included`) against zero snapshots, for
+  // every usage shape (cached Anthropic reads and writes, estimated usage), on both ledgers, and it
+  // follows the DISPATCH-TIME provider, never the providers table at write time.
+  describe('plan-served rows (stop-pricing-subscriptions task 1.5)', () => {
+    type PlanRow = Awaited<ReturnType<PersistencePort['requestLogs']['list']>>[number];
+    type Kind = 'subscription' | 'custom' | 'api_key';
+    type Protocol = 'openai_compatible' | 'anthropic_compatible';
+    let seq = 0;
+
+    /** One provider on its OWN fresh row (a breaker is per provider), one model, one tier. The base
+     * URL is a public IP literal (no DNS), so the SSRF gate passes and the factory serves the stub. */
+    async function seedRoute(opts: {
+      kind: Kind;
+      protocol?: Protocol;
+      billingMode?: string;
+      externalModelId?: string;
+      own?: { inputPricePer1m: number; outputPricePer1m: number };
+    }): Promise<{ tierKey: string; providerId: string }> {
+      seq += 1;
+      const provider = await port.providers.insert(principal, {
+        name: `pl-${String(seq)}`,
+        kind: opts.kind,
+        protocol: opts.protocol ?? 'openai_compatible',
+        baseUrl: 'https://1.1.1.1/v1',
+        ...(opts.billingMode !== undefined ? { billingMode: opts.billingMode } : {}),
+        encryptedCredentials: encryptSecret(serializePlainCredential(PLAIN_KEY), 'c'.repeat(64)),
+      });
+      const model = await port.models.createForProvider(principal, provider.id, {
+        externalModelId: opts.externalModelId ?? `pl-model-${String(seq)}`,
+        ...(opts.own ?? {}),
+      });
+      const tierKey = `pl-tier-${String(seq)}`;
+      const tier = await port.tiers.insert(principal, { key: tierKey });
+      await port.routingEntries.replaceForTier(principal, tier.id, [model!.id]);
+      return { tierKey, providerId: provider.id };
+    }
+    const send = (tierKey: string, stream = false) =>
+      request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${key}`)
+        .send({ model: tierKey, stream, messages: [{ role: 'user', content: 'hi' }] });
+    const rowsFor = async (tierKey: string): Promise<PlanRow[]> => {
+      await writer.flush();
+      return (await port.requestLogs.list(principal)).filter((r) => r.tierAssigned === tierKey);
+    };
+    const logFor = async (tierKey: string, fact: DispatchFact): Promise<PlanRow> => {
+      const rows = await rowsFor(tierKey);
+      expect(rows).toHaveLength(1);
+      noteDispatch(rows[0]!.id, fact);
+      return rows[0]!;
+    };
+    const INCLUDED = {
+      status: 'success',
+      priceSource: 'included',
+      priceVersionId: null,
+      cost: 0,
+      billed: true,
+      ...ZERO_SNAPSHOTS,
+    } as const;
+
+    it('a served subscription request records included, cost 0 (not NULL) and zero snapshots, streamed or not', async () => {
+      for (const stream of [false, true]) {
+        const { tierKey } = await seedRoute({ kind: 'subscription' });
+        expect((await send(tierKey, stream)).status).toBe(200);
+        const row = await logFor(tierKey, { kind: 'subscription' });
+        expect(row).toMatchObject({ ...INCLUDED, providerKind: 'subscription' });
+        // The OpenAI-shaped stub reports usage on the buffered call only, so the streamed row's
+        // tokens are an ESTIMATE: the flag is kept and the cost is still a known zero.
+        expect(row.usageEstimated).toBe(stream);
+        expect(row.inputTokens).toBeGreaterThan(0);
+      }
+    });
+
+    it('a cached request on the Anthropic protocol costs 0, never NULL, with the 1-hour split kept', async () => {
+      for (const stream of [false, true]) {
+        const { tierKey } = await seedRoute({
+          kind: 'subscription',
+          protocol: 'anthropic_compatible',
+          externalModelId: 'claude-cached-plan',
+        });
+        expect((await send(tierKey, stream)).status).toBe(200);
+        const row = await logFor(tierKey, { kind: 'subscription' });
+        expect(row).toMatchObject({
+          ...INCLUDED,
+          providerKind: 'subscription',
+          usageEstimated: false, // the upstream reported its own usage, cache split included
+          cacheReadTokens: 4000,
+          cacheWriteTokens: 248,
+          cacheWrite1hTokens: 100,
+        });
+      }
+    });
+
+    it('the same cached usage on a per-token custom provider with only a model-own pair is an unknown cost (the trap the zeros avoid)', async () => {
+      const { tierKey } = await seedRoute({
+        kind: 'custom',
+        protocol: 'anthropic_compatible',
+        externalModelId: 'claude-cached-own',
+        own: { inputPricePer1m: 3, outputPricePer1m: 15 },
+      });
+      expect((await send(tierKey)).status).toBe(200);
+      const row = await logFor(tierKey, { kind: 'custom', ownPrice: true });
+      expect(row).toMatchObject({
+        providerKind: 'custom',
+        priceSource: 'model',
+        cacheReadTokens: 4000,
+        cacheWriteTokens: 248,
+        cacheReadPriceSnapshot: null,
+        cost: null, // cache tokens with no cache rate: unknown, never understated
+      });
+    });
+
+    it('cached and estimated usage on a flat-rate or free custom provider costs 0 on the Anthropic protocol too', async () => {
+      const expected = { flat_rate: 'included', free: 'provider' } as const;
+      for (const billingMode of ['flat_rate', 'free'] as const) {
+        for (const stream of [false, true]) {
+          const { tierKey } = await seedRoute({
+            kind: 'custom',
+            protocol: 'anthropic_compatible',
+            billingMode,
+            externalModelId: 'claude-cached-custom',
+          });
+          expect((await send(tierKey, stream)).status).toBe(200);
+          const row = await logFor(tierKey, { kind: 'custom', billingMode });
+          expect(row).toMatchObject({
+            providerKind: 'custom',
+            priceSource: expected[billingMode],
+            cost: 0,
+            cacheReadTokens: 4000,
+            cacheWrite1hTokens: 100,
+            ...ZERO_SNAPSHOTS,
+          });
+        }
+      }
+    });
+
+    // A cascade's superseded cheap leg is a `request_attempt` row priced by the same writer from the
+    // same kind of context. Driven through the recorder (the real cascade is proved end to end in
+    // `cascade-routing`, where the structural router and the cascade router are live).
+    describe('a cascade attempt', () => {
+      type CtxOpts = {
+        kind: Kind;
+        billingMode?: string;
+        own?: { input: number; output: number };
+        baseUrl?: string;
+        protocol?: Protocol;
+        layer: string;
+      };
+      const ctxOf = (o: CtxOpts): RecordingContext => ({
+        principal,
+        requestId: randomUUID(),
+        agentId: null,
+        protocol: 'openai',
+        providerId: `p-${o.layer}`,
+        providerName: `provider-${o.layer}`,
+        modelId: gpt4oModelId,
+        tierAssigned: o.layer,
+        decisionLayer: o.layer,
+        routingReason: `cascade attempt e2e ${o.layer}`,
+        provider: {
+          baseUrl: o.baseUrl ?? 'https://1.1.1.1/v1',
+          kind: o.kind,
+          billingMode: o.billingMode ?? 'per_token',
+          protocol: o.protocol ?? 'openai_compatible',
+        },
+        model: {
+          externalModelId: 'cascade-plan-e2e',
+          inputPricePer1m: o.own?.input ?? null,
+          outputPricePer1m: o.own?.output ?? null,
+          isFree: false,
+          listedInputPricePer1m: null,
+          listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
+          listedIsFree: null,
+        },
+        startedAt: Date.now(),
+        requestChars: 0,
+      });
+      const CACHED = {
+        inputTokens: 2048,
+        outputTokens: 503,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 248,
+        cacheWrite1hTokens: 100,
+      };
+
+      it('records the same zero as its parent row would, on both ledgers, each with its own kind', async () => {
+        // [the cheap leg's provider, the source it must record, whether the write rate trap applies]
+        const cheapLegs: [CtxOpts, DispatchFact, string | null][] = [
+          [{ kind: 'subscription', layer: 'ca-sub' }, { kind: 'subscription' }, 'included'],
+          [
+            { kind: 'subscription', protocol: 'anthropic_compatible', layer: 'ca-sub-ant' },
+            { kind: 'subscription' },
+            'included',
+          ],
+          [
+            { kind: 'custom', billingMode: 'flat_rate', layer: 'ca-flat' },
+            { kind: 'custom', billingMode: 'flat_rate' },
+            'included',
+          ],
+          [
+            { kind: 'custom', billingMode: 'free', layer: 'ca-free' },
+            { kind: 'custom', billingMode: 'free' },
+            'provider',
+          ],
+          [
+            {
+              kind: 'custom',
+              billingMode: 'flat_rate',
+              own: { input: 2, output: 10 },
+              layer: 'ca-flat-own',
+            },
+            { kind: 'custom', billingMode: 'flat_rate', ownPrice: true },
+            'model',
+          ],
+          // Controls: the parents' own kind, and a metered one, are never a plan label.
+          [{ kind: 'api_key', layer: 'ca-api' }, { kind: 'api_key' }, null],
+        ];
+        for (const [cheap, fact, source] of cheapLegs) {
+          // The strong leg that finally served: a metered `api_key` provider (an unknown host, so an
+          // unknown cost), whose parent row records its OWN kind beside the cheap leg's.
+          const parentCtx = ctxOf({ kind: 'api_key', layer: `${cheap.layer}-parent` });
+          const parentId = recorder.record(parentCtx, {
+            status: 'success',
+            escalated: true,
+            providerUsage: { inputTokens: 5, outputTokens: 4 },
+            outputChars: 0,
+          });
+          recorder.recordAttempt(
+            parentId,
+            ctxOf(cheap),
+            { status: 'success', providerUsage: CACHED, outputChars: 0 },
+            0,
+          );
+          await writer.flush();
+          const parent = (await port.requestLogs.list(principal)).find((r) => r.id === parentId)!;
+          const attempts = await port.requestAttempts.listForRequest(principal, parentId);
+          expect(attempts).toHaveLength(1);
+          const attempt = attempts[0]!;
+          noteDispatch(parent.id, { kind: 'api_key' });
+          noteDispatch(attempt.id, fact);
+
+          // Each row records its OWN serving provider's kind.
+          expect(parent).toMatchObject({ providerKind: 'api_key', priceSource: null, cost: null });
+          expect(attempt.providerKind).toBe(cheap.kind);
+          expect(attempt.priceSource).toBe(source);
+          if (source === 'included' || source === 'provider') {
+            // Cost 0 (not NULL) against zero snapshots, though the attempt reports cached reads
+            // and a 1-hour write on a protocol whose catalog rate would be an unknown cost.
+            expect(attempt).toMatchObject({
+              cost: 0,
+              priceVersionId: null,
+              cacheReadTokens: 1800,
+              cacheWrite1hTokens: 100,
+              ...ZERO_SNAPSHOTS,
+            });
+          } else if (source === 'model') {
+            expect(attempt.cost).toBeNull(); // own pair, no cache rates: unknown, never a plan zero
+          }
+        }
+      });
+    });
+
+    // Design D3: the row is written from the dispatch-time provider row, never re-read. The edit is
+    // made by SQL while the request is in flight (a stream that has committed and finishes ~400 ms
+    // later), so it lands after dispatch and before the row is written. Lane B's billing-mode
+    // describe edits the billing mode alone; here the KIND changes too.
+    it('is written from the DISPATCH-TIME kind and billing mode: editing both while a request is in flight changes nothing', async () => {
+      const reg = app.get(InflightRegistry);
+      const waitFor = async (cond: () => Promise<boolean>, ms = 4_000): Promise<boolean> => {
+        const deadline = Date.now() + ms;
+        for (;;) {
+          if (await cond()) return true;
+          if (Date.now() > deadline) return false;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      type Edit = { kind: Kind; billingMode: string };
+      interface FlightCase {
+        readonly name: string;
+        readonly from: { kind: Kind; billingMode?: string };
+        readonly to: Edit;
+        /** What the row written for the in-flight request must hold, from the FROM values. */
+        readonly flight: Record<string, unknown>;
+        readonly flightFact: DispatchFact;
+        /** What the NEXT request, dispatched after the edit, holds, from the TO values. */
+        readonly next: Record<string, unknown>;
+        readonly nextFact: DispatchFact;
+      }
+      const cases: FlightCase[] = [
+        {
+          name: 'a subscription provider edited to api_key',
+          from: { kind: 'subscription' },
+          to: { kind: 'api_key', billingMode: 'per_token' },
+          flight: {
+            providerKind: 'subscription',
+            priceSource: 'included',
+            cost: 0,
+            ...ZERO_SNAPSHOTS,
+          },
+          flightFact: { kind: 'subscription' },
+          next: {
+            providerKind: 'api_key',
+            priceSource: null,
+            cost: null,
+            inputPriceSnapshot: null,
+          },
+          nextFact: { kind: 'api_key' },
+        },
+        {
+          name: 'a flat-rate custom provider edited to api_key (its mode reset, as the service does)',
+          from: { kind: 'custom', billingMode: 'flat_rate' },
+          to: { kind: 'api_key', billingMode: 'per_token' },
+          flight: { providerKind: 'custom', priceSource: 'included', cost: 0, ...ZERO_SNAPSHOTS },
+          flightFact: { kind: 'custom', billingMode: 'flat_rate' },
+          next: { providerKind: 'api_key', priceSource: null, cost: null },
+          nextFact: { kind: 'api_key' },
+        },
+        {
+          name: 'a free-billed custom provider edited to subscription',
+          from: { kind: 'custom', billingMode: 'free' },
+          to: { kind: 'subscription', billingMode: 'per_token' },
+          flight: { providerKind: 'custom', priceSource: 'provider', cost: 0, ...ZERO_SNAPSHOTS },
+          flightFact: { kind: 'custom', billingMode: 'free' },
+          next: {
+            providerKind: 'subscription',
+            priceSource: 'included',
+            cost: 0,
+            ...ZERO_SNAPSHOTS,
+          },
+          nextFact: { kind: 'subscription' },
+        },
+        {
+          // The reverse trap: a metered row must never be recorded as a plan one by a late edit.
+          name: 'a per-token custom provider edited to subscription',
+          from: { kind: 'custom', billingMode: 'per_token' },
+          to: { kind: 'subscription', billingMode: 'per_token' },
+          flight: {
+            providerKind: 'custom',
+            priceSource: null,
+            cost: null,
+            inputPriceSnapshot: null,
+          },
+          flightFact: { kind: 'custom', billingMode: 'per_token' },
+          next: {
+            providerKind: 'subscription',
+            priceSource: 'included',
+            cost: 0,
+            ...ZERO_SNAPSHOTS,
+          },
+          nextFact: { kind: 'subscription' },
+        },
+      ];
+      for (const c of cases) {
+        try {
+          const { tierKey, providerId } = await seedRoute({
+            kind: c.from.kind,
+            ...(c.from.billingMode !== undefined ? { billingMode: c.from.billingMode } : {}),
+            externalModelId: `pl-slowtail-${c.from.kind}-${c.to.kind}-${String(seq)}`,
+          });
+          // Prove the edit lands between DISPATCH and the row WRITE, rather than assuming it:
+          //  - the request is registered in flight (dispatch has happened);
+          //  - the edit is committed while the stream is still held by the stub's tail;
+          //  - the row is written only after the stream ends, which is when the recorder runs.
+          // `reg.list` is read again AFTER the edit and must still show the request in flight,
+          // so a 400 ms tail that finished early cannot let the edit slip past the write.
+          const pending = send(tierKey, true).then((r) => r);
+          expect(await waitFor(async () => (await reg.list(principal)).items.length === 1)).toBe(
+            true,
+          );
+          await pool.query(`UPDATE provider SET kind = $2, billing_mode = $3 WHERE id = $1`, [
+            providerId,
+            c.to.kind,
+            c.to.billingMode,
+          ]);
+          // The edit is committed and the request has NOT finished: the write is still ahead.
+          const committed = await pool.query<{ kind: string; billing_mode: string }>(
+            `SELECT kind, billing_mode FROM provider WHERE id = $1`,
+            [providerId],
+          );
+          expect(committed.rows[0]).toEqual({ kind: c.to.kind, billing_mode: c.to.billingMode });
+          expect((await reg.list(principal)).items.length).toBe(1);
+          expect((await pending).status).toBe(200);
+          const flight = await rowsFor(tierKey);
+          expect(flight).toHaveLength(1);
+          expect(flight[0]).toMatchObject({ status: 'success', ...c.flight });
+          noteDispatch(flight[0]!.id, c.flightFact);
+          // The edit really landed: the table holds the NEW values, the row the OLD ones.
+          const stored = await pool.query<{ kind: string; billing_mode: string }>(
+            `SELECT kind, billing_mode FROM provider WHERE id = $1`,
+            [providerId],
+          );
+          expect(stored.rows[0]).toEqual({ kind: c.to.kind, billing_mode: c.to.billingMode });
+          // And the NEXT request, dispatched after the edit, follows the new values.
+          expect((await send(tierKey, true)).status).toBe(200);
+          const all = await rowsFor(tierKey);
+          const next = all.filter((r) => r.id !== flight[0]!.id);
+          expect(next).toHaveLength(1);
+          expect(next[0]).toMatchObject({ status: 'success', ...c.next });
+          noteDispatch(next[0]!.id, c.nextFact);
+        } catch (e) {
+          throw new Error(`${c.name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
     });
   });
 
@@ -2135,5 +2923,378 @@ describe('request-logging e2e', () => {
     } finally {
       await pool.query('DELETE FROM "user" WHERE id = $1', [otherId]);
     }
+  });
+  // stop-pricing-subscriptions task 1.6 (invariant 4; `request-logging` "Rows recorded before the
+  // change are never rewritten"): the rows a subscription provider recorded BEFORE this change keep
+  // their catalog snapshot, source and cost, and a legacy NULL cost stays NULL. They belong to a
+  // SECOND tenant so the iff scan below (the main user's rows) is not asked about them. "Running the
+  // upgraded code" is everything this change added around such rows: new plan traffic written beside
+  // them, a provider kind edited back and forth, a catalog append and a re-seed, the boot-time
+  // migration runner re-run, and every read the dashboard makes. The guard is the byte-identical
+  // compare. It covers the RUNTIME paths only: the legacy rows are inserted after the app has booted
+  // and applied every migration, so no migration FILE ever sees them here. A migration file that
+  // rewrote legacy rows is guarded where the rows exist before the migration runs: the
+  // `provider.billing_mode migration` describe in `test/migrations.e2e-spec.ts` seeds a catalog-priced
+  // and a NULL-cost subscription row and attempt, applies the migration over them on a scratch
+  // database and compares every ledger row afterwards (the only migration this change adds).
+  describe('legacy subscription rows are never rewritten (stop-pricing-subscriptions task 1.6)', () => {
+    const FROM = new Date('2026-02-10T00:00:00.000Z');
+    const TO = new Date('2026-02-11T00:00:00.000Z');
+    const AT = '2026-02-10T12:00:00.000Z';
+    const LEGACY_KEY = 'zai:glm-legacy-immutable';
+    let otherId: string;
+    let other: Principal;
+    let otherKey: string;
+    let providerId: string;
+    let legacyModelId: string;
+    let tierKey: string;
+    const ids = {
+      priced: `legacy-priced-${randomUUID()}`,
+      nullCost: `legacy-null-${randomUUID()}`,
+      apiKey: `legacy-apikey-${randomUUID()}`,
+      attempt: `legacy-attempt-${randomUUID()}`,
+      nullAttempt: `legacy-null-attempt-${randomUUID()}`,
+    };
+
+    /** The whole of every legacy row, as the database stores it: one JSON text per row, so a rewrite
+     * of ANY column (not just the ones named here) shows as a different string. */
+    const legacyRows = async (): Promise<{ logs: string[]; attempts: string[] }> => {
+      const logs = await pool.query<{ j: string }>(
+        `SELECT to_jsonb(r)::text AS j FROM request_log r WHERE r.id = ANY($1::text[]) ORDER BY r.id`,
+        [[ids.priced, ids.nullCost, ids.apiKey]],
+      );
+      const attempts = await pool.query<{ j: string }>(
+        `SELECT to_jsonb(r)::text AS j FROM request_attempt r WHERE r.id = ANY($1::text[]) ORDER BY r.id`,
+        [[ids.attempt, ids.nullAttempt]],
+      );
+      return { logs: logs.rows.map((r) => r.j), attempts: attempts.rows.map((r) => r.j) };
+    };
+    const totals = async (
+      from: Date,
+      to: Date,
+    ): Promise<{
+      subscriptionSpend: number;
+      cashSpend: number;
+      spend: number;
+      unknownSpend: number;
+      cashMicros: number;
+      notionalMicros: number;
+    }> => {
+      const summary = await port.analytics.summary(other, { from, to });
+      const reader = app.get<BudgetReader>(BUDGET_READER);
+      return {
+        subscriptionSpend: summary.subscriptionSpend,
+        cashSpend: summary.cashSpend,
+        spend: summary.spend,
+        unknownSpend: summary.unknownSpend,
+        cashMicros: (await reader.spendMicrosFor(otherId, null, from, to, 'cash')).micros,
+        notionalMicros: (await reader.spendMicrosFor(otherId, null, from, to, 'notional')).micros,
+      };
+    };
+
+    beforeAll(async () => {
+      otherId = (
+        await pool.query<{ id: string }>(
+          `INSERT INTO "user" (id, name, email, email_verified) VALUES (gen_random_uuid(), 'legacy', $1, true) RETURNING id`,
+          [`legacy-${Date.now()}@rl.test`],
+        )
+      ).rows[0]!.id;
+      other = userPrincipal(otherId);
+      const minted = mintAgentKey(HMAC);
+      await pool.query(
+        `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+         VALUES (gen_random_uuid(), $1, 'legacy-agent', $2, $3, 'curl')`,
+        [otherId, minted.hash, minted.prefix],
+      );
+      otherKey = minted.key;
+      const provider = await port.providers.insert(other, {
+        name: 'legacy-plan',
+        kind: 'subscription',
+        protocol: 'openai_compatible',
+        baseUrl: 'https://1.1.1.1/v1',
+        encryptedCredentials: encryptSecret(serializePlainCredential(PLAIN_KEY), 'c'.repeat(64)),
+      });
+      providerId = provider.id;
+      const model = await port.models.createForProvider(other, provider.id, {
+        externalModelId: 'glm-legacy-immutable',
+      });
+      legacyModelId = model!.id;
+      tierKey = `legacy-tier-${randomUUID().slice(0, 8)}`;
+      const tier = await port.tiers.insert(other, { key: tierKey });
+      await port.routingEntries.replaceForTier(other, tier.id, [model!.id]);
+      // The legacy catalog row the old code snapshotted from (a real bundled version id).
+      const versionId = (
+        await pool.query<{ id: string }>(
+          `SELECT id FROM model_price WHERE source = 'bundled' LIMIT 1`,
+        )
+      ).rows[0]!.id;
+      const cols = `id, owner_user_id, decision_layer, routing_reason, input_tokens, output_tokens,
+         duration_ms, status, created_at, provider_kind, cost, price_source, price_version_id,
+         input_price_snapshot, output_price_snapshot, cache_read_price_snapshot,
+         cache_write_price_snapshot, cache_write_1h_price_snapshot`;
+      const log = (
+        id: string,
+        kind: string,
+        cost: number | null,
+        source: string | null,
+        snaps: (number | null)[],
+      ): Promise<unknown> =>
+        pool.query(
+          `INSERT INTO request_log (${cols}) VALUES ($1, $2, 'explicit', 'explicit model', 1000, 500,
+             250, 'success', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [id, otherId, AT, kind, cost, source, source === null ? null : versionId, ...snaps],
+        );
+      // 1. the headline legacy row: a subscription request priced from the catalog (source bundled,
+      //    cost above 0, five real snapshots).
+      await log(ids.priced, 'subscription', 0.5, 'bundled', [3, 15, 0.3, 3.75, 6]);
+      // 2. a legacy NULL-cost subscription row: nothing could be priced, so cost and source are NULL.
+      await log(ids.nullCost, 'subscription', null, null, [null, null, null, null, null]);
+      // 3. a legacy metered row: cash that must stay cash.
+      await log(ids.apiKey, 'api_key', 1.25, 'bundled', [2.5, 10, 0.25, 3.125, 5]);
+      const attemptCols = `id, request_log_id, owner_user_id, attempt_index, input_tokens, output_tokens,
+         status, created_at, provider_kind, cost, price_source, price_version_id,
+         input_price_snapshot, output_price_snapshot, cache_read_price_snapshot,
+         cache_write_price_snapshot, cache_write_1h_price_snapshot`;
+      // 4. a legacy superseded cascade attempt on a subscription provider, priced from the catalog.
+      await pool.query(
+        `INSERT INTO request_attempt (${attemptCols}) VALUES ($1, $2, $3, 0, 400, 200, 'success', $4,
+           'subscription', 0.25, 'bundled', $5, 3, 15, 0.3, 3.75, 6)`,
+        [ids.attempt, ids.priced, otherId, AT, versionId],
+      );
+      // 5. a legacy NULL-cost attempt.
+      await pool.query(
+        `INSERT INTO request_attempt (id, request_log_id, owner_user_id, attempt_index, input_tokens,
+           output_tokens, status, created_at, provider_kind)
+         VALUES ($1, $2, $3, 1, 10, 5, 'success', $4, 'subscription')`,
+        [ids.nullAttempt, ids.nullCost, otherId, AT],
+      );
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM "user" WHERE id = $1', [otherId]);
+      await pool.query(`DELETE FROM model_price WHERE model_key = $1`, [LEGACY_KEY]);
+    });
+
+    it('keeps both legacy subscription rows, the legacy attempts and the closed-range totals byte-identical across everything the upgraded code does', async () => {
+      const rowsBefore = await legacyRows();
+      expect(rowsBefore.logs).toHaveLength(3);
+      expect(rowsBefore.attempts).toHaveLength(2);
+      // The fixtures are what they claim: a catalog-priced subscription row and a NULL-cost one.
+      const [nullCost, priced] = await Promise.all([
+        port.requestLogs.findById(other, ids.nullCost),
+        port.requestLogs.findById(other, ids.priced),
+      ]);
+      expect(priced).toMatchObject({
+        providerKind: 'subscription',
+        priceSource: 'bundled',
+        cost: 0.5,
+        inputPriceSnapshot: 3,
+      });
+      expect(nullCost).toMatchObject({
+        providerKind: 'subscription',
+        priceSource: null,
+        cost: null,
+        inputPriceSnapshot: null,
+      });
+      const before = await totals(FROM, TO);
+      // The headline figure: 0.5 (row) + 0.25 (attempt) of subscription money, 1.25 of cash.
+      expect(before.subscriptionSpend).toBeCloseTo(0.75, 9);
+      expect(before.cashSpend).toBeCloseTo(1.25, 9);
+      expect(before.notionalMicros).toBeGreaterThan(0);
+
+      // 1. new plan traffic written BESIDE the legacy rows, buffered and streamed.
+      for (const stream of [false, true]) {
+        const res = await request(server)
+          .post('/v1/chat/completions')
+          .set('Authorization', `Bearer ${otherKey}`)
+          .send({ model: tierKey, stream, messages: [{ role: 'user', content: 'hi' }] });
+        expect(res.status).toBe(200);
+      }
+      await writer.flush();
+      const fresh = (await port.requestLogs.list(other)).filter((r) => r.tierAssigned === tierKey);
+      expect(fresh).toHaveLength(2);
+      for (const r of fresh) {
+        expect(r).toMatchObject({ providerKind: 'subscription', priceSource: 'included', cost: 0 });
+      }
+      // 1b. a new cascade attempt on the same plan provider, written beside the legacy attempts.
+      const ctx: RecordingContext = {
+        principal: other,
+        requestId: randomUUID(),
+        agentId: null,
+        protocol: 'openai',
+        providerId,
+        providerName: 'legacy-plan',
+        modelId: legacyModelId,
+        tierAssigned: tierKey,
+        decisionLayer: 'cascade',
+        routingReason: 'legacy immutability e2e',
+        provider: {
+          baseUrl: 'https://1.1.1.1/v1',
+          kind: 'subscription',
+          billingMode: 'per_token',
+          protocol: 'openai_compatible',
+        },
+        model: {
+          externalModelId: 'glm-legacy-immutable',
+          inputPricePer1m: null,
+          outputPricePer1m: null,
+          isFree: false,
+          listedInputPricePer1m: null,
+          listedOutputPricePer1m: null,
+          listedCacheReadPricePer1m: null,
+          listedCacheWritePricePer1m: null,
+          listedIsFree: null,
+        },
+        startedAt: Date.now(),
+        requestChars: 0,
+      };
+      const parentId = recorder.record(ctx, {
+        status: 'success',
+        escalated: true,
+        providerUsage: { inputTokens: 5, outputTokens: 4 },
+        outputChars: 0,
+      });
+      recorder.recordAttempt(
+        parentId,
+        ctx,
+        { status: 'success', providerUsage: { inputTokens: 50, outputTokens: 20 }, outputChars: 0 },
+        0,
+      );
+      await writer.flush();
+      expect(await port.requestAttempts.listForRequest(other, parentId)).toMatchObject([
+        { providerKind: 'subscription', priceSource: 'included', cost: 0 },
+      ]);
+      // 2. the provider's kind edited away and back (a row never re-reads it after the fact).
+      for (const kind of ['api_key', 'custom', 'subscription']) {
+        await pool.query(`UPDATE provider SET kind = $2 WHERE id = $1`, [providerId, kind]);
+        await writer.flush();
+      }
+      // 3. a catalog append for a model key of the same family, and the boot seed re-applied.
+      await pricing.override(
+        LEGACY_KEY,
+        { inputPricePer1m: 999, outputPricePer1m: 999 },
+        new Date(),
+      );
+      await pricing.seed();
+      // 4. the boot-time migration runner re-run over the already-migrated database. Every journal
+      //    entry is recorded, so this applies nothing: it proves the RUNNER itself writes no ledger
+      //    row, not that a migration file would not (see the describe's header).
+      await runMigrations(drizzle(pool));
+      // 5. every read a dashboard makes over those rows.
+      await port.requestLogs.list(other);
+      await port.requestAttempts.listForRequest(other, ids.priced);
+      await port.analytics.summary(other, { from: FROM, to: TO });
+      await port.analytics.summary(other, {
+        from: new Date(0),
+        to: new Date(Date.now() + 3_600_000),
+      });
+
+      const rowsAfter = await legacyRows();
+      expect(rowsAfter.logs).toEqual(rowsBefore.logs); // every column of every legacy row
+      expect(rowsAfter.attempts).toEqual(rowsBefore.attempts);
+      expect(await totals(FROM, TO)).toEqual(before); // the same closed range, the same sums
+      // The new plan rows add exactly nothing to the subscription total either: a range reaching
+      // now still reads the legacy 0.75 (its extra rows are zero, not an API-equivalent figure).
+      const open = await totals(FROM, new Date(Date.now() + 3_600_000));
+      expect(open.subscriptionSpend).toBeCloseTo(before.subscriptionSpend, 9);
+      expect(open.cashSpend).toBeCloseTo(before.cashSpend, 9);
+      expect(open.notionalMicros).toBe(before.notionalMicros);
+    });
+  });
+
+  // stop-pricing-subscriptions task 1.5 (design D3, D13; `request-logging` "The two zero sources pair
+  // with the dispatch-time provider"): over EVERY row this file wrote to either ledger, in every
+  // describe above, `price_source = 'included'` holds IF AND ONLY IF the dispatch-time provider was a
+  // `subscription`, or a `custom` provider billed `flat_rate` whose model had no price of its own;
+  // `provider` iff a `custom` one billed `free` with none. Placed last, so it reads the whole run.
+  it('every ledger row written here pairs its price source with the dispatch-time provider (the iff rule)', async () => {
+    await writer.flush();
+    const { rows } = await pool.query<{
+      ledger: string;
+      id: string;
+      provider_kind: string | null;
+      price_source: string | null;
+      cost: number | null;
+      price_version_id: string | null;
+      snapshots: (number | null)[];
+    }>(
+      `SELECT 'log' AS ledger, id, provider_kind, price_source, cost, price_version_id,
+              ARRAY[input_price_snapshot, output_price_snapshot, cache_read_price_snapshot,
+                    cache_write_price_snapshot, cache_write_1h_price_snapshot] AS snapshots
+         FROM request_log WHERE owner_user_id = $1
+       UNION ALL
+       SELECT 'attempt', id, provider_kind, price_source, cost, price_version_id,
+              ARRAY[input_price_snapshot, output_price_snapshot, cache_read_price_snapshot,
+                    cache_write_price_snapshot, cache_write_1h_price_snapshot]
+         FROM request_attempt WHERE owner_user_id = $1`,
+      [userId],
+    );
+    expect(rows.length).toBeGreaterThan(60);
+    const PLAN = ['included', 'provider'];
+    const seen = new Set<string>();
+    // Jest's `expect` takes no message, so every violation is collected with the row it names and the
+    // list asserted empty once: the failure output then lists the offending rows, not one assertion.
+    const bad: string[] = [];
+    const check = (ok: boolean, where: string, rule: string): void => {
+      if (!ok) bad.push(`${where}: ${rule}`);
+    };
+    let plan = 0;
+    let stated = 0;
+    for (const r of rows) {
+      const where = `${r.ledger} ${r.id} (${String(r.provider_kind)} / ${String(r.price_source)})`;
+      seen.add(r.id);
+      const isPlan = PLAN.includes(r.price_source ?? '');
+      // For EVERY row, stated or not, the pairing is structural: a plan label only ever sits beside
+      // a plan-capable kind; the metered and local kinds never carry one; and every row written
+      // since the change by a subscription provider is `included`.
+      if (r.price_source === 'included') {
+        check(
+          r.provider_kind === 'subscription' || r.provider_kind === 'custom',
+          where,
+          'included needs a plan-capable kind',
+        );
+      }
+      if (r.price_source === 'provider')
+        check(r.provider_kind === 'custom', where, 'provider needs a custom kind');
+      if (r.provider_kind === 'subscription')
+        check(r.price_source === 'included', where, 'a subscription row is included');
+      if (r.provider_kind === 'api_key' || r.provider_kind === 'local') {
+        check(!isPlan, where, 'a metered or local row never carries a plan label');
+      }
+      // A plan label is a KNOWN zero: cost 0 and five zero snapshots, never NULL, no catalog version.
+      if (isPlan) {
+        plan += 1;
+        check(r.cost === 0, where, 'plan cost is 0');
+        check(
+          JSON.stringify(r.snapshots) === JSON.stringify([0, 0, 0, 0, 0]),
+          where,
+          'five zero snapshots',
+        );
+        check(r.price_version_id === null, where, 'no catalog version');
+      }
+      // The rows a test stated the dispatch-time facts of obey the iff rule exactly, both ways.
+      const fact = dispatchFacts.get(r.id);
+      if (fact === undefined) continue;
+      stated += 1;
+      const ruled = ruledSource(fact);
+      check(r.provider_kind === fact.kind, where, `dispatch kind was ${fact.kind}`);
+      check(
+        (r.price_source === 'included') === (ruled === 'included'),
+        where,
+        `included iff (ruled ${ruled})`,
+      );
+      check(
+        (r.price_source === 'provider') === (ruled === 'provider'),
+        where,
+        `provider iff (ruled ${ruled})`,
+      );
+      if (ruled === 'model') check(r.price_source === 'model', where, 'the model own price wins');
+    }
+    expect(bad).toEqual([]);
+    // Not vacuous: every stated row was found on a ledger, and the run wrote plenty of both labels.
+    expect([...dispatchFacts.keys()].filter((id) => !seen.has(id))).toEqual([]);
+    expect(stated).toBe(dispatchFacts.size);
+    expect(stated).toBeGreaterThan(40);
+    expect(plan).toBeGreaterThan(25);
   });
 });

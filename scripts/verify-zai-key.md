@@ -42,8 +42,10 @@ drop during step 5.
   the completion fails typed. Record which listed models fail. Classifying that error belongs
   to `classify-plan-quota-errors`, not this change.
 - The key-type note wording still matches Z.ai's current key-type billing rules.
-- Cost: on `api.z.ai` the request log shows **notional** cost priced at the `zai` family's API
-  rates; on `open.bigmodel.cn` the cost is null and flagged.
+- Cost: on both hosts the request log row is provider kind **subscription**, price source
+  **included** and cost **0** (the Requests table's cost cell reads `included`): never a
+  catalog or notional price from the `zai` family on `api.z.ai`, and never a null or unknown
+  cost on `open.bigmodel.cn`.
 
 ## 1. Confirm the region is listed
 

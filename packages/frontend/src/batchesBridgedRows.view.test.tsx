@@ -117,14 +117,14 @@ describe('what a failed submission says it cost (9.5)', () => {
     }
   });
 
-  it('reads an unknown charge as `unpriced`, and says nothing about what was charged', async () => {
+  it('reads an unknown charge as `unknown`, and says nothing about what was charged', async () => {
     const { host } = await mount([
       lost('unknown', { settledCostMicros: null }),
       lost('unknown-unresolved', { errorKind: 'submit_unresolved', settledCostMicros: null }),
     ]);
     for (const id of ['unknown', 'unknown-unresolved']) {
       const cell = text(cellOf(rowFor(host, id), 'Cost'));
-      expect(cell, id).toBe('unpriced');
+      expect(cell, id).toBe('unknown');
       expect(cell, id).not.toMatch(/\$0\.0000|—|recording/);
       const line = progressText(host, id);
       expect(line, id).toMatch(/Submission (lost|could not be confirmed)\./);

@@ -300,7 +300,7 @@ describe('every row states what it actually knows (7.1)', () => {
     }
   });
 
-  it('a terminal job with a null settled cost reads `unpriced`, never a dash; a zero is measured', async () => {
+  it('a terminal job with a null settled cost reads `unknown`, never a dash; a zero is measured', async () => {
     const terminal = { status: 'completed', terminal: true, reservedCeilingMicros: null } as const;
     const h = await mount(
       new FakeApiClient({
@@ -312,13 +312,13 @@ describe('every row states what it actually knows (7.1)', () => {
       }),
     );
     try {
-      const unpriced = costCell(rowFor(h.host, 'null'));
-      expect(unpriced.textContent).toBe('unpriced');
-      expect(unpriced.textContent).not.toContain('—');
-      const word = [...unpriced.querySelectorAll<HTMLElement>('span')].find(
-        (e) => e.textContent === 'unpriced' && e.children.length === 0,
+      const unknown = costCell(rowFor(h.host, 'null'));
+      expect(unknown.textContent).toBe('unknown');
+      expect(unknown.textContent).not.toContain('—');
+      const word = [...unknown.querySelectorAll<HTMLElement>('span')].find(
+        (e) => e.textContent === 'unknown' && e.children.length === 0,
       );
-      expect(word?.style.color, 'unpriced is Ink 3').toBe('var(--text3)');
+      expect(word?.style.color, 'unknown is Ink 3').toBe('var(--text3)');
       // Four decimals, so the job reconciles with its items in the Requests table.
       expect(costCell(rowFor(h.host, 'zero')).textContent).toBe('$0.0000');
       expect(costCell(rowFor(h.host, 'speck')).textContent).toBe('<$0.0001');

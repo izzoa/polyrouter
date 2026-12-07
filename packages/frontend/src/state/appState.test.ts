@@ -1133,6 +1133,89 @@ describe('budgets (real CRUD)', () => {
     expect(fake.lastArgs('createBudget')?.[0]).toMatchObject({ action: 'block', amount: 80 });
   });
 
+  describe('the metering basis rides along only when the owner changed it (stop-pricing-subscriptions D8)', () => {
+    const legacy: BudgetDto = {
+      id: 'legacy-1',
+      name: 'Old cap',
+      scope: 'global',
+      agentId: null,
+      amount: 25,
+      window: 'month',
+      action: 'block',
+      enabled: true,
+      notifyChannelIds: [],
+      meteringBasis: 'notional',
+      createdAt: NOW,
+    };
+    const cash: BudgetDto = { ...legacy, id: 'cash-1', name: 'Cash cap', meteringBasis: 'cash' };
+
+    const edit = async (
+      budget: BudgetDto,
+      change: (s: ReturnType<typeof createAppStore>) => void,
+    ) => {
+      const fake = new FakeApiClient({ session: DEFAULT_SESSION, budgets: [budget] });
+      const s = createAppStore(fake);
+      await s.loadLimits();
+      s.openBudget(budget);
+      change(s);
+      await s.saveBudget();
+      const call = fake.lastArgs('updateBudget') as [string, Record<string, unknown>] | undefined;
+      return { fake, s, call };
+    };
+
+    it('opens a legacy budget on the basis it carries, as both the picked and the loaded one', () => {
+      const fake = new FakeApiClient({ session: DEFAULT_SESSION, budgets: [legacy] });
+      const s = createAppStore(fake);
+      s.openBudget(legacy);
+      expect(s.state.bf).toMatchObject({ meteringBasis: 'notional', loadedBasis: 'notional' });
+      s.openBudget(cash);
+      expect(s.state.bf).toMatchObject({ meteringBasis: 'cash', loadedBasis: 'cash' });
+      s.openBudget();
+      expect(s.state.bf).toMatchObject({ meteringBasis: 'cash', loadedBasis: 'cash' });
+    });
+
+    it('omits an unchanged legacy basis from the PATCH, so an unrelated edit does not convert it', async () => {
+      const { call, s } = await edit(legacy, (st) => st.setState('bf', { amount: '40' }));
+      expect(call?.[0]).toBe('legacy-1');
+      expect(call?.[1]).toMatchObject({ amount: 40, name: 'Old cap' });
+      expect(call?.[1]).not.toHaveProperty('meteringBasis');
+      // the budget the server returned is still on its legacy basis
+      expect(s.state.budgets.find((b) => b.id === 'legacy-1')?.meteringBasis).toBe('notional');
+    });
+
+    it('omits the basis from an edit of a cash budget too', async () => {
+      const { call } = await edit(cash, (st) => st.setState('bf', { amount: '40' }));
+      expect(call?.[1]).toMatchObject({ amount: 40 });
+      expect(call?.[1]).not.toHaveProperty('meteringBasis');
+    });
+
+    it('sends cash when the owner changed a legacy budget to money spent, and it converts', async () => {
+      const { call, s } = await edit(legacy, (st) => st.setState('bf', 'meteringBasis', 'cash'));
+      expect(call?.[1]).toMatchObject({ meteringBasis: 'cash' });
+      expect(s.state.budgets.find((b) => b.id === 'legacy-1')?.meteringBasis).toBe('cash');
+    });
+
+    it('sends nothing when the owner picked cash and put the legacy basis back before saving', async () => {
+      const { call } = await edit(legacy, (st) => {
+        st.setState('bf', 'meteringBasis', 'cash');
+        st.setState('bf', 'meteringBasis', 'notional');
+      });
+      expect(call?.[1]).not.toHaveProperty('meteringBasis');
+    });
+
+    it('creates a budget without naming a basis: the server’s default is cash', async () => {
+      const fake = new FakeApiClient({ session: DEFAULT_SESSION });
+      const s = createAppStore(fake);
+      s.openBudget();
+      s.setState('bf', { name: 'new cap', amount: '5' });
+      await s.saveBudget();
+      const body = fake.lastArgs('createBudget')?.[0] as Record<string, unknown>;
+      expect(body).toMatchObject({ name: 'new cap', amount: 5 });
+      expect(body).not.toHaveProperty('meteringBasis');
+      expect(s.state.budgets.find((b) => b.name === 'new cap')?.meteringBasis).toBe('cash');
+    });
+  });
+
   it('surfaces the agent-needs-agentId 422 inline and keeps the modal open', async () => {
     const fake = new FakeApiClient({ session: DEFAULT_SESSION });
     const s = createAppStore(fake);

@@ -455,7 +455,7 @@ textarea[aria-invalid='true']:focus {
   white-space: nowrap;
 }
 /* The focal figure's line: the Display figure, then any qualifier that follows it on its
-   baseline (`· 4 unpriced`, adopt-figure-states D11), outside the Display role. The qualifier
+   baseline (`· 4 unknown`, adopt-figure-states D11), outside the Display role. The qualifier
    wraps below the figure, whole, when the cell is too narrow for both. */
 .readout-line {
   display: flex;
@@ -3250,8 +3250,9 @@ button:disabled[aria-busy='true'] {
   /* The readout strip's rows stack under the focal cell, ruled from it by a top rule instead
      of the left one (redesign-readout-strip D4). Each row keeps its label and figure on the
      shared tracks, so the figures still start at one x, and its qualification takes the full
-     line beneath them: at phone width a third track beside `Served on subscription $48.12` had
-     no room left, and the qualification spilled past the panel. */
+     line beneath them: at phone width a third track beside a long label and figure (the removed
+     `Served on subscription $48.12` was one) had no room left, and the qualification spilled
+     past the panel. */
   .rs-readout {
     flex-direction: column;
   }

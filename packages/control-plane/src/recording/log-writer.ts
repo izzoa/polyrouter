@@ -69,6 +69,11 @@ export interface DraftPricing {
   readonly listedIsFree: boolean;
   readonly providerBaseUrl: string | null;
   readonly providerKind: string;
+  /** The serving provider's billing mode captured at dispatch beside `providerKind`
+   * (stop-pricing-subscriptions D3/D13). REQUIRED like `providerProtocol`: a drafting site that
+   * left it out would silently record a flat-rate or free custom provider as per-token, so it must
+   * fail to compile instead. Read by the resolver for a `custom` provider only. */
+  readonly billingMode: string;
   /** The serving provider's WIRE protocol — the upstream's, never the client's. REQUIRED,
    * so a drafting site that left it out fails to compile instead of recording a wrong
    * cost: `computeCost` prices a cache write by it (add-batch-cache-pricing D5). */
@@ -625,54 +630,88 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
    * batch runs under a `recording.write` span LINKED to the originating request
    * spans (#21 — the spec's traced "DB write"); the cost counters are emitted
    * exactly once per row, only after ITS batch insert succeeded (a retry
-   * rebuilds rows but must never re-emit; a dropped row emits no cost). */
+   * rebuilds rows but must never re-emit; a dropped row emits no cost).
+   *
+   * A price lookup that fails for ONE draft must not take its resolved siblings
+   * down with it (pricing-catalog, "Resolution that does not depend on the
+   * catalog does not read it": a failing catalog reader cannot fail a row whose
+   * price does not depend on the catalog — such a row must still be WRITTEN).
+   * So the resolution of each draft is isolated, the resolved ones are inserted
+   * together, and only the drafts that failed (or whose insert failed) are
+   * retried. A draft already written is never re-inserted and never re-emits. */
   private async writeGroup(drafts: RequestLogDraft[], writtenLogIds: Set<string>): Promise<void> {
     const principal = drafts[0]!.principal;
     const span = writeSpan(drafts);
     try {
+      let pending = drafts;
       for (let attempt = 0; ; attempt += 1) {
-        try {
-          const rows: RequestLogInsertInput[] = [];
-          for (const d of drafts) rows.push(await this.toRow(d)); // each price lookup is per-op bounded
-          await withTimeout(
-            this.db.requestLogs.insertMany(principal, rows),
-            this.cfg.opTimeoutMs,
-            'request-log insert',
-          );
-          rows.forEach((row, i) => {
-            const d = drafts[i]!;
-            writtenLogIds.add(row.id); // parent is now durable → its attempts may insert (A-14)
-            this.metrics.recordCost(d.providerName, d.pricing.externalModelId, row.cost ?? null);
-          });
-          // The aggregates for this owner are now genuinely stale (the rows are
-          // durable), so nudge here and nowhere earlier. Best-effort: a broken sink
-          // must be indistinguishable from no sink at all.
-          if (this.invalidation !== null) {
-            try {
-              this.invalidation.invalidated(principal);
-            } catch (err) {
-              this.logger.warn(`analytics nudge failed: ${String((err as Error).message)}`);
-            }
+        // Each price lookup is per-op bounded and isolated: one throw resolves its
+        // own draft into `failed` and leaves the others insertable.
+        const resolved: { d: RequestLogDraft; row: RequestLogInsertInput }[] = [];
+        const failed: RequestLogDraft[] = [];
+        let lastErr: unknown = null;
+        for (const d of pending) {
+          try {
+            resolved.push({ d, row: await this.toRow(d) });
+          } catch (err) {
+            failed.push(d);
+            lastErr = err;
           }
-          // Bodies flush ONLY after their parent rows landed (parent-first,
-          // add-body-capture); a body failure never re-runs the log insert.
-          await this.flushBodies(principal, drafts);
-          return;
-        } catch (err) {
-          if (attempt >= this.cfg.maxRetries) {
-            this.dropped += drafts.length;
-            this.metrics.logRowsDroppedBy(drafts.length);
-            // A dropped parent takes its bodies with it (counted, off the ledger).
-            for (const d of drafts) this.stripBodies(d, true);
-            span.setStatus({ code: SpanStatusCode.ERROR });
-            span.setAttribute('polyrouter.dropped', drafts.length);
-            this.logger.warn(
-              `request-log write failed after ${attempt + 1} attempts; dropped ${drafts.length} row(s): ${String(err)}`,
-            );
-            return;
-          }
-          await sleep(this.cfg.backoffMs * (attempt + 1));
         }
+        const retry: RequestLogDraft[] = [...failed];
+        if (resolved.length > 0) {
+          try {
+            await withTimeout(
+              this.db.requestLogs.insertMany(
+                principal,
+                resolved.map((r) => r.row),
+              ),
+              this.cfg.opTimeoutMs,
+              'request-log insert',
+            );
+            for (const { d, row } of resolved) {
+              writtenLogIds.add(row.id); // parent is now durable → its attempts may insert (A-14)
+              this.metrics.recordCost(d.providerName, d.pricing.externalModelId, row.cost ?? null);
+            }
+            // The aggregates for this owner are now genuinely stale (the rows are
+            // durable), so nudge here and nowhere earlier. Best-effort: a broken sink
+            // must be indistinguishable from no sink at all.
+            if (this.invalidation !== null) {
+              try {
+                this.invalidation.invalidated(principal);
+              } catch (err) {
+                this.logger.warn(`analytics nudge failed: ${String((err as Error).message)}`);
+              }
+            }
+            // Bodies flush ONLY after their parent rows landed (parent-first,
+            // add-body-capture); a body failure never re-runs the log insert. Only the
+            // drafts that landed are flushed: a draft still pending keeps its bodies.
+            await this.flushBodies(
+              principal,
+              resolved.map((r) => r.d),
+            );
+          } catch (err) {
+            // Nothing was emitted (the counters above never ran) and no body was
+            // flushed, so these drafts are safe to retry as a whole.
+            lastErr = err;
+            retry.push(...resolved.map((r) => r.d));
+          }
+        }
+        if (retry.length === 0) return;
+        if (attempt >= this.cfg.maxRetries) {
+          this.dropped += retry.length;
+          this.metrics.logRowsDroppedBy(retry.length);
+          // A dropped parent takes its bodies with it (counted, off the ledger).
+          for (const d of retry) this.stripBodies(d, true);
+          span.setStatus({ code: SpanStatusCode.ERROR });
+          span.setAttribute('polyrouter.dropped', retry.length);
+          this.logger.warn(
+            `request-log write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${String(lastErr)}`,
+          );
+          return;
+        }
+        pending = retry;
+        await sleep(this.cfg.backoffMs * (attempt + 1));
       }
     } finally {
       span.end();
@@ -696,6 +735,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
         d.pricing.providerBaseUrl,
         d.pricing.providerKind,
         d.pricing.at,
+        d.pricing.billingMode,
       ),
       this.cfg.opTimeoutMs,
       'price lookup',
@@ -895,38 +935,60 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
   }
 
   /** Resolve prices + insert one principal's attempt ledger rows (bounded retry;
-   * same #21 persistence-span + exactly-once cost discipline as `writeGroup`). */
+   * same #21 persistence-span + exactly-once cost discipline as `writeGroup`,
+   * including the per-draft price-resolution isolation: a lookup that fails for
+   * one attempt row never drops its resolved siblings). */
   private async writeAttemptGroup(drafts: RequestAttemptDraft[]): Promise<void> {
     const principal = drafts[0]!.principal;
     const span = writeSpan(drafts);
     try {
+      let pending = drafts;
       for (let attempt = 0; ; attempt += 1) {
-        try {
-          const rows: RequestAttemptInsertInput[] = [];
-          for (const d of drafts) rows.push(await this.toAttemptRow(d)); // per-op bounded price lookup
-          await withTimeout(
-            this.db.requestAttempts.insertMany(principal, rows),
-            this.cfg.opTimeoutMs,
-            'request-attempt insert',
-          );
-          rows.forEach((row, i) => {
-            const d = drafts[i]!;
-            this.metrics.recordCost(d.providerName, d.pricing.externalModelId, row.cost ?? null);
-          });
-          return;
-        } catch (err) {
-          if (attempt >= this.cfg.maxRetries) {
-            this.dropped += drafts.length;
-            this.metrics.logRowsDroppedBy(drafts.length);
-            span.setStatus({ code: SpanStatusCode.ERROR });
-            span.setAttribute('polyrouter.dropped', drafts.length);
-            this.logger.warn(
-              `request-attempt write failed after ${attempt + 1} attempts; dropped ${drafts.length} row(s): ${String(err)}`,
-            );
-            return;
+        const resolved: { d: RequestAttemptDraft; row: RequestAttemptInsertInput }[] = [];
+        const failed: RequestAttemptDraft[] = [];
+        let lastErr: unknown = null;
+        for (const d of pending) {
+          try {
+            resolved.push({ d, row: await this.toAttemptRow(d) }); // per-op bounded price lookup
+          } catch (err) {
+            failed.push(d);
+            lastErr = err;
           }
-          await sleep(this.cfg.backoffMs * (attempt + 1));
         }
+        const retry: RequestAttemptDraft[] = [...failed];
+        if (resolved.length > 0) {
+          try {
+            await withTimeout(
+              this.db.requestAttempts.insertMany(
+                principal,
+                resolved.map((r) => r.row),
+              ),
+              this.cfg.opTimeoutMs,
+              'request-attempt insert',
+            );
+            for (const { d, row } of resolved) {
+              this.metrics.recordCost(d.providerName, d.pricing.externalModelId, row.cost ?? null);
+            }
+          } catch (err) {
+            // Nothing was emitted (the counters above never ran), so these rows are
+            // safe to retry as a whole.
+            lastErr = err;
+            retry.push(...resolved.map((r) => r.d));
+          }
+        }
+        if (retry.length === 0) return;
+        if (attempt >= this.cfg.maxRetries) {
+          this.dropped += retry.length;
+          this.metrics.logRowsDroppedBy(retry.length);
+          span.setStatus({ code: SpanStatusCode.ERROR });
+          span.setAttribute('polyrouter.dropped', retry.length);
+          this.logger.warn(
+            `request-attempt write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${String(lastErr)}`,
+          );
+          return;
+        }
+        pending = retry;
+        await sleep(this.cfg.backoffMs * (attempt + 1));
       }
     } finally {
       span.end();
@@ -950,6 +1012,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
         d.pricing.providerBaseUrl,
         d.pricing.providerKind,
         d.pricing.at,
+        d.pricing.billingMode,
       ),
       this.cfg.opTimeoutMs,
       'price lookup',

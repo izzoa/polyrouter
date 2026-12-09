@@ -430,6 +430,130 @@
           "#ffe9e5"
         ]
       },
+      "series-1": {
+        "role": "series",
+        "displayName": "Series Sky",
+        "canonical": "#1f8ed3",
+        "tonalRamp": [
+          "#000c1d",
+          "#002845",
+          "#004672",
+          "#0067a2",
+          "#2d8ac7",
+          "#6bacdf",
+          "#a0cff5",
+          "#d4f3ff"
+        ]
+      },
+      "series-2": {
+        "role": "series",
+        "displayName": "Series Violet",
+        "canonical": "#6c3c9a",
+        "tonalRamp": [
+          "#10051c",
+          "#2e1943",
+          "#4f306f",
+          "#73499e",
+          "#956bc3",
+          "#b494db",
+          "#d5bdf3",
+          "#f6e7ff"
+        ]
+      },
+      "series-3": {
+        "role": "series",
+        "displayName": "Series Pink",
+        "canonical": "#ca62a1",
+        "tonalRamp": [
+          "#190310",
+          "#3e112e",
+          "#68264f",
+          "#943b73",
+          "#ba5d95",
+          "#d589b5",
+          "#efb5d5",
+          "#ffe2f6"
+        ]
+      },
+      "series-other": {
+        "role": "series",
+        "displayName": "Series Other",
+        "canonical": "#616368",
+        "tonalRamp": [
+          "#0b0b0c",
+          "#242527",
+          "#414245",
+          "#5f6166",
+          "#808287",
+          "#a3a5a9",
+          "#c8c9cc",
+          "#eeeef0"
+        ]
+      },
+      "series-1-bg": {
+        "role": "series",
+        "displayName": "Series Sky Wash",
+        "canonical": "color-mix(in oklab, #1f8ed3 10%, #ffffff)",
+        "approxHex": "#ebf4fb",
+        "tonalRamp": [
+          "#0a0b0d",
+          "#222628",
+          "#3e4347",
+          "#5b6268",
+          "#7c8389",
+          "#a0a6ab",
+          "#c5cacd",
+          "#eceff1"
+        ]
+      },
+      "series-2-bg": {
+        "role": "series",
+        "displayName": "Series Violet Wash",
+        "canonical": "color-mix(in oklab, #6c3c9a 10%, #ffffff)",
+        "approxHex": "#efebf6",
+        "tonalRamp": [
+          "#0b0b0d",
+          "#262428",
+          "#434147",
+          "#635f68",
+          "#848089",
+          "#a6a3ab",
+          "#cac8cd",
+          "#efeef1"
+        ]
+      },
+      "series-3-bg": {
+        "role": "series",
+        "displayName": "Series Pink Wash",
+        "canonical": "color-mix(in oklab, #ca62a1 10%, #ffffff)",
+        "approxHex": "#fbeff5",
+        "tonalRamp": [
+          "#0d0a0c",
+          "#282426",
+          "#464043",
+          "#675e63",
+          "#897f84",
+          "#aaa2a6",
+          "#cdc7ca",
+          "#f1edef"
+        ]
+      },
+      "series-other-bg": {
+        "role": "series",
+        "displayName": "Series Other Wash",
+        "canonical": "color-mix(in oklab, #616368 10%, #ffffff)",
+        "approxHex": "#eeeeef",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#252525",
+          "#424242",
+          "#616162",
+          "#828283",
+          "#a5a5a5",
+          "#c9c9c9",
+          "#eeeeef"
+        ]
+      },
       "accent-bg-dark": {
         "role": "primary",
         "displayName": "Indigo Wash (dark)",
@@ -808,6 +932,130 @@
           "#feb5b1",
           "#fee9e7"
         ]
+      },
+      "series-1-dark": {
+        "role": "series",
+        "displayName": "Series Sky (dark)",
+        "canonical": "#20a5ee",
+        "tonalRamp": [
+          "#000d1e",
+          "#002847",
+          "#004775",
+          "#0068a6",
+          "#0f8bcb",
+          "#61aee2",
+          "#9ad1f8",
+          "#d1f4ff"
+        ]
+      },
+      "series-2-dark": {
+        "role": "series",
+        "displayName": "Series Violet (dark)",
+        "canonical": "#8656b7",
+        "tonalRamp": [
+          "#10051c",
+          "#2e1943",
+          "#4f306f",
+          "#73499f",
+          "#956bc3",
+          "#b494dc",
+          "#d5bdf3",
+          "#f6e7ff"
+        ]
+      },
+      "series-3-dark": {
+        "role": "series",
+        "displayName": "Series Pink (dark)",
+        "canonical": "#dc72b1",
+        "tonalRamp": [
+          "#190310",
+          "#3e112e",
+          "#68254f",
+          "#953b73",
+          "#ba5d95",
+          "#d589b4",
+          "#f0b5d5",
+          "#ffe2f6"
+        ]
+      },
+      "series-other-dark": {
+        "role": "series",
+        "displayName": "Series Other (dark)",
+        "canonical": "#727479",
+        "tonalRamp": [
+          "#0b0b0c",
+          "#242527",
+          "#414245",
+          "#5f6165",
+          "#808287",
+          "#a3a5a9",
+          "#c8c9cc",
+          "#eeeef0"
+        ]
+      },
+      "series-1-bg-dark": {
+        "role": "series",
+        "displayName": "Series Sky Wash (dark)",
+        "canonical": "color-mix(in oklab, #20a5ee 10%, #16171b)",
+        "approxHex": "#1b232d",
+        "tonalRamp": [
+          "#090b0e",
+          "#21252b",
+          "#3c434b",
+          "#5a626d",
+          "#7a838f",
+          "#9ea6af",
+          "#c4cad1",
+          "#ebeff3"
+        ]
+      },
+      "series-2-bg-dark": {
+        "role": "series",
+        "displayName": "Series Violet Wash (dark)",
+        "canonical": "color-mix(in oklab, #8656b7 10%, #16171b)",
+        "approxHex": "#201d29",
+        "tonalRamp": [
+          "#0b0b0e",
+          "#25242a",
+          "#43404a",
+          "#625f6c",
+          "#83808e",
+          "#a6a3ae",
+          "#cac8d0",
+          "#efedf3"
+        ]
+      },
+      "series-3-bg-dark": {
+        "role": "series",
+        "displayName": "Series Pink Wash (dark)",
+        "canonical": "color-mix(in oklab, #dc72b1 10%, #16171b)",
+        "approxHex": "#272028",
+        "tonalRamp": [
+          "#0c0a0d",
+          "#272428",
+          "#454046",
+          "#665e67",
+          "#877f88",
+          "#a9a2aa",
+          "#ccc7cd",
+          "#f0edf1"
+        ]
+      },
+      "series-other-bg-dark": {
+        "role": "series",
+        "displayName": "Series Other Wash (dark)",
+        "canonical": "color-mix(in oklab, #727479 10%, #16171b)",
+        "approxHex": "#1e1f23",
+        "tonalRamp": [
+          "#0b0b0c",
+          "#242527",
+          "#414245",
+          "#606165",
+          "#818287",
+          "#a4a5a9",
+          "#c8c9cc",
+          "#eeeef0"
+        ]
       }
     },
     "typographyMeta": {
@@ -1119,7 +1367,7 @@
       },
       {
         "name": "The Indigo Budget Rule",
-        "body": "Indigo is spent, not sprinkled. Each view gets: - **One indigo-filled control:** the primary action. Every other action is a neutral button, and switches are Ink. - **One indigo data series:** the view's focal measure. Examples: the Pipeline's bars, the Limits spend line, the request mix's two intensities, the Route Trace's lit branch. Every other series is Ink or Ink 3, told apart by dash pattern and direct labels. - **State marks without limit:** the focus ring, the focused input border and the caret; Deep Ink text and hover edges (links, selected labels, ghost and endpoint-chip hover); the Selected wash; and `accent-color` on a checked native checkbox or radio. These mark state, so they don't count against the budget. - **Identity:** the brand mark's lit route. It is the product's signature, not spend. A docked panel and the page beside it count as one view. Running dots, hover fills, icon chips and decorative accents are never indigo. A second accent hue breaks the board.",
+        "body": "Indigo is spent, not sprinkled. Each view gets: - **One indigo-filled control:** the primary action. Every other action is a neutral button, and switches are Ink. - **One indigo data series:** the view's focal measure. Examples: the Pipeline's bars, the Limits spend line, the request mix's two intensities, the Route Trace's lit branch. Every other series is Ink or Ink 3, told apart by dash pattern and direct labels. The one exception is a categorical chart (see Series): its series take the series tokens, are never indigo and are not the view's focal measure. - **State marks without limit:** the focus ring, the focused input border and the caret; Deep Ink text and hover edges (links, selected labels, ghost and endpoint-chip hover); the Selected wash; and `accent-color` on a checked native checkbox or radio. These mark state, so they don't count against the budget. - **Identity:** the brand mark's lit route. It is the product's signature, not spend. A docked panel and the page beside it count as one view. Running dots, hover fills, icon chips and decorative accents are never indigo. A second accent hue breaks the board.",
         "section": "colors"
       },
       {
@@ -1129,7 +1377,12 @@
       },
       {
         "name": "The No-Rainbow Rule",
-        "body": "Never give each card, series or category its own hue. Identity is carried by text. A categorical palette may arrive only through an explicit change to the `STYLESEED.md` lock (`+categorical`), not one surface at a time.",
+        "body": "Never give each card, row, tag, bar or category its own hue. Identity is carried by text. The one exception is a chart's data series, which may take the Series palette (`+categorical` in the `STYLESEED.md` lock), scoped to the series and their key swatches. Any other categorical palette arrives only through its own explicit change to the lock, not one surface at a time.",
+        "section": "colors"
+      },
+      {
+        "name": "The Series Rule",
+        "body": "A series colour names a slot, never a rank, and never carries identity alone. It colours a chart's data series and the swatch in that chart's text key, and nothing else: no row, tag, chip, icon, card, bar or status. A model keeps its slot for the session (a survivor keeps its slot across ranges and metrics, a newcomer takes the lowest free slot, and Other is always the neutral), and the key beside the chart names every series in text with its final value, so colour is never the only signal. A categorical chart spends no indigo and is never its view's focal measure.",
         "section": "colors"
       },
       {
@@ -1186,6 +1439,7 @@
     "dos": [
       "**Do** explain traffic with the Route Trace. When a surface answers \"where did this go, and why\", draw the route in the brand mark's grammar. Don't add another table.",
       "**Do** spend indigo by the Indigo Budget: one indigo-filled control and one indigo data series per view. Indigo text is `accent-deep`, never `--accent`.",
+      "**Do** colour a multi-series chart from the Series tokens and nowhere else, keep each model on its slot for the session, and name every series in a text key beside the chart.",
       "**Do** write color as tokens: `var(--accent)` and its `color-mix` derivations, never a hex in a component.",
       "**Do** give every figure slot its states from *Figures and their states*, in words: `· est.`, `unpriced`, `<$0.01`, `$0 · not billed`, `≤ $3.00`, `$1.50 over budget`.",
       "**Do** draw entry controls with Control Edge (3:1+), and show every state by a change in shape, border or weight, never by a tint alone.",
@@ -1196,7 +1450,7 @@
       "**Do** put any geometry that changes at a breakpoint in an `rs-*` class. Change `STYLESEED.md`, `styles.css` and the contract tests together, and remove the matching As-built delta row."
     ],
     "donts": [
-      "**Don't** build a rainbow dashboard: no hue per card, series or category, and no colored stripes or icons used only for identity. Identity is carried by text.",
+      "**Don't** build a rainbow dashboard: no hue per card, row, tag or category, no series colour outside a chart's data series and its key swatches, and no colored stripes or icons used only for identity. Identity is carried by text.",
       "**Don't** slide into enterprise grey sludge. That means heavy or doubled borders, Control Edge on surfaces that aren't controls, text below 11px, text lighter than Ink 3, and screens where every panel has equal weight.",
       "**Don't** use the hero-metric template (big number, small label, supporting stats, accent) as a row of identical cards. Use one Readout strip with one Display figure.",
       "**Don't** let a zero mean unknown, loading, failed, unavailable or absent. Don't pair a dash with a word (`— unpriced`), and don't print an estimate without `· est.`.",

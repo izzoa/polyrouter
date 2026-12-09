@@ -19,7 +19,7 @@ import { App } from './App';
 import type { BatchJobDto, BudgetDto } from './data/api';
 import { createAppStore, DOCK_QUERY, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
-import { FakeApiClient } from './test/fakeClient';
+import { FakeApiClient, sixModelBreakdown } from './test/fakeClient';
 import type { Page } from './types';
 
 const plots = vi.hoisted(() => [] as { options: uPlot.Options; root: HTMLElement }[]);
@@ -217,6 +217,34 @@ describe('every data series declares its role (task 7.3)', () => {
     try {
       expect(focalMeasures(h.host)).toEqual(['requests']);
       expect(roots(h.host).filter((r) => r.series === 'neutral').length).toBeGreaterThan(0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('Overview by model: no focal root, one categorical root spending no indigo, and the breakdown bars still neutral (add-model-stack-chart 4.6)', async () => {
+    const h = await mount(new FakeApiClient({ breakdown: sixModelBreakdown() }));
+    try {
+      h.store.setOverviewChartView('by-model');
+      await flush();
+      // The categorical chart is not the view's focal measure, so the Overview has none.
+      expect(focalMeasures(h.host)).toEqual([]);
+      expect(h.host.querySelectorAll('[data-series="focal"]')).toHaveLength(0);
+      const categorical = [...h.host.querySelectorAll<HTMLElement>('[data-series="categorical"]')];
+      expect(categorical.map((e) => e.dataset['measure'])).toEqual(['model-stack']);
+      // The Spend by model bars beside it stay neutral.
+      expect(roots(h.host).filter((r) => r.series === 'neutral').length).toBeGreaterThan(0);
+      // A canvas has no computed style: what the plot is told to draw is held here, and it
+      // names no accent (the four series tokens' fallbacks are pinned in Chart.series.test).
+      const onPage = plots.filter((p) => p.root.isConnected);
+      expect(onPage.length, 'the by-model plot was built').toBeGreaterThan(0);
+      for (const plot of onPage)
+        expect(JSON.stringify(plot.options.series)).not.toContain('#4f5dff');
+      // Back to requests: its one indigo series is the view's focal measure again.
+      h.store.setOverviewChartView('requests');
+      await flush();
+      expect(focalMeasures(h.host)).toEqual(['requests']);
+      expect(h.host.querySelectorAll('[data-series="categorical"]')).toHaveLength(0);
     } finally {
       h.dispose();
     }

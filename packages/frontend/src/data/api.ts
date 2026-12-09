@@ -6,6 +6,8 @@ import type {
   BridgeSummaryView,
   CacheWrite1hBasis,
   HarnessType,
+  ModelStackMetric,
+  ModelStackView,
   RouteLeg,
   RuleMatchType,
   TierBridgeCacheTtl,
@@ -17,6 +19,10 @@ import { validBudgetProgressIds, type BudgetProgressResponse } from '@polyrouter
 /** The bridge's operating-view contracts (add-bridge-dashboard): one definition for the server
  * that answers and the pages that draw. */
 export type { BridgeHeldView, BridgeRowFacts, BridgeSummaryView };
+
+/** The by-model timeseries (add-model-stack-chart D1): one definition for the server that answers
+ * and the Overview chart that draws, the bridge contracts' precedent above. */
+export type { ModelStackMetric, ModelStackView };
 
 /**
  * Typed `fetch` layer over the real backend (#18). Everything is same-origin in
@@ -1508,6 +1514,15 @@ export interface ApiClient {
   summary(range: AnalyticsRangeParams): Promise<AnalyticsSummary>;
   autoPerformance(range: AnalyticsRangeParams, bucket: TimeseriesBucket): Promise<AutoPerformance>;
   timeseries(range: AnalyticsRangeParams, bucket: TimeseriesBucket): Promise<TimeseriesPoint[]>;
+  /** add-model-stack-chart: the owner's top models for `metric` with per-bucket values, and one
+   * folded `Other` series. Per-bucket (never cumulative) and sparse; the chart cumulates. `limit`
+   * is the number of models drawn, at most the palette's three hue slots. */
+  timeseriesByModel(
+    range: AnalyticsRangeParams,
+    bucket: TimeseriesBucket,
+    metric: ModelStackMetric,
+    limit: number,
+  ): Promise<ModelStackView>;
   breakdown(
     dimension: BreakdownDimension,
     range: AnalyticsRangeParams,
@@ -1830,6 +1845,10 @@ export const realClient: ApiClient = {
   timeseries: (range, bucket) =>
     http<TimeseriesPoint[]>(
       `${API_BASE}/analytics/timeseries${queryString({ from: range.from, to: range.to, bucket })}`,
+    ),
+  timeseriesByModel: (range, bucket, metric, limit) =>
+    http<ModelStackView>(
+      `${API_BASE}/analytics/timeseries/by-model${queryString({ from: range.from, to: range.to, bucket, metric, limit })}`,
     ),
   breakdown: (dimension, range, limit, metric) =>
     http<BreakdownRow[]>(

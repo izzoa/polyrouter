@@ -200,6 +200,30 @@ for (const theme of ['light', 'dark'] as const) {
       expectOutside(await ringOf(page, seg), 'the selected range segment');
     });
 
+    test('the Chart view control: a selected segment, on the requests view and on the by-model view', async ({
+      page,
+    }) => {
+      // add-model-stack-chart. The control sits in the chart card's header; the pressed segment
+      // is a filled control like the range's, so its ring stands off it. After pressing `by
+      // model` the plot swaps and the header does not, so the same segment keeps its ring.
+      await open(page, '/browser-harness.html#/overview');
+      await setTheme(page, theme);
+      const group = page.getByRole('group', { name: 'Chart view' });
+      expectOutside(
+        await ringOf(page, group.locator('.rs-seg[aria-pressed="true"]')),
+        'the selected Chart view segment (requests)',
+      );
+      const by = group.getByRole('button', { name: 'by model' });
+      await by.click();
+      await page.waitForSelector('[data-testid="model-stack"]');
+      await expect(by).toHaveAttribute('aria-pressed', 'true');
+      expect(
+        await by.evaluate((el) => el === document.activeElement),
+        'the plot swap moved focus off the pressed segment',
+      ).toBe(true);
+      expectOutside(await ringOf(page, by), 'the selected Chart view segment (by model)');
+    });
+
     test('a request row, and a selected one, draw the ring inset', async ({ page }) => {
       await open(page, '/browser-harness.html#/requests');
       await setTheme(page, theme);

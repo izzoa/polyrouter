@@ -21,9 +21,11 @@ import { App } from './App';
 import { createAppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import {
+  breakdownWithModels,
   DEFAULT_AUTO_PERF,
   DEFAULT_CALIBRATION,
   FakeApiClient,
+  SIX_MODELS,
   UNRECORDED_HEALTH,
 } from './test/fakeClient';
 import { fakeBudgetProgress } from './test/budgetProgressFixture';
@@ -1214,6 +1216,26 @@ if (params.get('costs') === 'split') {
     nativeFamilySpend: 3.4567,
     unknownSpend: 12.3456,
     estimatedCount: 1234,
+  };
+}
+
+// By-model chart fixture (add-model-stack-chart task 4.7), opt-in via `?stack=long` so the default
+// harness stays byte-identical for every other suite. Six models (three drawn and three folded into
+// `Other`, so the key states the cut) and a rank-1 series named by 60 characters with NO break
+// opportunity: a hyphenated id wraps at its hyphens whatever the stylesheet says, so it could never
+// show that the key's `overflow-wrap: anywhere` is doing any work at 320px. Only the chart's read
+// carries the long name: the Spend by model card beside it keeps the fixture's short labels, so
+// what the suite measures is the key and not that card's own bars (which this change leaves be).
+const UNBROKEN_STACK_NAME = 'claude_sonnet_4_5_20250929_enterprise_long_context_preview_2';
+if (params.get('stack') === 'long') {
+  client.breakdownResult = breakdownWithModels(SIX_MODELS);
+  const read = client.timeseriesByModel.bind(client);
+  client.timeseriesByModel = async (...args) => {
+    const view = await read(...args);
+    return {
+      ...view,
+      series: view.series.map((s, i) => (i === 0 ? { ...s, label: UNBROKEN_STACK_NAME } : s)),
+    };
   };
 }
 

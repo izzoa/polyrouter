@@ -33,6 +33,7 @@ import type { CacheWrite1hBasis } from '../pricing-rules';
 import type { PriceMode, PriceSource } from './pricing/resolve';
 import type { BudgetProgressResponse } from '../budget-progress';
 import type { BridgeRowFacts, BridgeSummaryView } from '../bridge-insights';
+import type { ModelStackMetric, ModelStackView } from '../model-stack';
 
 /** Bounded owner-scoped snapshot; exposes no database or maintenance handle. */
 export interface BudgetProgressAccessor {
@@ -1343,6 +1344,20 @@ export interface AnalyticsAccessor {
      * the chosen metric but not on spend — see `AnalyticsMetric`. */
     metric: AnalyticsMetric,
   ): Promise<AnalyticsBreakdownRow[]>;
+  /** The by-model timeseries (add-model-stack-chart): the owner's top `limit` models by
+   * `metric` over the range, each with per-bucket values, and one folded series for every
+   * other model. Reads the `model` breakdown's two-ledger population and ranks it with the
+   * breakdown's own ranking, so a series' `total` equals that model's breakdown row and the
+   * totals plus `other` equal the summary. Points are per bucket (never cumulative) and sparse;
+   * a model with a zero total on the metric is never a series. Owner-scoped on both ledgers and
+   * on the label lookup; reads only recorded cost. */
+  modelStack(
+    principal: Principal,
+    range: AnalyticsRange,
+    bucket: AnalyticsBucket,
+    metric: ModelStackMetric,
+    limit: number,
+  ): Promise<ModelStackView>;
   listRequests(principal: Principal, query: AnalyticsRequestsQuery): Promise<AnalyticsRequestsPage>;
   autoPerformance(
     principal: Principal,

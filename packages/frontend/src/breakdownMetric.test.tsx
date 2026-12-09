@@ -263,8 +263,10 @@ describe('the Overview headline', () => {
       await flush();
       // Scoped to the panel: the page legitimately contains `$` in the Spend headline card,
       // so asserting on the whole host would fail for an unrelated reason.
+      // Found by its title, not its text: the Requests card's `by model` view option (a button
+      // that sits first in the page) would match a text lookup (add-model-stack-chart D4).
       const panel = [...h.host.querySelectorAll<HTMLElement>('.panel.card')].find((c) =>
-        /by model/i.test(c.textContent ?? ''),
+        /by model/i.test(c.querySelector('.section-title')?.textContent ?? ''),
       );
       expect(panel, 'no breakdown panel rendered').toBeDefined();
       expect(panel?.textContent).toContain('Tokens by model');

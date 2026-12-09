@@ -1,5 +1,5 @@
 import { Controller, Delete, Get, Header, Param, Query } from '@nestjs/common';
-import type { BridgeHeldView, BridgeSummaryView } from '@polyrouter/shared';
+import type { BridgeHeldView, BridgeSummaryView, ModelStackView } from '@polyrouter/shared';
 import type { InflightSnapshot, Principal } from '@polyrouter/shared/server';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { InflightRegistry } from '../inflight/inflight-registry';
@@ -7,6 +7,7 @@ import { AnalyticsService } from './analytics.service';
 import {
   AutoQueryDto,
   BreakdownQueryDto,
+  ModelStackQueryDto,
   RequestsQueryDto,
   SummaryQueryDto,
   TimeseriesQueryDto,
@@ -29,6 +30,17 @@ export class AnalyticsController {
   @Get('timeseries')
   timeseries(@CurrentPrincipal() principal: Principal, @Query() q: TimeseriesQueryDto) {
     return this.svc.timeseries(principal, q);
+  }
+
+  /** add-model-stack-chart: the owner's top models by spend or tokens, per bucket, with the rest
+   * folded into one series. Owner-scoped, read-only; a bad parameter is a 400 and a bad window a
+   * 422, both before any query. */
+  @Get('timeseries/by-model')
+  modelStack(
+    @CurrentPrincipal() principal: Principal,
+    @Query() q: ModelStackQueryDto,
+  ): Promise<ModelStackView> {
+    return this.svc.modelStack(principal, q);
   }
 
   @Get('auto')

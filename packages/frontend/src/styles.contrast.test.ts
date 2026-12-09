@@ -381,6 +381,278 @@ describe('theme token contrast floors', () => {
   });
 });
 
+/* ── The categorical series palette (add-model-stack-chart design D6; tasks 2.1 and 2.2) ──────
+ * Chart data series only: three hues and a neutral `Other`, each a stroke token with a 10%
+ * band tint. A tint is an opaque `color-mix` into the panel (the --accent-bg precedent), so the
+ * evaluator above resolves it against each theme's OWN panel and every ratio below is
+ * measured on the pixels a band really paints. An alpha colour is refused by the evaluator on
+ * purpose. 10% is the largest tint that keeps every stroke at 3:1 against every tint (12%
+ * gives 2.94), so the worst margin here is thin by design and a lighter panel or a heavier
+ * tint fails by name. */
+const SERIES_HUES = ['series-1', 'series-2', 'series-3'] as const;
+const SERIES_STROKES = [...SERIES_HUES, 'series-other'] as const;
+const SERIES_TINTS = SERIES_STROKES.map((name) => `${name}-bg`);
+const DARK_OVERRIDES = themeBlock("[data-theme='dark']");
+
+describe('the series palette is defined for both themes (design D6)', () => {
+  const HEX = /^#[0-9a-f]{6}$/i;
+  for (const name of SERIES_STROKES) {
+    it(`--${name} has its own light value in :root and its own dark value`, () => {
+      expect(LIGHT[name] ?? '', `:root declares --${name} as a hex`).toMatch(HEX);
+      expect(DARK_OVERRIDES[name] ?? '', `the dark block declares --${name} as a hex`).toMatch(HEX);
+      expect(DARK_OVERRIDES[name], `--${name} differs between the themes`).not.toBe(LIGHT[name]);
+    });
+    it(`--${name}-bg is a 10% mix of --${name} into the panel, evaluated per theme`, () => {
+      expect(LIGHT[`${name}-bg`], `:root declares --${name}-bg`).toBe(
+        `color-mix(in oklab, var(--${name}) 10%, var(--panel))`,
+      );
+      const tints: string[] = [];
+      for (const [themeName, vars] of Object.entries(THEMES)) {
+        const label = `${themeName} --${name}-bg`;
+        const tint = color(vars, `${name}-bg`, label);
+        expect(tint, `${label} is the 10% mix of its stroke into ${themeName}'s own panel`).toBe(
+          mixOklab(color(vars, name, label), 10, color(vars, 'panel', label)),
+        );
+        tints.push(tint);
+      }
+      expect(tints[0], `--${name}-bg resolves against each theme's panel`).not.toBe(tints[1]);
+    });
+  }
+  it('defines the four strokes and four tints and no other --series-* token', () => {
+    const inRoot = Object.keys(LIGHT).filter((n) => n.startsWith('series-'));
+    expect(inRoot.sort()).toEqual([...SERIES_STROKES, ...SERIES_TINTS].sort());
+    const inDark = Object.keys(DARK_OVERRIDES).filter((n) => n.startsWith('series-'));
+    expect(inDark.every((n) => (SERIES_STROKES as readonly string[]).includes(n))).toBe(true);
+  });
+});
+
+describe('each series stroke clears 3:1 on the panel and on every band tint (design D6, D7)', () => {
+  // The tightest pairs are a stroke on ANOTHER series' tint: light --series-1 on --series-2-bg
+  // (≈ 3.05:1) and dark --series-2 on --series-1-bg (≈ 3.04:1). Against its own tint every
+  // stroke reads at least 3.17:1.
+  floors(pairs(SERIES_STROKES, ['panel', ...SERIES_TINTS], 3));
+});
+
+/* ── Separation: OKLab ΔE ×100 and colour-vision simulation ───────────────────────────────
+ * The validator that chose these tokens lives outside the repo, so its two measures are
+ * ported here and proven by reproducing D6's table before any shipped token is judged. ΔE is
+ * the Euclidean distance in OKLab, ×100 (white to black is 100). Colour-vision deficiency is
+ * the Machado, Oliveira and Fernandes (2009) severity-1.0 matrix applied to LINEAR sRGB and
+ * clamped to the gamut. Tritan is not a floor: violet against `Other` is weak under it (4.8
+ * in dark), which is why the text key beside every chart always names its series. */
+type Vision = 'normal' | 'protan' | 'deutan';
+type Matrix3 = readonly [
+  readonly [number, number, number],
+  readonly [number, number, number],
+  readonly [number, number, number],
+];
+const MACHADO: Record<Exclude<Vision, 'normal'>, Matrix3> = {
+  protan: [
+    [0.152286, 1.052583, -0.204868],
+    [0.114503, 0.786281, 0.099216],
+    [-0.003882, -0.048116, 1.051998],
+  ],
+  deutan: [
+    [0.367322, 0.860646, -0.227968],
+    [0.280085, 0.672501, 0.047413],
+    [-0.01182, 0.04294, 0.968881],
+  ],
+};
+function seenAs(hex: string, vision: Vision): [number, number, number] {
+  const rgb = hexToRgb(hex);
+  if (vision === 'normal') return rgb;
+  const [r, g, b] = rgb.map(srgbToLinear) as [number, number, number];
+  const clamp = (v: number): number => Math.min(1, Math.max(0, v));
+  const [m0, m1, m2] = MACHADO[vision];
+  return [m0, m1, m2].map((row) => linearToSrgb(clamp(row[0] * r + row[1] * g + row[2] * b))) as [
+    number,
+    number,
+    number,
+  ];
+}
+function deltaE(aHex: string, bHex: string, vision: Vision = 'normal'): number {
+  const [l1, a1, b1] = rgbToOklab(seenAs(aHex, vision));
+  const [l2, a2, b2] = rgbToOklab(seenAs(bHex, vision));
+  return 100 * Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+const oklabChroma = (hex: string): number => {
+  const [, a, b] = rgbToOklab(hexToRgb(hex));
+  return Math.hypot(a, b);
+};
+
+describe('the ΔE and colour-vision port reproduces design D6’s measurements', () => {
+  // D6's table, as literals: the port is proven against the published numbers, never against
+  // the stylesheet it then judges. Each figure is the worst case over both themes.
+  const D6 = {
+    light: {
+      hues: ['#1f8ed3', '#6c3c9a', '#ca62a1'],
+      other: '#616368',
+      status: ['#3bb273', '#c8901a', '#e5484d'],
+    },
+    dark: {
+      hues: ['#20a5ee', '#8656b7', '#dc72b1'],
+      other: '#727479',
+      status: ['#46c482', '#e7b03c', '#f2555a'],
+    },
+  } as const;
+  const ACCENT = '#4f5dff';
+  const worst = (measure: (theme: (typeof D6)[keyof typeof D6]) => number[]): number =>
+    Math.min(...Object.values(D6).flatMap(measure));
+  const huePairs = (hues: readonly string[]): [string, string][] => [
+    [hues[0] as string, hues[1] as string],
+    [hues[0] as string, hues[2] as string],
+    [hues[1] as string, hues[2] as string],
+  ];
+  const near = (what: string, actual: number, want: number): void => {
+    expect(
+      Math.abs(actual - want),
+      `${what} measures ${actual.toFixed(2)}, D6 says ${want.toFixed(1)}`,
+    ).toBeLessThanOrEqual(0.1);
+  };
+
+  it('hue pairs: 17.7 in normal vision, 8.6 under protan and deutan', () => {
+    near(
+      'hue pairs, normal',
+      worst((t) => huePairs(t.hues).map(([a, b]) => deltaE(a, b))),
+      17.7,
+    );
+    near(
+      'hue pairs, protan and deutan',
+      worst((t) =>
+        huePairs(t.hues).flatMap(([a, b]) => [deltaE(a, b, 'protan'), deltaE(a, b, 'deutan')]),
+      ),
+      8.6,
+    );
+  });
+  it('Other against each hue: 14.5 in normal vision, 9.6 under protan and deutan', () => {
+    near(
+      'Other, normal',
+      worst((t) => t.hues.map((h) => deltaE(h, t.other))),
+      14.5,
+    );
+    near(
+      'Other, protan and deutan',
+      worst((t) =>
+        t.hues.flatMap((h) => [deltaE(h, t.other, 'protan'), deltaE(h, t.other, 'deutan')]),
+      ),
+      9.6,
+    );
+  });
+  it('each hue against each status colour: 12.0; against the accent: 13.7', () => {
+    near(
+      'status',
+      worst((t) => t.hues.flatMap((h) => t.status.map((s) => deltaE(h, s)))),
+      12.0,
+    );
+    near(
+      'accent',
+      worst((t) => t.hues.map((h) => deltaE(h, ACCENT))),
+      13.7,
+    );
+  });
+  it('agrees with the definitions it ports', () => {
+    expect(deltaE('#336699', '#336699')).toBe(0);
+    expect(deltaE('#000000', '#ffffff')).toBeCloseTo(100, 4);
+    // A neutral is a fixed point of the simulation: grey looks the same to every viewer.
+    const grey = deltaE('#888888', '#222222');
+    expect(deltaE('#888888', '#222222', 'protan')).toBeCloseTo(grey, 3);
+    expect(deltaE('#888888', '#222222', 'deutan')).toBeCloseTo(grey, 3);
+    // And red against green collapses, hardest under deutan, which is what it exists to show.
+    const redGreen = deltaE('#e5484d', '#3bb273');
+    expect(redGreen).toBeGreaterThan(30);
+    expect(deltaE('#e5484d', '#3bb273', 'protan')).toBeLessThan(redGreen * 0.7);
+    expect(deltaE('#e5484d', '#3bb273', 'deutan')).toBeLessThan(8);
+  });
+});
+
+describe('series colours stay apart from each other, the status colours and the accent', () => {
+  interface Gap {
+    a: string;
+    b: string;
+    floor: number;
+    vision: Vision;
+  }
+  /** One `it` per theme per gap; the title and the message name both tokens and the theme. */
+  function gaps(list: readonly Gap[]): void {
+    for (const [themeName, vars] of Object.entries(THEMES)) {
+      for (const { a, b, floor, vision } of list) {
+        const pair = `${named(a)}/${named(b)}`;
+        it(`${themeName}: ${named(a)} vs ${named(b)} ΔE ≥ ${String(floor)} (${vision} vision)`, () => {
+          const label = `${themeName} ${pair}`;
+          const d = deltaE(color(vars, a, label), color(vars, b, label), vision);
+          expect(
+            d,
+            `${label} = ${d.toFixed(1)} (${vision} vision), under the ${String(floor)} floor`,
+          ).toBeGreaterThanOrEqual(floor);
+        });
+      }
+    }
+  }
+  const HUE_PAIRS: [string, string][] = [
+    ['series-1', 'series-2'],
+    ['series-1', 'series-3'],
+    ['series-2', 'series-3'],
+  ];
+  // The status colours a series can sit beside: the three fills, their text variants and the
+  // destructive fill. The status WASHES are excluded on purpose: the pink tint is only 1.2
+  // (light) from --red-bg, so a series tint is never a status background (the use-site guard
+  // admits a tint only inside a chart) and a status element never shares a view with the chart's
+  // washes (design D6).
+  const STATUS = [
+    'green',
+    'amber',
+    'red',
+    'green-text',
+    'amber-text',
+    'red-text',
+    'red-fill',
+  ] as const;
+
+  describe('any two hues: ≥ 15 in normal vision, ≥ 8 under protan and deutan', () => {
+    gaps(
+      HUE_PAIRS.flatMap(([a, b]) => [
+        { a, b, floor: 15, vision: 'normal' as const },
+        { a, b, floor: 8, vision: 'protan' as const },
+        { a, b, floor: 8, vision: 'deutan' as const },
+      ]),
+    );
+  });
+  describe('Other against each hue: ≥ 14 in normal vision, ≥ 9 under protan and deutan', () => {
+    // Below the validator's 15 on purpose: a neutral cannot move without leaving grey, and the
+    // key's name and final value are Other's non-colour channel (design D6).
+    gaps(
+      SERIES_HUES.flatMap((hue) => [
+        { a: hue, b: 'series-other', floor: 14, vision: 'normal' as const },
+        { a: hue, b: 'series-other', floor: 9, vision: 'protan' as const },
+        { a: hue, b: 'series-other', floor: 9, vision: 'deutan' as const },
+      ]),
+    );
+  });
+  describe('each hue against each status colour: ≥ 11.5', () => {
+    // The measured minimum is 12.0 (pink against --red, in both themes). Toward hue 330 the
+    // pink moves away from red but fails violet under colour-vision deficiency (6.2).
+    gaps(
+      SERIES_HUES.flatMap((hue) =>
+        STATUS.map((status) => ({ a: hue, b: status, floor: 11.5, vision: 'normal' as const })),
+      ),
+    );
+  });
+  describe('each hue against the accent: ≥ 13', () => {
+    // Sky and violet sit about 30 degrees from indigo (13.7 at the closest, dark violet). That
+    // is acceptable ONLY because a categorical chart draws no indigo.
+    gaps(SERIES_HUES.map((hue) => ({ a: hue, b: 'accent', floor: 13, vision: 'normal' as const })));
+  });
+  for (const [themeName, vars] of Object.entries(THEMES)) {
+    it(`${themeName}: --series-other stays neutral (OKLab chroma ≤ 0.02)`, () => {
+      const label = `${themeName} --series-other`;
+      const c = oklabChroma(color(vars, 'series-other', label));
+      expect(c, `${label} has chroma ${c.toFixed(3)}, over the neutral limit`).toBeLessThanOrEqual(
+        0.02,
+      );
+    });
+  }
+});
+
 describe('the primary button draws its fills from the derivations, darkening in both themes', () => {
   // adopt-design-tokens-v2 D1. The token floors above only hold if the button actually uses
   // those tokens, so the rules are read too — a hover pointed back at --accent-deep (which
@@ -762,6 +1034,321 @@ describe('the lock states the Indigo Budget the accent guard enforces (STYLESEED
   it('names the two checks that hold it', () => {
     expect(rule).toContain('styles.contrast.test.ts');
     expect(rule).toContain('browser/indigoBudget.spec.ts');
+  });
+});
+
+describe('the lock admits the series palette as styles.css spends it (STYLESEED.md L8 and L122, DESIGN.md)', () => {
+  // add-model-stack-chart task 2.3 / design D6: STYLESEED.md, DESIGN.md and styles.css change
+  // together. The `Palette mode` line declares `+categorical`, scopes it, and names every
+  // --series-* token the stylesheet defines, in both directions, so a token added to or dropped
+  // from one side alone fails here naming it. The existing palette-line tests above keep
+  // pinning the substrings this change appended to rather than reworded.
+  const ROOT = join(SRC, '..', '..', '..');
+  const lock = readFileSync(join(ROOT, 'STYLESEED.md'), 'utf8').split('\n');
+  const palette = lock.find((line) => line.startsWith('- Palette mode:')) ?? '';
+  const focal = lock.find((line) => line.startsWith('- **One focal point per screen')) ?? '';
+  const design = readFileSync(join(ROOT, 'DESIGN.md'), 'utf8');
+  const colorsStart = design.indexOf('\n## Colors\n');
+  const colorsEnd = design.indexOf('\n## Typography\n');
+  const colors =
+    colorsStart < 0 || colorsEnd < colorsStart ? '' : design.slice(colorsStart, colorsEnd);
+  const defined = Object.keys(LIGHT)
+    .filter((name) => name.startsWith('series-'))
+    .map((name) => `--${name}`)
+    .sort();
+
+  it('the Palette mode line declares +categorical and scopes it to chart data series', () => {
+    expect(palette, 'STYLESEED.md lost its "- Palette mode:" line').not.toBe('');
+    expect(palette).toMatch(/single-accent \+categorical/);
+    expect(palette).toMatch(/scoped to chart data series and their key swatches/);
+    expect(palette).toMatch(/never the accent or a status hue/);
+  });
+  it('the Palette mode line names exactly the --series-* tokens :root defines, both ways', () => {
+    expect(defined, 'styles.css defines no --series-* tokens').toHaveLength(
+      SERIES_STROKES.length + SERIES_TINTS.length,
+    );
+    const locked = [...new Set(palette.match(/--series-[\w-]+/g) ?? [])].sort();
+    const missingFromLock = defined.filter((name) => !locked.includes(name));
+    const missingFromSheet = locked.filter((name) => !defined.includes(name));
+    expect(missingFromLock, 'defined in styles.css, absent from the lock').toEqual([]);
+    expect(missingFromSheet, 'named by the lock, absent from styles.css').toEqual([]);
+  });
+  it('the focal-point rule names the +categorical exception and keeps the Indigo Budget', () => {
+    expect(focal, 'STYLESEED.md lost its "One focal point per screen" rule').not.toBe('');
+    expect(focal).toContain('+categorical');
+    expect(focal).toMatch(/never indigo/);
+    expect(focal).toMatch(/Indigo Budget/);
+    expect(focal).toMatch(/one indigo-filled control/);
+    expect(focal).toMatch(/one indigo data series/);
+  });
+  it("DESIGN.md's Colors section names +categorical, the Series Rule and every token", () => {
+    expect(colors, 'DESIGN.md lost its "## Colors" section').not.toBe('');
+    expect(colors).toContain('+categorical');
+    expect(colors).toContain('**The Series Rule.**');
+    for (const name of [...SERIES_STROKES, ...SERIES_TINTS]) {
+      expect(colors, `DESIGN.md's Colors section does not name {colors.${name}}`).toContain(
+        `{colors.${name}}`,
+      );
+      expect(colors, `DESIGN.md's Colors section does not name {colors.${name}-dark}`).toContain(
+        `{colors.${name}-dark}`,
+      );
+    }
+  });
+});
+
+describe('DESIGN.md, its design.json sidecar and the kit conventions say what the lock says about series colour', () => {
+  // add-model-stack-chart design D10: the lock, the stylesheet and every document that restates
+  // them change together. The block above pins the lock and the DESIGN.md Colors section; this
+  // one pins the rest of what states the series scope or the series values, so a later edit that
+  // restores "never give each card, series or category its own hue", changes a token in one
+  // place, drops the Indigo Budget exception or loosens the Series Rule fails here naming the
+  // document and the sentence. Rule and Do/Don't text is held to the SAME phrases in DESIGN.md
+  // and in the sidecar generated from it, so neither can carry a scope the other lacks.
+  const ROOT = join(SRC, '..', '..', '..');
+  const norm = (text: string): string => text.replace(/\s+/g, ' ').trim();
+  const designMd = readFileSync(join(ROOT, 'DESIGN.md'), 'utf8');
+  interface Sidecar {
+    extensions: { colorMeta: Record<string, { canonical?: string }> };
+    narrative: { rules: { name: string; body: string }[]; dos: string[]; donts: string[] };
+  }
+  const sidecar = JSON.parse(
+    readFileSync(join(ROOT, '.impeccable', 'design.json'), 'utf8'),
+  ) as Sidecar;
+  const conventions = readFileSync(join(ROOT, '.design-sync', 'conventions.md'), 'utf8');
+
+  /** Every --series-* token as the stylesheet resolves it: the stroke as a hex, the wash as the
+   * 10% mix of that stroke into the theme's own panel, light under its bare name and dark under
+   * `-dark`. Derived from styles.css, never restated, so a document is judged against the sheet. */
+  const sheetSeriesTokens = (): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [suffix, themeName] of [
+      ['', 'light'],
+      ['-dark', 'dark'],
+    ] as const) {
+      const vars = THEMES[themeName];
+      const panel = color(vars, 'panel', `${themeName} --panel`);
+      for (const name of SERIES_STROKES) {
+        const stroke = color(vars, name, `${themeName} --${name}`);
+        out[`${name}${suffix}`] = stroke;
+        out[`${name}-bg${suffix}`] = `color-mix(in oklab, ${stroke} 10%, ${panel})`;
+      }
+    }
+    return out;
+  };
+
+  const designFrontMatter = /^---\n([\s\S]*?)\n---\n/.exec(designMd)?.[1] ?? '';
+  const designMdTokens = (): Record<string, string> => {
+    const out: Record<string, string> = {};
+    let inColors = false;
+    for (const line of designFrontMatter.split('\n')) {
+      if (/^\S/.test(line)) {
+        inColors = line === 'colors:';
+        continue;
+      }
+      const m = inColors ? /^ {2}(series-[\w-]+):\s*"([^"]*)"\s*$/.exec(line) : null;
+      if (m) out[m[1] as string] = (m[2] as string).toLowerCase();
+    }
+    return out;
+  };
+  const sidecarTokens = (): Record<string, string> =>
+    Object.fromEntries(
+      Object.entries(sidecar.extensions.colorMeta)
+        .filter(([name]) => name.startsWith('series-'))
+        .map(([name, meta]) => [name, (meta.canonical ?? '').toLowerCase()]),
+    );
+
+  it('DESIGN.md front matter carries every series token at the stylesheet’s value, and no other', () => {
+    expect(
+      Object.keys(designMdTokens()),
+      'DESIGN.md front matter lost its series tokens',
+    ).not.toEqual([]);
+    expect(designMdTokens()).toEqual(sheetSeriesTokens());
+  });
+  it('the design.json sidecar carries every series token at the stylesheet’s value, and no other', () => {
+    expect(Object.keys(sidecarTokens()), 'design.json lost its series tokens').not.toEqual([]);
+    expect(sidecarTokens()).toEqual(sheetSeriesTokens());
+  });
+
+  /** One accessor pair per document that restates the rules: a named rule's text, and a Do or
+   * Don't line found by its opening words. */
+  const mdRule = (name: string): string => {
+    const start = designMd.indexOf(`**${name}.**`);
+    if (start < 0) return '';
+    const end = designMd.indexOf('\n\n', start);
+    return norm(designMd.slice(start + name.length + 5, end < 0 ? undefined : end));
+  };
+  const mdLine = (opening: string): string =>
+    norm(
+      (designMd.split('\n').find((line) => line.startsWith(`- ${opening}`)) ?? '').replace(
+        /^- /,
+        '',
+      ),
+    );
+  const sidecarRule = (name: string): string =>
+    norm(sidecar.narrative.rules.find((rule) => rule.name === name)?.body ?? '');
+  const sidecarLine = (opening: string): string =>
+    norm(
+      [...sidecar.narrative.dos, ...sidecar.narrative.donts].find((l) => l.startsWith(opening)) ??
+        '',
+    );
+
+  const documents = [
+    { doc: 'DESIGN.md', rule: mdRule, line: mdLine },
+    { doc: '.impeccable/design.json', rule: sidecarRule, line: sidecarLine },
+  ] as const;
+  for (const { doc, rule, line } of documents) {
+    describe(`${doc} scopes series colour as the lock does`, () => {
+      it('The No-Rainbow Rule forbids a hue per card, row, tag, bar or category, and admits only a chart’s data series', () => {
+        const text = rule('The No-Rainbow Rule');
+        expect(text, `${doc} lost The No-Rainbow Rule`).not.toBe('');
+        // The prohibition is the first sentence. It must not list a series: that would forbid
+        // the palette outright, and the exception below would contradict it.
+        const prohibition = text.split('. ')[0] ?? '';
+        expect(prohibition).toMatch(
+          /^Never give each card, row, tag, bar or category its own hue$/,
+        );
+        expect(prohibition, 'the prohibition forbids a hue per series').not.toMatch(/series/i);
+        expect(text).toContain("The one exception is a chart's data series");
+        expect(text).toContain('`+categorical` in the `STYLESEED.md` lock');
+        expect(text).toContain('scoped to the series and their key swatches');
+        expect(text).toContain('only through its own explicit change to the lock');
+      });
+      it('The Series Rule keeps the palette to a chart’s series and key swatches, never the indigo budget', () => {
+        const text = rule('The Series Rule');
+        expect(text, `${doc} lost The Series Rule`).not.toBe('');
+        expect(text).toContain(
+          "colours a chart's data series and the swatch in that chart's text key, and nothing else",
+        );
+        expect(text).toContain('no row, tag, chip, icon, card, bar or status');
+        expect(text).toContain('so colour is never the only signal');
+        expect(text).toContain("spends no indigo and is never its view's focal measure");
+      });
+      it('The Indigo Budget Rule admits a categorical chart as its one exception, never indigo and never focal', () => {
+        const text = rule('The Indigo Budget Rule');
+        expect(text, `${doc} lost The Indigo Budget Rule`).not.toBe('');
+        expect(text).toContain(
+          "The one exception is a categorical chart (see Series): its series take the series tokens, are never indigo and are not the view's focal measure.",
+        );
+        expect(text).toContain('One indigo data series');
+      });
+      it('the rainbow Don’t and the series Do name the same scope', () => {
+        const dont = line("**Don't** build a rainbow dashboard");
+        expect(dont, `${doc} lost the rainbow Don't`).not.toBe('');
+        expect(dont).toContain('no hue per card, row, tag or category');
+        expect(dont).toContain(
+          "no series colour outside a chart's data series and its key swatches",
+        );
+        const doLine = line('**Do** colour a multi-series chart');
+        expect(doLine, `${doc} lost the series Do`).not.toBe('');
+        expect(doLine).toContain('from the Series tokens and nowhere else');
+        expect(doLine).toContain('name every series in a text key beside the chart');
+      });
+    });
+  }
+
+  describe('DESIGN.md states the series section and its measurements', () => {
+    const start = designMd.indexOf('\n### Series (categorical, chart data series only)\n');
+    const end = designMd.indexOf('\n### Contrast floors', start);
+    const section = start < 0 || end < start ? '' : norm(designMd.slice(start, end));
+
+    it('the Series section scopes the palette and says nothing else takes these colours', () => {
+      expect(section, 'DESIGN.md lost its "### Series" section').not.toBe('');
+      expect(section).toContain(
+        'declares it as `+categorical` and scopes it to chart data series and the swatches in their text key',
+      );
+      expect(section).toContain(
+        'It is not a second accent and not status: nothing else in the system takes these colours.',
+      );
+      expect(section).toContain('It is solid, never dashed');
+      expect(section).toContain('opaque, never alpha');
+      expect(section).toContain('A wash is never a status background.');
+    });
+    it('the separation paragraph quotes the floors the guards hold and the measured closest pairs', () => {
+      expect(section).toContain(
+        'any two hues differ by at least 15 in normal vision (17.7 at the closest) and by at least 8 under protan and deutan simulation (8.6)',
+      );
+      expect(section).toContain('Other differs from each hue by at least 14 and 9');
+      expect(section).toContain('held below chroma 0.02');
+      expect(section).toContain(
+        'Each hue differs by at least 11.5 from every status colour (12.0 at the closest, pink against Signal Red) and by at least 13 from the accent (13.7 at the closest, dark violet)',
+      );
+      expect(section).toContain('a categorical chart draws no indigo');
+    });
+    it('the contrast row states the stroke range on the panel and the wash floor the guard measures', () => {
+      const row = designMd.split('\n').find((l) => l.startsWith('| Series stroke on panel')) ?? '';
+      expect(row, 'DESIGN.md lost its series row in the contrast table').not.toBe('');
+      const cells = row.split('|').map((c) => c.trim());
+      const m =
+        /^(\d\.\d\d)–(\d\.\d\d) · ≥ (\d\.\d\d) \/ (\d\.\d\d)–(\d\.\d\d) · ≥ (\d\.\d\d)$/.exec(
+          cells[2] ?? '',
+        );
+      expect(
+        m,
+        `the series row's figures are not "lo–hi · ≥ floor / lo–hi · ≥ floor": "${cells[2] ?? ''}"`,
+      ).not.toBeNull();
+      expect(cells[3], 'the row names the 3:1 floor').toBe('3');
+      const stated = (m ?? []).slice(1).map(Number);
+      for (const [i, themeName] of (['light', 'dark'] as const).entries()) {
+        const vars = THEMES[themeName];
+        const panel = color(vars, 'panel', `${themeName} --panel`);
+        const onPanel = SERIES_STROKES.map((name) =>
+          ratio(color(vars, name, `${themeName} --${name}`), panel, `${themeName} --${name}`),
+        );
+        const onWash = SERIES_STROKES.flatMap((name) =>
+          SERIES_TINTS.map((tint) =>
+            ratio(
+              color(vars, name, `${themeName} --${name}`),
+              color(vars, tint, `${themeName} --${tint}`),
+              `${themeName} --${name}/--${tint}`,
+            ),
+          ),
+        );
+        const [lo, hi, floor] = stated.slice(i * 3, i * 3 + 3) as [number, number, number];
+        expect(lo, `${themeName}: lowest stroke on the panel`).toBe(
+          Number(Math.min(...onPanel).toFixed(2)),
+        );
+        expect(hi, `${themeName}: highest stroke on the panel`).toBe(
+          Number(Math.max(...onPanel).toFixed(2)),
+        );
+        // The stated floor is a promise, so it may sit under the measured minimum by rounding,
+        // never over it, and never so far under that it stops describing the palette.
+        const worst = Math.min(...onWash);
+        expect(
+          floor,
+          `${themeName}: the stated wash floor is above the measured ${worst.toFixed(3)}`,
+        ).toBeLessThanOrEqual(worst);
+        expect(
+          worst - floor,
+          `${themeName}: the stated wash floor no longer tracks ${worst.toFixed(3)}`,
+        ).toBeLessThan(0.02);
+      }
+    });
+  });
+
+  describe('the kit conventions state the series scope and name the same tokens', () => {
+    const lines = conventions.split('\n');
+    const seriesLine = lines.find((line) => line.startsWith('- Series (')) ?? '';
+    it('the Series line scopes the palette to a chart’s series and key swatches and never indigo', () => {
+      expect(seriesLine, 'conventions.md lost its "- Series (" line').not.toBe('');
+      expect(seriesLine).toContain(
+        "a chart's data series and their key swatches ONLY, never a row, tag, chip, icon, card, bar or status; never indigo",
+      );
+    });
+    it('the Series line names exactly the --series-* tokens :root defines, both ways', () => {
+      const named = [...new Set(seriesLine.match(/--series-[\w-]+/g) ?? [])].sort();
+      const defined = Object.keys(LIGHT)
+        .filter((name) => name.startsWith('series-'))
+        .map((name) => `--${name}`)
+        .sort();
+      expect(named).toEqual(defined);
+    });
+    it('the hard rules admit the series tokens as the one exception to greyscale', () => {
+      const rules = lines.find((line) => line.startsWith('Hard rules')) ?? '';
+      expect(rules, 'conventions.md lost its "Hard rules" paragraph').not.toBe('');
+      expect(rules).toContain(
+        "everything else is greyscale + semantic status, except a chart's data series, which may take the series tokens (`+categorical`)",
+      );
+    });
   });
 });
 
@@ -1462,6 +2049,273 @@ export function A(props: { s: string }) {
         'pages/A.tsx:11 "color:var(--amber);margin:0" — text takes the -text token',
         "pages/A.tsx:12 'var(--red)' — text takes the -text token",
       ]);
+    });
+  });
+});
+
+/* ── Series tokens are spent only on a chart's data series and its key swatches ──────────────
+ * dashboard-core "Chart data series may use a categorical palette" (add-model-stack-chart design
+ * D6, D10; tasks 3.2 and 3.4). A `--series-*` token (the three hues, the neutral `Other`, and
+ * their 10% band tints) colours a chart's DATA SERIES and the swatch in its text key, and nothing
+ * else: never a row, tag, chip, icon, card, bar or status. The token pairs cannot see WHICH rule
+ * or component uses one, so this guard reads the sites, in both forms a use can take:
+ *
+ * - `var(--series-…)` in the stylesheet or in a component string: allowed only where named
+ *   below, each by selector AND property, with an exact count, so a stale or a doubled site fails;
+ * - a bare `'--series-…'` name, the form a `cssVar` canvas read takes, read through the
+ *   TypeScript AST (a comment never counts): allowed only as one of Chart.tsx's eight reads
+ *   (four strokes and four tints), by file and callee, with an exact count.
+ *
+ * A custom property elsewhere would launder a token past the guard, so the only custom
+ * properties that may carry one are the four `:root` tint derivations. */
+const SERIES_VAR = /var\(\s*--series-/;
+const SERIES_SLOTS = ['1', '2', '3', 'other'] as const;
+
+interface SeriesRule {
+  why: string;
+  /** A selector, matched exactly. */
+  selector: string;
+  props: readonly string[];
+  /** The one token the rule may name: a swatch is its own slot's colour and no other's. */
+  value: string;
+  /** Exactly this many uses at this rule, so a stale or a doubled rule fails too. */
+  count: number;
+}
+/** The stylesheet rules that may name a series token (besides the `:root` tint derivations). */
+const SERIES_RULES: readonly SeriesRule[] = SERIES_SLOTS.map((slot): SeriesRule => ({
+  why: `the key's swatch for slot ${slot}: a decorative square beside a series name`,
+  selector: `.ms-swatch[data-slot='${slot}']`,
+  props: ['background'],
+  value: `var(--series-${slot})`,
+  count: 1,
+}));
+
+/** `--series-N-bg` is the 10% mix of ITS OWN stroke into the panel, and nothing else. */
+const tintDerivation = (slot: string): string =>
+  `color-mix(in oklab, var(--series-${slot}) 10%, var(--panel))`;
+
+/** Every stylesheet use of a series token that no rule allows, named by selector and
+ * declaration; and how many uses each allowed site had. */
+function stylesheetSeries(source: string): { offenders: string[]; counts: Map<string, number> } {
+  const offenders: string[] = [];
+  const counts = new Map<string, number>();
+  const bump = (key: string): void => {
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  };
+  for (const leaf of accentLeaves(source)) {
+    for (const m of leaf.body.matchAll(/(?:^|;)\s*([-\w]+)\s*:\s*([^;]+)/g)) {
+      const prop = (m[1] as string).trim();
+      const value = (m[2] as string).replace(/\s+/g, ' ').trim();
+      if (!SERIES_VAR.test(value)) continue;
+      const where = `${leaf.context ? `${leaf.context} ` : ''}${leaf.selector} { ${prop}: ${value} }`;
+      if (prop.startsWith('--')) {
+        const slot = SERIES_SLOTS.find((s) => prop === `--series-${s}-bg`);
+        if (
+          leaf.selector === ':root' &&
+          leaf.context === '' &&
+          slot &&
+          value === tintDerivation(slot)
+        )
+          bump(':root tints');
+        else
+          offenders.push(
+            `${where} — a custom property carries a series token only as its own :root tint derivation`,
+          );
+        continue;
+      }
+      const rule = SERIES_RULES.find(
+        (r) => r.selector === leaf.selector && r.props.includes(prop) && r.value === value,
+      );
+      if (rule && leaf.context === '') bump(rule.selector);
+      else offenders.push(`${where} — not a chart data series or key swatch rule`);
+    }
+  }
+  return { offenders, counts };
+}
+
+interface SeriesHit {
+  file: string;
+  line: number;
+  text: string;
+  /** `var` for `var(--series-…)` in a string; `name` for a bare `'--series-…'`. */
+  form: 'var' | 'name';
+  /** The callee, when the use is a call's argument. */
+  callee: string | null;
+}
+
+/** Every series-token use in one component, read from its AST. */
+function inlineSeriesHits(file: string, source: string): SeriesHit[] {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const hits: SeriesHit[] = [];
+  const visit = (node: ts.Node): void => {
+    const isText =
+      ts.isStringLiteralLike(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node) ||
+      ts.isJsxText(node);
+    if (isText) {
+      const raw = node.getText(sf);
+      // The cooked text, so a template's `--series-` head reads as a name, backtick or not.
+      const value = (node as ts.LiteralLikeNode).text;
+      const form: SeriesHit['form'] | null = SERIES_VAR.test(raw)
+        ? 'var'
+        : value.startsWith('--series-')
+          ? 'name'
+          : null;
+      if (form !== null) {
+        const call = ts.isCallExpression(node.parent) ? node.parent : null;
+        hits.push({
+          file,
+          line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+          text: raw,
+          form,
+          callee: call ? call.expression.getText(sf) : null,
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return hits;
+}
+
+interface SeriesSite {
+  why: string;
+  file: string;
+  count: number;
+  holds: (hit: SeriesHit) => boolean;
+}
+const SERIES_SITES: readonly SeriesSite[] = [
+  {
+    why: "Chart.tsx's stack mode: each slot's stroke and band tint, read through cssVar",
+    file: 'components/Chart.tsx',
+    count: 8,
+    holds: (h) => h.form === 'name' && h.callee === 'cssVar',
+  },
+];
+
+/** Every inline use no site allows, by file and line; and every site whose count is off. */
+function inlineSeries(sources: readonly (readonly [string, string])[]): {
+  offenders: string[];
+  stale: string[];
+} {
+  const offenders: string[] = [];
+  const found = new Map<SeriesSite, number>();
+  for (const [file, src] of sources) {
+    for (const h of inlineSeriesHits(file, src)) {
+      const site = SERIES_SITES.find((s) => s.file === file && s.holds(h));
+      if (site) found.set(site, (found.get(site) ?? 0) + 1);
+      else
+        offenders.push(
+          `${file}:${String(h.line)} ${h.text} — not a chart data series or key swatch site`,
+        );
+    }
+  }
+  const stale = SERIES_SITES.filter((s) => (found.get(s) ?? 0) !== s.count).map(
+    (s) =>
+      `${s.file} (${s.why}) expects ${String(s.count)} uses, found ${String(found.get(s) ?? 0)}`,
+  );
+  return { offenders, stale };
+}
+
+describe('series tokens are spent only on chart data series and their key swatches (tasks 3.2, 3.4)', () => {
+  it('every stylesheet use of a series token is an allowlisted rule, with its exact count', () => {
+    const { offenders, counts } = stylesheetSeries(css);
+    expect(offenders, offenders.join('\n')).toEqual([]);
+    // The four band tints derive from their own stroke in :root, once each.
+    expect(counts.get(':root tints'), 'the :root tint derivations').toBe(SERIES_SLOTS.length);
+    for (const rule of SERIES_RULES)
+      expect(counts.get(rule.selector) ?? 0, `${rule.selector} (${rule.why})`).toBe(rule.count);
+  });
+
+  it('every inline use sits on an allowlisted site, and each site has its exact count', () => {
+    const sources = componentFiles(SRC).map(
+      (f) => [f.slice(SRC.length + 1), readFileSync(f, 'utf8')] as const,
+    );
+    expect(sources.length, 'the guard reads the components').toBeGreaterThan(30);
+    const { offenders, stale } = inlineSeries(sources);
+    expect(offenders, offenders.join('\n')).toEqual([]);
+    expect(stale, stale.join('\n')).toEqual([]);
+  });
+
+  describe('self-checks: the guard reads what it guards', () => {
+    it('names a stylesheet use outside the allowed rules, in a media query too, and any launder', () => {
+      const probe = `.row { color: var(--series-1); }
+        @media (max-width: 768px) { .chip { border-color: var(--series-2-bg); } }
+        .tag { --mine: var(--series-3); }
+        :root { --series-1-bg: color-mix(in oklab, var(--series-1) 10%, var(--panel)); }
+        :root { --series-2-bg: color-mix(in oklab, var(--series-1) 10%, var(--panel)); }
+        [data-theme='dark'] { --series-3-bg: color-mix(in oklab, var(--series-3) 10%, var(--panel)); }`;
+      const { offenders, counts } = stylesheetSeries(probe);
+      expect(offenders).toEqual([
+        '.row { color: var(--series-1) } — not a chart data series or key swatch rule',
+        '@media (max-width: 768px) .chip { border-color: var(--series-2-bg) } — not a chart data series or key swatch rule',
+        '.tag { --mine: var(--series-3) } — a custom property carries a series token only as its own :root tint derivation',
+        ':root { --series-2-bg: color-mix(in oklab, var(--series-1) 10%, var(--panel)) } — a custom property carries a series token only as its own :root tint derivation',
+        "[data-theme='dark'] { --series-3-bg: color-mix(in oklab, var(--series-3) 10%, var(--panel)) } — a custom property carries a series token only as its own :root tint derivation",
+      ]);
+      expect(counts.get(':root tints')).toBe(1);
+    });
+
+    it('admits each key swatch rule by selector, property and its own slot token, and only that', () => {
+      const probe = `.ms-swatch[data-slot='1'] { background: var(--series-1); }
+        @media (max-width: 768px) { .ms-swatch[data-slot='2'] { background: var(--series-2); } }
+        .ms-swatch[data-slot='3'] { border-color: var(--series-3); }
+        .ms-swatch[data-slot='other'] { background: var(--series-1); }
+        .swatch[data-slot='1'] { background: var(--series-1); }`;
+      const { offenders, counts } = stylesheetSeries(probe);
+      expect(counts.get(".ms-swatch[data-slot='1']")).toBe(1);
+      expect(offenders).toEqual([
+        "@media (max-width: 768px) .ms-swatch[data-slot='2'] { background: var(--series-2) } — not a chart data series or key swatch rule",
+        ".ms-swatch[data-slot='3'] { border-color: var(--series-3) } — not a chart data series or key swatch rule",
+        ".ms-swatch[data-slot='other'] { background: var(--series-1) } — not a chart data series or key swatch rule",
+        ".swatch[data-slot='1'] { background: var(--series-1) } — not a chart data series or key swatch rule",
+      ]);
+    });
+
+    it('reads a cssVar name and a var() string, and names an unlisted file and line', () => {
+      const probe = `const a = cssVar('--series-1', '#000');
+const b = \`--series-\${slot}\`;
+const c = { color: 'var(--series-2)' };
+// cssVar('--series-1') in a comment is prose
+export const D = <span style="color:var(--series-3)" />;`;
+      const hits = inlineSeriesHits('components/Other.tsx', probe);
+      expect(hits.map((h) => [h.line, h.form, h.callee])).toEqual([
+        [1, 'name', 'cssVar'],
+        [2, 'name', null],
+        [3, 'var', null],
+        [5, 'var', null],
+      ]);
+      const { offenders, stale } = inlineSeries([['components/Other.tsx', probe]]);
+      const why = '— not a chart data series or key swatch site';
+      expect(offenders).toEqual([
+        `components/Other.tsx:1 '--series-1' ${why}`,
+        `components/Other.tsx:2 \`--series-\${ ${why}`,
+        `components/Other.tsx:3 'var(--series-2)' ${why}`,
+        `components/Other.tsx:5 "color:var(--series-3)" ${why}`,
+      ]);
+      expect(stale, 'a missing Chart.tsx is a stale site').toHaveLength(SERIES_SITES.length);
+    });
+
+    it('fails a read of a series token in a file no site lists, naming the file and line', () => {
+      const chart = readFileSync(join(SRC, 'components/Chart.tsx'), 'utf8');
+      const { offenders } = inlineSeries([
+        ['components/Chart.tsx', chart],
+        ['components/Stray.tsx', "export const s = cssVar('--series-1', '#1f8ed3');\n"],
+      ]);
+      expect(offenders).toEqual([
+        "components/Stray.tsx:1 '--series-1' — not a chart data series or key swatch site",
+      ]);
+    });
+
+    it('fails a doubled or a missing read in Chart.tsx by its count', () => {
+      const chart = readFileSync(join(SRC, 'components/Chart.tsx'), 'utf8');
+      const doubled = `${chart}\nexport const extra = cssVar('--series-2', '#6c3c9a');\n`;
+      expect(inlineSeries([['components/Chart.tsx', doubled]]).stale).toEqual([
+        "components/Chart.tsx (Chart.tsx's stack mode: each slot's stroke and band tint, read through cssVar) expects 8 uses, found 9",
+      ]);
+      expect(inlineSeries([['components/Chart.tsx', 'export {};']]).stale).toHaveLength(1);
     });
   });
 });

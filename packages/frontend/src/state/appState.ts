@@ -1,6 +1,7 @@
 import {
   connectionSnippet,
   isHarnessType,
+  MODEL_STACK_DEFAULT_LIMIT,
   type HarnessType,
   WORKLOAD_CLASSES,
   type WorkloadClass,
@@ -72,6 +73,7 @@ import {
   type UpdateTierInput,
   type ModelPricingInput,
   type KeyPresetDto,
+  type ModelStackView,
   type OauthPresetDto,
   type PlanUsageHistoryDto,
   type ProviderDto,
@@ -118,6 +120,7 @@ import {
   type BatchDisplayRow,
 } from '../data/batchBand';
 import { BRIDGE_SUMMARY_POLL_MS } from '../data/bridgeInsights';
+import { assignSlots, drawnKeys, type SlotMemory } from '../data/modelStack';
 import { effectiveRuleOrder } from '../data/bandTargets';
 import { basisToSend } from '../data/budgetForm';
 import { billingLabel } from '../data/providerBilling';
@@ -170,6 +173,9 @@ const REQUEST_PAGE_SIZE = 25;
  * which truncates out a high-volume agent on free or cached routes — the exact
  * row the strip exists to surface. */
 const AGENT_STRIP_LIMIT = 100;
+/** The Overview chart card's two views (add-model-stack-chart D4): the requests-over-time chart
+ * (the default, and what the card always drew) or cumulative usage by model. */
+export type OverviewChartView = 'requests' | 'by-model';
 /** Cost breakdown dimensions the dashboard renders (the tier dimension is unused). */
 type CostDimension = 'model' | 'provider' | 'agent';
 
@@ -549,6 +555,26 @@ export interface AppState {
    * selector would relabel dollar values under a "tokens" heading until the new response
    * landed. The panel renders only when this matches the current selection. */
   breakdownLoadedFor: { range: Range; metric: BreakdownMetric } | null;
+  /** Which view the Overview's chart card shows (add-model-stack-chart D4): the requests-over-time
+   * chart, or cumulative usage by model. A DISPLAY preference: it lasts the session, is never
+   * stored, and is kept across an account change. The by-model read below is made only while this
+   * is `by-model` AND the Overview is the open page (`modelStackShown`). */
+  overviewChartView: OverviewChartView;
+  /** The by-model read's last committed answer (add-model-stack-chart D5), or null before one.
+   * Per-bucket values; the chart cumulates them. Identity data: names are tenant data. */
+  modelStack: ModelStackView | null;
+  modelStackLoading: boolean;
+  modelStackError: string | null;
+  /** What the committed `modelStack` was read for. `range` and `metric` decide whether it may be
+   * drawn under the current selection (figures for another metric or range are labelled wrongly,
+   * so they are never shown, as `breakdownLoadedFor` does for the card); `from` and `to` are the
+   * window it was read over, which the chart uses as its x extent (never the clock at render). A
+   * poll moves `to` and nothing else, so it keeps the chart on screen. It is cleared, with the
+   * figures, when the view or the Overview is left, so a read made on return is a first load. */
+  modelStackLoadedFor: { range: Range; metric: BreakdownMetric; from: string; to: string } | null;
+  /** Which colour slot each drawn model holds, for the session (design D6). Memory, never
+   * persisted; cleared at an account change. */
+  modelStackSlots: SlotMemory;
   /** Overview's unfiltered first-6 — independent of the Requests page's window. */
   recentRequests: RequestRow[];
   recentRequestsLoading: boolean;
@@ -1228,6 +1254,12 @@ function initialState(): AppState {
     analyticsBreakdownError: null,
     breakdownMetric: 'spend',
     breakdownLoadedFor: null,
+    overviewChartView: 'requests',
+    modelStack: null,
+    modelStackLoading: false,
+    modelStackError: null,
+    modelStackLoadedFor: null,
+    modelStackSlots: [],
     recentRequests: [],
     recentRequestsLoading: false,
     recentRequestsError: null,
@@ -1367,6 +1399,11 @@ export interface AppStore {
   setRoutingSection: (section: RoutingSection) => void;
   /** Refetches; it does not re-sort. See `loadBreakdowns`. */
   setBreakdownMetric: (metric: BreakdownMetric) => void;
+  /** The Overview chart card's view (add-model-stack-chart D4, D5). Selecting `by-model` reads the
+   * by-model slice for the current range and metric; pressing the pressed option reads nothing;
+   * selecting `requests` retires any read in flight and clears the slice's error and loading, so a
+   * failure cannot outlive the view it belonged to. */
+  setOverviewChartView: (view: OverviewChartView) => void;
   /** Auto-performance section (add-auto-performance-view): Routing-local range. */
   loadAutoPerf: () => Promise<void>;
   /** The failure state's Retry (redesign-auto-routing-pipeline): refetches for
@@ -2192,6 +2229,9 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     bump('summary');
     bump('series');
     bump('breakdown');
+    // The by-model figures are tenant data too (their model names), so a read begun as the previous
+    // account is retired here and cannot commit under the next one (add-model-stack-chart D5).
+    bump('modelStack');
     bump('agentStrip');
     setState(
       produce((s) => {
@@ -2233,6 +2273,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.analyticsBreakdown = { model: [], provider: [], agent: [] };
         s.analyticsBreakdownLoading = false;
         s.analyticsBreakdownError = null;
+        // The by-model slice and the colour slots each model held: one account's figures and
+        // names. `overviewChartView` is deliberately kept, a display preference like `reqFilter`.
+        s.modelStack = null;
+        s.modelStackLoading = false;
+        s.modelStackError = null;
+        s.modelStackLoadedFor = null;
+        s.modelStackSlots = [];
         s.recentRequestsLoading = false;
         s.recentRequestsLoaded = false;
         s.requestList = [];
@@ -2867,6 +2914,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     summary: 0,
     series: 0,
     breakdown: 0,
+    modelStack: 0,
     agentStrip: 0,
     recent: 0,
     requests: 0,
@@ -2963,8 +3011,12 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     /** Overview passes `spend` EXPLICITLY: it shares this slice with Costs and must stay
      * spend-only, rather than inheriting whatever the Costs panels last selected. */
     metric: BreakdownMetric = 'spend',
+    /** The window to read, when the caller already fixed one: the Overview's refresh and a metric
+     * flip read the card and the by-model chart over ONE window, so the figures that must
+     * reconcile were read over the same range (add-model-stack-chart D5). */
+    window?: { from: string; to: string },
   ): Promise<void> => {
-    const { from, to } = currentRange();
+    const { from, to } = window ?? currentRange();
     const range = { from, to };
     // Snapshot the axes BEFORE awaiting — a reply must be attributed to the selection it
     // was made under, not to whatever is selected when it lands.
@@ -2990,6 +3042,39 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     } finally {
       if (isCurrent('breakdown', token)) setState('analyticsBreakdownLoading', false);
     }
+  };
+
+  /** The by-model chart's data is read only while it is SHOWN: the Overview is the open page and
+   * `by model` is selected (add-model-stack-chart D5). Never from selection alone: the selection
+   * survives navigation, and `setBreakdownMetric` is also called from Costs. */
+  const modelStackShown = (): boolean =>
+    state.page === 'overview' && state.overviewChartView === 'by-model';
+
+  /** Read the by-model slice for the CURRENT range and metric over `window`, through the same
+   * generation-guarded runner as the other slices, so a reply overtaken by a newer read, or begun
+   * under the previous account, is discarded. The axes are snapshotted BEFORE awaiting: a reply is
+   * attributed to the selection it was made under, never to whatever is selected when it lands.
+   * The apply step commits the figures, the stamp and the colour slots together. */
+  const loadModelStack = (
+    window: { from: string; to: string },
+    bucket: 'hour' | 'day',
+  ): Promise<void> => {
+    const forKey = { range: state.range, metric: state.breakdownMetric, ...window };
+    return runSlice(
+      'modelStack',
+      (v) => setState('modelStackLoading', v),
+      (v) => setState('modelStackError', v),
+      () => client.timeseriesByModel(window, bucket, forKey.metric, MODEL_STACK_DEFAULT_LIMIT),
+      (view) =>
+        setState(
+          produce((s) => {
+            s.modelStack = view;
+            s.modelStackLoadedFor = forKey;
+            // A model that stays drawn keeps its slot, a newcomer takes the lowest free one.
+            s.modelStackSlots = assignSlots(s.modelStackSlots, drawnKeys(view));
+          }),
+        ),
+    );
   };
 
   // add-inflight-requests: the live-view fold state is closure-held; only the
@@ -3479,8 +3564,11 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       // Follows the shared metric rather than hardcoding spend: the Overview's panel now
       // offers the selector too, and requesting a metric the panel is not showing is what
       // made a flip on Costs briefly render the token top-N under a spend heading.
-      loadBreakdowns(['model'], state.breakdownMetric),
+      loadBreakdowns(['model'], state.breakdownMetric, range),
       loadRecentRequests(),
+      // Rides this fan-out only while shown (so it inherits the visibility gate, the single flight
+      // and the 15 s floor, and the default view issues none), over the SAME window as the card.
+      ...(modelStackShown() ? [loadModelStack(range, bucket)] : []),
     ]);
   };
 
@@ -3497,7 +3585,42 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
   const setBreakdownMetric = (metric: BreakdownMetric): void => {
     if (state.breakdownMetric === metric) return;
     setState('breakdownMetric', metric);
-    void loadBreakdowns(['model', 'provider', 'agent'], metric);
+    // One window for both reads, so the card and the chart that must reconcile were read over the
+    // same range. A flip made on Costs reads no by-model figures: it is not shown there.
+    const { from, to, bucket } = currentRange();
+    const window = { from, to };
+    void loadBreakdowns(['model', 'provider', 'agent'], metric, window);
+    if (modelStackShown()) void loadModelStack(window, bucket);
+  };
+
+  /** The by-model chart stops being shown, because its view was left or the Overview was.
+   * Retire any read in flight (its reply is discarded, not committed), clear the indicators so a
+   * failure never outlives its view and a loading flag is not latched, and withdraw the figures
+   * with the stamp that says what they were read for: the next read, made when it is shown again,
+   * is then a first load (the skeleton) and never a refresh of figures that were read for another
+   * window. Only a poll WITHIN the shown view keeps the chart (design D5). The colour slots are
+   * a session memory, not figures, and stay. */
+  const withdrawModelStack = (): void => {
+    bump('modelStack');
+    setState({
+      modelStack: null,
+      modelStackLoadedFor: null,
+      modelStackLoading: false,
+      modelStackError: null,
+    });
+  };
+
+  const setOverviewChartView = (view: OverviewChartView): void => {
+    if (state.overviewChartView === view) return;
+    setState('overviewChartView', view);
+    if (view === 'by-model') {
+      if (modelStackShown()) {
+        const { from, to, bucket } = currentRange();
+        void loadModelStack({ from, to }, bucket);
+      }
+      return;
+    }
+    withdrawModelStack();
   };
 
   // On `reset` FREEZE {from,to}+filter into `requestWindow` and fetch page 1; on
@@ -3631,6 +3754,9 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
    * another however the change arrived. */
   const setPage = (page: Page): void => {
     if (state.page !== page) progressLoader.cancel();
+    // Leaving the Overview ends the by-model chart's showing whether or not it is selected (the
+    // selection survives; the figures and any read in flight do not).
+    if (state.page === 'overview' && page !== 'overview') withdrawModelStack();
     // The inspector's retained record and its cached payload text go with the selection, in
     // the same write (add-docked-inspector D7; dashboard-analytics "Closing, navigating and an
     // account change clear the record").
@@ -4091,6 +4217,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     setRange: (range) => setState('range', range),
     setRoutingSection: (section) => setState('routingSection', section),
     setBreakdownMetric,
+    setOverviewChartView,
     loadAutoPerf,
     retryAutoPerf: () => {
       // Out of a failure, show Loading rather than the error: a cleared error over

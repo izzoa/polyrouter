@@ -260,3 +260,243 @@ describe('auto savings uncostable SQL (stop-pricing-subscriptions)', () => {
     ).toHaveLength(5);
   });
 });
+
+/**
+ * `breakdown`'s exact SQL for all four dimensions, pinned BEFORE it was refactored onto the
+ * shared two-ledger helpers (add-model-stack-chart D2, task 1.1). The by-model read shares the
+ * helper that builds these statements, so the refactor must be provably SQL-identical: this
+ * spec passes unchanged on the pre-refactor code and on the refactored code, and a different
+ * statement (a moved predicate, a dropped owner scope, a reordered select list, a changed
+ * group-by) fails it by name. Behaviour (ranking, labels, the two-ledger merge) is asserted
+ * against a real database in `test/analytics/analytics.e2e-spec.ts`.
+ */
+
+/** Every statement `breakdown` issues for one dimension, with its bound parameters, in order.
+ * An empty result keeps the label lookup out of the capture (it runs only for non-empty keys). */
+async function breakdownSql(
+  dimension: 'model' | 'provider' | 'agent' | 'tier',
+): Promise<{ text: string; params: unknown[] }[]> {
+  const captured: { text: string; params: unknown[] }[] = [];
+  const client = {
+    query: (
+      q: string | { text: string },
+      params?: unknown[],
+    ): Promise<{ rows: unknown[]; fields: unknown[] }> => {
+      captured.push({ text: typeof q === 'string' ? q : q.text, params: params ?? [] });
+      return Promise.resolve({ rows: [], fields: [] });
+    },
+  };
+  const db = drizzle(client as unknown as Pool);
+  const rows = await createAnalyticsAccessor(db).breakdown(
+    userPrincipal('owner-1'),
+    { from: new Date('2025-03-01T00:00:00.000Z'), to: new Date('2025-04-01T00:00:00.000Z') },
+    dimension,
+    10,
+    'spend',
+  );
+  expect(rows).toEqual([]);
+  return captured;
+}
+
+/** The select-list pieces, spelled once. `q` is the column qualifier drizzle emits: a bare
+ * column in a single-table statement, `"request_attempt".` in the agent join (where both
+ * tables carry the columns). The spend term keeps its `IS DISTINCT FROM` so a NULL kind is
+ * cash-like, and it is `round(coalesce(cost, 0) * 1000000)` per ROW (integer micro-dollars). */
+const SPEND = (table: 'request_log' | 'request_attempt', cost: string): string =>
+  `coalesce(sum(case when "${table}"."provider_kind" IS DISTINCT FROM 'subscription' then round(coalesce(${cost}, 0) * 1000000) else 0 end), 0)`;
+const TOKENS = (q: string): string =>
+  `coalesce(sum(${q}"input_tokens"), 0), coalesce(sum(${q}"output_tokens"), 0), ` +
+  `coalesce(sum(coalesce(${q}"cache_read_tokens", 0)), 0), coalesce(sum(coalesce(${q}"cache_write_tokens", 0)), 0)`;
+const ESTIMATED = (q: string): string =>
+  `coalesce(sum(case when ${q}"usage_estimated" then ${q}"input_tokens" + ${q}"output_tokens" + ` +
+  `coalesce(${q}"cache_read_tokens", 0) + coalesce(${q}"cache_write_tokens", 0) else 0 end), 0)`;
+
+/** The served-row statement for a key column: one group per key, the owner and the half-open
+ * `created_at` range in the WHERE, the request count beside the spend and the four tokens. */
+const logStatement = (keyCol: string): string =>
+  `select "${keyCol}", cast(count(*) as int), ${SPEND('request_log', '"cost"')}, ${TOKENS('')}, ${ESTIMATED('')} ` +
+  `from "request_log" where ("request_log"."owner_user_id" = $1 and "request_log"."created_at" >= $2 ` +
+  `and "request_log"."created_at" < $3) group by "request_log"."${keyCol}"`;
+
+/** The attempt-ledger statement for a key column: no request count (an attempt is a billable
+ * call, not a user request). */
+const attemptStatement = (keyCol: string): string =>
+  `select "${keyCol}", ${SPEND('request_attempt', '"cost"')}, ${TOKENS('')}, ${ESTIMATED('')} ` +
+  `from "request_attempt" where ("request_attempt"."owner_user_id" = $1 and ` +
+  `"request_attempt"."created_at" >= $2 and "request_attempt"."created_at" < $3) ` +
+  `group by "request_attempt"."${keyCol}"`;
+
+const RANGE_PARAMS = ['owner-1', '2025-03-01T00:00:00.000Z', '2025-04-01T00:00:00.000Z'];
+
+describe('analytics breakdown SQL, every dimension (add-model-stack-chart D2)', () => {
+  it.each([
+    ['model', 'model_id', 'model_id'],
+    ['provider', 'provider_id', 'provider_id'],
+    ['tier', 'tier_assigned', 'tier_key'],
+  ] as const)(
+    'reads the %s dimension from both ledgers, each owner- and range-scoped, grouped by its key',
+    async (dimension, logKey, attemptKey) => {
+      const q = await breakdownSql(dimension);
+      expect(q).toHaveLength(2);
+      expect(q[0]!.text).toBe(logStatement(logKey));
+      expect(q[0]!.params).toEqual(RANGE_PARAMS);
+      expect(q[1]!.text).toBe(attemptStatement(attemptKey));
+      expect(q[1]!.params).toEqual(RANGE_PARAMS);
+    },
+  );
+
+  it('reads the agent dimension from the log by agent_id and from the attempts through their parent', async () => {
+    const q = await breakdownSql('agent');
+    expect(q).toHaveLength(2);
+    expect(q[0]!.text).toBe(logStatement('agent_id'));
+    expect(q[0]!.params).toEqual(RANGE_PARAMS);
+    // The attempt ledger has no agent column: it joins to the parent log, BOTH sides owner-
+    // scoped (a second owner parameter), the attempt's OWN `created_at` bounding the range,
+    // and the key is the parent's agent.
+    const A = '"request_attempt".';
+    expect(q[1]!.text).toBe(
+      `select "request_log"."agent_id", ${SPEND('request_attempt', '"request_attempt"."cost"')}, ` +
+        `${TOKENS(A)}, ${ESTIMATED(A)} from "request_attempt" inner join "request_log" ` +
+        `on "request_attempt"."request_log_id" = "request_log"."id" ` +
+        `where ("request_attempt"."owner_user_id" = $1 and "request_log"."owner_user_id" = $2 ` +
+        `and "request_attempt"."created_at" >= $3 and "request_attempt"."created_at" < $4) ` +
+        `group by "request_log"."agent_id"`,
+    );
+    expect(q[1]!.params).toEqual(['owner-1', 'owner-1', RANGE_PARAMS[1], RANGE_PARAMS[2]]);
+  });
+
+  it('keeps the model dimension free of any join and any bucket expression', async () => {
+    const q = await breakdownSql('model');
+    for (const s of q) {
+      expect(s.text).not.toMatch(/ join /);
+      expect(s.text).not.toMatch(/date_trunc/);
+    }
+  });
+
+  it('adds no label lookup for an empty result, so a dimension costs exactly two statements', async () => {
+    for (const d of ['model', 'provider', 'agent', 'tier'] as const) {
+      expect(await breakdownSql(d)).toHaveLength(2);
+    }
+  });
+});
+
+/**
+ * The by-model timeseries' SQL (add-model-stack-chart D2, task 1.5): the `model` breakdown's two
+ * ledger statements with the UTC bucket added to the select and the group-by. Behaviour
+ * (reconciliation with the breakdown and the summary, tenancy, the bucket arithmetic) is asserted
+ * against a real database in `test/analytics/analytics.e2e-spec.ts`; this pins the SHAPE with no
+ * database: each ledger carries the ownership predicate and its own half-open `created_at`
+ * bounds, the bucket unit is a LITERAL (never a bound parameter), the group is key then bucket,
+ * and the model dimension joins nothing.
+ */
+
+type StackBucket = 'hour' | 'day' | 'week' | 'month';
+
+/** Every statement `modelStack` issues, in order. The served-ledger statement returns one row so
+ * the drawn key's label lookup runs (it is skipped for an empty answer). */
+async function modelStackSql(
+  bucket: StackBucket,
+  metric: 'spend' | 'tokens' = 'spend',
+): Promise<{ text: string; params: unknown[] }[]> {
+  const captured: { text: string; params: unknown[] }[] = [];
+  const client = {
+    query: (
+      q: string | { text: string },
+      params?: unknown[],
+    ): Promise<{ rows: unknown[]; fields: unknown[] }> => {
+      captured.push({ text: typeof q === 'string' ? q : q.text, params: params ?? [] });
+      // Columns: key, bucket, requests, spend micros, four token sums, estimated tokens.
+      const rows =
+        captured.length === 1
+          ? [['model-1', new Date('2025-03-10T00:00:00.000Z'), 1, 5_000_000, 10, 0, 0, 0, 0]]
+          : [];
+      return Promise.resolve({ rows, fields: [] });
+    },
+  };
+  const db = drizzle(client as unknown as Pool);
+  const view = await createAnalyticsAccessor(db).modelStack(
+    userPrincipal('owner-1'),
+    { from: new Date('2025-03-01T00:00:00.000Z'), to: new Date('2025-04-01T00:00:00.000Z') },
+    bucket,
+    metric,
+    3,
+  );
+  expect(view.series.map((s) => s.key)).toEqual(['model-1']);
+  return captured;
+}
+
+/** The bucket expression as drizzle renders it: unqualified in the select list, qualified in the
+ * group-by, the same expression either way. */
+const BUCKET_SELECT = (unit: StackBucket): string =>
+  `(date_trunc('${unit}', "created_at" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
+const BUCKET_GROUP = (table: string, unit: StackBucket): string =>
+  `(date_trunc('${unit}', "${table}"."created_at" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
+
+describe('analytics by-model timeseries SQL (add-model-stack-chart)', () => {
+  it.each(['hour', 'day', 'week', 'month'] as const)(
+    'reads both ledgers by model and %s bucket, owner- and range-scoped, grouped by key then bucket',
+    async (unit) => {
+      const q = await modelStackSql(unit);
+      // The two ledger statements, then the owner-scoped label lookup of the one drawn key.
+      expect(q).toHaveLength(3);
+      expect(q[0]!.text).toBe(
+        `select "model_id", ${BUCKET_SELECT(unit)}, cast(count(*) as int), ${SPEND('request_log', '"cost"')}, ` +
+          `${TOKENS('')}, ${ESTIMATED('')} from "request_log" where ("request_log"."owner_user_id" = $1 ` +
+          `and "request_log"."created_at" >= $2 and "request_log"."created_at" < $3) ` +
+          `group by "request_log"."model_id", ${BUCKET_GROUP('request_log', unit)}`,
+      );
+      expect(q[1]!.text).toBe(
+        `select "model_id", ${BUCKET_SELECT(unit)}, ${SPEND('request_attempt', '"cost"')}, ` +
+          `${TOKENS('')}, ${ESTIMATED('')} from "request_attempt" where ("request_attempt"."owner_user_id" = $1 ` +
+          `and "request_attempt"."created_at" >= $2 and "request_attempt"."created_at" < $3) ` +
+          `group by "request_attempt"."model_id", ${BUCKET_GROUP('request_attempt', unit)}`,
+      );
+      // The owner and the two bounds, and nothing else: the unit is spelled in the SQL, so it
+      // can never be a bound value and is never interpolated from input.
+      expect(q[0]!.params).toEqual(RANGE_PARAMS);
+      expect(q[1]!.params).toEqual(RANGE_PARAMS);
+    },
+  );
+
+  it('joins nothing for the model dimension: neither ledger statement touches another table', async () => {
+    const q = await modelStackSql('day');
+    for (const s of q.slice(0, 2)) {
+      expect(s.text).not.toMatch(/ join /);
+      expect(s.text.match(/ from "/g)).toHaveLength(1);
+    }
+  });
+
+  it('scopes the label lookup to the owner through its provider, and reads only the drawn keys', async () => {
+    const q = await modelStackSql('day');
+    expect(q[2]!.text).toBe(
+      `select "id", "external_model_id" from "model" where ("model"."id" in ($1) and ` +
+        `"model"."provider_id" in (select "id" from "provider" where "provider"."owner_user_id" = $2))`,
+    );
+    expect(q[2]!.params).toEqual(['model-1', 'owner-1']);
+  });
+
+  it('reads the same statements for either metric, so both rank over one population', async () => {
+    const spend = await modelStackSql('day', 'spend');
+    const tokens = await modelStackSql('day', 'tokens');
+    expect(tokens.map((s) => s.text)).toEqual(spend.map((s) => s.text));
+  });
+
+  it('issues no label lookup for an answer with nothing to draw', async () => {
+    const captured: string[] = [];
+    const client = {
+      query: (q: string | { text: string }): Promise<{ rows: unknown[]; fields: unknown[] }> => {
+        captured.push(typeof q === 'string' ? q : q.text);
+        return Promise.resolve({ rows: [], fields: [] });
+      },
+    };
+    const view = await createAnalyticsAccessor(drizzle(client as unknown as Pool)).modelStack(
+      userPrincipal('owner-1'),
+      { from: new Date('2025-03-01T00:00:00.000Z'), to: new Date('2025-04-01T00:00:00.000Z') },
+      'day',
+      'spend',
+      3,
+    );
+    expect(view).toEqual({ metric: 'spend', bucket: 'day', series: [], other: null });
+    expect(captured).toHaveLength(2);
+  });
+});

@@ -805,6 +805,133 @@ test.describe('the readout strip', () => {
   });
 });
 
+/** The Overview's chart card on its by-model view (add-model-stack-chart task 4.7; dashboard-
+ * analytics "The Overview chart card offers a by-model view beside requests"; dashboard-core "A
+ * multi-series chart names its series in text beside the colours"), on `?stack=long`: six models,
+ * the largest named by 60 characters with no break opportunity. Measured, once the read has
+ * landed and the plot is drawn: a card measured as a skeleton would pass for the wrong reason. */
+for (const vp of MATRIX) {
+  test.describe(`the by-model chart card @ ${vp.name}`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    async function openByModel(page: Page): Promise<void> {
+      await open(page, '#/overview', '?stack=long');
+      await page
+        .getByRole('group', { name: 'Chart view' })
+        .getByRole('button', { name: 'by model' })
+        .click();
+      await page.waitForSelector('[data-testid="model-stack"] canvas');
+      await page.waitForSelector('[data-testid="model-stack-key"] .ms-key-row');
+    }
+
+    test('does not scroll sideways, and a 60-character model name wraps inside its key', async ({
+      page,
+    }) => {
+      await openByModel(page);
+      const m = await page.evaluate(() => {
+        const key = document.querySelector('[data-testid="model-stack-key"]') as HTMLElement;
+        const names = [...key.querySelectorAll<HTMLElement>('.ms-name')];
+        const long = names.find((n) => (n.textContent ?? '').trim().length === 60) ?? null;
+        const k = key.getBoundingClientRect();
+        const l = long?.getBoundingClientRect() ?? null;
+        const lineHeight = long ? parseFloat(getComputedStyle(long).lineHeight) : NaN;
+        const values = [...key.querySelectorAll<HTMLElement>('.ms-value')].map(
+          (v) => v.getBoundingClientRect().right,
+        );
+        const pane = document.querySelector('[data-pane="content"]')!.getBoundingClientRect();
+        const escapes: string[] = [];
+        for (const el of document.querySelector('[data-pane="content"]')!.querySelectorAll('*')) {
+          const cs = getComputedStyle(el);
+          if (cs.position === 'fixed' || cs.position === 'absolute') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0) continue;
+          if (r.right > pane.right + 1)
+            escapes.push(`${el.tagName}.${el.className.toString().trim().split(/\s+/).join('.')}`);
+        }
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          rows: key.querySelectorAll('.ms-key-row').length,
+          found: long !== null,
+          keyRight: k.right,
+          nameRight: l?.right ?? null,
+          nameHeight: l?.height ?? null,
+          lineHeight,
+          valuesRight: Math.max(...values),
+          escapes: escapes.slice(0, 5),
+        };
+      });
+      // Not vacuous: all four series are named (three models and Other), and the long one is there.
+      expect(m.rows, 'the key lists three models and Other').toBe(4);
+      expect(m.found, 'the 60-character name is in the key').toBe(true);
+      expect(m.scrollWidth, `the page scrolls sideways at ${vp.name}`).toBeLessThanOrEqual(
+        m.clientWidth + 1,
+      );
+      expect(m.escapes, `content escaping its pane at ${vp.name}`).toEqual([]);
+      expect(m.nameRight!, 'the name stays inside its key').toBeLessThanOrEqual(m.keyRight + 1);
+      expect(m.valuesRight, 'every figure stays inside its key').toBeLessThanOrEqual(
+        m.keyRight + 1,
+      );
+      // Where the card cannot hold sixty Mono characters on a line the name WRAPS (it is never
+      // truncated): at a phone's width its box is taller than one line.
+      if (vp.width <= 390)
+        expect(
+          m.nameHeight! / m.lineHeight,
+          `the 60-character name did not wrap at ${vp.name}`,
+        ).toBeGreaterThan(1.5);
+    });
+
+    test('the header holds the control beside the title where it fits and below it where it does not', async ({
+      page,
+    }) => {
+      await openByModel(page);
+      const h = await page.evaluate(() => {
+        const t = document.getElementById('overview-chart-title')!.getBoundingClientRect();
+        const c = document
+          .querySelector('[role="group"][aria-label="Chart view"]')!
+          .getBoundingClientRect();
+        return {
+          titleBottom: t.bottom,
+          titleRight: t.right,
+          controlTop: c.top,
+          controlLeft: c.left,
+        };
+      });
+      if (vp.width <= 390) {
+        // The wrapping header row: the control drops beneath the title rather than shrinking it.
+        expect(
+          h.controlTop,
+          `the control did not wrap below the title at ${vp.name}`,
+        ).toBeGreaterThanOrEqual(h.titleBottom - 1);
+      }
+      if (vp.width >= 1025) {
+        expect(h.controlTop, `the control wrapped at ${vp.name}`).toBeLessThan(h.titleBottom);
+        expect(h.controlLeft, 'the control sits beside the title').toBeGreaterThanOrEqual(
+          h.titleRight - 1,
+        );
+      }
+    });
+
+    test('the card keeps its 16px padding in the by-model view', async ({ page }) => {
+      await openByModel(page);
+      const pad = await page.evaluate(() => {
+        const card = document.getElementById('overview-chart-title')!.closest('.panel.card')!;
+        const first = card.firstElementChild!;
+        const cr = card.getBoundingClientRect();
+        const fr = first.getBoundingClientRect();
+        const cs = getComputedStyle(card);
+        return { decl: cs.paddingTop, inline: fr.left - cr.left - 1, block: fr.top - cr.top - 1 };
+      });
+      // The same declaration the requests view carries (the existing probe pins 16px at 1440),
+      // and the first child sits exactly that far inside the border at every width.
+      const want = parseFloat(pad.decl);
+      expect(Math.abs(pad.inline - want), `inline padding ${String(pad.inline)}`).toBeLessThan(0.5);
+      expect(Math.abs(pad.block - want), `block padding ${String(pad.block)}`).toBeLessThan(0.5);
+      if (vp.width >= 1440) expect(want).toBe(16);
+    });
+  });
+}
+
 test.describe('non-admin at phone width', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 

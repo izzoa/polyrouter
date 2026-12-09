@@ -220,6 +220,8 @@ describe('page grids reflow', () => {
     'components/BridgeHeldBand.tsx',
     'components/BridgeWaitCard.tsx',
     'components/BridgeCostCard.tsx',
+    // add-model-stack-chart: the Overview's by-model chart and its key.
+    'components/ModelStackChart.tsx',
   ];
   const sources = PAGE_GRID_FILES.map((f) => [f, readFileSync(join(SRC, f), 'utf8')] as const);
 
@@ -315,6 +317,8 @@ describe('rows, gutters and fixed widths', () => {
       'components/BridgeWaitCard.tsx',
       'components/BridgeCostCard.tsx',
       'components/BridgeFigureState.tsx',
+      // add-model-stack-chart: its key must wrap a 60-character model name at 320px.
+      'components/ModelStackChart.tsx',
     ]) {
       const src = read(f);
       const offenders = (src.match(/(?<!max-)(?:min-)?width:\s*(\d{3,})px/g) ?? []).filter((m) => {

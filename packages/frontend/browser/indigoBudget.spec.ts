@@ -73,6 +73,19 @@ async function setTheme(page: Page, theme: 'light' | 'dark'): Promise<void> {
   await page.waitForTimeout(80);
 }
 
+/** The Overview's chart card on its by-model view, once the read has landed and the plot is
+ * drawn (add-model-stack-chart): a view audited as a skeleton would pass for the wrong reason. */
+async function openOverviewByModel(page: Page): Promise<void> {
+  await open(page, '/browser-harness.html#/overview');
+  await page
+    .getByRole('group', { name: 'Chart view' })
+    .getByRole('button', { name: 'by model' })
+    .click();
+  await page.waitForSelector('[data-testid="model-stack"] canvas');
+  await page.waitForSelector('[data-testid="model-stack-key"] .ms-key-row');
+  await page.mouse.move(0, 0);
+}
+
 interface Audit {
   accent: string;
   primaries: string[];
@@ -185,6 +198,10 @@ async function* views(page: Page): AsyncGenerator<string> {
     if (url.startsWith('?usage=1')) await page.waitForSelector('figure[data-usage-graph] canvas');
     yield name;
   }
+  // add-model-stack-chart: the Overview on its by-model view, where the chart is categorical and is
+  // not the view's focal measure.
+  await openOverviewByModel(page);
+  yield 'overview (by model)';
   await open(page, '/browser-harness.html?chain=1#/routing');
   await store(page, 'setRoutingSection', 'tiers');
   yield 'routing / Tiers & headers';
@@ -254,7 +271,7 @@ for (const theme of ['light', 'dark'] as const) {
         for (const m of a.measures) measures.add(m);
         seen += 1;
       }
-      expect(seen).toBeGreaterThanOrEqual(19);
+      expect(seen).toBeGreaterThanOrEqual(20);
       // Not vacuous: every focal measure D11 names was actually counted somewhere.
       expect([...measures].sort()).toEqual([
         'batch-progress',
@@ -263,6 +280,65 @@ for (const theme of ['light', 'dark'] as const) {
         'request-mix',
         'requests',
       ]);
+    });
+
+    test('the by-model Overview has no focal measure, one categorical root, and no node computing the raw accent', async ({
+      page,
+    }) => {
+      // add-model-stack-chart (dashboard-core "A categorical chart spends no indigo"). A canvas
+      // cannot be read, so the plot's own colours are pinned by `Chart.series.test.tsx`; what the
+      // DOM can show is counted here, over the whole view and over the chart's card in particular.
+      await openOverviewByModel(page);
+      await setTheme(page, theme);
+      await page.mouse.move(0, 0);
+      const a = await audit(page, null);
+      expectWithinBudget(a, 'overview (by model)');
+      expect.soft(a.measures, 'the by-model view has no focal measure').toEqual([]);
+      expect(await page.locator('[data-series="focal"]').count(), 'focal roots').toBe(0);
+      expect(await page.locator('[data-series="categorical"]').count(), 'categorical roots').toBe(
+        1,
+      );
+      await expect(page.locator('[data-series="categorical"]')).toHaveAttribute(
+        'data-measure',
+        'model-stack',
+      );
+      // The chart's own card, read on its own: nothing in it computes the raw accent (the
+      // audit above exempts only focal roots, the primary, the brand mark and a focused edge).
+      const card = await page.evaluate(() => {
+        const probe = document.createElement('span');
+        probe.style.color = 'var(--accent)';
+        document.body.append(probe);
+        const accent = getComputedStyle(probe).color;
+        probe.remove();
+        const root = document
+          .getElementById('overview-chart-title')
+          ?.closest('.panel.card') as HTMLElement | null;
+        if (!root) return null;
+        const hits: string[] = [];
+        let read = 0;
+        for (const el of [root, ...root.querySelectorAll('*')]) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          read += 1;
+          const cs = getComputedStyle(el);
+          if (cs.color === accent || cs.backgroundColor === accent)
+            hits.push(`${el.tagName.toLowerCase()}.${el.getAttribute('class') ?? ''}`);
+          if (el instanceof SVGElement && (cs.fill === accent || cs.stroke === accent))
+            hits.push(el.tagName.toLowerCase());
+        }
+        return { hits, read };
+      });
+      expect(card, 'the chart card is on screen').not.toBeNull();
+      expect(card?.read, 'the card was read').toBeGreaterThan(5);
+      expect(card?.hits, 'a node in the by-model card computes the raw accent').toEqual([]);
+
+      // Back on requests: its one indigo series is the view's focal measure again.
+      await page
+        .getByRole('group', { name: 'Chart view' })
+        .getByRole('button', { name: 'requests' })
+        .click();
+      await page.waitForSelector('[data-series="focal"][data-measure="requests"]');
+      expect(await page.locator('[data-series="categorical"]').count()).toBe(0);
     });
 
     test('the bridge terms dialog and a bridged job’s cancel confirmations, counted in their own boxes', async ({

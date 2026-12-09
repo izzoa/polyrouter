@@ -65,6 +65,26 @@
      surface separation at 1.13–1.20:1 and cannot carry it. styles.contrast.test.ts pins
      it on bg / panel / chip / hover, where the chip margin is thin (3.01 / 3.04:1). */
   --border-control: #898b92;
+  /* Series colours (add-model-stack-chart D6; STYLESEED.md `+categorical`): three hues and a
+     neutral `Other`, for a chart's DATA SERIES and its key swatches only: never a row, tag,
+     chip, icon, card, bar or status, and never the accent or a status hue. A guard in
+     styles.contrast.test.ts fails any other use. Each stroke clears 3:1 on the panel and on
+     every tint in both themes, and the hues stay ≥ 15 apart (≥ 8 under protan/deutan) and
+     ≥ 13 from the accent there; sky and violet sit about 30 degrees from indigo, which is
+     acceptable only because a categorical chart draws no indigo. A model keeps its slot for
+     the session, so these name a slot, never a rank. The dark values are in the dark block. */
+  --series-1: #1f8ed3;
+  --series-2: #6c3c9a;
+  --series-3: #ca62a1;
+  --series-other: #616368;
+  /* The band under a boundary: an OPAQUE 10% tint, declared once like --accent-bg so each theme
+     resolves it against its own panel (an alpha colour is refused by the contrast evaluator).
+     10% is the largest tint that keeps every stroke ≥ 3:1 against every tint; 12% gives 2.94.
+     A tint is a chart band and nothing else: it is never a status background. */
+  --series-1-bg: color-mix(in oklab, var(--series-1) 10%, var(--panel));
+  --series-2-bg: color-mix(in oklab, var(--series-2) 10%, var(--panel));
+  --series-3-bg: color-mix(in oklab, var(--series-3) 10%, var(--panel));
+  --series-other-bg: color-mix(in oklab, var(--series-other) 10%, var(--panel));
   /* Flat-borders lock (STYLESEED.md): shadows are whispers ≤ 8% alpha, themed OFF in dark. */
   --shadow: 0 1px 3px rgba(20, 20, 25, 0.05);
   --shadow-pop: 0 18px 50px rgba(10, 10, 14, 0.08);
@@ -95,6 +115,12 @@
   --text3: #898b93;
   --faint: #4e5058;
   --border-control: #6b6d76;
+  /* The four series strokes, lighter than their light values so each clears 3:1 on the dark
+     panel; the tints derive from this block's own panel (see :root). */
+  --series-1: #20a5ee;
+  --series-2: #8656b7;
+  --series-3: #dc72b1;
+  --series-other: #727479;
   --green: #46c482;
   /* Dark mode already clears 4.5:1 (8.1:1 on --panel), so text matches the fill. */
   --green-text: #46c482;
@@ -1044,7 +1070,9 @@ button:disabled[aria-busy='true'] {
    sibling BLOCK, deliberately not part of `.req-row`'s grid — so it adds no
    track at any width and needs no change to the column template or the
    container-query stack breakpoint. Greyscale only: the palette is
-   single-accent, and identity is carried by the text, never by a hue.
+   single-accent, and identity is carried by the text, never by a hue. (`+categorical` is
+   scoped to a chart's data series and their key swatches, STYLESEED.md; a table row is not
+   one.)
 
    An Overline label above a Soft Hairline, never a filled band (dashboard-core "Record tables
    share one row, head and group-boundary treatment"; DESIGN.md The Hairline Rule;
@@ -1130,6 +1158,69 @@ button:disabled[aria-busy='true'] {
 .bar-fill {
   height: 100%;
   border-radius: 4px;
+}
+
+/* The by-model chart's figure and its text key (add-model-stack-chart design D7, D8). The key
+   names every series beside its swatch, in rank order with `Other` last, so colour is never the
+   only signal. The swatch is the one place a series token colours anything outside the plot: a
+   decorative square, one rule per slot, and nothing else may take a series token (the use-site
+   guard in styles.contrast.test.ts). A name wraps, never truncates, so a long Mono model id holds
+   at 320px; a figure stays whole. */
+.ms-figure {
+  margin: 0;
+  min-width: 0;
+}
+.ms-plot {
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.ms-caption {
+  margin: 12px 0;
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
+.ms-key {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ms-key-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.ms-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text2);
+  overflow-wrap: anywhere;
+}
+.ms-value {
+  flex: none;
+  color: var(--text);
+}
+.ms-swatch {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+.ms-swatch[data-slot='1'] {
+  background: var(--series-1);
+}
+.ms-swatch[data-slot='2'] {
+  background: var(--series-2);
+}
+.ms-swatch[data-slot='3'] {
+  background: var(--series-3);
+}
+.ms-swatch[data-slot='other'] {
+  background: var(--series-other);
 }
 
 /* The switch (adopt-design-tokens-v2 D3). One size pair, held here rather than inline so

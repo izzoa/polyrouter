@@ -20,6 +20,7 @@ import {
   type Principal,
   type RequestLogRow,
 } from '@polyrouter/shared/server';
+import type { ModelStackView } from '@polyrouter/shared';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { CalibrationMembership } from '@polyrouter/shared/server';
 import type { Db } from './database.internal';
@@ -37,6 +38,13 @@ import {
 import { computeCalibrationEvidence } from './calibration-evidence';
 import { computeSignalQuality } from './signal-quality';
 import { buildWorkloadMix } from './workload-mix';
+import {
+  foldModelStack,
+  mergeCells,
+  rankDimension,
+  type BucketedCell,
+  type DimCell,
+} from './model-stack';
 
 function intCount(filter?: SQL): SQL<number> {
   return filter
@@ -61,6 +69,41 @@ function bucketExpr(col: AnyPgColumn, bucket: AnalyticsBucket): SQL<Date> {
       return sql<Date>`(date_trunc('day', ${col} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
   }
 }
+
+/** The four recorded token components for a ledger.
+ *
+ * Reported as components, never collapsed: `input_tokens` is recorded as *uncached*
+ * input (the adapters subtract cached tokens out — `translate/usage.ts`), so a single
+ * total that dropped cache would under-report a cached workload while looking exact.
+ * Null cache coalesces to zero, matching how the summary has always aggregated it. */
+const tokenSums = (t: typeof requestLogs | typeof requestAttempts) => ({
+  inputTokens: sql<number>`coalesce(sum(${t.inputTokens}), 0)`,
+  outputTokens: sql<number>`coalesce(sum(${t.outputTokens}), 0)`,
+  cacheReadTokens: sql<number>`coalesce(sum(coalesce(${t.cacheReadTokens}, 0)), 0)`,
+  cacheWriteTokens: sql<number>`coalesce(sum(coalesce(${t.cacheWriteTokens}, 0)), 0)`,
+});
+
+/** Tokens from rows whose usage was ESTIMATED. A component of the totals, never
+ * subtracted from them — excluding estimated rows would understate real work and make a
+ * ranking depend on how completely each provider reports usage. */
+const estimatedTokenSum = (t: typeof requestLogs | typeof requestAttempts) =>
+  sql<number>`coalesce(sum(case when ${t.usageEstimated} then ${t.inputTokens} + ${t.outputTokens} + coalesce(${t.cacheReadTokens}, 0) + coalesce(${t.cacheWriteTokens}, 0) else 0 end), 0)`;
+
+const addTokens = (
+  a: AnalyticsTokens,
+  b: Partial<AnalyticsTokens> | undefined,
+): AnalyticsTokens => ({
+  inputTokens: a.inputTokens + Number(b?.inputTokens ?? 0),
+  outputTokens: a.outputTokens + Number(b?.outputTokens ?? 0),
+  cacheReadTokens: a.cacheReadTokens + Number(b?.cacheReadTokens ?? 0),
+  cacheWriteTokens: a.cacheWriteTokens + Number(b?.cacheWriteTokens ?? 0),
+});
+const ZERO_TOKENS: AnalyticsTokens = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+};
 
 function encodeCursor(row: { createdAtText: string; id: string }): string {
   // Encode the FULL-precision timestamp text (µs), not a ms-truncated JS Date, so
@@ -314,42 +357,143 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
       lt(requestAttempts.createdAt, r.to),
     ) as SQL;
 
-  /** The four recorded token components for a ledger.
+  /**
+   * The two-ledger cells of one dimension: the served ledger (`request_log`) and the attempt
+   * ledger (`request_attempt`), each filtered by its OWN `created_at` and keyed by its OWN
+   * column, as one grouped statement each. `breakdown` merges them to one aggregate per key;
+   * the by-model timeseries keeps the bucket and folds them (`foldModelStack`). Both read the
+   * same statements, which is what stops the two from drifting.
    *
-   * Reported as components, never collapsed: `input_tokens` is recorded as *uncached*
-   * input (the adapters subtract cached tokens out — `translate/usage.ts`), so a single
-   * total that dropped cache would under-report a cached workload while looking exact.
-   * Null cache coalesces to zero, matching how the summary has always aggregated it. */
-  const tokenSums = (t: typeof requestLogs | typeof requestAttempts) => ({
-    inputTokens: sql<number>`coalesce(sum(${t.inputTokens}), 0)`,
-    outputTokens: sql<number>`coalesce(sum(${t.outputTokens}), 0)`,
-    cacheReadTokens: sql<number>`coalesce(sum(coalesce(${t.cacheReadTokens}, 0)), 0)`,
-    cacheWriteTokens: sql<number>`coalesce(sum(coalesce(${t.cacheWriteTokens}, 0)), 0)`,
-  });
+   * `bucket` is a path that exists ONLY for the `model` dimension (the one dimension with a
+   * bucketed consumer); `breakdown` passes none, and with none the SQL is exactly what
+   * `breakdown` issued before this helper existed, pinned by `analytics.queries.spec.ts`. The
+   * unit is a fixed literal per validated bucket (`bucketExpr`), never interpolated.
+   *
+   * The agent dimension joins attempts to their PARENT log for `agent_id`, BOTH sides
+   * owner-scoped. A null key reads as `''`.
+   */
+  function dimensionCells(
+    principal: Principal,
+    range: AnalyticsRange,
+    dimension: AnalyticsDimension,
+    bucket: null,
+  ): Promise<DimCell[]>;
+  function dimensionCells(
+    principal: Principal,
+    range: AnalyticsRange,
+    dimension: 'model',
+    bucket: AnalyticsBucket,
+  ): Promise<BucketedCell[]>;
+  async function dimensionCells(
+    principal: Principal,
+    range: AnalyticsRange,
+    dimension: AnalyticsDimension,
+    bucket: AnalyticsBucket | null,
+  ): Promise<DimCell[]> {
+    if (bucket !== null && dimension !== 'model') {
+      throw new Error('a bucketed read exists only for the model dimension');
+    }
+    const logKey =
+      dimension === 'model'
+        ? requestLogs.modelId
+        : dimension === 'provider'
+          ? requestLogs.providerId
+          : dimension === 'agent'
+            ? requestLogs.agentId
+            : requestLogs.tierAssigned;
+    const logBucket = bucket === null ? null : bucketExpr(requestLogs.createdAt, bucket);
+    const logRows = await db
+      .select({
+        key: logKey,
+        ...(logBucket === null ? {} : { bucket: logBucket }),
+        requests: intCount(),
+        spendMicros: cashMicrosSum(requestLogs.cost, requestLogs.providerKind),
+        ...tokenSums(requestLogs),
+        estimatedTokens: estimatedTokenSum(requestLogs),
+      })
+      .from(requestLogs)
+      .where(logRange(principal, range))
+      .groupBy(...(logBucket === null ? [logKey] : [logKey, logBucket]));
 
-  /** Tokens from rows whose usage was ESTIMATED. A component of the totals, never
-   * subtracted from them — excluding estimated rows would understate real work and make a
-   * ranking depend on how completely each provider reports usage. */
-  const estimatedTokenSum = (t: typeof requestLogs | typeof requestAttempts) =>
-    sql<number>`coalesce(sum(case when ${t.usageEstimated} then ${t.inputTokens} + ${t.outputTokens} + coalesce(${t.cacheReadTokens}, 0) + coalesce(${t.cacheWriteTokens}, 0) else 0 end), 0)`;
+    // Attempt-ledger spend by the same dimension. The agent breakdown joins
+    // attempts to their PARENT log for agent_id — BOTH sides owner-scoped.
+    let attemptRows: ({
+      key: string | null;
+      bucket?: Date | string | null | undefined;
+      spendMicros: number;
+      estimatedTokens: number;
+    } & AnalyticsTokens)[];
+    if (dimension === 'agent') {
+      attemptRows = await db
+        .select({
+          key: requestLogs.agentId,
+          spendMicros: cashMicrosSum(requestAttempts.cost, requestAttempts.providerKind),
+          ...tokenSums(requestAttempts),
+          estimatedTokens: estimatedTokenSum(requestAttempts),
+        })
+        .from(requestAttempts)
+        .innerJoin(requestLogs, eq(requestAttempts.requestLogId, requestLogs.id))
+        .where(
+          and(
+            ownershipPredicate(requestAttempts, principal),
+            ownershipPredicate(requestLogs, principal),
+            gte(requestAttempts.createdAt, range.from),
+            lt(requestAttempts.createdAt, range.to),
+          ),
+        )
+        .groupBy(requestLogs.agentId);
+    } else {
+      const attKey =
+        dimension === 'model'
+          ? requestAttempts.modelId
+          : dimension === 'provider'
+            ? requestAttempts.providerId
+            : requestAttempts.tierKey;
+      const attemptBucket = bucket === null ? null : bucketExpr(requestAttempts.createdAt, bucket);
+      attemptRows = await db
+        .select({
+          key: attKey,
+          ...(attemptBucket === null ? {} : { bucket: attemptBucket }),
+          spendMicros: cashMicrosSum(requestAttempts.cost, requestAttempts.providerKind),
+          ...tokenSums(requestAttempts),
+          estimatedTokens: estimatedTokenSum(requestAttempts),
+        })
+        .from(requestAttempts)
+        .where(attemptRange(principal, range))
+        .groupBy(...(attemptBucket === null ? [attKey] : [attKey, attemptBucket]));
+    }
 
-  const addTokens = (
-    a: AnalyticsTokens,
-    b: Partial<AnalyticsTokens> | undefined,
-  ): AnalyticsTokens => ({
-    inputTokens: a.inputTokens + Number(b?.inputTokens ?? 0),
-    outputTokens: a.outputTokens + Number(b?.outputTokens ?? 0),
-    cacheReadTokens: a.cacheReadTokens + Number(b?.cacheReadTokens ?? 0),
-    cacheWriteTokens: a.cacheWriteTokens + Number(b?.cacheWriteTokens ?? 0),
-  });
-  const ZERO_TOKENS: AnalyticsTokens = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-  };
-  const totalTokens = (t: AnalyticsTokens): number =>
-    t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWriteTokens;
+    const at = (v: Date | string | null | undefined): number | null =>
+      v === undefined || v === null ? null : new Date(v).getTime();
+    const cells: DimCell[] = [];
+    for (const r of logRows) {
+      cells.push({
+        key: r.key ?? '',
+        bucketMs: at(r.bucket),
+        agg: {
+          micros: Number(r.spendMicros),
+          requests: Number(r.requests),
+          ...addTokens(ZERO_TOKENS, r),
+          estimatedTokens: Number(r.estimatedTokens),
+        },
+      });
+    }
+    for (const r of attemptRows) {
+      cells.push({
+        key: r.key ?? '',
+        bucketMs: at(r.bucket),
+        agg: {
+          micros: Number(r.spendMicros),
+          // Tokens from BOTH ledgers; `requests` deliberately 0 — an attempt is a billable
+          // call, not a user request.
+          requests: 0,
+          ...addTokens(ZERO_TOKENS, r),
+          estimatedTokens: Number(r.estimatedTokens),
+        },
+      });
+    }
+    return cells;
+  }
 
   return {
     async summary(principal, range): Promise<AnalyticsSummary> {
@@ -549,102 +693,11 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
     },
 
     async breakdown(principal, range, dimension, limit, metric): Promise<AnalyticsBreakdownRow[]> {
-      const logKey =
-        dimension === 'model'
-          ? requestLogs.modelId
-          : dimension === 'provider'
-            ? requestLogs.providerId
-            : dimension === 'agent'
-              ? requestLogs.agentId
-              : requestLogs.tierAssigned;
-      const logRows = await db
-        .select({
-          key: logKey,
-          requests: intCount(),
-          spendMicros: cashMicrosSum(requestLogs.cost, requestLogs.providerKind),
-          ...tokenSums(requestLogs),
-          estimatedTokens: estimatedTokenSum(requestLogs),
-        })
-        .from(requestLogs)
-        .where(logRange(principal, range))
-        .groupBy(logKey);
-
-      // Attempt-ledger spend by the same dimension. The agent breakdown joins
-      // attempts to their PARENT log for agent_id — BOTH sides owner-scoped.
-      let attemptRows: ({
-        key: string | null;
-        spendMicros: number;
-        estimatedTokens: number;
-      } & AnalyticsTokens)[];
-      if (dimension === 'agent') {
-        attemptRows = await db
-          .select({
-            key: requestLogs.agentId,
-            spendMicros: cashMicrosSum(requestAttempts.cost, requestAttempts.providerKind),
-            ...tokenSums(requestAttempts),
-            estimatedTokens: estimatedTokenSum(requestAttempts),
-          })
-          .from(requestAttempts)
-          .innerJoin(requestLogs, eq(requestAttempts.requestLogId, requestLogs.id))
-          .where(
-            and(
-              ownershipPredicate(requestAttempts, principal),
-              ownershipPredicate(requestLogs, principal),
-              gte(requestAttempts.createdAt, range.from),
-              lt(requestAttempts.createdAt, range.to),
-            ),
-          )
-          .groupBy(requestLogs.agentId);
-      } else {
-        const attKey =
-          dimension === 'model'
-            ? requestAttempts.modelId
-            : dimension === 'provider'
-              ? requestAttempts.providerId
-              : requestAttempts.tierKey;
-        attemptRows = await db
-          .select({
-            key: attKey,
-            spendMicros: cashMicrosSum(requestAttempts.cost, requestAttempts.providerKind),
-            ...tokenSums(requestAttempts),
-            estimatedTokens: estimatedTokenSum(requestAttempts),
-          })
-          .from(requestAttempts)
-          .where(attemptRange(principal, range))
-          .groupBy(attKey);
-      }
-
-      type Agg = AnalyticsTokens & { micros: number; requests: number; estimatedTokens: number };
-      const blank = (): Agg => ({ ...ZERO_TOKENS, micros: 0, requests: 0, estimatedTokens: 0 });
-      const agg = new Map<string, Agg>();
-      for (const r of logRows) {
-        const k = r.key ?? '';
-        const e = agg.get(k) ?? blank();
-        e.micros += Number(r.spendMicros);
-        e.requests += Number(r.requests);
-        Object.assign(e, addTokens(e, r));
-        e.estimatedTokens += Number(r.estimatedTokens);
-        agg.set(k, e);
-      }
-      for (const r of attemptRows) {
-        const k = r.key ?? '';
-        const e = agg.get(k) ?? blank();
-        e.micros += Number(r.spendMicros);
-        // Tokens from BOTH ledgers; `requests` deliberately not incremented — an attempt
-        // is a billable call, not a user request.
-        Object.assign(e, addTokens(e, r));
-        e.estimatedTokens += Number(r.estimatedTokens);
-        agg.set(k, e);
-      }
-
-      // Rank by the metric being ASKED for, then truncate. Doing it the other way round —
-      // taking the top N by spend and re-sorting — silently drops a dimension value that
-      // leads on tokens and trails on spend, producing a chart that is wrong only in what
-      // is missing from it. Ties break on key so the row set is stable between requests.
-      const rank = (v: Agg): number =>
-        metric === 'tokens' ? totalTokens(v) : metric === 'requests' ? v.requests : v.micros;
-      const top = [...agg.entries()]
-        .sort((a, b) => rank(b[1]) - rank(a[1]) || a[0].localeCompare(b[0]))
+      // One aggregate per key over both ledgers, ranked by the metric being ASKED for and
+      // THEN truncated (see `rankDimension`). The by-model timeseries reads the same cells
+      // through the same ranking, so a drawn model's total cannot drift from its row here.
+      const totals = mergeCells(await dimensionCells(principal, range, dimension, null));
+      const top = rankDimension(totals, metric)
         .slice(0, limit)
         .map(([key, v]) => ({
           key,
@@ -667,6 +720,36 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
         ...t,
         label: t.key === '' ? null : (labels.get(t.key) ?? null),
       }));
+    },
+
+    async modelStack(principal, range, bucket, metric, limit): Promise<ModelStackView> {
+      // The breakdown's own cells, kept per bucket, ranked by the breakdown's own ranking and
+      // folded in ONE pass: membership of the drawn set, Other and every point come from one
+      // snapshot of both ledgers. Labels are a second, owner-scoped read of the drawn keys only.
+      const folded = foldModelStack(
+        await dimensionCells(principal, range, 'model', bucket),
+        metric,
+        limit,
+      );
+      const labels = await resolveLabels(
+        db,
+        principal,
+        'model',
+        folded.series.map((s) => s.key).filter((k) => k !== ''),
+      );
+      return {
+        metric,
+        bucket,
+        series: folded.series.map((s) => ({
+          key: s.key,
+          // A null model is the key `''` with no label; a deleted model or an id that is not
+          // the caller's resolves to nothing and keeps its recorded key.
+          label: s.key === '' ? null : (labels.get(s.key) ?? null),
+          total: s.total,
+          points: s.points,
+        })),
+        other: folded.other,
+      };
     },
 
     /** Auto-performance aggregation (add-auto-performance-view): DISJOINT

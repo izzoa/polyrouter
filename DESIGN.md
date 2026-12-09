@@ -30,6 +30,14 @@ colors:
   red-fill: "#b42318"
   red-fill-hover: "color-mix(in oklab, #b42318 85%, #17181a 15%)"
   red-fill-pressed: "color-mix(in oklab, #b42318 70%, #17181a 30%)"
+  series-1: "#1f8ed3"
+  series-2: "#6c3c9a"
+  series-3: "#ca62a1"
+  series-other: "#616368"
+  series-1-bg: "color-mix(in oklab, #1f8ed3 10%, #ffffff)"
+  series-2-bg: "color-mix(in oklab, #6c3c9a 10%, #ffffff)"
+  series-3-bg: "color-mix(in oklab, #ca62a1 10%, #ffffff)"
+  series-other-bg: "color-mix(in oklab, #616368 10%, #ffffff)"
   accent-bg-dark: "color-mix(in oklab, #4f5dff 9%, #16171b)"
   accent-deep-dark: "color-mix(in oklab, #4f5dff 78%, #f0f1f4 22%)"
   bg-dark: "#0e0f12"
@@ -55,6 +63,14 @@ colors:
   green-text-dark: "#46c482"
   amber-text-dark: "#e7b03c"
   red-text-dark: "#f2555a"
+  series-1-dark: "#20a5ee"
+  series-2-dark: "#8656b7"
+  series-3-dark: "#dc72b1"
+  series-other-dark: "#727479"
+  series-1-bg-dark: "color-mix(in oklab, #20a5ee 10%, #16171b)"
+  series-2-bg-dark: "color-mix(in oklab, #8656b7 10%, #16171b)"
+  series-3-bg-dark: "color-mix(in oklab, #dc72b1 10%, #16171b)"
+  series-other-bg-dark: "color-mix(in oklab, #727479 10%, #16171b)"
 typography:
   display:
     fontFamily: "Geist, sans-serif"
@@ -329,6 +345,15 @@ In CSS, write each derived token as a `color-mix(in oklab, var(--accent) …)` e
 - **Status Washes** (`{colors.green-bg}`, `{colors.amber-bg}`, `{colors.red-bg}`): quiet backgrounds for status notes and alerts.
 - **Red Fill** (`{colors.red-fill}` / dark `{colors.red-fill-dark}`): the commit button of a destructive confirm dialog, and nothing else. White text on it is 6.57:1 (light) and 5.42:1 (dark), and the fill clears 3:1 against the panel in both themes. The dark value is lighter than the light one because `#b42318` sinks to 2.72:1 on the dark panel.
 
+### Series (categorical, chart data series only)
+A chart that compares named series may colour them from a small categorical palette. The `STYLESEED.md` lock declares it as `+categorical` and scopes it to chart data series and the swatches in their text key. It is not a second accent and not status: nothing else in the system takes these colours.
+
+- **Series 1 · 2 · 3** (`{colors.series-1}`, `{colors.series-2}`, `{colors.series-3}` / dark `{colors.series-1-dark}`, `{colors.series-2-dark}`, `{colors.series-3-dark}`): sky #1f8ed3 / #20a5ee, violet #6c3c9a / #8656b7 and pink #ca62a1 / #dc72b1, from the hue arcs the accent and the status colours leave free. Strokes are 2px and solid.
+- **Series Other** (`{colors.series-other}` / dark `{colors.series-other-dark}`): the neutral #616368 / #727479, for everything past the cut. It is solid, never dashed, because a dashed line already means a reference or a non-focal series.
+- **Series Washes** (`{colors.series-1-bg}`, `{colors.series-2-bg}`, `{colors.series-3-bg}`, `{colors.series-other-bg}` / dark `{colors.series-1-bg-dark}`, `{colors.series-2-bg-dark}`, `{colors.series-3-bg-dark}`, `{colors.series-other-bg-dark}`): a 10% mix of each stroke into the panel, opaque, never alpha. The band under that series' boundary, and nothing else. A wash is never a status background.
+
+Separation is measured, not judged. In OKLab (ΔE ×100) any two hues differ by at least 15 in normal vision (17.7 at the closest) and by at least 8 under protan and deutan simulation (8.6). Other differs from each hue by at least 14 and 9, and is held below chroma 0.02: a neutral cannot move without leaving grey, so its name and final value in the key are its non-colour channel. Each hue differs by at least 11.5 from every status colour (12.0 at the closest, pink against Signal Red) and by at least 13 from the accent (13.7 at the closest, dark violet). Sky and violet sit about 30° from indigo, which is acceptable only because a categorical chart draws no indigo. Violet against Other is weak under tritan vision (4.8 in dark), which is why the key always names every series.
+
 ### Contrast floors (WCAG 2.2 AA; light / dark)
 Each pairing the system prescribes is measured against its floor: 4.5:1 for text, 3:1 for control boundaries and state indicators. A new pairing gets added here, and to the contrast suite, before it ships.
 
@@ -344,6 +369,7 @@ Each pairing the system prescribes is measured against its floor: 4.5:1 for text
 | Toggle on track vs off track · knob vs either track | 5.22 / 4.56 · ≥ 3.40 / ≥ 3.47 | 3 |
 | Selected border (`accent-deep`) vs wash | 5.92 / 4.99 | 3 |
 | Status text on its wash | 4.84–5.76 / 4.65–7.54 | 4.5 |
+| Series stroke on panel · on every series wash | 3.58–7.63 · ≥ 3.04 / 3.44–6.55 · ≥ 3.04 | 3 |
 | Faint on any surface | 1.79–2.03 / 1.95–2.38 | decorative only |
 
 ### Named Rules
@@ -354,7 +380,7 @@ Each pairing the system prescribes is measured against its floor: 4.5:1 for text
 
 **The Indigo Budget Rule.** Indigo is spent, not sprinkled. Each view gets:
 - **One indigo-filled control:** the primary action. Every other action is a neutral button, and switches are Ink.
-- **One indigo data series:** the view's focal measure. Examples: the Pipeline's bars, the Limits spend line, the request mix's two intensities, the Route Trace's lit branch. Every other series is Ink or Ink 3, told apart by dash pattern and direct labels.
+- **One indigo data series:** the view's focal measure. Examples: the Pipeline's bars, the Limits spend line, the request mix's two intensities, the Route Trace's lit branch. Every other series is Ink or Ink 3, told apart by dash pattern and direct labels. The one exception is a categorical chart (see Series): its series take the series tokens, are never indigo and are not the view's focal measure.
 - **State marks without limit:** the focus ring, the focused input border and the caret; Deep Ink text and hover edges (links, selected labels, ghost and endpoint-chip hover); the Selected wash; and `accent-color` on a checked native checkbox or radio. These mark state, so they don't count against the budget.
 - **Identity:** the brand mark's lit route. It is the product's signature, not spend.
 
@@ -364,7 +390,9 @@ Running dots, hover fills, icon chips and decorative accents are never indigo. A
 
 **The Status-Speaks Rule.** Green, amber and red mean state, with one exception: red also marks an action that destroys data, abandons in-flight work, or cuts off access (Delete, Remove, Purge, Disable, Cancel batch). Every status color appears beside words that name the state. Never encode status by color alone, and never set small status text in the fill variant on a light surface.
 
-**The No-Rainbow Rule.** Never give each card, series or category its own hue. Identity is carried by text. A categorical palette may arrive only through an explicit change to the `STYLESEED.md` lock (`+categorical`), not one surface at a time.
+**The No-Rainbow Rule.** Never give each card, row, tag, bar or category its own hue. Identity is carried by text. The one exception is a chart's data series, which may take the Series palette (`+categorical` in the `STYLESEED.md` lock), scoped to the series and their key swatches. Any other categorical palette arrives only through its own explicit change to the lock, not one surface at a time.
+
+**The Series Rule.** A series colour names a slot, never a rank, and never carries identity alone. It colours a chart's data series and the swatch in that chart's text key, and nothing else: no row, tag, chip, icon, card, bar or status. A model keeps its slot for the session (a survivor keeps its slot across ranges and metrics, a newcomer takes the lowest free slot, and Other is always the neutral), and the key beside the chart names every series in text with its final value, so colour is never the only signal. A categorical chart spends no indigo and is never its view's focal measure.
 
 ## Typography
 
@@ -849,6 +877,7 @@ The parts nobody draws still carry the system:
 ### Do:
 - **Do** explain traffic with the Route Trace. When a surface answers "where did this go, and why", draw the route in the brand mark's grammar. Don't add another table.
 - **Do** spend indigo by the Indigo Budget: one indigo-filled control and one indigo data series per view. Indigo text is `accent-deep`, never `--accent`.
+- **Do** colour a multi-series chart from the Series tokens and nowhere else, keep each model on its slot for the session, and name every series in a text key beside the chart.
 - **Do** write color as tokens: `var(--accent)` and its `color-mix` derivations, never a hex in a component.
 - **Do** give every figure slot its states from *Figures and their states*, in words: `· est.`, `unknown`, `included`, `<$0.01`, `$0 · not billed`, `≤ $3.00`, `$1.50 over budget`.
 - **Do** draw entry controls with Control Edge (3:1+), and show every state by a change in shape, border or weight, never by a tint alone.
@@ -859,7 +888,7 @@ The parts nobody draws still carry the system:
 - **Do** put any geometry that changes at a breakpoint in an `rs-*` class. Change `STYLESEED.md`, `styles.css` and the contract tests together, and remove the matching As-built delta row.
 
 ### Don't:
-- **Don't** build a rainbow dashboard: no hue per card, series or category, and no colored stripes or icons used only for identity. Identity is carried by text.
+- **Don't** build a rainbow dashboard: no hue per card, row, tag or category, no series colour outside a chart's data series and its key swatches, and no colored stripes or icons used only for identity. Identity is carried by text.
 - **Don't** slide into enterprise grey sludge. That means heavy or doubled borders, Control Edge on surfaces that aren't controls, text below 11px, text lighter than Ink 3, and screens where every panel has equal weight.
 - **Don't** use the hero-metric template (big number, small label, supporting stats, accent) as a row of identical cards. Use one Readout strip with one Display figure.
 - **Don't** let a zero mean unknown, loading, failed, unavailable or absent. Don't pair a dash with a word (`— unknown`), and don't print an estimate without `· est.`.

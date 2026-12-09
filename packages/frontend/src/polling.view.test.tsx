@@ -271,6 +271,9 @@ describe('dashboard pollers are visibility-gated', () => {
       expect(perMin.inflight).toBe(12);
       expect(perMin.analytics).toBe(16);
       expect(perMin.inflight + perMin.analytics).toBe(28);
+      // The by-model chart is off in the default view, so it costs nothing here
+      // (add-model-stack-chart): the 28 is the default view's, with no by-model read in it.
+      expect(client.countOf('timeseriesByModel')).toBe(0);
 
       // Hidden: exactly zero, for a full minute.
       setVisible(false);
@@ -279,6 +282,54 @@ describe('dashboard pollers are visibility-gated', () => {
       await vi.advanceTimersByTimeAsync(60_000);
       await flush();
       expect(client.calls.length - beforeHidden).toBe(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('MEASURED: the by-model view adds exactly 4 reads/min under its own key, the 28 is unchanged, and none while hidden (add-model-stack-chart)', async () => {
+    const client = new FakeApiClient({ inflight: AUTHORITATIVE_EMPTY });
+    const store = createAppStore(client);
+    const { dispose } = mount(store);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      store.setOverviewChartView('by-model');
+      await flush();
+      const at0 = {
+        inflight: client.countOf('inflight'),
+        summary: client.countOf('summary'),
+        timeseries: client.countOf('timeseries'),
+        breakdown: client.countOf('breakdown'),
+        requests: client.countOf('requests'),
+        byModel: client.countOf('timeseriesByModel'),
+      };
+      expect(at0.byModel, 'selecting the view read once').toBe(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flush();
+      const perMin = {
+        inflight: client.countOf('inflight') - at0.inflight,
+        analytics:
+          client.countOf('summary') -
+          at0.summary +
+          (client.countOf('timeseries') - at0.timeseries) +
+          (client.countOf('breakdown') - at0.breakdown) +
+          (client.countOf('requests') - at0.requests),
+        byModel: client.countOf('timeseriesByModel') - at0.byModel,
+      };
+      // The 28 tally's keys are unchanged: the by-model read is counted apart, so the default
+      // view's number cannot move because this view exists.
+      expect(perMin.inflight + perMin.analytics).toBe(28);
+      // One read per fan-out, four fan-outs a minute: the heaviest read of the four.
+      expect(perMin.byModel).toBe(4);
+
+      setVisible(false);
+      await flush();
+      const beforeHidden = client.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flush();
+      expect(client.calls.length - beforeHidden, 'a read while hidden').toBe(0);
     } finally {
       dispose();
     }

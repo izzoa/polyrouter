@@ -16,9 +16,18 @@ export function Segmented<T extends string>(props: {
   options: readonly { id: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
+  /** The group's accessible name (add-model-stack-chart D4: `Chart view`). When given, the track
+   * is `role="group"` with this `aria-label`, so a caller need not wrap it in a group of its own;
+   * when absent it renders exactly as before and the caller names it (or not) itself. */
+  group?: string;
 }) {
   return (
-    <div class="seg-track" style="background:var(--panel)">
+    <div
+      class="seg-track"
+      style="background:var(--panel)"
+      role={props.group === undefined ? undefined : 'group'}
+      aria-label={props.group}
+    >
       <For each={props.options}>
         {(o) => (
           <button

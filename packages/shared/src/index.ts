@@ -101,6 +101,19 @@ export type {
   BridgeSettingKind,
   BridgeTextOnlyProvider,
 } from './bridge-recipes';
+export {
+  MODEL_STACK_DEFAULT_LIMIT,
+  MODEL_STACK_MAX_LIMIT,
+  MODEL_STACK_METRICS,
+} from './model-stack';
+export type {
+  ModelStackBucket,
+  ModelStackMetric,
+  ModelStackOther,
+  ModelStackPoint,
+  ModelStackSeries,
+  ModelStackView,
+} from './model-stack';
 export { ATTEMPT_FAILURES_MAX } from './attempt-failures';
 export {
   ROUTE_CAPABILITIES,

@@ -772,9 +772,10 @@ test.describe('selecting moves nothing (1440x900, task 6.1)', () => {
         tracks += 1;
       }
     }
-    // Overview's range and metric, Costs' range and metric, Routing's sections and the Auto
-    // routing section's range.
-    expect(tracks).toBeGreaterThanOrEqual(6);
+    // Overview's range, chart view (`requests | by model`, whose sweep presses `by model`, so
+    // the fake serves its read) and metric, Costs' range and metric, Routing's sections and the
+    // Auto routing section's range.
+    expect(tracks).toBeGreaterThanOrEqual(7);
   });
 
   test('segmented options in the budget modal (Alert / Block, the basis)', async ({ page }) => {

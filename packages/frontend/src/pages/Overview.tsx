@@ -2,6 +2,7 @@ import { createEffect, createMemo, For, Match, on, Show, Switch, type JSX } from
 import { BreakdownPanel, METRIC_OPTIONS } from '../components/BreakdownPanel';
 import { Segmented } from '../components/Segmented';
 import { Chart } from '../components/Chart';
+import { ModelStackChart } from '../components/ModelStackChart';
 import { RangeSelector } from '../components/RangeSelector';
 import {
   BatchJobRows,
@@ -12,9 +13,11 @@ import {
 import { bucketSeconds, timeseriesToChart, toAgentStrip } from '../data/analytics';
 import { BATCH_POLL_MS } from '../data/batchBand';
 import { inflightCadenceMs } from '../data/inflight';
+import { toModelStackChart } from '../data/modelStack';
 import { createPoller } from '../data/poller';
 import type { BreakdownMetric } from '../data/api';
 import { rangeToParams } from '../data/range';
+import type { OverviewChartView } from '../state/appState';
 import { useApp } from '../state/context';
 import { Icon } from '../components/Icon';
 import { createHeldFailure, Notice } from '../components/Notice';
@@ -34,6 +37,15 @@ import {
 } from '../data/figures';
 
 const POLL_MS = 15_000;
+
+/** The chart card's two views (add-model-stack-chart D4). The labels are the control's own words. */
+const CHART_VIEW_OPTIONS: readonly { id: OverviewChartView; label: string }[] = [
+  { id: 'requests', label: 'requests' },
+  { id: 'by-model', label: 'by model' },
+];
+/** The chart card's title element: the by-model figure takes its accessible name from it, so a
+ * screen reader hears the metric, the range and `cumulative`, never the canvas. */
+const CHART_TITLE_ID = 'overview-chart-title';
 
 export function Overview(props: { live: boolean }) {
   const app = useApp();
@@ -113,6 +125,17 @@ export function Overview(props: { live: boolean }) {
     return l === null || l.metric !== state.breakdownMetric || l.range !== state.range;
   };
 
+  /** By model is the card's view (add-model-stack-chart D5): its read, its error and its loading
+   * enter the page's aggregates only while it is, so a failure cannot outlive the view. */
+  const byModel = (): boolean => state.overviewChartView === 'by-model';
+  /** The by-model figures on screen belong to another range or metric than the one selected:
+   * labelled wrongly, so never shown (dollar figures never sit under a tokens heading). A poll
+   * moves the window and nothing else, so it keeps the chart. */
+  const modelStackStale = (): boolean => {
+    const l = state.modelStackLoadedFor;
+    return l === null || l.metric !== state.breakdownMetric || l.range !== state.range;
+  };
+
   const chartData = () =>
     timeseriesToChart(
       state.analyticsSeries,
@@ -122,7 +145,8 @@ export function Overview(props: { live: boolean }) {
     state.analyticsSummaryError ??
     state.analyticsSeriesError ??
     state.analyticsBreakdownError ??
-    state.recentRequestsError;
+    state.recentRequestsError ??
+    (byModel() ? state.modelStackError : null);
   // The load-failure notice is held across the 15-second poll (D15): every slice clears its
   // error as it starts, which would otherwise re-insert, and re-announce, the notice.
   const failure = createHeldFailure(
@@ -131,7 +155,8 @@ export function Overview(props: { live: boolean }) {
       state.analyticsSummaryLoading ||
       state.analyticsSeriesLoading ||
       state.analyticsBreakdownLoading ||
-      state.recentRequestsLoading,
+      state.recentRequestsLoading ||
+      (byModel() && state.modelStackLoading),
   );
 
   /** The readout strip's figures come from the summary read alone (D11): a failure of
@@ -160,6 +185,21 @@ export function Overview(props: { live: boolean }) {
     loading: () => state.analyticsBreakdownLoading,
     loaded: () => !breakdownStale(),
     failureShown,
+  });
+  const modelStackLoad = createFigureLoad({
+    error: () => (byModel() ? state.modelStackError : null),
+    loading: () => byModel() && state.modelStackLoading,
+    loaded: () => !modelStackStale(),
+    failureShown,
+  });
+  /** The by-model chart as drawn, once its figures are current: a pure function of the read, the
+   * window it was read over and the session's colour slots. */
+  const stackChart = createMemo(() => {
+    const view = state.modelStack;
+    const l = state.modelStackLoadedFor;
+    return view === null || l === null
+      ? null
+      : toModelStackChart(view, { from: l.from, to: l.to }, state.modelStackSlots);
   });
   const recentLoad = createFigureLoad({
     error: () => state.recentRequestsError,
@@ -311,27 +351,86 @@ export function Overview(props: { live: boolean }) {
 
       <div class="rs-grid-main-side" style="display:grid;gap:16px">
         <div class="panel card">
-          <div class="section-title" style="margin-bottom:12px">
-            Requests · {state.range}
+          {/* The view control sits in the header, OUTSIDE the swapped body, so focus stays on
+              the pressed segment when the plot changes (add-model-stack-chart D4). The row wraps:
+              at 320px the control drops below the title. */}
+          <div
+            class="rs-wrap"
+            style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px"
+          >
+            <div id={CHART_TITLE_ID} class="section-title" style="margin-bottom:0">
+              <Show when={byModel()} fallback={<>Requests · {state.range}</>}>
+                Cumulative {metric()} by model · {state.range}
+              </Show>
+            </div>
+            <Segmented
+              group="Chart view"
+              options={CHART_VIEW_OPTIONS}
+              value={state.overviewChartView}
+              onChange={(v) => {
+                app.setOverviewChartView(v);
+              }}
+            />
           </div>
           <Show
-            when={seriesLoad() === 'ready' && state.analyticsSeries.length > 0}
+            when={byModel()}
             fallback={
-              <div
-                data-testid="series-state"
-                class="t-dense"
-                style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text3)"
+              <Show
+                when={seriesLoad() === 'ready' && state.analyticsSeries.length > 0}
+                fallback={
+                  <div
+                    data-testid="series-state"
+                    class="t-dense"
+                    style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text3)"
+                  >
+                    <Switch>
+                      <Match when={seriesLoad() === 'loading'}>
+                        <FigureSkeleton what="requests over time" size="line" />
+                      </Match>
+                      <Match when={seriesLoad() === 'ready'}>No requests in this range</Match>
+                    </Switch>
+                  </div>
+                }
               >
-                <Switch>
-                  <Match when={seriesLoad() === 'loading'}>
-                    <FigureSkeleton what="requests over time" size="line" />
-                  </Match>
-                  <Match when={seriesLoad() === 'ready'}>No requests in this range</Match>
-                </Switch>
-              </div>
+                <Chart data={chartData()} label="requests" measure="requests" height={150} />
+              </Show>
             }
           >
-            <Chart data={chartData()} label="requests" measure="requests" height={150} />
+            {/* A failed read removes the chart under the page notice, never shown as an empty
+                range; a first load, or a load for another range or metric, is the skeleton. */}
+            <Show
+              when={modelStackLoad() === 'ready' ? stackChart() : null}
+              fallback={
+                <div
+                  data-testid="model-stack-state"
+                  class="t-dense"
+                  style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text3)"
+                >
+                  <Show when={modelStackLoad() === 'loading'}>
+                    <FigureSkeleton what={`cumulative ${metric()} by model`} size="line" />
+                  </Show>
+                </div>
+              }
+            >
+              {(chart) => (
+                <Show
+                  when={!chart().empty}
+                  fallback={
+                    <div
+                      data-testid="model-stack-state"
+                      class="t-dense"
+                      style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text3)"
+                    >
+                      {chart().metric === 'tokens'
+                        ? 'No usage in this range'
+                        : 'No spend in this range'}
+                    </div>
+                  }
+                >
+                  <ModelStackChart chart={chart()} titleId={CHART_TITLE_ID} />
+                </Show>
+              )}
+            </Show>
           </Show>
         </div>
         {/* The metric selector is shared with Costs — one preference, settable from either

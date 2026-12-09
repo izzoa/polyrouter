@@ -1,0 +1,13 @@
+---
+'@polyrouter/frontend': minor
+'@polyrouter/shared': minor
+'@polyrouter/control-plane': minor
+---
+
+The Overview's chart card can show cumulative spend or tokens by model, stacked, with the three largest models and an Other
+
+**The view.** The Requests card on the Overview gains a `requests | by model` control (a group named **Chart view**). `requests` stays the default and draws exactly what it drew before. `by model` replaces the plot and its heading with cumulative usage over the selected range, drawn as stacked lines with tinted bands: the three largest models by the metric, then **Other** for the rest, with the largest at the baseline. The metric follows the Spend by model card's spend and tokens control, and flipping it or the range reads again and shows a loading skeleton, never the earlier figures under the new heading. A text key under the plot names every series with its final value, and a caption states the total and the cut (`top 3 of N models, the rest as Other`, or `all N models`). A model with no usage in the range is not drawn, and a range with nothing to draw says so instead of drawing flat lines. The choice lasts the session and is not stored, and the figures are read only while `by model` is shown, inside the Overview's existing refresh, so the default view makes the requests it made before. Each series' end value equals its row on the Spend by model card, and the series plus Other equal the summary.
+
+**API.** `GET /api/analytics/timeseries/by-model` is new, session-plane, read-only and owner-scoped. It takes `from` and `to` (as the other analytics reads), `bucket` (`hour`, `day`, `week` or `month`; default `day`), `metric` (`spend` or `tokens`; default `spend`, and `requests` is a `400`) and `limit` (1 to 3; default 3). It returns the ranked series with per-bucket points (sparse and never cumulative; the chart accumulates them), a whole-range `total` for each, and one folded `other`. It ranks and counts exactly as the `model` breakdown does, through one shared aggregation, so the two cannot drift. `/api/analytics/timeseries`, `/api/analytics/breakdown` and the summary are unchanged, and there is no migration.
+
+**A scoped categorical palette.** The design lock now reads `single-accent +categorical`, scoped to a chart's data series and their key swatches: three hues (sky, violet, pink) and a neutral for Other, in both themes, each with a 10% band tint. A model keeps its colour for the session, and the by-model chart spends no indigo and is never its view's focal measure. `STYLESEED.md`, `DESIGN.md` and the stylesheet change together, and a test fails when the lock, the stylesheet or the design documents disagree.

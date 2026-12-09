@@ -1,4 +1,9 @@
 import { DECISION_LAYERS } from '@polyrouter/data-plane';
+import {
+  MODEL_STACK_MAX_LIMIT,
+  MODEL_STACK_METRICS,
+  type ModelStackMetric,
+} from '@polyrouter/shared';
 import { Transform } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -71,6 +76,28 @@ export class BreakdownQueryDto extends RangeQueryDto {
   @IsInt()
   @Min(1)
   @Max(100)
+  limit?: number;
+}
+
+/** `GET /analytics/timeseries/by-model` (add-model-stack-chart). `metric` is spend or tokens
+ * only: `requests` is a 400, because a request count does not stack into a cumulative total of
+ * usage. `limit` stops at the number of series colour slots (`MODEL_STACK_MAX_LIMIT`), so a read
+ * can never return a series the dashboard has no colour for. The defaults (spend, day, three
+ * models) are the service's. */
+export class ModelStackQueryDto extends RangeQueryDto {
+  @IsOptional()
+  @IsIn(ANALYTICS_BUCKETS)
+  bucket?: (typeof ANALYTICS_BUCKETS)[number];
+
+  @IsOptional()
+  @IsIn(MODEL_STACK_METRICS)
+  metric?: ModelStackMetric;
+
+  @IsOptional()
+  @Transform(toInt)
+  @IsInt()
+  @Min(1)
+  @Max(MODEL_STACK_MAX_LIMIT)
   limit?: number;
 }
 

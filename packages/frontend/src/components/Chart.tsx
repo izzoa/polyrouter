@@ -1,4 +1,4 @@
-import { createEffect, on, onCleanup, onMount } from 'solid-js';
+import { createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 import { useApp } from '../state/context';
@@ -49,7 +49,35 @@ export interface ChartProps {
   yExtent?: [number, number];
   yFormat?: (value: number) => string;
   utc?: boolean;
+  /** Stacked categorical mode (add-model-stack-chart D7, D9): one entry per y-array of `data`,
+   * which is then `[xs, ...boundaries]` with each y-array the STACKED running total, BOTTOM
+   * series first (rank 1, then the rest, `Other` last). The chart reverses it into uPlot's
+   * top-first index order, draws each boundary as a 2px solid line in its slot's colour, fills
+   * the band under every boundary with that series' 10% tint and the bottom one down to the axis,
+   * and never reads the accent: the root is `data-series="categorical"`, not a focal measure.
+   * `series`, `accentFirst` and `measure` are ignored. A different slot sequence rebuilds the
+   * plot (uPlot fixes its series at construction); the same one only redraws. */
+  stack?: readonly ChartStackEntry[];
 }
+
+/** A colour slot of the series palette: the three hue tokens, and the neutral `Other`. */
+export type ChartStackSlot = 1 | 2 | 3 | 'other';
+export interface ChartStackEntry {
+  label: string;
+  slot: ChartStackSlot;
+}
+
+/** What each series slot falls back to when its CSS variable reads empty: the LIGHT-theme values of
+ * `--series-N` and the tints `--series-N-bg`, which are an evaluated 10% mix of the stroke into the
+ * white panel (never hand-approximated, as `#eff0ff` for `--accent-bg` was). They fire only if the
+ * read returns nothing and must never render off-lock; `styles.contrast.test.ts` and
+ * `Chart.series.test.tsx` hold every literal equal to the stylesheet. Change them with the tokens. */
+export const SERIES_FALLBACKS = {
+  1: { stroke: '#1f8ed3', wash: '#ebf4fb' },
+  2: { stroke: '#6c3c9a', wash: '#efebf6' },
+  3: { stroke: '#ca62a1', wash: '#fbeff5' },
+  other: { stroke: '#616368', wash: '#eeeeef' },
+} as const satisfies Record<ChartStackSlot, { stroke: string; wash: string }>;
 
 /** The indices of the values with no non-null neighbour: a lone reading the line cannot draw. */
 export function isolatedIndices(ys: ArrayLike<number | null | undefined>): number[] {
@@ -70,7 +98,23 @@ export function Chart(props: ChartProps) {
   let observer: ResizeObserver | undefined;
 
   const height = (): number => props.height ?? DEFAULT_HEIGHT;
-  const accentFirst = (): boolean => props.accentFirst !== false;
+  const stacked = (): boolean => props.stack !== undefined;
+  // A stacked chart never reads the accent, whatever it was told.
+  const accentFirst = (): boolean => !stacked() && props.accentFirst !== false;
+  // uPlot paints series in index order, so the stack goes in top boundary first: `Other` first and
+  // rank 1 last (design D7). Anything else is handed over as it is.
+  const plotData = createMemo((): [number[], ...(number | null)[][]] => {
+    const [xs, ...ys] = props.data;
+    return props.stack === undefined ? props.data : [xs, ...ys.reverse()];
+  });
+  // What fixes the plot's construction: its series' slots in order, and whether the y axis takes
+  // its ticks from `ySplits` (a fixed-tick axis cannot fall back to uPlot's own without being
+  // rebuilt). A change rebuilds the plot; anything else is a redraw.
+  const signature = createMemo(
+    (): string =>
+      `${props.stack?.map((e) => String(e.slot)).join(',') ?? ''}|${props.ySplits === undefined ? 'auto' : 'fixed'}`,
+  );
+  let builtSignature = '';
 
   const build = (): void => {
     if (!container) return;
@@ -109,6 +153,51 @@ export function Chart(props: ChartProps) {
             },
           }
         : { show: false };
+    // A series slot's stroke and band tint. Each read names its token, so the use-site guard in
+    // styles.contrast.test.ts can count them.
+    const slotColors = (slot: ChartStackSlot): { stroke: string; wash: string } => {
+      const fb = SERIES_FALLBACKS[slot];
+      switch (slot) {
+        case 1:
+          return {
+            stroke: cssVar('--series-1', fb.stroke),
+            wash: cssVar('--series-1-bg', fb.wash),
+          };
+        case 2:
+          return {
+            stroke: cssVar('--series-2', fb.stroke),
+            wash: cssVar('--series-2-bg', fb.wash),
+          };
+        case 3:
+          return {
+            stroke: cssVar('--series-3', fb.stroke),
+            wash: cssVar('--series-3-bg', fb.wash),
+          };
+        case 'other':
+          return {
+            stroke: cssVar('--series-other', fb.stroke),
+            wash: cssVar('--series-other-bg', fb.wash),
+          };
+      }
+    };
+    // The stack, top boundary first. Each boundary is a 2px solid line; the band between a
+    // boundary and the one below takes the UPPER series' tint, and the last (bottom) series fills
+    // down to the axis. No series is hidden: a hidden lower edge would drop the neighbouring fill.
+    const stackEntries = [...(props.stack ?? [])].reverse();
+    const stackSeries: uPlot.Series[] = stackEntries.map((entry, i) => {
+      const colors = slotColors(entry.slot);
+      return {
+        label: entry.label,
+        stroke: colors.stroke,
+        width: 2,
+        points: { show: false },
+        ...(i === stackEntries.length - 1 ? { fill: colors.wash } : {}),
+      };
+    });
+    const stackBands: uPlot.Band[] = stackEntries.slice(0, -1).map((entry, i) => ({
+      series: [i + 1, i + 2],
+      fill: slotColors(entry.slot).wash,
+    }));
     const referenceStroke = cssVar('--text3', '#6a6c73');
     const drawReference = (u: uPlot): void => {
       const at = props.referenceX;
@@ -171,8 +260,10 @@ export function Chart(props: ChartProps) {
           ...(props.yAxisSize !== undefined ? { size: props.yAxisSize } : {}),
         },
       ],
-      series:
-        props.series !== undefined
+      ...(stacked() ? { bands: stackBands } : {}),
+      series: stacked()
+        ? [{}, ...stackSeries]
+        : props.series !== undefined
           ? [
               {},
               ...props.series.map((meta, i) => ({
@@ -200,7 +291,8 @@ export function Chart(props: ChartProps) {
               },
             ],
     };
-    chart = new uPlot(opts, props.data, container);
+    builtSignature = signature();
+    chart = new uPlot(opts, plotData(), container);
   };
 
   onMount(() => {
@@ -213,11 +305,16 @@ export function Chart(props: ChartProps) {
     observer.observe(container);
   });
 
-  // Data changes after mount reuse the instance (cheap redraw), not a rebuild.
+  // Data changes after mount reuse the instance (cheap redraw), not a rebuild: except that a
+  // different series signature cannot be redrawn, because uPlot fixes its series at construction.
   createEffect(
     on(
-      () => props.data,
-      (data) => chart?.setData(data),
+      () => [plotData(), signature()] as const,
+      ([data, sig]) => {
+        if (!chart) return;
+        if (sig !== builtSignature) build();
+        else chart.setData(data);
+      },
       { defer: true },
     ),
   );
@@ -238,15 +335,16 @@ export function Chart(props: ChartProps) {
   });
 
   // uPlot draws on a canvas, which no computed style can read, so the series is declared
-  // on the root instead: `focal` (with its measure) while series 0 takes the accent, and
-  // `neutral` otherwise (the Indigo Budget, D11). Chart.series.test.tsx holds the two together.
+  // on the root instead: `focal` (with its measure) while series 0 takes the accent, `neutral`
+  // otherwise (the Indigo Budget, D11), and `categorical` for a stack, which draws no indigo and
+  // is no view's focal measure. Chart.series.test.tsx holds them together.
   return (
     <div
       ref={(el) => {
         container = el;
       }}
-      data-series={accentFirst() ? 'focal' : 'neutral'}
-      data-measure={accentFirst() ? props.measure : undefined}
+      data-series={stacked() ? 'categorical' : accentFirst() ? 'focal' : 'neutral'}
+      data-measure={stacked() ? 'model-stack' : accentFirst() ? props.measure : undefined}
       style={{ width: '100%', height: `${String(height())}px` }}
     />
   );

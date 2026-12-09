@@ -7,9 +7,11 @@ import {
 import { ruleOrder } from '@polyrouter/data-plane';
 import {
   BRIDGE_WAIT_MIN_SAMPLES,
+  MODEL_STACK_DEFAULT_LIMIT,
   type BridgeHeldView,
   type BridgeRowFacts,
   type BridgeSummaryView,
+  type ModelStackView,
 } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
@@ -43,6 +45,7 @@ import {
 import type {
   AutoQueryDto,
   BreakdownQueryDto,
+  ModelStackQueryDto,
   RequestsQueryDto,
   SummaryQueryDto,
   TimeseriesQueryDto,
@@ -230,6 +233,19 @@ export class AnalyticsService {
       principal,
       this.parseRange(q.from, q.to),
       q.bucket ?? 'day',
+    );
+  }
+
+  /** The by-model timeseries (add-model-stack-chart): range parse and defaults only, then the
+   * accessor. The range is validated (422) before any read; the DTO already bounded `metric`,
+   * `bucket` and `limit` (400). */
+  modelStack(principal: Principal, q: ModelStackQueryDto): Promise<ModelStackView> {
+    return this.db.analytics.modelStack(
+      principal,
+      this.parseRange(q.from, q.to),
+      q.bucket ?? 'day',
+      q.metric ?? 'spend',
+      q.limit ?? MODEL_STACK_DEFAULT_LIMIT,
     );
   }
 

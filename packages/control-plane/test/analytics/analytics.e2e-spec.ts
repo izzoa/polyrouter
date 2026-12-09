@@ -1633,11 +1633,17 @@ describe('analytics API (#17)', () => {
     expect(resB.body.signalQuality).toEqual([]);
   }, 30_000);
 
-  it('the (owner, created_at) index the queries rely on exists', async () => {
+  it('the (owner, created_at) index each ledger statement relies on exists', async () => {
     const idx = await pool.query(
       `SELECT 1 FROM pg_indexes WHERE indexname = 'request_log_owner_created_idx'`,
     );
     expect(idx.rowCount).toBe(1);
+    // The attempt ledger's statements (breakdown, timeseries and the by-model read) filter the
+    // same owner-then-range predicate, so they rely on its own composite index.
+    const attemptIdx = await pool.query(
+      `SELECT 1 FROM pg_indexes WHERE indexname = 'request_attempt_owner_created_idx'`,
+    );
+    expect(attemptIdx.rowCount).toBe(1);
   });
 
   /** add-inflight-requests §4.2: the live read is owner-scoped, `no-store`, and
@@ -4209,6 +4215,662 @@ describe('analytics API (#17)', () => {
       for (const [rowId, r] of before) {
         expect(traceFields(after.get(rowId)!)).toEqual(traceFields(r));
       }
+    });
+  });
+  // ── add-model-stack-chart (tasks 1.7 to 1.9) ───────────────────────────────────────────────
+  // `GET /timeseries/by-model`: the top models by spend or tokens, per bucket, with the rest
+  // folded into one series. One owner per test, so no fixture disturbs another.
+  describe('model stack (add-model-stack-chart)', () => {
+    const owners: string[] = [];
+    const micros = (n: number): number => Math.round(n * 1_000_000);
+
+    interface Series {
+      key: string;
+      label: string | null;
+      total: number;
+      points: { bucket: string; value: number }[];
+    }
+    interface Other {
+      total: number;
+      models: number;
+      points: { bucket: string; value: number }[];
+    }
+    interface Stack {
+      metric: string;
+      bucket: string;
+      series: Series[];
+      other: Other | null;
+    }
+    interface BreakdownRow {
+      key: string;
+      label: string | null;
+      spend: number;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+    }
+
+    /** A new owner with one custom provider and the named models. */
+    async function world(names: string[]) {
+      const owner = await mkUser();
+      owners.push(owner);
+      const p = userPrincipal(owner);
+      const prov = (
+        await port.providers.insert(p, {
+          name: 'StackProv',
+          kind: 'custom',
+          protocol: 'openai_compatible',
+          baseUrl: 'https://1.1.1.9/v1',
+        })
+      ).id;
+      const ids: Record<string, string> = {};
+      for (const n of names) {
+        ids[n] = (await port.models.createForProvider(p, prov, { externalModelId: n }))!.id;
+      }
+      return { owner, p, prov, ids };
+    }
+    type World = Awaited<ReturnType<typeof world>>;
+
+    /** A served row for a named model (`null` = a row carrying no model). Billed at the cash
+     * kind unless a test says otherwise. */
+    const log = (
+      w: World,
+      model: string | null,
+      s: {
+        cost: number | null;
+        at: string;
+        tin?: number;
+        tout?: number;
+        providerKind?: string | null;
+      },
+    ): Promise<string> =>
+      seedLog(w.owner, {
+        providerId: w.prov,
+        modelId: model === null ? null : w.ids[model]!,
+        providerKind: 'api_key',
+        tin: 0,
+        tout: 0,
+        ...s,
+      });
+    /** An attempt-ledger row for a named model, under a parent log. */
+    const attempt = (
+      w: World,
+      parent: string,
+      model: string | null,
+      s: { cost: number; at: string; tin?: number; tout?: number; providerKind?: string },
+    ): Promise<void> =>
+      seedAttempt(parent, w.owner, {
+        providerId: w.prov,
+        ...(model === null ? {} : { modelId: w.ids[model]! }),
+        providerKind: 'api_key',
+        tin: 0,
+        tout: 0,
+        ...s,
+      });
+
+    const day = (d: number, hh = 10): string =>
+      `2025-03-${String(d).padStart(2, '0')}T${String(hh).padStart(2, '0')}:00:00.000Z`;
+
+    const stackRes = (user: string, query: Record<string, string | number> = {}) =>
+      q('timeseries/by-model', user, { ...RANGE, ...query });
+    const stack = async (user: string, query: Record<string, string | number> = {}) => {
+      const res = await stackRes(user, query);
+      expect(res.status).toBe(200);
+      return res.body as Stack;
+    };
+    const modelRows = async (user: string, metric: 'spend' | 'tokens'): Promise<BreakdownRow[]> =>
+      (await q('breakdown', user, { ...RANGE, dimension: 'model', limit: 100, metric })).body;
+    const tokensOf = (r: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+    }): number => r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
+    /** The figure a breakdown row reports for a metric, in integer units. */
+    const figure = (r: BreakdownRow, metric: 'spend' | 'tokens'): number =>
+      metric === 'spend' ? micros(r.spend) : tokensOf(r);
+    /** A series total in the same integer units. */
+    const unitsOf = (total: number, metric: 'spend' | 'tokens'): number =>
+      metric === 'spend' ? micros(total) : total;
+    const pointsSum = (points: { value: number }[], metric: 'spend' | 'tokens'): number =>
+      points.reduce((a, p) => a + unitsOf(p.value, metric), 0);
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [owners]);
+    });
+
+    // ── 1.7 reconciliation ─────────────────────────────────────────────────────────────────
+    describe('reconciliation with the breakdown and the summary', () => {
+      it.each(['spend', 'tokens'] as const)(
+        'over fourteen models, series totals equal the model breakdown rows, and with Other the summary (%s)',
+        async (metric) => {
+          // Spend rises with i while tokens fall with it, so the two metrics rank the same
+          // fourteen models in opposite orders. Half also carry a cascade attempt on another
+          // model, so both ledgers feed every figure.
+          const names = Array.from({ length: 14 }, (_, k) => `m${String(k + 1).padStart(2, '0')}`);
+          const w = await world(names);
+          for (let i = 1; i <= 14; i++) {
+            const parent = await log(w, names[i - 1]!, {
+              cost: i * 1.25,
+              tin: (15 - i) * 1000,
+              tout: (15 - i) * 10,
+              at: day(10 + (i % 6)),
+            });
+            if (i % 2 === 0) {
+              await attempt(w, parent, names[14 - i]!, {
+                cost: i * 0.3,
+                tin: i * 7,
+                tout: i * 3,
+                at: day(11 + (i % 6)),
+              });
+            }
+          }
+
+          const breakdown = await modelRows(w.owner, metric);
+          const summary = (await q('summary', w.owner, RANGE)).body;
+          const res = await stack(w.owner, { metric, limit: 3 });
+
+          expect(res.metric).toBe(metric);
+          expect(breakdown).toHaveLength(14);
+          // Ranked and cut exactly as the breakdown ranks them: same models, same order.
+          expect(res.series.map((s) => s.key)).toEqual(breakdown.slice(0, 3).map((r) => r.key));
+          const units = res.series.map((s) => unitsOf(s.total, metric));
+          expect(units).toEqual([...units].sort((a, b) => b - a));
+          for (const [i, s] of res.series.entries()) {
+            expect(units[i]).toBe(figure(breakdown[i]!, metric));
+            // Per-bucket values, summed again: they add up to the series' own total.
+            expect(pointsSum(s.points, metric)).toBe(units[i]);
+          }
+
+          // Other is every remaining model, and is the range total less the drawn models.
+          const rangeTotal = metric === 'spend' ? micros(summary.spend) : tokensOf(summary);
+          const drawn = units.reduce((a, b) => a + b, 0);
+          expect(res.other).not.toBeNull();
+          expect(res.other!.models).toBe(11);
+          expect(unitsOf(res.other!.total, metric)).toBe(
+            breakdown.slice(3).reduce((a, r) => a + figure(r, metric), 0),
+          );
+          expect(unitsOf(res.other!.total, metric)).toBe(rangeTotal - drawn);
+          expect(pointsSum(res.other!.points, metric)).toBe(unitsOf(res.other!.total, metric));
+          // The drawn series plus Other are the summary.
+          expect(drawn + unitsOf(res.other!.total, metric)).toBe(rangeTotal);
+        },
+      );
+
+      it('draws a model recorded only on the attempt ledger, ranked where its breakdown row ranks', async () => {
+        const w = await world(['served', 'onlyAttempt']);
+        const parent = await log(w, 'served', { cost: 2, tin: 10, tout: 5, at: day(10) });
+        await attempt(w, parent, 'onlyAttempt', { cost: 5, tin: 300, tout: 40, at: day(10) });
+        await attempt(w, parent, 'onlyAttempt', { cost: 1, tin: 1, tout: 1, at: day(12) });
+
+        for (const metric of ['spend', 'tokens'] as const) {
+          const breakdown = await modelRows(w.owner, metric);
+          const res = await stack(w.owner, { metric });
+          expect(res.series.map((s) => s.key)).toEqual(breakdown.map((r) => r.key));
+          expect(res.series[0]).toMatchObject({ key: w.ids['onlyAttempt'], label: 'onlyAttempt' });
+          for (const [i, s] of res.series.entries()) {
+            expect(unitsOf(s.total, metric)).toBe(figure(breakdown[i]!, metric));
+          }
+        }
+        // An attempt is a billable call, not a request: the breakdown row says so too.
+        const only = (await modelRows(w.owner, 'spend')).find(
+          (r) => r.key === w.ids['onlyAttempt'],
+        );
+        expect(only?.requests).toBe(0);
+        expect((await stack(w.owner)).series[0]!.total).toBeCloseTo(6, 9);
+      });
+
+      it('draws rows with no model as one series keyed empty, labelled null, as the breakdown row is', async () => {
+        const w = await world(['named']);
+        const parent = await log(w, null, { cost: 4, tin: 3, tout: 3, at: day(10) });
+        await log(w, 'named', { cost: 1, at: day(10) });
+        await attempt(w, parent, null, { cost: 1, tin: 2, tout: 2, at: day(11) });
+
+        const res = await stack(w.owner);
+        expect(res.series.map((s) => [s.key, s.label])).toEqual([
+          ['', null],
+          [w.ids['named'], 'named'],
+        ]);
+        expect(res.series[0]!.total).toBeCloseTo(5, 9);
+        const empty = (await modelRows(w.owner, 'spend')).find((r) => r.key === '');
+        expect(empty).toMatchObject({ label: null });
+        expect(micros(empty!.spend)).toBe(micros(res.series[0]!.total));
+        const tokens = await stack(w.owner, { metric: 'tokens' });
+        const emptyTokens = (await modelRows(w.owner, 'tokens')).find((r) => r.key === '');
+        expect(tokens.series.find((s) => s.key === '')!.total).toBe(tokensOf(emptyTokens!));
+      });
+
+      it('counts a row that predates the provider-kind snapshot (unclassified) as spend', async () => {
+        const w = await world(['cash', 'legacy']);
+        await log(w, 'cash', { cost: 2, at: day(10) });
+        await log(w, 'legacy', { cost: 3, at: day(10), providerKind: null });
+
+        const res = await stack(w.owner);
+        expect(res.series.map((s) => [s.label, s.total])).toEqual([
+          ['legacy', 3],
+          ['cash', 2],
+        ]);
+        const summary = (await q('summary', w.owner, RANGE)).body;
+        expect(micros(summary.spend)).toBe(res.series.reduce((a, s) => a + micros(s.total), 0));
+      });
+
+      it('adds no subscription-kind cost to a spend series on either ledger, while tokens still count', async () => {
+        const w = await world(['plan', 'cash']);
+        const parent = await log(w, 'plan', {
+          cost: 7,
+          tin: 100,
+          tout: 50,
+          at: day(10),
+          providerKind: 'subscription',
+        });
+        await attempt(w, parent, 'plan', {
+          cost: 6,
+          tin: 10,
+          tout: 5,
+          at: day(10),
+          providerKind: 'subscription',
+        });
+        await log(w, 'cash', { cost: 1, tin: 1, tout: 1, at: day(10) });
+
+        // Spend: only the cash model; the plan model has no spend, so it is neither a series
+        // nor counted in Other.
+        const spend = await stack(w.owner, { limit: 1 });
+        expect(spend.series.map((s) => s.label)).toEqual(['cash']);
+        expect(spend.other).toBeNull();
+        // Tokens: the plan model's 165 tokens rank first.
+        const tokens = await stack(w.owner, { metric: 'tokens' });
+        expect(tokens.series.map((s) => [s.label, s.total])).toEqual([
+          ['plan', 165],
+          ['cash', 2],
+        ]);
+        const bd = await modelRows(w.owner, 'tokens');
+        expect(tokens.series.map((s) => s.total)).toEqual(bd.map(tokensOf));
+      });
+
+      it('omits a free model under spend and ranks it by its tokens under tokens', async () => {
+        const w = await world(['paid', 'free']);
+        await log(w, 'paid', { cost: 2, tin: 10, tout: 10, at: day(10) });
+        await log(w, 'free', {
+          cost: 0,
+          tin: 500,
+          tout: 500,
+          at: day(10),
+          providerKind: 'api_key',
+        });
+
+        const spend = await stack(w.owner, { limit: 1 });
+        expect(spend.series.map((s) => s.label)).toEqual(['paid']);
+        // The free model has no spend, so it is not folded into Other either.
+        expect(spend.other).toBeNull();
+        const tokens = await stack(w.owner, { metric: 'tokens' });
+        expect(tokens.series.map((s) => [s.label, s.total])).toEqual([
+          ['free', 1000],
+          ['paid', 20],
+        ]);
+      });
+
+      it('ranks a model whose only tokens are cache tokens by them, on each ledger', async () => {
+        const w = await world(['cacheServed', 'cacheAttempt', 'small', 'plain']);
+        const cacheServed = await log(w, 'cacheServed', { cost: 0.1, at: day(10) });
+        await pool.query(
+          'UPDATE request_log SET cache_read_tokens = 900, cache_write_tokens = 100 WHERE id = $1',
+          [cacheServed],
+        );
+        const plain = await log(w, 'plain', { cost: 0.1, tin: 5, at: day(10) });
+        await attempt(w, plain, 'cacheAttempt', { cost: 0.1, at: day(11) });
+        await pool.query(
+          'UPDATE request_attempt SET cache_read_tokens = 600, cache_write_tokens = 100 WHERE request_log_id = $1 AND model_id = $2',
+          [plain, w.ids['cacheAttempt']],
+        );
+        await log(w, 'small', { cost: 0.1, tin: 50, tout: 50, at: day(10) });
+
+        const res = await stack(w.owner, { metric: 'tokens', limit: 3 });
+        expect(res.series.map((s) => [s.label, s.total])).toEqual([
+          ['cacheServed', 1000],
+          ['cacheAttempt', 700],
+          ['small', 100],
+        ]);
+        expect(res.other).toMatchObject({ models: 1, total: 5 });
+        const bd = await modelRows(w.owner, 'tokens');
+        expect(res.series.map((s) => s.key)).toEqual(bd.slice(0, 3).map((r) => r.key));
+        expect(res.series.map((s) => s.total)).toEqual(bd.slice(0, 3).map(tokensOf));
+      });
+
+      it('keeps a deleted model as a series under its recorded key, labelled null', async () => {
+        const w = await world(['gone', 'kept']);
+        await log(w, 'gone', { cost: 5, tin: 10, tout: 10, at: day(10) });
+        await log(w, 'kept', { cost: 1, tin: 10, tout: 10, at: day(10) });
+        expect(await port.models.remove(w.p, w.ids['gone']!)).toBe(true);
+
+        const res = await stack(w.owner);
+        expect(res.series.map((s) => [s.key, s.label])).toEqual([
+          [w.ids['gone'], null],
+          [w.ids['kept'], 'kept'],
+        ]);
+        const row = (await modelRows(w.owner, 'spend')).find((r) => r.key === w.ids['gone']);
+        expect(row).toMatchObject({ label: null });
+        expect(micros(row!.spend)).toBe(micros(res.series[0]!.total));
+      });
+
+      it('breaks a tie at the cut on the key, drawing the one the breakdown lists first', async () => {
+        const w = await world(['t1', 't2', 't3']);
+        for (const n of ['t1', 't2', 't3']) await log(w, n, { cost: 4, at: day(10) });
+
+        const keys = Object.values(w.ids).sort((a, b) => a.localeCompare(b));
+        const res = await stack(w.owner, { limit: 2 });
+        expect(res.series.map((s) => s.key)).toEqual(keys.slice(0, 2));
+        expect(res.other).toMatchObject({ models: 1, total: 4 });
+        const bd = (await q('breakdown', w.owner, { ...RANGE, dimension: 'model', limit: 2 })).body;
+        expect(res.series.map((s) => s.key)).toEqual(bd.map((r: BreakdownRow) => r.key));
+        // The same answer however many times it is asked.
+        expect((await stack(w.owner, { limit: 2 })).series.map((s) => s.key)).toEqual(
+          keys.slice(0, 2),
+        );
+      });
+    });
+
+    // ── 1.8 shape and guards ───────────────────────────────────────────────────────────────
+    describe('shape and guards', () => {
+      it('answers a request naming only a range with spend, day buckets and at most three series', async () => {
+        const w = await world(['a', 'b', 'c', 'd', 'e']);
+        for (const [i, n] of ['a', 'b', 'c', 'd', 'e'].entries()) {
+          await log(w, n, { cost: i + 1, at: day(10) });
+        }
+        const res = await stack(w.owner);
+        expect(res.metric).toBe('spend');
+        expect(res.bucket).toBe('day');
+        expect(res.series).toHaveLength(3);
+        expect(res.other).toMatchObject({ models: 2 });
+        expect(Object.keys(res).sort()).toEqual(['bucket', 'metric', 'other', 'series']);
+      });
+
+      it('returns a bucket value per point, never a running total, and none for an idle day', async () => {
+        const w = await world(['m']);
+        await log(w, 'm', { cost: 1, at: day(10, 10) });
+        await log(w, 'm', { cost: 0.5, at: day(10, 11) });
+        await log(w, 'm', { cost: 2, at: day(12, 9) });
+
+        const byDay = await stack(w.owner);
+        expect(byDay.series[0]!.points).toEqual([
+          { bucket: '2025-03-10T00:00:00.000Z', value: 1.5 },
+          { bucket: '2025-03-12T00:00:00.000Z', value: 2 },
+        ]);
+        expect(byDay.series[0]!.total).toBe(3.5);
+        // Hours align to the UTC hour: 10:00 and 11:30 are two buckets, and 09:00 on the 12th a third.
+        const byHour = await stack(w.owner, { bucket: 'hour' });
+        expect(byHour.bucket).toBe('hour');
+        expect(byHour.series[0]!.points).toEqual([
+          { bucket: '2025-03-10T10:00:00.000Z', value: 1 },
+          { bucket: '2025-03-10T11:00:00.000Z', value: 0.5 },
+          { bucket: '2025-03-12T09:00:00.000Z', value: 2 },
+        ]);
+      });
+
+      it('puts an attempt in the bucket of its own created_at, not its parent’s', async () => {
+        const w = await world(['m']);
+        const parent = await log(w, 'm', { cost: 1, at: '2025-03-10T23:30:00.000Z' });
+        await attempt(w, parent, 'm', { cost: 2, at: '2025-03-11T00:30:00.000Z' });
+
+        const res = await stack(w.owner);
+        expect(res.series[0]!.points).toEqual([
+          { bucket: '2025-03-10T00:00:00.000Z', value: 1 },
+          { bucket: '2025-03-11T00:00:00.000Z', value: 2 },
+        ]);
+        expect(res.series[0]!.total).toBe(3);
+      });
+
+      it.each(['day', 'hour'] as const)(
+        'sums, per %s bucket, to the timeseries spend over every series, drawn and Other',
+        async (bucket) => {
+          const names = ['a', 'b', 'c', 'd', 'e'];
+          const w = await world(names);
+          for (const [i, n] of names.entries()) {
+            const parent = await log(w, n, {
+              cost: (i + 1) * 1.1,
+              at: day(10 + i, 9 + i),
+            });
+            await attempt(w, parent, names[(i + 2) % 5]!, {
+              cost: 0.37 * (i + 1),
+              at: day(10 + i, 10 + i),
+            });
+          }
+          // A subscription-kind row adds nothing to either read.
+          await log(w, 'a', { cost: 9, at: day(11), providerKind: 'subscription' });
+
+          const res = await stack(w.owner, { bucket, limit: 3 });
+          expect(res.series).toHaveLength(3);
+          expect(res.other).not.toBeNull();
+          const stacked = new Map<string, number>();
+          for (const s of [...res.series, res.other!]) {
+            for (const p of s.points) {
+              stacked.set(p.bucket, (stacked.get(p.bucket) ?? 0) + micros(p.value));
+            }
+          }
+          const ts = (await q('timeseries', w.owner, { ...RANGE, bucket })).body as {
+            bucket: string;
+            spend: number;
+          }[];
+          expect(ts.length).toBeGreaterThan(0);
+          for (const p of ts) expect(stacked.get(p.bucket) ?? 0).toBe(micros(p.spend));
+          // And no bucket exists in the stack that the timeseries does not have.
+          expect([...stacked.keys()].sort()).toEqual(
+            ts
+              .filter((p) => micros(p.spend) !== 0)
+              .map((p) => p.bucket)
+              .sort(),
+          );
+        },
+      );
+
+      it('answers an empty series and no Other for a range of only zero-cost rows and for a range with no rows', async () => {
+        const w = await world(['free']);
+        await log(w, 'free', { cost: 0, tin: 10, tout: 10, at: day(10) });
+
+        const zero = await stack(w.owner);
+        expect(zero).toEqual({ metric: 'spend', bucket: 'day', series: [], other: null });
+        const none = await stack(w.owner, {
+          from: '2030-01-01T00:00:00.000Z',
+          to: '2030-02-01T00:00:00.000Z',
+        });
+        expect(none).toEqual({ metric: 'spend', bucket: 'day', series: [], other: null });
+        // The same free rows still read under tokens.
+        const tokens = await stack(w.owner, { metric: 'tokens' });
+        expect(tokens.series.map((s) => s.total)).toEqual([20]);
+      });
+
+      it('rejects a bad parameter with 400 and a bad window with 422, and runs no query for either', async () => {
+        const w = await world(['m']);
+        await log(w, 'm', { cost: 1, at: day(10) });
+        const spy = jest.spyOn(port.analytics, 'modelStack');
+        try {
+          const bad400: Record<string, string>[] = [
+            { metric: 'requests' },
+            { metric: 'cost' },
+            { limit: '0' },
+            { limit: '4' },
+            { limit: 'x' },
+            { bucket: 'year' },
+            { from: 'yesterday' },
+            { to: '03/31/2025' },
+            { dimension: 'model' },
+            { unknown: '1' },
+          ];
+          for (const over of bad400) {
+            const res = await stackRes(w.owner, over);
+            expect([over, res.status]).toEqual([over, 400]);
+          }
+          const bad422: Record<string, string>[] = [
+            { from: RANGE.to, to: RANGE.from },
+            { from: RANGE.from, to: RANGE.from },
+            { from: '2020-01-01T00:00:00.000Z', to: '2025-01-01T00:00:00.000Z' },
+          ];
+          for (const over of bad422) {
+            const res = await stackRes(w.owner, over);
+            expect([over, res.status]).toEqual([over, 422]);
+          }
+          expect(spy).not.toHaveBeenCalled();
+          // The same route answers a good request, so the spy sees the call it should.
+          expect((await stackRes(w.owner)).status).toBe(200);
+          expect(spy).toHaveBeenCalledTimes(1);
+          // A caller with no principal is refused before the controller.
+          expect(
+            (await request(server).get('/api/analytics/timeseries/by-model').query(RANGE)).status,
+          ).toBe(401);
+          expect(spy).toHaveBeenCalledTimes(1);
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
+      it('bounds the response at 9,600 hour buckets: four series, however many models there are', async () => {
+        const names = ['h1', 'h2', 'h3', 'h4', 'h5'];
+        const w = await world(names);
+        // Five models, one row each hour for 400 days (the maximum window): 48,000 rows, and a
+        // different spend per model so the ranking is fixed. h5 leads, h1 trails.
+        await pool.query(
+          `INSERT INTO request_log
+             (id, owner_user_id, provider_id, model_id, decision_layer, routing_reason,
+              input_tokens, output_tokens, usage_estimated, cost, duration_ms, status, escalated,
+              created_at, provider_kind)
+           SELECT gen_random_uuid(), $1, $2, m.id, 'default', 'test', 10, 5, false, 0.01 * m.k, 1,
+                  'success', false, $3::timestamptz + h * interval '1 hour' + interval '5 minutes',
+                  'api_key'
+           FROM generate_series(0, 9599) AS h, unnest($4::text[]) WITH ORDINALITY AS m(id, k)`,
+          [w.owner, w.prov, '2025-01-01T00:00:00.000Z', names.map((n) => w.ids[n]!)],
+        );
+
+        const res = await stackRes(w.owner, {
+          from: '2025-01-01T00:00:00.000Z',
+          to: '2026-02-05T00:00:00.000Z',
+          bucket: 'hour',
+        });
+        expect(res.status).toBe(200);
+        const body = res.body as Stack;
+        // Three drawn and one Other: never one series per model, never one per row.
+        expect(body.series.map((s) => s.label)).toEqual(['h5', 'h4', 'h3']);
+        expect(body.other).toMatchObject({ models: 2 });
+        for (const s of [...body.series, body.other!]) expect(s.points).toHaveLength(9600);
+        expect(body.series[0]!.total).toBeCloseTo(9600 * 0.05, 6);
+        expect(body.other!.total).toBeCloseTo(9600 * 0.03, 6);
+      }, 120_000);
+    });
+
+    // ── 1.9 tenancy and immutability ───────────────────────────────────────────────────────
+    describe('tenancy and immutability', () => {
+      it('reads only the caller’s rows when two owners hold the same model names on the same days', async () => {
+        const a = await world(['shared-name', 'only-a']);
+        const b = await world(['shared-name', 'only-b']);
+        const aParent = await log(a, 'shared-name', { cost: 3, tin: 30, tout: 3, at: day(10) });
+        await log(a, 'only-a', { cost: 1, tin: 10, tout: 1, at: day(11) });
+        await attempt(a, aParent, 'shared-name', { cost: 0.5, tin: 5, at: day(12) });
+        const bParent = await log(b, 'shared-name', { cost: 70, tin: 700, tout: 70, at: day(10) });
+        await log(b, 'only-b', { cost: 20, tin: 200, tout: 20, at: day(11) });
+        await attempt(b, bParent, 'shared-name', { cost: 7, tin: 70, at: day(12) });
+
+        // Both ledgers carry both owners' rows, on the same days and under the same names.
+        const expected = { spend: { a: 4.5, b: 97 }, tokens: { a: 49, b: 1060 } } as const;
+        for (const metric of ['spend', 'tokens'] as const) {
+          const ra = await stack(a.owner, { metric });
+          const rb = await stack(b.owner, { metric });
+          expect(ra.series.map((s) => s.key).sort()).toEqual(
+            [a.ids['shared-name']!, a.ids['only-a']!].sort(),
+          );
+          expect(rb.series.map((s) => s.key).sort()).toEqual(
+            [b.ids['shared-name']!, b.ids['only-b']!].sort(),
+          );
+          // Same names, separate rows: each owner's totals are its own.
+          expect(ra.series.reduce((x, s) => x + s.total, 0)).toBe(expected[metric].a);
+          expect(rb.series.reduce((x, s) => x + s.total, 0)).toBe(expected[metric].b);
+          expect(ra.other).toBeNull();
+          expect(JSON.stringify(ra)).not.toContain('only-b');
+          expect(JSON.stringify(rb)).not.toContain('only-a');
+        }
+      });
+
+      it('labels null and leaves the other owner untouched when an owned row carries a foreign model id', async () => {
+        const a = await world(['a-model']);
+        const b = await world(['b-secret-model']);
+        const bModel = b.ids['b-secret-model']!;
+        await log(b, 'b-secret-model', { cost: 100, tin: 1000, tout: 1000, at: day(10) });
+        const bBefore = await stack(b.owner);
+
+        // A's own request row and A's own attempt row both name B's model id (an invalid state
+        // the recorder never produces; the read must still be the caller's rows only).
+        const parent = await seedLog(a.owner, {
+          providerId: a.prov,
+          modelId: bModel,
+          providerKind: 'api_key',
+          cost: 3,
+          tin: 30,
+          tout: 0,
+          at: day(10),
+        });
+        await seedAttempt(parent, a.owner, {
+          cost: 2,
+          modelId: bModel,
+          providerId: a.prov,
+          providerKind: 'api_key',
+          tin: 20,
+          tout: 0,
+          at: day(11),
+        });
+        await log(a, 'a-model', { cost: 1, at: day(10) });
+
+        const res = await stackRes(a.owner);
+        expect(res.status).toBe(200);
+        const body = res.body as Stack;
+        // A sees only its own $5 and 50 tokens under that key, unlabelled.
+        expect(body.series.map((s) => [s.key, s.label, s.total])).toEqual([
+          [bModel, null, 5],
+          [a.ids['a-model'], 'a-model', 1],
+        ]);
+        const tokens = await stack(a.owner, { metric: 'tokens' });
+        expect(tokens.series.find((s) => s.key === bModel)).toMatchObject({
+          label: null,
+          total: 50,
+        });
+        // B's name and B's figures appear nowhere in A's responses.
+        expect(JSON.stringify(res.body)).not.toContain('b-secret-model');
+        expect(JSON.stringify(tokens)).not.toContain('b-secret-model');
+        // B's own read is exactly what it was before A's rows existed.
+        expect(await stack(b.owner)).toEqual(bBefore);
+        expect(bBefore.series[0]).toMatchObject({
+          key: bModel,
+          label: 'b-secret-model',
+          total: 100,
+        });
+      });
+
+      it('leaves every total and point unchanged when a model’s catalog price is edited afterwards', async () => {
+        const w = await world(['priced']);
+        const priced = await port.models.update(w.p, w.ids['priced']!, {
+          inputPricePer1m: 1,
+          outputPricePer1m: 2,
+        });
+        expect(priced).not.toBeNull();
+        await log(w, 'priced', { cost: 0.123456, tin: 1000, tout: 500, at: day(10) });
+        const parent = await log(w, 'priced', { cost: 0.5, tin: 10, tout: 10, at: day(12) });
+        await attempt(w, parent, 'priced', { cost: 0.25, tin: 5, tout: 5, at: day(12) });
+
+        const before = {
+          spend: await stack(w.owner),
+          tokens: await stack(w.owner, { metric: 'tokens' }),
+          hour: await stack(w.owner, { bucket: 'hour' }),
+        };
+        expect(before.spend.series[0]!.total).toBeCloseTo(0.873456, 9);
+
+        const edited = await port.models.update(w.p, w.ids['priced']!, {
+          inputPricePer1m: 500,
+          outputPricePer1m: 900,
+        });
+        expect(edited).toMatchObject({ inputPricePer1m: 500, outputPricePer1m: 900 });
+
+        expect(await stack(w.owner)).toEqual(before.spend);
+        expect(await stack(w.owner, { metric: 'tokens' })).toEqual(before.tokens);
+        expect(await stack(w.owner, { bucket: 'hour' })).toEqual(before.hour);
+      });
     });
   });
 });

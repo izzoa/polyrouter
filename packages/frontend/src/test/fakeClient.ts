@@ -1,6 +1,7 @@
 import { ApiError } from '../data/api';
 import {
   batchReservedEntries,
+  MODEL_STACK_MAX_LIMIT,
   BRIDGE_WAIT_MIN_SAMPLES,
   connectionSnippet,
   DEFAULT_TIER_KEY,
@@ -44,6 +45,8 @@ import type {
   LoginConfig,
   ModelDto,
   ModelPricingInput,
+  ModelStackMetric,
+  ModelStackView,
   PlanUsageHistoryDto,
   PlanUsageHistorySampleDto,
   PlanUsageRefreshResultDto,
@@ -320,6 +323,188 @@ function defaultBreakdown(): Record<BreakdownDimension, BreakdownRow[]> {
     ],
     tier: [{ key: 'default', label: 'default', spend: 12.5, requests: 30, ...tokens(200_000) }],
   };
+}
+
+/** The model breakdown with `models` in place of the default three, every other dimension as
+ * `defaultBreakdown` has it. */
+export function breakdownWithModels(
+  models: readonly BreakdownRow[],
+): Record<BreakdownDimension, BreakdownRow[]> {
+  return { ...defaultBreakdown(), model: [...models] };
+}
+
+/** A model row whose token components sum to exactly `totalTokens` (70% input, 10% cache read,
+ * the rest output), so a fixture can state the token total it means. */
+function modelRow(
+  key: string,
+  label: string,
+  spend: number,
+  requests: number,
+  totalTokens: number,
+): BreakdownRow {
+  const inputTokens = Math.round(totalTokens * 0.7);
+  const cacheReadTokens = Math.round(totalTokens * 0.1);
+  return {
+    key,
+    label,
+    spend,
+    requests,
+    inputTokens,
+    outputTokens: totalTokens - inputTokens - cacheReadTokens,
+    cacheReadTokens,
+    cacheWriteTokens: 0,
+    estimatedTokens: 0,
+  };
+}
+
+/** Six models for the by-model chart (add-model-stack-chart). The spend and token orders DISAGREE
+ * (top three by spend: opus-4, sonnet-4, gemini-pro; by tokens: gemini-pro, sonnet-4, gpt-5), and
+ * two models TIE at the cut under each metric (`gemini-pro` and `gpt-5` at $9.25, `gpt-5` and
+ * `haiku-4` at 1.1M tokens), so the key tie-break decides who is drawn and who is folded. Every
+ * total is non-zero under both metrics. */
+export const SIX_MODELS: readonly BreakdownRow[] = [
+  modelRow('opus-4', 'Opus 4', 42.1, 31, 300_000),
+  modelRow('sonnet-4', 'Sonnet 4', 18.4, 64, 2_400_000),
+  modelRow('gpt-5', 'GPT-5', 9.25, 22, 1_100_000),
+  modelRow('gemini-pro', 'Gemini Pro', 9.25, 40, 5_000_000),
+  modelRow('haiku-4', 'Haiku 4', 2.1, 90, 1_100_000),
+  modelRow('local-llama', 'Local Llama', 0.4, 12, 600_000),
+];
+
+/** `SIX_MODELS` plus six small ones: twelve models, so the Spend by model card's ten rows OMIT two
+ * and `Other` (nine models) is not the sum of the card's rows 4 to 10. */
+export const TWELVE_MODELS: readonly BreakdownRow[] = [
+  ...SIX_MODELS,
+  modelRow('mistral-large', 'Mistral Large', 1.7, 9, 420_000),
+  modelRow('qwen-max', 'Qwen Max', 1.3, 8, 380_000),
+  modelRow('deepseek-v3', 'DeepSeek V3', 0.9, 7, 700_000),
+  modelRow('command-r', 'Command R', 0.35, 5, 150_000),
+  modelRow('grok-4', 'Grok 4', 0.22, 4, 90_000),
+  modelRow('phi-4', 'Phi 4', 0.11, 3, 60_000),
+];
+
+export const sixModelBreakdown = (): Record<BreakdownDimension, BreakdownRow[]> =>
+  breakdownWithModels(SIX_MODELS);
+export const twelveModelBreakdown = (): Record<BreakdownDimension, BreakdownRow[]> =>
+  breakdownWithModels(TWELVE_MODELS);
+
+/** The figure a breakdown row is ranked by under `metric`: the card's own. */
+function rowRank(r: BreakdownRow, metric: BreakdownRanking | undefined): number {
+  return metric === 'tokens'
+    ? r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens
+    : metric === 'requests'
+      ? r.requests
+      : r.spend;
+}
+
+/** Ranks, like the server: the metric descending, then the key. THE ordering both `breakdown()` and
+ * `timeseriesByModel()` use, so the chart's models and the card's rows can never be ranked by two
+ * different rules. A fake that always returned spend order would let a client-side re-sort pass the
+ * very tests written to forbid it. */
+function rankRows(rows: readonly BreakdownRow[], metric: BreakdownRanking | undefined) {
+  return [...rows].sort(
+    (a, b) => rowRank(b, metric) - rowRank(a, metric) || a.key.localeCompare(b.key),
+  );
+}
+
+const HOUR_S = 3600;
+const DAY_S = 86_400;
+
+/** The UTC bucket starts (epoch seconds) overlapping `[from, to)`, as the server's `date_trunc`
+ * aligns them: the first starts at or before `from`. Relative to the window it is given, never a
+ * fixed date, because the dashboard's window ends at the clock. */
+function bucketStartsIn(range: AnalyticsRangeParams, bucket: TimeseriesBucket): number[] {
+  const fromS = Date.parse(range.from) / 1000;
+  const toS = Date.parse(range.to) / 1000;
+  const align = (t: number): number => {
+    if (bucket === 'hour') return Math.floor(t / HOUR_S) * HOUR_S;
+    if (bucket === 'day') return Math.floor(t / DAY_S) * DAY_S;
+    if (bucket === 'week') {
+      const day = Math.floor(t / DAY_S) * DAY_S;
+      return day - ((new Date(day * 1000).getUTCDay() + 6) % 7) * DAY_S;
+    }
+    const d = new Date(t * 1000);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000;
+  };
+  const next = (t: number): number => {
+    if (bucket === 'hour') return t + HOUR_S;
+    if (bucket === 'day') return t + DAY_S;
+    if (bucket === 'week') return t + 7 * DAY_S;
+    const d = new Date(t * 1000);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000;
+  };
+  const starts: number[] = [];
+  for (let t = align(fromS); t < toS || starts.length === 0; t = next(t)) starts.push(t);
+  return starts;
+}
+
+/** The by-model read the fake answers (add-model-stack-chart): ranks the FULL model list (never the
+ * card's truncated rows) with the card's own comparator, drops zero totals as the server does, cuts
+ * at `limit` and folds the rest into `other`.
+ *
+ * Each model's total is split over the window's buckets (model `k` begins at bucket `k % 3`, so a
+ * model's first spend is sometimes mid-range, with a deterministic uneven weight) in INTEGER units
+ * (micro-dollars, tokens), the remainder landing on the last weighted bucket, so a series' points
+ * sum to its card row EXACTLY and the chart's end values equal the card's. */
+export function modelStackView(
+  rows: readonly BreakdownRow[],
+  range: AnalyticsRangeParams,
+  bucket: TimeseriesBucket,
+  metric: ModelStackMetric,
+  limit: number,
+): ModelStackView {
+  const spend = metric === 'spend';
+  const unitsOf = (r: BreakdownRow): number =>
+    spend ? Math.round(r.spend * 1_000_000) : rowRank(r, 'tokens');
+  const starts = bucketStartsIn(range, bucket);
+  const n = starts.length;
+  const slotsOf = new Map<BreakdownRow, number[]>();
+  rows.forEach((r, k) => {
+    const first = Math.min(k % 3, n - 1);
+    const weights = starts.map((_, i) => (i < first ? 0 : ((i + 2 * k) % 4) + 1));
+    const sum = weights.reduce((a, b) => a + b, 0);
+    const total = unitsOf(r);
+    const cells = weights.map((w) => Math.floor((total * w) / sum));
+    const last = weights.reduce((acc, w, i) => (w > 0 ? i : acc), first);
+    cells[last] = (cells[last] ?? 0) + (total - cells.reduce((a, b) => a + b, 0));
+    slotsOf.set(r, cells);
+  });
+  const ranked = rankRows(rows, metric).filter((r) => unitsOf(r) > 0);
+  const toPoints = (cells: readonly number[]) =>
+    cells.flatMap((units, i) =>
+      units === 0
+        ? []
+        : [
+            {
+              bucket: new Date((starts[i] as number) * 1000).toISOString(),
+              value: spend ? units / 1_000_000 : units,
+            },
+          ],
+    );
+  const series = ranked.slice(0, limit).map((r) => {
+    const cells = slotsOf.get(r) as number[];
+    return {
+      key: r.key,
+      label: r.key === '' ? null : r.label,
+      total: unitsOf(r) / (spend ? 1_000_000 : 1),
+      points: toPoints(cells),
+    };
+  });
+  const folded = ranked.slice(limit);
+  const other =
+    folded.length === 0
+      ? null
+      : (() => {
+          const cells = starts.map((_, i) =>
+            folded.reduce((sum, r) => sum + ((slotsOf.get(r) as number[])[i] ?? 0), 0),
+          );
+          return {
+            total: folded.reduce((sum, r) => sum + unitsOf(r), 0) / (spend ? 1_000_000 : 1),
+            models: folded.length,
+            points: toPoints(cells),
+          };
+        })();
+  return { metric, bucket, series, other };
 }
 
 /** A deterministic corpus (newest-first by `createdAt`) with a spread of layers,
@@ -2289,16 +2474,28 @@ export class FakeApiClient implements ApiClient {
   ): Promise<BreakdownRow[]> {
     this.record('breakdown', dimension, range, limit, metric);
     if (this.analyticsFailure) return Promise.reject(this.analyticsFailure);
-    // Ranks THEN truncates, like the server. A fake that always returned spend order
-    // would let a client-side re-sort pass the very tests written to forbid it.
-    const total = (r: BreakdownRow): number =>
-      r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
-    const rank = (r: BreakdownRow): number =>
-      metric === 'tokens' ? total(r) : metric === 'requests' ? r.requests : r.spend;
+    // Ranks THEN truncates, like the server (`rankRows`, shared with the by-model read).
     return Promise.resolve(
-      [...(this.breakdownResult[dimension] ?? [])]
-        .sort((a, b) => rank(b) - rank(a) || a.key.localeCompare(b.key))
-        .slice(0, limit ?? 10),
+      rankRows(this.breakdownResult[dimension] ?? [], metric).slice(0, limit ?? 10),
+    );
+  }
+
+  /** add-model-stack-chart: ranks the FULL model list through the breakdown's own ranking, never the
+   * card's truncated rows. Logged as `timeseriesByModel`, never `timeseries`, so the default
+   * view's request count can be told from the by-model view's. Refuses a `limit` outside the
+   * palette's slots as the server does (400). */
+  timeseriesByModel(
+    range: AnalyticsRangeParams,
+    bucket: TimeseriesBucket,
+    metric: ModelStackMetric,
+    limit: number,
+  ): Promise<ModelStackView> {
+    this.record('timeseriesByModel', range, bucket, metric, limit);
+    if (this.analyticsFailure) return Promise.reject(this.analyticsFailure);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MODEL_STACK_MAX_LIMIT)
+      return Promise.reject(new ApiError(400, 'Bad Request', 'limit out of range'));
+    return Promise.resolve(
+      modelStackView(this.breakdownResult.model ?? [], range, bucket, metric, limit),
     );
   }
 

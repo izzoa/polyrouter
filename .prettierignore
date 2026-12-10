@@ -25,3 +25,10 @@ TODOS.md
 .junie/
 .opencode/
 packages/frontend/public/fonts/
+
+# design-lock documents (hand-formatted on purpose: styles.states.test.ts,
+# responsive.test.ts and styles.contrast.test.ts read their table rows and
+# wrapped sentences by exact shape, and prettier's table padding and rewrapping
+# breaks them — verified when a reformat failed 5 tests across those files)
+STYLESEED.md
+DESIGN.md

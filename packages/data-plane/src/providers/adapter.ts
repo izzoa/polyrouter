@@ -66,6 +66,8 @@ export interface ProviderConfig {
    * preset data threaded by the adapter builder, never user input; chat and streaming are
    * unaffected, and the guarded transport still SSRF-checks it at connect time. */
   readonly modelsUrl?: string;
+  /** Compatibility version sent only on a ChatGPT catalog listing. */
+  readonly catalogClientVersion?: string;
   /** A subscription preset's plan-error dialect (classify-plan-quota-errors): when set, a
    * recognized plan code or message in a non-2xx chat, stream-open or listing response takes
    * its plan kind before the generic status map. TRUSTED bundled preset data threaded by the

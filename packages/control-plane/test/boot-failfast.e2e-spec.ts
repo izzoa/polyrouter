@@ -9,9 +9,9 @@ interface SpawnResult {
   stderr: string;
 }
 
-function runFixture(env: NodeJS.ProcessEnv): Promise<SpawnResult> {
+function runFixture(env: NodeJS.ProcessEnv, args: string[] = []): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fixture], { env });
+    const child = spawn(process.execPath, [fixture, ...args], { env });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -143,6 +143,32 @@ describe('fail-fast boot (app-config)', () => {
     expect(code).toBe(1);
     expect(stderr).toContain('MODE');
     expect(stderr).not.toContain(suppliedValue);
+  });
+
+  it.each([
+    ['CHATGPT_CATALOG_CLIENT_VERSION', 'v0.177.4-secret'],
+    ['CLAUDE_CODE_CLIENT_VERSION', '2.1.99999-secret'],
+    ['CLIENT_VERSION_RESOLUTION_ENABLED', 'maybe-secret'],
+  ])('fails before binding for an invalid %s', async (variable, value) => {
+    const { code, stderr } = await runFixture({
+      PATH: process.env['PATH'],
+      TEST_REQUIRED_TOKEN: 'present',
+      [variable]: value,
+    });
+    expect(code).toBe(1);
+    expect(stderr).toContain('Invalid configuration');
+    expect(stderr).toContain(variable);
+    expect(stderr).not.toContain(value);
+    expect(stderr).not.toContain('polyrouter listening');
+  });
+
+  it('accepts boot configuration without client version overrides', async () => {
+    const { code, stderr } = await runFixture(
+      { PATH: process.env['PATH'], TEST_REQUIRED_TOKEN: 'present' },
+      ['--validate-only'],
+    );
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
   });
 
   it.each(BRIDGE_OUT_OF_BOUND)(

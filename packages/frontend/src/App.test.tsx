@@ -1,7 +1,7 @@
 import { APP_NAME } from '@polyrouter/shared';
 import { render } from 'solid-js/web';
 import { ApiError } from './data/api';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentCalibration,
   AutoLayers,
@@ -16,6 +16,7 @@ import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import {
   DEFAULT_AUTO_PERF,
+  DEFAULT_CLIENT_VERSIONS,
   DEFAULT_PRICING_STATUS,
   DEFAULT_SESSION,
   DEFAULT_CALIBRATION,
@@ -1775,6 +1776,127 @@ describe('dashboard shell (auth-gated)', () => {
       expect((btn as HTMLButtonElement).disabled).toBe(false); // the retry IS the button
     } finally {
       c.dispose();
+    }
+  });
+
+  it('shows both tracked versions to admins and keeps the control disabled under the hard-off', async () => {
+    const fake = new FakeApiClient({
+      clientVersions: {
+        ...DEFAULT_CLIENT_VERSIONS,
+        hardOff: true,
+        disabledReason: 'CLIENT_VERSION_RESOLUTION_ENABLED=false',
+      },
+    });
+    const view = mount(createAppStore(fake));
+    try {
+      await flush();
+      clickByText(view.host, '.nav-item span', 'Settings');
+      await flush();
+      const card = view.host.querySelector('.rs-client-versions')!;
+      expect(card.textContent).toContain('ChatGPT catalog (Codex)');
+      expect(card.textContent).toContain('0.177.4');
+      expect(card.textContent).toContain('Claude Code');
+      expect(card.textContent).toContain('2.1.346');
+      expect(card.textContent).toContain('Bundled');
+      expect(card.textContent).toContain('Last resolved');
+      expect(card.textContent).toContain('An operator setting disables version resolution.');
+      const toggle = card.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(toggle.getAttribute('aria-disabled')).toBe('true');
+      toggle.click();
+      expect(view.host.querySelector('[aria-label="Enable latest client versions?"]')).toBeNull();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it('hides client versions for members and never calls the admin API', async () => {
+    const fake = new FakeApiClient({ session: { ...DEFAULT_SESSION, role: null } });
+    const view = mount(createAppStore(fake));
+    try {
+      await flush();
+      clickByText(view.host, '.nav-item span', 'Settings');
+      await flush();
+      expect(view.host.querySelector('.rs-client-versions')).toBeNull();
+      expect(fake.calls).not.toContain('adminGetClientVersions');
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it('provides Retry after a failed read and shows the control once it succeeds', async () => {
+    const fake = new FakeApiClient();
+    vi.spyOn(fake, 'adminGetClientVersions').mockRejectedValueOnce(
+      new Error('settings unavailable'),
+    );
+    const view = mount(createAppStore(fake));
+    try {
+      await flush();
+      clickByText(view.host, '.nav-item span', 'Settings');
+      await flush();
+      const card = view.host.querySelector<HTMLElement>('.rs-client-versions')!;
+      expect(card.querySelector('[role="alert"]')?.textContent).toContain('settings unavailable');
+      expect(card.querySelector('[role="switch"]')).toBeNull();
+      clickByText(card, 'button', 'Retry');
+      await flush();
+      expect(card.querySelector('[role="alert"]')).toBeNull();
+      expect(card.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('false');
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it('asks for registry consent, restores focus on Cancel or Escape, and turns off directly', async () => {
+    const fake = new FakeApiClient();
+    const save = vi.spyOn(fake, 'adminSetClientVersionMode');
+    const view = mount(createAppStore(fake));
+    try {
+      await flush();
+      clickByText(view.host, '.nav-item span', 'Settings');
+      await flush();
+      const toggle = view.host.querySelector<HTMLButtonElement>(
+        '.rs-client-versions [role="switch"]',
+      )!;
+      const dialog = () =>
+        view.host.querySelector<HTMLElement>('[aria-label="Enable latest client versions?"]');
+      for (const dismiss of ['Cancel', 'Escape']) {
+        toggle.focus();
+        toggle.click();
+        await flush();
+        const current = dialog()!;
+        const description = document.getElementById(current.getAttribute('aria-describedby')!);
+        expect(description?.textContent).toContain('npm registry');
+        expect(description?.textContent).toContain('IP address');
+        expect([...current.querySelectorAll('button')].map(labelText)).toEqual([
+          'Cancel',
+          'Enable latest',
+        ]);
+        if (dismiss === 'Escape') {
+          document.activeElement?.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+          );
+        } else {
+          clickByText(current, 'button', 'Cancel');
+        }
+        await flush();
+        expect(dialog()).toBeNull();
+        expect(document.activeElement).toBe(toggle);
+        expect(toggle.getAttribute('aria-checked')).toBe('false');
+      }
+      expect(save).not.toHaveBeenCalled();
+      toggle.click();
+      await flush();
+      clickByText(dialog()!, 'button', 'Enable latest');
+      await flush();
+      expect(dialog()).toBeNull();
+      expect(save).toHaveBeenNthCalledWith(1, 'latest');
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      toggle.click();
+      await flush();
+      expect(dialog()).toBeNull();
+      expect(save).toHaveBeenNthCalledWith(2, 'pinned');
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+    } finally {
+      view.dispose();
     }
   });
 

@@ -525,6 +525,28 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
   },
 
   // Settings
+  {
+    key: 'components/ClientVersionsCard.tsx app.loadClientVersions#1',
+    cls: 'not-a-button',
+    why: 'the card mount load',
+  },
+  {
+    key: 'components/ClientVersionsCard.tsx app.loadClientVersions#2',
+    cls: 'busy',
+    busyLabel: 'Retrying…',
+    why: 'the load failure remains visible while retrying',
+  },
+  {
+    key: 'components/ClientVersionsCard.tsx app.setClientVersionMode',
+    cls: 'switch',
+    why: 'turning off resolution uses the busy state of the switch',
+  },
+  {
+    key: 'components/ClientVersionsCard.tsx enableLatest',
+    cls: 'busy',
+    busyLabel: 'Enabling…',
+    why: 'the consent confirmation stays visible during the request',
+  },
   { key: 'pages/Settings.tsx app.loadChannels', cls: 'not-a-button', why: 'the mount load' },
   { key: 'pages/Settings.tsx app.loadBodyCapture', cls: 'not-a-button', why: 'the mount load' },
   {

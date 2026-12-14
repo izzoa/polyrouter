@@ -59,11 +59,13 @@ function builder(
   mode: 'selfhosted' | 'cloud' = 'cloud',
   availableClientIdentity: () => PresetClientIdentity | null = () => null,
   identityBindingFor: SubscriptionOauthService['identityBindingFor'] = () => undefined,
+  claudeCodeClientVersion: () => string | undefined = () => undefined,
 ): ProviderAdapterBuilder {
   return new ProviderAdapterBuilder({ key: KEY, mode }, {
     resolveCredential,
     availableClientIdentity,
     identityBindingFor,
+    claudeCodeClientVersion,
   } as unknown as SubscriptionOauthService);
 }
 
@@ -531,8 +533,29 @@ describe('ProviderAdapterBuilder key-preset client identity', () => {
       kimiRow(true),
       noGate,
     );
-    expect(cfg.extraHeaders).toEqual(KIMI_IDENTITY.apiHeaders);
+    expect(cfg.extraHeaders).toEqual({ 'User-Agent': 'claude-code/2.1.346' });
     expect(cfg.authScheme).toBe('api_key');
+  });
+
+  it('uses the effective version in the Z.ai User-Agent shape', async () => {
+    const preset = ZAI_CODING_PLAN_PRESET;
+    const cfg = await builder(
+      plainKey,
+      'selfhosted',
+      () => preset.clientIdentity!,
+      undefined,
+      () => '2.2.9',
+    ).buildConfig(
+      principal,
+      row({
+        kind: 'subscription',
+        baseUrl: preset.regions[0]!.baseUrl,
+        keyPreset: preset.id,
+        imitateClientIdentity: true,
+      }),
+      noGate,
+    );
+    expect(cfg.extraHeaders).toEqual({ 'User-Agent': 'claude-cli/2.2.9 (external, cli)' });
   });
 
   describe('on the wire (real loopback transport, raw headers)', () => {
@@ -582,12 +605,14 @@ describe('ProviderAdapterBuilder key-preset client identity', () => {
 
     /** The builder's config for a Kimi row, re-pointed at the loopback server: only the
      * destination changes, so the headers are exactly the ones the builder decided. */
-    const wireAdapter = async (imitate: boolean) => {
-      const cfg = await builder(plainKey, 'cloud', () => KIMI_IDENTITY).buildConfig(
-        principal,
-        kimiRow(imitate),
-        noGate,
-      );
+    const wireAdapter = async (imitate: boolean, version: string | undefined) => {
+      const cfg = await builder(
+        plainKey,
+        'cloud',
+        () => KIMI_IDENTITY,
+        undefined,
+        () => version,
+      ).buildConfig(principal, kimiRow(imitate), noGate);
       const origin = `http://127.0.0.1:${String(port)}`;
       return createOpenaiProviderAdapter(
         { ...cfg, baseUrl: `${origin}/v1`, kind: 'local', mode: 'selfhosted' },
@@ -600,21 +625,24 @@ describe('ProviderAdapterBuilder key-preset client identity', () => {
       params: {},
     };
 
-    it('switch off: exactly one User-Agent, polyrouter’s own, on chat and listing', async () => {
-      const adapter = await wireAdapter(false);
-      await adapter.chat(chatRequest);
-      await adapter.listModels();
-      expect(raws).toHaveLength(2);
-      for (const raw of raws) expect(uas(raw)).toEqual([POLYROUTER_USER_AGENT]);
-    });
+    it.each([undefined, '2.2.0', '2.1.1'])(
+      'switch off keeps the polyrouter User-Agent with version %s',
+      async (version) => {
+        const adapter = await wireAdapter(false, version);
+        await adapter.chat(chatRequest);
+        await adapter.listModels();
+        expect(raws).toHaveLength(2);
+        for (const raw of raws) expect(uas(raw)).toEqual([POLYROUTER_USER_AGENT]);
+      },
+    );
 
     it('switch on: exactly one User-Agent, the declared one, on chat and listing; never both', async () => {
-      const adapter = await wireAdapter(true);
+      const adapter = await wireAdapter(true, '2.2.0');
       await adapter.chat(chatRequest);
       await adapter.listModels();
       expect(raws).toHaveLength(2);
       for (const raw of raws) {
-        expect(uas(raw)).toEqual([KIMI_IDENTITY.apiHeaders['User-Agent']]);
+        expect(uas(raw)).toEqual(['claude-code/2.2.0']);
         expect(uas(raw).join()).not.toContain('polyrouter/');
         expect(raw.join('\n')).not.toMatch(/KimiCLI\//);
       }

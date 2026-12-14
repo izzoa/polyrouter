@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { createProviderAdapter } from '@polyrouter/data-plane';
+import { ClientVersionsModule } from '../client-versions/client-versions.module';
 import { DatabaseModule } from '../database/database.module';
 import { PlanCooldownModule } from '../plan-cooldown/plan-cooldown.module';
 import { PlanUsageModule } from '../plan-usage/plan-usage.module';
@@ -19,7 +20,13 @@ import {
  * overridable in tests to avoid the network; `PROVIDERS_RUNTIME` resolves the
  * credential key + mode from config (boot fails fast on a missing prod key). */
 @Module({
-  imports: [DatabaseModule, SubscriptionOauthModule, PlanCooldownModule, PlanUsageModule],
+  imports: [
+    ClientVersionsModule,
+    DatabaseModule,
+    SubscriptionOauthModule,
+    PlanCooldownModule,
+    PlanUsageModule,
+  ],
   controllers: [ProvidersController, ModelsController],
   exports: [ProvidersService],
   providers: [

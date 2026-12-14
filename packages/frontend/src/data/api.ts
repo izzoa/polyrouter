@@ -5,6 +5,8 @@ import type {
   BridgeRowFacts,
   BridgeSummaryView,
   CacheWrite1hBasis,
+  ClientVersionMode,
+  ClientVersionSettings,
   HarnessType,
   ModelStackMetric,
   ModelStackView,
@@ -1419,6 +1421,8 @@ export interface ApiClient {
   adminRevokeInvite(inviteId: string): Promise<void>;
   adminGetRegistration(): Promise<RegistrationSettingsDto>;
   adminSetRegistration(mode: 'open' | 'invite_only'): Promise<void>;
+  adminGetClientVersions(): Promise<ClientVersionSettings>;
+  adminSetClientVersionMode(mode: ClientVersionMode): Promise<ClientVersionSettings>;
   signInEmail(input: { email: string; password: string }): Promise<void>;
   signUpEmail(input: { name: string; email: string; password: string }): Promise<void>;
   signOut(): Promise<void>;
@@ -1648,6 +1652,13 @@ export const realClient: ApiClient = {
       `${API_BASE}/admin/settings/registration`,
       jsonInit('PUT', { mode }),
     ).then(() => undefined),
+  adminGetClientVersions: () =>
+    http<ClientVersionSettings>(`${API_BASE}/admin/settings/client-versions`),
+  adminSetClientVersionMode: (mode) =>
+    http<ClientVersionSettings>(
+      `${API_BASE}/admin/settings/client-versions`,
+      jsonInit('PUT', { mode }),
+    ),
   signInEmail: (input) => http<void>(`${API_BASE}/auth/sign-in/email`, jsonInit('POST', input)),
   signUpEmail: (input) => http<void>(`${API_BASE}/auth/sign-up/email`, jsonInit('POST', input)),
   signOut: () => http<void>(`${API_BASE}/auth/sign-out`, jsonInit('POST', {})),

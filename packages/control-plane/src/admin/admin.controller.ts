@@ -14,6 +14,11 @@ import {
   Post,
   Put,
 } from '@nestjs/common';
+import {
+  CLIENT_VERSION_MODES,
+  type ClientVersionMode,
+  type ClientVersionSettings,
+} from '@polyrouter/shared';
 import { IsBoolean, IsEmail, IsIn } from 'class-validator';
 import {
   IDENTITY_PORT,
@@ -27,6 +32,7 @@ import {
 } from '@polyrouter/shared/server';
 import { InvitesService, type IssuedInvite } from '../auth/invites.service';
 import { CurrentPrincipal } from '../auth/principal.decorator';
+import { ClientVersionsService } from '../client-versions/client-versions.service';
 import { SystemMailer } from '../producers/system-mailer';
 
 class CreateInviteDto {
@@ -49,6 +55,11 @@ class SetRegistrationDto {
   mode!: RegistrationMode;
 }
 
+class SetClientVersionModeDto {
+  @IsIn(CLIENT_VERSION_MODES)
+  mode!: ClientVersionMode;
+}
+
 /** `/api/admin` (user-administration): the guest list, not the tenants. Every
  * endpoint re-verifies an ENABLED admin server-side and operates only over
  * user/invite/settings records via the narrow identity port — no tenant data
@@ -60,6 +71,7 @@ export class AdminController {
     @Inject(IDENTITY_PORT) private readonly identity: IdentityPort,
     private readonly invites: InvitesService,
     private readonly mailer: SystemMailer,
+    private readonly clientVersions: ClientVersionsService,
   ) {}
 
   @Get('users')
@@ -146,6 +158,29 @@ export class AdminController {
     await this.requireAdmin(p);
     await this.identity.userAdmin.setRegistrationMode(dto.mode);
     return { mode: dto.mode };
+  }
+
+  @Get('settings/client-versions')
+  @Header('Cache-Control', 'no-store')
+  async getClientVersions(@CurrentPrincipal() p: Principal): Promise<ClientVersionSettings> {
+    await this.requireAdmin(p);
+    return this.clientVersions.status();
+  }
+
+  @Put('settings/client-versions')
+  @Header('Cache-Control', 'no-store')
+  async setClientVersions(
+    @CurrentPrincipal() p: Principal,
+    @Body() dto: SetClientVersionModeDto,
+  ): Promise<ClientVersionSettings> {
+    await this.requireAdmin(p);
+    if (this.clientVersions.disabledReason !== null) {
+      throw new ForbiddenException(
+        `Client version resolution is disabled by ${this.clientVersions.disabledReason}`,
+      );
+    }
+    await this.clientVersions.setMode(dto.mode);
+    return this.clientVersions.status();
   }
 
   private async requireAdmin(principal: Principal): Promise<void> {

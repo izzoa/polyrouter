@@ -242,6 +242,8 @@ export {
   createGuardedDispatcher,
   dispatcherTimeoutOptions,
   guardedFetch,
+  fetchGuardedJson,
+  readCappedResponse,
 } from './security/ssrf';
 export type {
   AllowedEndpoint,

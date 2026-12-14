@@ -19,6 +19,7 @@
  * withholds models whose `minimal_client_version` exceeds it — so a stale pin can
  * only hide the newest models, never fail the listing.
  */
+import { encodeClientVersion } from '@polyrouter/shared';
 import { createResponsesAdapter } from '../proxy/translate';
 import type {
   ContentBlock,
@@ -44,11 +45,8 @@ import { createHttpProviderAdapter, type AdapterDeps } from './http-adapter';
 /** Ecosystem-established Responses beta header (verified live, 6.2). */
 const RESPONSES_BETA = 'responses=experimental';
 const CHAT_PATH = '/backend-api/codex/responses';
-/** The catalog's REQUIRED compatibility parameter (verified live 2026-09-24) — the
- * current Codex CLI release. A catalog compatibility parameter, not a header. Bump when a new model family needs a newer value to be listed
- * (scripts/verify-chatgpt-oauth.md); a stale value only withholds the newest models. */
-export const CHATGPT_CATALOG_CLIENT_VERSION = '0.156.1';
-const MODELS_PATH = `/backend-api/codex/models?client_version=${CHATGPT_CATALOG_CLIENT_VERSION}`;
+/** Bundled Codex compatibility version for the ChatGPT catalog listing. */
+export const CHATGPT_CATALOG_CLIENT_VERSION = '0.177.4';
 
 /** Parse the backend catalog `{ models: [...] }` defensively. A body without a
  * `models` array is catalog-shape DRIFT and fails typed — never "ok, zero models",
@@ -278,13 +276,16 @@ export function createResponsesProviderAdapter(
     throw new ProviderError('credential', 'openai_responses requires the account id');
   }
   const accountId = config.oauthAccountId;
+  const catalogVersion =
+    encodeClientVersion(config.catalogClientVersion) ??
+    encodeURIComponent(CHATGPT_CATALOG_CLIENT_VERSION);
   const inner = createHttpProviderAdapter(config, deps, {
     protocol: 'openai_responses',
     translate: createResponsesAdapter(config.quirks ?? {}),
     chatPath: CHAT_PATH,
     // The backend's own catalog (add-live-subscription-models): listModels() reads
     // it, and the shared testConnection() aliases it — no probe chat, no model id.
-    modelsPath: MODELS_PATH,
+    modelsPath: `/backend-api/codex/models?client_version=${catalogVersion}`,
     parseModels: parseChatgptCatalog,
     authHeaders: (credential) => ({
       Authorization: `Bearer ${credential}`,

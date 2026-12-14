@@ -2818,6 +2818,34 @@ button:disabled[aria-busy='true'] {
 .rs-grid-label {
   grid-template-columns: 140px 1fr;
 }
+.rs-client-versions {
+  display: grid;
+  gap: 8px;
+}
+.rs-client-versions h2,
+.rs-client-versions p,
+.rs-client-version-pins,
+.rs-client-version-pins dd {
+  margin: 0;
+}
+.rs-client-versions .t-caption {
+  color: var(--text3);
+}
+.rs-client-version-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.rs-client-version-pins .rs-client-version-row {
+  align-items: baseline;
+  border-top: 1px solid var(--border);
+  padding-block: 8px;
+}
+.rs-client-version-pins .rs-client-version-row:last-child {
+  padding-block-end: 0;
+}
 .rs-grid-3 {
   grid-template-columns: repeat(3, 1fr);
 }

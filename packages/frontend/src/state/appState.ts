@@ -2,6 +2,8 @@ import {
   connectionSnippet,
   isHarnessType,
   MODEL_STACK_DEFAULT_LIMIT,
+  type ClientVersionMode,
+  type ClientVersionSettings,
   type HarnessType,
   WORKLOAD_CLASSES,
   type WorkloadClass,
@@ -650,6 +652,13 @@ export interface AppState {
     loadError: string | null;
     refreshError: string | null;
     busy: boolean;
+  };
+  clientVersions: {
+    status: ClientVersionSettings | null;
+    loading: boolean;
+    saving: boolean;
+    loadError: string | null;
+    saveError: string | null;
   };
   /** Instance timeout defaults (fix-long-call-timeouts) — provider-form
    * placeholders; null until fetched. */
@@ -1302,6 +1311,13 @@ function initialState(): AppState {
     calHistory: { rows: [], loaded: false, error: null },
     semLearn: { status: null, loaded: false, error: null },
     pc: { status: null, loaded: false, loadError: null, refreshError: null, busy: false },
+    clientVersions: {
+      status: null,
+      loading: false,
+      saving: false,
+      loadError: null,
+      saveError: null,
+    },
     tdefaults: null,
     bc: { status: null, loaded: false, error: null, busy: false },
     selBodies: { rows: null, loading: false, error: null },
@@ -1414,6 +1430,8 @@ export interface AppStore {
   /** Pricing catalog (add-pricing-refresh-ui). */
   loadPricingStatus: () => Promise<void>;
   runPricingRefresh: () => Promise<void>;
+  loadClientVersions: () => Promise<void>;
+  setClientVersionMode: (mode: ClientVersionMode) => Promise<boolean>;
   /** Body capture (add-body-capture). */
   loadBodyCapture: () => Promise<void>;
   /** With {@link FROM_DIALOG} (the keep-or-purge dialog), a dialog-scoped sibling of the card's
@@ -2151,6 +2169,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
 
   const resetIdentityScoped = (): void => {
     identityGen += 1;
+    setState('clientVersions', {
+      status: null,
+      loading: false,
+      saving: false,
+      loadError: null,
+      saveError: null,
+    });
     // A field message is identity-scoped like the form it sits on.
     clearFields(FIELD_IDS);
     bumpBudgets();
@@ -2613,6 +2638,54 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     } catch (e) {
       if (gen !== identityGen) return;
       setState('pc', (c) => ({ ...c, loaded: true, loadError: err(e) }));
+    }
+  };
+
+  const loadClientVersions = async (): Promise<void> => {
+    if (
+      state.session?.role !== 'admin' ||
+      state.clientVersions.loading ||
+      state.clientVersions.saving
+    )
+      return;
+    const gen = identityGen;
+    setState('clientVersions', (slice) => ({ ...slice, loading: true }));
+    try {
+      const status = await client.adminGetClientVersions();
+      if (gen === identityGen && state.session?.role === 'admin') {
+        setState('clientVersions', { status, loadError: null, saveError: null });
+      }
+    } catch (error) {
+      if (gen === identityGen) setState('clientVersions', { status: null, loadError: err(error) });
+    } finally {
+      if (gen === identityGen) setState('clientVersions', 'loading', false);
+    }
+  };
+
+  const setClientVersionMode = async (mode: ClientVersionMode): Promise<boolean> => {
+    const { status, loading, saving } = state.clientVersions;
+    if (
+      state.session?.role !== 'admin' ||
+      loading ||
+      saving ||
+      !status ||
+      status.hardOff ||
+      status.mode === mode
+    ) {
+      return false;
+    }
+    const gen = identityGen;
+    setState('clientVersions', { saving: true, saveError: null });
+    try {
+      const updated = await client.adminSetClientVersionMode(mode);
+      if (gen !== identityGen || state.session?.role !== 'admin') return false;
+      setState('clientVersions', 'status', updated);
+      return true;
+    } catch (error) {
+      if (gen === identityGen) setState('clientVersions', 'saveError', err(error));
+      return false;
+    } finally {
+      if (gen === identityGen) setState('clientVersions', 'saving', false);
     }
   };
 
@@ -5630,6 +5703,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     },
     loadSemanticLearning,
     loadPricingStatus,
+    loadClientVersions,
+    setClientVersionMode,
     runPricingRefresh,
     loadBodyCapture,
     setBodyCaptureMode,

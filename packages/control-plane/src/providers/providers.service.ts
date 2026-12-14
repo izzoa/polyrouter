@@ -87,6 +87,7 @@ import {
   type BuiltAdapterConfig,
 } from './adapter-builder';
 import { SubscriptionOauthService } from '../subscription-oauth/subscription-oauth.service';
+import { ClientVersionsService } from '../client-versions/client-versions.service';
 import { clientIdentityView } from './client-identity';
 import { PLAN_COOLDOWN_STORE } from '../plan-cooldown/plan-cooldown.tokens';
 import {
@@ -750,6 +751,7 @@ export class ProvidersService {
     @Optional()
     @Inject(PLAN_USAGE_READER)
     private readonly planUsageReader?: PlanUsageReader,
+    @Optional() private readonly clientVersions?: ClientVersionsService,
   ) {
     this.key = runtime.key;
     this.mode = runtime.mode;
@@ -1916,10 +1918,15 @@ export class ProvidersService {
     // so the build-time gate is skipped here; the guarded transport still refuses
     // at connect. A missing base_url/credential is this surface's 422.
     try {
-      return await this.adapterBuilder.buildConfigWithCredential(principal, provider, {
+      const built = await this.adapterBuilder.buildConfigWithCredential(principal, provider, {
         defaultMaxOutputTokens: 4096,
         assertAddress: false,
       });
+      if (built.config.protocol !== 'openai_responses' || !this.clientVersions) return built;
+      return {
+        ...built,
+        config: { ...built.config, catalogClientVersion: this.clientVersions.effective('codex') },
+      };
     } catch (err) {
       if (err instanceof AdapterBuildError) {
         throw new UnprocessableEntityException(

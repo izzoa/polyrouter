@@ -3687,3 +3687,65 @@ describe('batch_job synchronous-price columns migration (database-schema, add-br
     expect(row).toMatchObject({ status: 'completed', ...allNull });
   }, 60_000);
 });
+
+describe('client version mode migration', () => {
+  it('adds a pinned default to the existing singleton and enforces the mode constraint', async () => {
+    const { DATABASE_URL } = loadConfig<{ DATABASE_URL: string }>();
+    const dbName = `polyrouter_versions_${Math.random().toString(36).slice(2, 10)}`;
+    const admin = new Pool({ connectionString: adminUrl(DATABASE_URL), max: 1 });
+    const full = resolveMigrationsFolder();
+    const previous = mkdtempSync(join(tmpdir(), 'polyrouter-client-versions-'));
+    let pool: Pool | undefined;
+    let created = false;
+    try {
+      const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+        entries: Array<{ tag: string }>;
+      };
+      const migration = journal.entries.findIndex(({ tag }) =>
+        readFileSync(join(full, `${tag}.sql`), 'utf8').includes('ADD COLUMN "client_version_mode"'),
+      );
+      expect(migration).toBeGreaterThan(0);
+      const entries = journal.entries.slice(0, migration);
+      mkdirSync(join(previous, 'meta'));
+      writeFileSync(
+        join(previous, 'meta', '_journal.json'),
+        JSON.stringify({ ...journal, entries }),
+      );
+      for (const { tag } of entries) {
+        writeFileSync(join(previous, `${tag}.sql`), readFileSync(join(full, `${tag}.sql`)));
+      }
+
+      await admin.query(`CREATE DATABASE ${dbName}`);
+      created = true;
+      pool = new Pool({ connectionString: adminUrl(DATABASE_URL, dbName), max: 1 });
+      await migrate(drizzle(pool), { migrationsFolder: previous });
+      await pool.query(
+        `UPDATE instance_settings SET registration_mode = 'open' WHERE id = 'singleton'`,
+      );
+      const before = (await pool.query(`SELECT * FROM instance_settings`)).rows;
+      expect(before).toHaveLength(1);
+
+      await runMigrations(drizzle(pool));
+      expect((await pool.query(`SELECT * FROM instance_settings`)).rows).toEqual([
+        { ...before[0], client_version_mode: 'pinned' },
+      ]);
+      await expect(
+        pool.query(`UPDATE instance_settings SET client_version_mode = 'unknown'`),
+      ).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'instance_settings_client_version_mode',
+      });
+      expect((await pool.query(`SELECT client_version_mode FROM instance_settings`)).rows).toEqual([
+        { client_version_mode: 'pinned' },
+      ]);
+    } finally {
+      await pool?.end();
+      try {
+        if (created) await admin.query(`DROP DATABASE ${dbName}`);
+      } finally {
+        await admin.end();
+        rmSync(previous, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+});

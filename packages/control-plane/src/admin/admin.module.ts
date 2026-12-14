@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { ClientVersionsModule } from '../client-versions/client-versions.module';
 import { DatabaseModule } from '../database/database.module';
 import { MailerModule } from '../producers/mailer.module';
 import { AdminController } from './admin.controller';
@@ -8,7 +9,7 @@ import { AdminController } from './admin.controller';
  * identity-plane modules — NOT the tenant PersistencePort — so this module
  * physically cannot reach another user's tenant data (invariant 5). */
 @Module({
-  imports: [DatabaseModule, MailerModule, AuthModule],
+  imports: [DatabaseModule, MailerModule, AuthModule, ClientVersionsModule],
   controllers: [AdminController],
 })
 export class AdminModule {}

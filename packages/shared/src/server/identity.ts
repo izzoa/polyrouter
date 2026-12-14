@@ -1,3 +1,4 @@
+import type { ClientVersionMode } from '../client-version';
 /** Identity-plane accessors (auth change #3). Deliberately SEPARATE from the
  * tenant `PersistencePort`: these are authentication/bootstrap concerns, not
  * ownership-scoped data. Semantic methods only — no query builder, no raw
@@ -88,6 +89,8 @@ export interface UserAdminAccessor {
   /** Authoritative per-attempt read (multi-instance correctness — no cache). */
   getRegistrationMode(): Promise<RegistrationMode>;
   setRegistrationMode(mode: RegistrationMode): Promise<void>;
+  getClientVersionMode(): Promise<ClientVersionMode>;
+  setClientVersionMode(mode: ClientVersionMode): Promise<void>;
   /** Bootstrap admission: whether ANY user exists (gate engages after the first). */
   anyUserExists(): Promise<boolean>;
   /** Bootstrap single-winner: atomically claim the right to create the FIRST

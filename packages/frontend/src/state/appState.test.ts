@@ -30,6 +30,31 @@ import { FROM_DIALOG, PROVIDER_KINDS, createAppStore, type AppStore } from './ap
 import { createBridgeWatch } from './bridgeWatch';
 import { onSubscriptionConnect as onSubscriptionConnectFor } from './fieldChecks';
 
+describe('client version settings', () => {
+  it('does not read or change instance settings for a member', async () => {
+    const fake = new FakeApiClient({ session: { ...DEFAULT_SESSION, role: null } });
+    const store = createAppStore(fake);
+    await store.bootstrap();
+    await store.loadClientVersions();
+    await store.setClientVersionMode('latest');
+    expect(fake.calls).not.toContain('adminGetClientVersions');
+    expect(fake.calls).not.toContain('adminSetClientVersionMode');
+    expect(store.state.clientVersions.status).toBeNull();
+  });
+
+  it('reads and saves the setting for an admin, ignoring an unchanged value', async () => {
+    const fake = new FakeApiClient();
+    const store = createAppStore(fake);
+    await store.bootstrap();
+    await store.loadClientVersions();
+    expect(store.state.clientVersions.status?.mode).toBe('pinned');
+    expect(await store.setClientVersionMode('pinned')).toBe(false);
+    expect(await store.setClientVersionMode('latest')).toBe(true);
+    expect(fake.calls.filter((call) => call === 'adminSetClientVersionMode')).toHaveLength(1);
+    expect(store.state.clientVersions.status?.mode).toBe('latest');
+  });
+});
+
 describe('setup-guide dismissal', () => {
   it('dismisses, persists per browser, and honors the stored flag on the next boot', () => {
     localStorage.removeItem('polyrouter-setup-dismissed');

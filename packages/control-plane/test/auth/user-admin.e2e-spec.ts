@@ -15,6 +15,16 @@ import {
   closeApp,
 } from './auth-harness';
 
+// The mode endpoint is exercised against real Postgres and Redis. Registry
+// transport and multi-instance resolution have their own fixtures.
+jest.mock('../../src/client-versions/client-version-resolver', () => ({
+  ClientVersionResolver: class {
+    resolve(): Promise<undefined> {
+      return Promise.resolve(undefined);
+    }
+  },
+}));
+
 /** user-administration e2e: registration gating, the invite lifecycle, admin
  * user management with the last-enabled-admin guard, and cross-plane disable
  * enforcement — against the real Better Auth stack + Postgres + Redis. */
@@ -77,6 +87,106 @@ describe('user administration (user-administration)', () => {
 
   afterEach(async () => {
     await closeApp(app);
+  });
+
+  describe('client version settings', () => {
+    const path = '/api/admin/settings/client-versions';
+    const bundledPins = {
+      codex: { version: '0.177.4', source: 'bundled', lastResolvedAt: null },
+      'claude-code': { version: '2.1.346', source: 'bundled', lastResolvedAt: null },
+    };
+
+    const reopen = async (mode: 'cloud' | 'selfhosted', enabled: boolean) => {
+      await closeApp(app);
+      applyAuthEnv({ MODE: mode, realSecrets: true });
+      process.env['CLIENT_VERSION_RESOLUTION_ENABLED'] = String(enabled);
+      try {
+        app = await createAuthApp([AdminModule]);
+        server = app.getHttpServer() as App;
+      } finally {
+        delete process.env['CLIENT_VERSION_RESOLUTION_ENABLED'];
+        applyAuthEnv({ MODE: 'cloud', realSecrets: true });
+      }
+    };
+
+    it('reads effective versions, validates the whole DTO, and persists an admin mode change', async () => {
+      await reopen('selfhosted', true);
+      const admin = await signUp(uniqueEmail('versions-admin'));
+      const read = () => request(server).get(path).set('Cookie', admin.cookie);
+      const put = (body: object) =>
+        request(server).put(path).set('Cookie', admin.cookie).send(body);
+      expect((await read().expect(200)).body).toEqual({
+        mode: 'pinned',
+        hardOff: false,
+        disabledReason: null,
+        pins: bundledPins,
+      });
+      await put({ mode: 'latest', version: '0.199.0' }).expect(400);
+      await put({ mode: 'unknown' }).expect(400);
+      expect((await read().expect(200)).body.mode).toBe('pinned');
+      const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+      try {
+        expect((await put({ mode: 'latest' }).expect(200)).body.mode).toBe('latest');
+        expect(
+          (await pool.query(`SELECT client_version_mode FROM instance_settings`)).rows,
+        ).toEqual([{ client_version_mode: 'latest' }]);
+      } finally {
+        await pool.query(`UPDATE instance_settings SET client_version_mode = 'pinned'`);
+        await pool.end();
+      }
+    });
+
+    it('refuses a member and an admin disabled after signing in', async () => {
+      const adminEmail = uniqueEmail('versions-admin');
+      const admin = await signUp(adminEmail);
+      const member = await signUp(uniqueEmail('versions-member'));
+      await request(server).get(path).set('Cookie', member.cookie).expect(403);
+      await request(server)
+        .put(path)
+        .set('Cookie', member.cookie)
+        .send({ mode: 'latest' })
+        .expect(403);
+      const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+      try {
+        await pool.query(`UPDATE "user" SET disabled = true WHERE email = $1`, [adminEmail]);
+      } finally {
+        await pool.end();
+      }
+      await request(server).get(path).set('Cookie', admin.cookie).expect(401);
+      await request(server)
+        .put(path)
+        .set('Cookie', admin.cookie)
+        .send({ mode: 'latest' })
+        .expect(401);
+    });
+
+    it.each([
+      ['cloud', true, 'MODE=cloud'],
+      ['selfhosted', false, 'CLIENT_VERSION_RESOLUTION_ENABLED=false'],
+    ] as const)('forces pinned in %s with resolution enabled=%s', async (mode, enabled, reason) => {
+      await reopen(mode, enabled);
+      const admin = await signUp(uniqueEmail('versions-admin'));
+      const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+      try {
+        await pool.query(`UPDATE instance_settings SET client_version_mode = 'latest'`);
+        const res = await request(server).get(path).set('Cookie', admin.cookie).expect(200);
+        expect(res.body).toEqual({
+          mode: 'pinned',
+          hardOff: true,
+          disabledReason: reason,
+          pins: bundledPins,
+        });
+        const put = await request(server)
+          .put(path)
+          .set('Cookie', admin.cookie)
+          .send({ mode: 'pinned' })
+          .expect(403);
+        expect(put.body.message).toContain(reason);
+      } finally {
+        await pool.query(`UPDATE instance_settings SET client_version_mode = 'pinned'`);
+        await pool.end();
+      }
+    });
   });
 
   it('closes to invite_only: public signup refused post-bootstrap; admin can reopen', async () => {

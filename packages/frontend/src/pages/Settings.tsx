@@ -5,6 +5,7 @@ import { BASE_URL } from '../data/catalog';
 import { FROM_DIALOG } from '../state/appState';
 import { useApp } from '../state/context';
 import { BodyCaptureCard } from '../components/BodyCaptureCard';
+import { ClientVersionsCard } from '../components/ClientVersionsCard';
 import { StackedLabel } from '../components/StackedLabel';
 import { pageTitle } from '../components/Topbar';
 import { createBusy } from '../components/busy';
@@ -352,6 +353,7 @@ export function Settings() {
                 </div>
               </Show>
             </div>
+            <ClientVersionsCard />
           </Show>
         </div>
       </div>

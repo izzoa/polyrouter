@@ -1,4 +1,5 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import type { ClientVersionMode } from '@polyrouter/shared';
 import {
   agents,
   BOOTSTRAP_LOCK,
@@ -338,6 +339,30 @@ export function buildIdentityPort(root: NodePgDatabase): IdentityPort {
           .onConflictDoUpdate({
             target: instanceSettings.id,
             set: { registrationMode: mode, updatedAt: new Date() },
+          });
+      },
+
+      async getClientVersionMode(): Promise<ClientVersionMode> {
+        const [row] = await root
+          .select({ mode: instanceSettings.clientVersionMode })
+          .from(instanceSettings)
+          .where(eq(instanceSettings.id, INSTANCE_SETTINGS_ID));
+        return row?.mode ?? 'pinned';
+      },
+
+      async setClientVersionMode(mode: ClientVersionMode): Promise<void> {
+        const updatedAt = new Date();
+        await root
+          .insert(instanceSettings)
+          .values({
+            id: INSTANCE_SETTINGS_ID,
+            registrationMode: 'invite_only',
+            clientVersionMode: mode,
+            updatedAt,
+          })
+          .onConflictDoUpdate({
+            target: instanceSettings.id,
+            set: { clientVersionMode: mode, updatedAt },
           });
       },
 

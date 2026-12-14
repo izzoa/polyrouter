@@ -1,6 +1,10 @@
 // add-key-subscription-presets — registry invariants and the coherence gate.
 import { PLAN_USAGE_PARSER_IDS } from '@polyrouter/data-plane';
-import { isValidClientIdentity, validateClientIdentity } from '../providers/client-identity';
+import {
+  identityHeaders,
+  isValidClientIdentity,
+  validateClientIdentity,
+} from '../providers/client-identity';
 import { OAUTH_PRESETS } from '../subscription-oauth/presets';
 import {
   KEY_PRESETS,
@@ -230,7 +234,10 @@ describe('model-API identity declarations (task 7.1)', () => {
 
   it('Kimi declares a claude-code/ User-Agent and never KimiCLI/ in any value or name', () => {
     const headers = KIMI_CODE_PRESET.clientIdentity!.apiHeaders;
-    expect(headers['User-Agent']).toMatch(/^claude-code\/\d+\.\d+\.\d+/);
+    expect(headers['User-Agent']).toBe('claude-code/{version}');
+    expect(
+      identityHeaders({ imitateClientIdentity: true }, KIMI_CODE_PRESET.clientIdentity!, 'api'),
+    ).toEqual({ 'User-Agent': 'claude-code/2.1.346' });
     // X-Msh-Platform is added only if the group 11 runbook shows the allow-list needs it.
     expect(Object.keys(headers)).toEqual(['User-Agent']);
     expect(JSON.stringify(KIMI_CODE_PRESET.clientIdentity)).not.toContain('KimiCLI/');
@@ -240,9 +247,13 @@ describe('model-API identity declarations (task 7.1)', () => {
   });
 
   it('Z.ai declares the Claude Code User-Agent', () => {
-    expect(ZAI_CODING_PLAN_PRESET.clientIdentity!.apiHeaders['User-Agent']).toMatch(
-      /^claude-cli\/\d+\.\d+\.\d+ \(external, cli\)$/,
-    );
+    expect(
+      identityHeaders(
+        { imitateClientIdentity: true },
+        ZAI_CODING_PLAN_PRESET.clientIdentity!,
+        'api',
+      ),
+    ).toEqual({ 'User-Agent': 'claude-cli/2.1.346 (external, cli)' });
   });
 
   it('no identity value can be mistaken for polyrouter’s own User-Agent', () => {

@@ -5,20 +5,27 @@
 // no background tick runs; each test drives `catalogOnce` directly.
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { createProviderAdapter, type HttpInit, type ProviderConfig } from '@polyrouter/data-plane';
 import { loadConfig } from '@polyrouter/shared';
 import {
+  IDENTITY_PORT,
   PERSISTENCE_MAINTENANCE,
   PERSISTENCE_PORT,
   REDIS_CLIENT,
   encryptSecret,
   serializeOauthCredential,
   userPrincipal,
+  type IdentityPort,
   type PersistenceMaintenance,
   type PersistencePort,
   type Principal,
 } from '@polyrouter/shared/server';
 import type { Redis } from 'ioredis';
 import { Pool } from 'pg';
+import { resolvedKey } from '../../src/client-versions/client-version-registry';
+import { ClientVersionResolver } from '../../src/client-versions/client-version-resolver';
+import { ClientVersionsModule } from '../../src/client-versions/client-versions.module';
+import { ClientVersionsService } from '../../src/client-versions/client-versions.service';
 import { DatabaseModule } from '../../src/database/database.module';
 import { DatabaseMaintenanceModule } from '../../src/database/maintenance.module';
 import {
@@ -59,6 +66,19 @@ const PRESET: OauthPreset = {
   includeStateInExchange: true,
   enabled: true,
 };
+
+const CHATGPT_PRESET: OauthPreset = {
+  ...PRESET,
+  id: 'stub-chatgpt-catalog',
+  displayName: 'Stub ChatGPT',
+  protocol: 'openai_responses',
+  baseUrl: 'https://2.2.2.2/',
+};
+
+const catalogWire: Array<{ url: string; init: HttpInit }> = [];
+const responsesConfigs: ProviderConfig[] = [];
+const registryFetch = jest.fn<Promise<string>, []>();
+const registryUnavailable = () => Promise.reject(new Error('npm registry unavailable'));
 
 // Every model-API call any adapter makes, by kind and by the credential it carried
 // (each provider below gets a unique one, so every call is attributable).
@@ -168,6 +188,7 @@ describe('model-catalog refresh (e2e)', () => {
     }
     const moduleRef = await Test.createTestingModule({
       imports: [
+        ClientVersionsModule,
         DatabaseModule,
         DatabaseMaintenanceModule,
         RedisModule,
@@ -175,25 +196,48 @@ describe('model-catalog refresh (e2e)', () => {
         ProvidersModule,
       ],
     })
+      .overrideProvider(ClientVersionsService)
+      .useFactory({
+        inject: [IDENTITY_PORT, REDIS_CLIENT],
+        factory: (identity: IdentityPort, cache: Redis) =>
+          new ClientVersionsService(
+            { MODE: 'selfhosted', CLIENT_VERSION_RESOLUTION_ENABLED: true },
+            identity.userAdmin,
+            cache,
+            new ClientVersionResolver(cache, registryFetch),
+          ),
+      })
       .overrideProvider(PROVIDER_ADAPTER_FACTORY)
-      .useValue((cfg: { credential: string }) => ({
-        protocol: 'openai_compatible',
-        chat: () => {
-          modelCalls.push({ op: 'chat', credential: cfg.credential });
-          return Promise.reject(new Error('no chat in a scheduled job'));
-        },
-        chatStream: async function* () {
-          /* n/a */
-        },
-        testConnection: () => {
-          modelCalls.push({ op: 'test', credential: cfg.credential });
-          return Promise.resolve({ ok: true, models: 0 });
-        },
-        listModels: () => {
-          modelCalls.push({ op: 'list', credential: cfg.credential });
-          return listing(cfg.credential);
-        },
-      }))
+      .useValue((cfg: ProviderConfig) =>
+        cfg.protocol === 'openai_responses'
+          ? createProviderAdapter(cfg, {
+              httpClient: (url, init) => {
+                responsesConfigs.push(cfg);
+                catalogWire.push({ url, init });
+                return Promise.resolve(
+                  Response.json({ models: [{ slug: 'gpt-6.2-sol', visibility: 'list' }] }),
+                );
+              },
+            })
+          : {
+              protocol: 'openai_compatible',
+              chat: () => {
+                modelCalls.push({ op: 'chat', credential: cfg.credential });
+                return Promise.reject(new Error('no chat in a scheduled job'));
+              },
+              chatStream: async function* () {
+                /* n/a */
+              },
+              testConnection: () => {
+                modelCalls.push({ op: 'test', credential: cfg.credential });
+                return Promise.resolve({ ok: true, models: 0 });
+              },
+              listModels: () => {
+                modelCalls.push({ op: 'list', credential: cfg.credential });
+                return listing(cfg.credential);
+              },
+            },
+      )
       .overrideProvider(OAUTH_TOKEN_FETCH)
       .useValue((input: { body: Record<string, string> }): Promise<TokenSet> => {
         const rt = input.body['refresh_token']!;
@@ -207,8 +251,8 @@ describe('model-catalog refresh (e2e)', () => {
       })
       .overrideProvider(OAUTH_PRESET_LOOKUP)
       .useValue({
-        find: (id: string) => (id === PRESET.id ? PRESET : undefined),
-        list: () => [PRESET],
+        find: (id: string) => [PRESET, CHATGPT_PRESET].find((preset) => preset.id === id),
+        list: () => [PRESET, CHATGPT_PRESET],
       })
       .compile();
     app = moduleRef.createNestApplication();
@@ -242,6 +286,115 @@ describe('model-catalog refresh (e2e)', () => {
     await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [users]);
     await app.close();
     await pool.end();
+  });
+
+  async function chatgptRow(): Promise<string> {
+    const expiresAt = Date.now() + HOURS_240;
+    const provider = await port.providers.insert(alice, {
+      name: 'catalog-chatgpt',
+      kind: 'subscription',
+      protocol: CHATGPT_PRESET.protocol,
+      baseUrl: CHATGPT_PRESET.baseUrl,
+      oauthPreset: CHATGPT_PRESET.id,
+      encryptedCredentials: encryptSecret(
+        serializeOauthCredential({
+          preset: CHATGPT_PRESET.id,
+          accessToken: 'fixture-chatgpt-credential',
+          refreshToken: 'fixture-chatgpt-refresh',
+          accountId: 'fixture-chatgpt-account',
+          expiresAt,
+        }),
+        KEY,
+      ),
+      credentialExpiresAt: new Date(expiresAt),
+    });
+    return provider.id;
+  }
+
+  async function listChatgptInAllSurfaces(provider: string): Promise<void> {
+    const providers = app.get(ProvidersService);
+    expect(await providers.testConnection(alice, provider)).toMatchObject({ ok: true });
+    expect(await providers.syncModels(alice, provider)).toMatchObject({ ok: true });
+    expect((await scheduler.catalogOnce(FAST)).refreshed).toBeGreaterThanOrEqual(1);
+  }
+
+  it.each(['pinned', 'latest'] as const)(
+    'keeps Test, Sync and scheduled ChatGPT listing available with the registry down in %s mode',
+    async (mode) => {
+      const provider = await chatgptRow();
+      const service = app.get(ClientVersionsService);
+      const settings = app.get<IdentityPort>(IDENTITY_PORT).userAdmin;
+      let notifyAttempt!: () => void;
+      const attempted = new Promise<void>((resolve) => {
+        notifyAttempt = resolve;
+      });
+      registryFetch.mockReset().mockImplementation(() => {
+        notifyAttempt();
+        return registryUnavailable();
+      });
+      catalogWire.length = 0;
+      try {
+        await settings.setClientVersionMode(mode);
+        await service.refresh();
+        expect(service.status().pins.codex.version).toBe('0.177.4');
+        expect(registryFetch).not.toHaveBeenCalled();
+        await listChatgptInAllSurfaces(provider);
+        expect(
+          catalogWire.map(({ url }) => new URL(url).searchParams.get('client_version')),
+        ).toEqual(['0.177.4', '0.177.4', '0.177.4']);
+        if (mode === 'latest') {
+          await attempted;
+          expect(registryFetch).toHaveBeenCalledTimes(1);
+        } else {
+          expect(registryFetch).not.toHaveBeenCalled();
+        }
+      } finally {
+        await service.setMode('pinned');
+        await redis.del('client-version:codex:backoff', 'client-version:codex:failures');
+      }
+    },
+  );
+
+  it('sends one effective version on every listing and omits it on a chat', async () => {
+    const key = resolvedKey('codex');
+    const provider = await chatgptRow();
+    const service = app.get(ClientVersionsService);
+    const settings = app.get<IdentityPort>(IDENTITY_PORT).userAdmin;
+    catalogWire.length = 0;
+    responsesConfigs.length = 0;
+    try {
+      await redis.set(key, JSON.stringify({ version: '0.199.0', at: Date.now() }), 'PX', 60_000);
+      await settings.setClientVersionMode('latest');
+      await service.refresh();
+      await listChatgptInAllSurfaces(provider);
+      expect(catalogWire.map(({ url }) => new URL(url).searchParams.get('client_version'))).toEqual(
+        ['0.199.0', '0.199.0', '0.199.0'],
+      );
+
+      const config = responsesConfigs.at(-1);
+      expect(config?.catalogClientVersion).toBe('0.199.0');
+      const adapter = createProviderAdapter(config!, {
+        httpClient: (url, init) => {
+          expect(new URL(url).pathname).toBe('/backend-api/codex/responses');
+          expect(new URL(url).search).toBe('');
+          expect(JSON.stringify(init.headers)).not.toMatch(/0\.199\.0|"version"/i);
+          expect(init.body).not.toContain('0.199.0');
+          return Promise.resolve(
+            new Response('data: {"type":"response.completed","response":{}}\n\n', {
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+          );
+        },
+      });
+      await adapter.chat({
+        model: 'gpt-6.2-sol',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }],
+        params: {},
+      });
+    } finally {
+      await service.setMode('pinned');
+      await redis.del(key);
+    }
   });
 
   it('lists EVERY kind of provider, each under its own owner, and nothing else', async () => {

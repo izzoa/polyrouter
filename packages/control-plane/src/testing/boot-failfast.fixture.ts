@@ -1,4 +1,4 @@
-import { registerConfig, z } from '@polyrouter/shared';
+import { loadConfig, registerConfig, z } from '@polyrouter/shared';
 import { bootstrap } from '../main';
 
 /**
@@ -9,4 +9,9 @@ import { bootstrap } from '../main';
  */
 registerConfig('boot-failfast-fixture', z.object({ TEST_REQUIRED_TOKEN: z.string() }));
 
-void bootstrap();
+if (process.argv.includes('--validate-only')) {
+  // Exercise the same registered configuration without an external DB or server.
+  loadConfig();
+} else {
+  void bootstrap();
+}

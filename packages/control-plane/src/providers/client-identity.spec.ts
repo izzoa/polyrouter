@@ -1,4 +1,5 @@
 // allow-preset-client-identity — the declaration type's validation (design D2).
+import { POLYROUTER_USER_AGENT, withUserAgent } from '@polyrouter/shared/server';
 import {
   clientIdentityFor,
   identityHeaders,
@@ -194,6 +195,27 @@ describe('identityHeaders (the switch)', () => {
     );
     expect(identityHeaders({ imitateClientIdentity: false }, VALID, 'api')).toBeUndefined();
     expect(identityHeaders({ imitateClientIdentity: false }, VALID, 'token')).toBeUndefined();
+  });
+
+  it('substitutes only a strict version within a valid declaration', () => {
+    const row = { imitateClientIdentity: true };
+    const identity = { label: 'CLI', apiHeaders: { 'User-Agent': 'example/{version}' } };
+    expect(identityHeaders(row, identity, 'api', '2.2.7')).toEqual({
+      'User-Agent': 'example/2.2.7',
+    });
+    expect(identityHeaders(row, identity, 'api', '2.2.7-beta')).toBeUndefined();
+
+    const tight = {
+      ...identity,
+      apiHeaders: { 'User-Agent': 'x'.repeat(MAX_IDENTITY_VALUE_LENGTH - 7) + '{version}' },
+    };
+    expect(isValidClientIdentity(tight)).toBe(true);
+    expect(identityHeaders(row, tight, 'api', '9999.9999.9999')).toBeUndefined();
+
+    const off = identityHeaders({ imitateClientIdentity: false }, identity, 'api', '2.2.7');
+    expect(withUserAgent(off, POLYROUTER_USER_AGENT)).toEqual({
+      'User-Agent': POLYROUTER_USER_AGENT,
+    });
   });
 
   it('returns nothing when no identity is available', () => {

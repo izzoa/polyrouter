@@ -166,6 +166,7 @@ describe('Responses provider adapter (add-chatgpt-responses)', () => {
     const models = await adapter.listModels();
 
     expect(calls).toHaveLength(1);
+    expect(CHATGPT_CATALOG_CLIENT_VERSION).toBe('0.177.4');
     const call = calls[0]!;
     expect(call.init.method).toBe('GET');
     expect(call.url).toBe(
@@ -182,6 +183,21 @@ describe('Responses provider adapter (add-chatgpt-responses)', () => {
     expect(h['Authorization']).toBe('Bearer oat-access-token');
     expect(h['chatgpt-account-id']).toBe('acct-123');
     expect(models.map((m) => m.id)).toEqual(['gpt-6-luna', 'gpt-5.5', 'gpt-legacy-shape']);
+  });
+
+  it.each([
+    ['0.178.2', '0.178.2'],
+    ['0.177.4&model=other', CHATGPT_CATALOG_CLIENT_VERSION],
+  ])('uses the validated catalog version for %s', async (catalogClientVersion, expected) => {
+    const { client, calls } = recordingClient(() => jsonResponse(CATALOG));
+    const adapter = createResponsesProviderAdapter(
+      { ...config, catalogClientVersion },
+      { httpClient: client },
+    );
+    await adapter.listModels();
+    expect(calls[0]?.url).toBe(
+      `https://chatgpt.example/backend-api/codex/models?client_version=${expected}`,
+    );
   });
 
   it('parses the catalog defensively: offered entries only, the stated claim, nothing inferred', () => {

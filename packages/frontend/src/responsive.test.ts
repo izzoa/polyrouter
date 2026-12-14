@@ -42,6 +42,13 @@ function atRuleBody(prelude: string): string {
 }
 
 describe('responsive query layer', () => {
+  it('keeps client version rows wrapping through classes without inline layout', () => {
+    const card = readFileSync(join(SRC, 'components', 'ClientVersionsCard.tsx'), 'utf8');
+    expect(card).toContain('rs-client-version-row');
+    expect(card).not.toMatch(/style=|grid-template/);
+    expect(css).toMatch(/\.rs-client-version-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  });
+
   it('declares the narrow breakpoint as a literal, not a custom property', () => {
     // The locked value (STYLESEED.md § Responsive). A var() here would never match.
     expect(css).toContain('@media (max-width: 768px)');

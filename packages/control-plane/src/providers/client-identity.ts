@@ -3,13 +3,14 @@
  *
  * A bundled subscription preset MAY declare fixed client-identity headers (a User-Agent
  * among them) that polyrouter sends only while the provider's per-row switch is on. The
- * values are CODE CONSTANTS, never user input and never part of a URL; the API accepts
- * only a boolean switch. This module owns the declaration type and its validation, so an
+ * declarations are code constants with an optional validated version placeholder.
+ * The provider API accepts only a boolean switch. This module owns the declaration type and its validation, so an
  * invalid declaration (a reserved name, a case-variant duplicate, a control character)
  * can never become available to any send site.
  */
 
 import type { PlanUsageDialect, PlanUsageProbe } from '@polyrouter/data-plane';
+import { isClientVersion } from '@polyrouter/shared';
 import type { ProviderRow } from '@polyrouter/shared/server';
 import type { OauthPreset } from '../subscription-oauth/presets';
 
@@ -21,6 +22,9 @@ export interface PresetClientIdentity {
   /** Sent on the OAuth token endpoint only, where the preset has one. */
   readonly tokenHeaders?: Readonly<Record<string, string>>;
 }
+
+export const CLAUDE_CODE_CLIENT_VERSION = '2.1.346';
+const VERSION_PLACEHOLDER = '{version}';
 
 export const MAX_IDENTITY_LABEL_LENGTH = 64;
 export const MAX_IDENTITY_VALUE_LENGTH = 256;
@@ -83,7 +87,12 @@ function headerMapProblems(surface: string, map: Readonly<Record<string, string>
     const value = map[name];
     if (typeof value !== 'string' || value.length === 0) {
       problems.push(`${surface} value for ${lower} is empty`);
-    } else if (value.length > MAX_IDENTITY_VALUE_LENGTH) {
+    } else if (value.indexOf(VERSION_PLACEHOLDER) !== value.lastIndexOf(VERSION_PLACEHOLDER)) {
+      problems.push(`${surface} value for ${lower} has multiple version placeholders`);
+    } else if (
+      value.replace(VERSION_PLACEHOLDER, CLAUDE_CODE_CLIENT_VERSION).length >
+      MAX_IDENTITY_VALUE_LENGTH
+    ) {
       problems.push(
         `${surface} value for ${lower} is over ${MAX_IDENTITY_VALUE_LENGTH} characters`,
       );
@@ -202,9 +211,21 @@ export function identityHeaders(
   row: Pick<ProviderRow, 'imitateClientIdentity'>,
   available: PresetClientIdentity | null,
   surface: 'api' | 'token',
+  version = CLAUDE_CODE_CLIENT_VERSION,
 ): Readonly<Record<string, string>> | undefined {
-  if (available === null || row.imitateClientIdentity !== true) return undefined;
-  return surface === 'api' ? available.apiHeaders : available.tokenHeaders;
+  if (available === null || row.imitateClientIdentity !== true || !declarationIsValid(available)) {
+    return undefined;
+  }
+  const headers = surface === 'api' ? available.apiHeaders : available.tokenHeaders;
+  if (!headers || !Object.values(headers).some((value) => value.includes(VERSION_PLACEHOLDER))) {
+    return headers;
+  }
+  if (!isClientVersion(version)) return undefined;
+  const entries = Object.entries(headers).map(
+    ([name, value]) => [name, value.replace(VERSION_PLACEHOLDER, version)] as const,
+  );
+  if (entries.some(([, value]) => value.length > MAX_IDENTITY_VALUE_LENGTH)) return undefined;
+  return Object.fromEntries(entries);
 }
 
 /**

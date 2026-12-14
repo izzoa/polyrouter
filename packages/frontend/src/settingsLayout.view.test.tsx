@@ -107,17 +107,18 @@ describe('Settings layout: container and panel order', () => {
     expect(style).not.toContain('760px');
   });
 
-  it('keeps every panel, in the order Instance, Bodies, Notifications, Pricing', async () => {
+  it('keeps client versions below Pricing in the Settings reading order', async () => {
     const { host } = await mount();
     expect(titles(host)).toEqual([
       'Instance',
       'Prompt & response bodies',
       'Notifications',
       'Pricing catalog',
+      'Client versions',
     ]);
   });
 
-  it('puts the Instance panel above the grid, Bodies on the left, Notifications and Pricing on the right', async () => {
+  it('puts Instance above the grid, Bodies on the left, and the other settings on the right', async () => {
     const { host } = await mount();
     const g = grid(host);
     expect(g).not.toBeNull();
@@ -130,6 +131,7 @@ describe('Settings layout: container and panel order', () => {
     expect([...right!.querySelectorAll('.panel')].map(panelTitle)).toEqual([
       'Notifications',
       'Pricing catalog',
+      'Client versions',
     ]);
   });
 

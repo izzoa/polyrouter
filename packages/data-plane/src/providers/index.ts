@@ -251,3 +251,4 @@ export {
   probePatienceOf,
 } from './probe-patience';
 export type { ProbePatience } from './probe-patience';
+export { CHATGPT_CATALOG_CLIENT_VERSION } from './responses-adapter';

@@ -1,0 +1,2 @@
+ALTER TABLE "instance_settings" ADD COLUMN "client_version_mode" text DEFAULT 'pinned' NOT NULL;--> statement-breakpoint
+ALTER TABLE "instance_settings" ADD CONSTRAINT "instance_settings_client_version_mode" CHECK ("instance_settings"."client_version_mode" IN ('pinned', 'latest'));

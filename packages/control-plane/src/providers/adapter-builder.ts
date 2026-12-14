@@ -130,7 +130,12 @@ export class ProviderAdapterBuilder {
     // `extraHeaders` for EVERY credential path — independent of how the credential
     // resolved (a key preset's plain api_key path included). The key is omitted, not
     // set to undefined, when nothing is declared or the switch is off.
-    const identity = identityHeaders(provider, this.oauth.availableClientIdentity(provider), 'api');
+    const availableIdentity = this.oauth.availableClientIdentity(provider);
+    const version =
+      provider.imitateClientIdentity && availableIdentity
+        ? this.oauth.claudeCodeClientVersion?.()
+        : undefined;
+    const identity = identityHeaders(provider, availableIdentity, 'api', version);
     // A key preset's trusted absolute listing URL (add-key-subscription-presets, design D6):
     // read from the BUNDLED constants through the coherence gate, so a drifted `base_url`, an
     // unknown marker or a non-subscription row gets none, and no preset value can reach a host

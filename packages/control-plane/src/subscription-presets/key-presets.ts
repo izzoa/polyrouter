@@ -30,7 +30,7 @@
 
 import type { ProviderRow } from '@polyrouter/shared/server';
 import type { PlanErrorDialect, PlanUsageDialect, PlanUsageProbe } from '@polyrouter/data-plane';
-import type { PresetClientIdentity } from '../providers/client-identity';
+import { validateClientIdentity, type PresetClientIdentity } from '../providers/client-identity';
 
 /** The injection token the connect and list paths read the registry through (design D6),
  * mirroring `OAUTH_PRESET_LOOKUP`. Bound with `useValue` to the bundled constants; e2e
@@ -126,7 +126,7 @@ export interface KeyPreset {
  * Sent ONLY while the provider's switch is on, on chat and listing alike; polyrouter's
  * own honest `polyrouter/<version>` User-Agent is the default.
  *
- * VERIFY AT IMPLEMENTATION: the string and its version are fixed constants taken from the
+ * VERIFY AT IMPLEMENTATION: the User-Agent shape is taken from the
  * research ([V] that Kimi's coding endpoint admits allow-listed User-Agent prefixes
  * including `claude-code/`; [U] that this exact value passes). The group 11 runbook
  * records the outcome. NEVER `KimiCLI/`: clients that sent that were banned in May 2026
@@ -136,19 +136,18 @@ export interface KeyPreset {
  */
 export const KIMI_CODE_CLIENT_IDENTITY: PresetClientIdentity = {
   label: 'Claude Code',
-  apiHeaders: { 'User-Agent': 'claude-code/2.1.319' },
+  apiHeaders: { 'User-Agent': 'claude-code/{version}' },
 };
 
 /**
  * Z.ai's optional imitation identity (same rules as Kimi's above). Claude Code is on
  * Z.ai's supported-tool list [V]. VERIFY AT IMPLEMENTATION: the value is Claude Code's
- * own User-Agent shape (`claude-cli/<version> (external, cli)`, the version taken from
- * the quota research) and whether the plan endpoint needs it at all is [U]; the group 11
+ * own User-Agent shape (`claude-cli/<version> (external, cli)`) and whether the plan endpoint needs it at all is [U]; the group 11
  * runbook decides.
  */
 export const ZAI_CODING_PLAN_CLIENT_IDENTITY: PresetClientIdentity = {
   label: 'Claude Code',
-  apiHeaders: { 'User-Agent': 'claude-cli/2.1.319 (external, cli)' },
+  apiHeaders: { 'User-Agent': 'claude-cli/{version} (external, cli)' },
 };
 
 /**
@@ -350,6 +349,14 @@ export const KEY_PRESETS: readonly KeyPreset[] = [
   KIMI_CODE_PRESET,
   ZAI_CODING_PLAN_PRESET,
 ];
+
+for (const preset of KEY_PRESETS) {
+  if (preset.clientIdentity === undefined) continue;
+  const problems = validateClientIdentity(preset.clientIdentity);
+  if (problems.length > 0) {
+    throw new Error(`Invalid client identity for ${preset.id}: ${problems.join(', ')}`);
+  }
+}
 
 /** What the connect and list paths read through `KEY_PRESET_LOOKUP`. */
 export interface KeyPresetRegistry {

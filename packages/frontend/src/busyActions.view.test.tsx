@@ -729,6 +729,27 @@ const SCENARIOS: Record<string, Scenario> = {
     find: (h) => byLabel(h.host, 'Retry'),
     settled: 'gone',
   },
+  'components/ClientVersionsCard.tsx app.loadClientVersions#2': {
+    page: 'settings',
+    prepare: async (h) => {
+      h.store.setState('clientVersions', {
+        status: null,
+        loadError: 'client versions unavailable',
+      });
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '.rs-client-versions'), 'Retry'),
+    settled: 'gone',
+  },
+  'components/ClientVersionsCard.tsx enableLatest': {
+    page: 'settings',
+    prepare: async (h) => {
+      within(h, '.rs-client-versions').querySelector<HTMLButtonElement>('[role="switch"]')?.click();
+      await flush();
+    },
+    find: () => byLabel(document, 'Enable latest'),
+    settled: 'gone',
+  },
   'pages/Setup.tsx app.obCreateAgent': {
     page: 'setup',
     prepare: async (h) => {

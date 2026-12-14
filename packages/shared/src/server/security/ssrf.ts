@@ -495,3 +495,99 @@ export async function guardedFetch(
     await dispatcher.close();
   }
 }
+
+export interface GuardedJsonOptions {
+  readonly mode: 'selfhosted' | 'cloud';
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+  readonly label: string;
+  readonly expectedStatus?: number;
+  readonly signal?: AbortSignal;
+  readonly resolve?: (hostname: string) => Promise<string[]>;
+}
+
+export async function readCappedResponse(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  if (body === null) return '';
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`${label}: response exceeds the max size cap`);
+      }
+      chunks.push(value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+/**
+ * Read a bounded public JSON document through the same address checks as provider
+ * traffic. The request is a GET with polyrouter's own identity and no caller fields.
+ */
+export async function fetchGuardedJson(rawUrl: string, opts: GuardedJsonOptions): Promise<unknown> {
+  const guard: UrlGuardOptions = {
+    context: { mode: opts.mode },
+    ...(opts.resolve !== undefined ? { resolve: opts.resolve } : {}),
+  };
+  const signal =
+    opts.signal === undefined
+      ? AbortSignal.timeout(opts.timeoutMs)
+      : AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs)]);
+  signal.throwIfAborted();
+
+  const url = await new Promise<URL>((resolve, reject) => {
+    const onAbort = () => reject(new Error('Guarded JSON fetch aborted', { cause: signal.reason }));
+    signal.addEventListener('abort', onAbort, { once: true });
+    void assertUrlSafe(rawUrl, guard)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+  signal.throwIfAborted();
+  if (url.protocol !== 'https:') throw new SsrfError('not_https', 'HTTPS is required');
+
+  const dispatcher = createGuardedDispatcher(guard);
+  try {
+    let res: Response;
+    try {
+      res = await undiciFetch(rawUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': POLYROUTER_USER_AGENT },
+        dispatcher,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof TypeError && error.cause instanceof SsrfError) throw error.cause;
+      throw error;
+    }
+    if (
+      res.status >= 300 ||
+      (opts.expectedStatus !== undefined && res.status !== opts.expectedStatus)
+    ) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`${opts.label}: unexpected status ${String(res.status)}`);
+    }
+    const body = await readCappedResponse(res.body, opts.maxBytes, opts.label);
+    return JSON.parse(body) as unknown;
+  } finally {
+    // Abort can race a DNS lookup inside the connector. Do not wait for that
+    // lookup or undici's idle socket timer before releasing the caller.
+    void dispatcher.destroy().catch(() => undefined);
+  }
+}

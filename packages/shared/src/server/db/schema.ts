@@ -16,6 +16,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { AttemptFailureEntry } from '../../attempt-failures';
 import type { RouteLeg } from '../../route-legs';
+import type { ClientVersionMode } from '../../client-version';
 import {
   BATCH_ENDPOINTS,
   BATCH_JOB_CACHE_TTLS,
@@ -100,6 +101,10 @@ export const instanceSettings = pgTable(
   {
     id: text('id').primaryKey(),
     registrationMode: text('registration_mode').notNull(),
+    clientVersionMode: text('client_version_mode')
+      .$type<ClientVersionMode>()
+      .default('pinned')
+      .notNull(),
     /** Bootstrap single-winner marker (user-administration): the first-signup
      * race is decided by ONE atomic claim on this column — losers are refused
      * at admission; a stale claim (crashed winner, still zero users) is
@@ -111,6 +116,10 @@ export const instanceSettings = pgTable(
     check(
       'instance_settings_registration_mode',
       sql`${t.registrationMode} IN ('invite_only', 'open')`,
+    ),
+    check(
+      'instance_settings_client_version_mode',
+      sql`${t.clientVersionMode} IN ('pinned', 'latest')`,
     ),
   ],
 );

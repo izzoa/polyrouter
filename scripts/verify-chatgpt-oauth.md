@@ -132,3 +132,16 @@ catalog stops offering (`unlisted_since`) instead of any preset naming a model.
   and the usage shape (incl. `input_tokens_details.cached_tokens`) all matched the
   golden files; extra `response.in_progress`/`response.content_part.*` events fall
   into the documented skip rule.
+
+### Re-verified 2026-12-15 (track-client-versions)
+
+The owner approved both probes against the maintainer's account. Each sent the three
+documented headers and `User-Agent: polyrouter/0.34.0`.
+
+| Request                                                          | Result                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1: GET catalog with `client_version=0.177.4`                    | HTTP 200, 934,907 bytes, ETag `W/"921e07e7c067e2b53760218ec711897e"`. Of 13 entries, 9 were `list` and 4 were `hide`. All five missing slugs were `list`: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol`, and `gpt-6.1-terra`. |
+| P2: stream one `gpt-6.2-sol` response without a `Version` header | HTTP 200, text `ok`, and `response.completed`. Usage was 19 input and 5 output tokens, with 0 reasoning tokens.                                                                                                                                |
+
+P2 settled Branch A of design Decision 7. The second chat probe would have used additional
+plan quota, so the recorded live inference result covers one model on one account.

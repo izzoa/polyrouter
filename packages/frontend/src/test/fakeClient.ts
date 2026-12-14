@@ -9,6 +9,8 @@ import {
   TIER_BRIDGE_ATTEMPT_DEADLINE_MAX_MS,
   TIER_BRIDGE_ATTEMPT_DEADLINE_MIN_MS,
   type BudgetProgressResponse,
+  type ClientVersionMode,
+  type ClientVersionSettings,
 } from '@polyrouter/shared';
 import { fakeBudgetProgress } from './budgetProgressFixture';
 import type {
@@ -774,10 +776,21 @@ export const EMPTY_BRIDGE_SUMMARY: BridgeSummaryView = {
   undelivered: { resultJobs: 0, resultMicros: 0, noResultJobs: 0, noResultMicros: 0 },
 };
 
+export const DEFAULT_CLIENT_VERSIONS: ClientVersionSettings = {
+  mode: 'pinned',
+  hardOff: false,
+  disabledReason: null,
+  pins: {
+    codex: { version: '0.177.4', source: 'bundled', lastResolvedAt: null },
+    'claude-code': { version: '2.1.346', source: 'bundled', lastResolvedAt: null },
+  },
+};
+
 export interface FakeOptions {
   adminUsers?: AdminUserDto[];
   adminInvites?: AdminInviteDto[];
   registration?: RegistrationSettingsDto;
+  clientVersions?: ClientVersionSettings;
   session?: SessionInfo | null;
   meFailure?: ApiError | null;
   loginConfig?: LoginConfig;
@@ -1090,6 +1103,7 @@ export class FakeApiClient implements ApiClient {
   adminUsers: AdminUserDto[];
   adminInvites: AdminInviteDto[];
   registration: RegistrationSettingsDto;
+  clientVersions: ClientVersionSettings;
   /** When set, adminSetRole rejects with a 409 carrying this message (last-admin refusal). */
   adminSetRoleFailure: string | null = null;
   agents: AgentDto[];
@@ -1181,6 +1195,7 @@ export class FakeApiClient implements ApiClient {
       ...DEFAULT_SEMANTIC_LEARNING_STATUS,
     };
     this.pricingStatusResult = opts.pricingStatus ?? { ...DEFAULT_PRICING_STATUS };
+    this.clientVersions = opts.clientVersions ?? DEFAULT_CLIENT_VERSIONS;
     this.pricingRefreshAdded = opts.pricingRefreshAdded ?? 124;
     this.channelTestResult = opts.channelTestResult ?? { ok: true };
     this.testResult = opts.testResult ?? okResult();
@@ -1333,6 +1348,17 @@ export class FakeApiClient implements ApiClient {
     this.record('adminSetRegistration', mode);
     this.registration = { ...this.registration, mode };
     return Promise.resolve();
+  }
+
+  adminGetClientVersions(): Promise<ClientVersionSettings> {
+    this.record('adminGetClientVersions');
+    return Promise.resolve(this.clientVersions);
+  }
+
+  adminSetClientVersionMode(mode: ClientVersionMode): Promise<ClientVersionSettings> {
+    this.record('adminSetClientVersionMode', mode);
+    this.clientVersions = { ...this.clientVersions, mode };
+    return Promise.resolve(this.clientVersions);
   }
 
   me(): Promise<SessionInfo> {

@@ -18,6 +18,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
@@ -39,6 +40,7 @@ import {
 } from '@polyrouter/shared/server';
 import { ProviderError, RedisBreakerStore, type AuthScheme } from '@polyrouter/data-plane';
 import { AdvisoryLockTimeoutError } from '../database/port';
+import { ClientVersionsService } from '../client-versions/client-versions.service';
 import {
   clientIdentityFor,
   clientIdentityView,
@@ -198,6 +200,7 @@ export class SubscriptionOauthService {
     @Inject(SUBSCRIPTION_OAUTH_RUNTIME) private readonly rt: SubscriptionOauthRuntime,
     @Inject(OAUTH_TOKEN_FETCH) private readonly tokenFetch: OauthTokenFetch,
     @Inject(OAUTH_PRESET_LOOKUP) private readonly presets: PresetRegistry,
+    @Optional() private readonly clientVersions?: ClientVersionsService,
   ) {
     this.sessions = new ConnectSessionStore(redis);
     // Same 'cb:' key space as the proxy's Redis breaker — reset (reauthorize-only)
@@ -272,6 +275,10 @@ export class SubscriptionOauthService {
       Partial<Pick<ProviderRow, 'keyPreset'>>,
   ): PresetClientIdentity | null {
     return clientIdentityFor(row, this.identityBindingFor(row));
+  }
+
+  claudeCodeClientVersion(): string | undefined {
+    return this.clientVersions?.effective('claude-code');
   }
 
   /** The enabled presets, as the dashboard's card list: id, display name, and the

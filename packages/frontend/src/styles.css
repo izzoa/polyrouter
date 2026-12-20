@@ -6020,6 +6020,7 @@ button:disabled[aria-busy='true'] {
   vector-effect: non-scaling-stroke;
 }
 .rs-live-foot {
+  min-height: 49px; /* the paused pill joins this row without growing it */
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -6031,6 +6032,7 @@ button:disabled[aria-busy='true'] {
   color: var(--text2);
 }
 .rs-live-pill {
+  margin-inline-start: auto;
   display: inline-flex;
   align-items: center;
   gap: 8px;

@@ -331,6 +331,21 @@ describe('Live page', () => {
   });
 
   describe('freeze', () => {
+    it('puts the paused pill in the board foot, so holding still never reflows the controls', async () => {
+      const { host, dispose } = await open({});
+      try {
+        const box = host.querySelector<HTMLElement>('#live-rows')!;
+        fireEvent.pointerEnter(box);
+        await flush();
+        const pill = host.querySelector<HTMLElement>('[data-testid="live-paused"]');
+        expect(pill).not.toBeNull();
+        expect(pill!.closest('.rs-live-foot')).not.toBeNull();
+        expect(pill!.closest('.rs-live-head')).toBeNull();
+      } finally {
+        dispose();
+      }
+    });
+
     it('holds the layout while hovered, counts what arrives, and draws it on release', async () => {
       const { rows, agents } = manyAgents(2);
       const { host, store, dispose } = await open({ rows, agents });

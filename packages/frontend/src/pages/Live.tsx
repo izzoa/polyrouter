@@ -305,22 +305,6 @@ export function Live(props: { live: boolean }): JSX.Element {
           group="Window"
         />
         <div class="rs-live-spacer" style="display:flex;gap:8px;align-items:center">
-          <Show when={frozen()}>
-            <span class="rs-live-pill t-caption" role="status" data-testid="live-paused">
-              {`Paused · ${String(arrivals())} new`}
-              <button
-                type="button"
-                class="btn-ghost"
-                onClick={() => {
-                  setPaused(false);
-                  setHovered(false);
-                  setFocused(false);
-                }}
-              >
-                Resume
-              </button>
-            </span>
-          </Show>
           <button
             type="button"
             class="btn-ghost"
@@ -456,6 +440,22 @@ export function Live(props: { live: boolean }): JSX.Element {
             >
               Show fewer
             </button>
+          </Show>
+          <Show when={frozen()}>
+            <span class="rs-live-pill t-caption" role="status" data-testid="live-paused">
+              {`Paused · ${String(arrivals())} new`}
+              <button
+                type="button"
+                class="btn-ghost"
+                onClick={() => {
+                  setPaused(false);
+                  setHovered(false);
+                  setFocused(false);
+                }}
+              >
+                Resume
+              </button>
+            </span>
           </Show>
         </div>
       </div>

@@ -559,6 +559,31 @@ describe('Live page', () => {
     }
   });
 
+  it('draws settled requests as bars when nothing is in flight, while they are inside the window', async () => {
+    const now = Date.now();
+    const base = buildRequestRows(1)[0]!;
+    const requestRows = [
+      {
+        ...base,
+        id: 'done-1',
+        createdAt: new Date(now - 25_000).toISOString(),
+        durationMs: 4_000,
+        status: 'success' as const,
+        modelLabel: 'gpt-5',
+      },
+    ];
+    const { host, dispose } = await open({ requestRows });
+    try {
+      await flush();
+      const bar = host.querySelector('[data-bar-id="done-1"]');
+      expect(bar).not.toBeNull();
+      expect(bar!.textContent).toMatch(/^gpt-5 · 4\.0s/);
+      expect(host.textContent).not.toContain('Nothing in flight right now');
+    } finally {
+      dispose();
+    }
+  });
+
   it('lists the latest settled requests under the board and opens one in the inspector', async () => {
     const now = Date.now();
     const base = buildRequestRows(1)[0]!;

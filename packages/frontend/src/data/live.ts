@@ -21,7 +21,9 @@ export const LIVE_SLOW_MS = 15_000;
 /** The selectable windows; the middle one is the default. */
 export const LIVE_WINDOWS = [30_000, 60_000, 180_000] as const;
 export const LIVE_WINDOW_DEFAULT = 60_000;
-/** The settling grace after which a quiet group leaves (the in-flight fold's own constant). */
+/** The in-flight fold's settling grace: a settled request keeps its in-flight row this long. A group
+ * is no longer dropped after it (a row stays while a bar is in the window); it only bridges the
+ * fold's own handoff to the durable row. */
 export const LIVE_GRACE_MS = INFLIGHT_GRACE_MS;
 /** The row area's bounded height, in px (the page never grows past it). */
 export const LIVE_SCROLL_BOX_PX = 460;
@@ -105,7 +107,9 @@ export type LaneMemory = Map<string, number>;
 const draftOfInflight = (r: InflightDisplayRow): BarDraft => ({
   id: r.id,
   start: r.startedAt,
-  end: null,
+  // A bridged (settling) request has finished: its bar ends where the client saw that, not at now,
+  // so it stops growing and the durable row's true end moves it by at most one poll.
+  end: r.phase === 'settling' ? (r.settledAt ?? null) : null,
   firstTokenAt: r.firstTokenAt ?? null,
   stream: r.stream === true,
   outcome: r.phase === 'settling' ? 'settling' : 'running',
@@ -118,14 +122,19 @@ const draftOfInflight = (r: InflightDisplayRow): BarDraft => ({
 const outcomeOfStatus = (status: string): LiveOutcome =>
   status === 'error' ? 'failed' : status === 'cancelled' ? 'cancelled' : 'completed';
 
-/** A settled bar from a durable row. `committedMs` (record-commit-time) is the offset of the first
- * token, so a streamed row gets its hatched leg; a row with none draws one solid run. */
-const draftOfDurable = (r: RequestRow): BarDraft => {
-  const start = Date.parse(r.createdAt);
+/** A settled bar from a durable row. `created_at` is the INSERT time (a column default, written by
+ * the batched log writer once the request has finished), so it is the request's END, not its
+ * start: the start is `created_at - duration_ms`. A request this page already watched keeps the
+ * start it was seen with (`seen`), so settling never moves its bar; one it did not watch is placed
+ * from the row alone. `committedMs` (record-commit-time) is the offset of the first token from the
+ * start, so a streamed row gets its hatched leg; a row with none draws one solid run. */
+const draftOfDurable = (r: RequestRow, seen: BarDraft | undefined): BarDraft => {
+  const duration = Math.max(0, r.durationMs);
+  const start = seen !== undefined ? seen.start : Date.parse(r.createdAt) - duration;
   return {
     id: r.id,
     start,
-    end: start + Math.max(0, r.durationMs),
+    end: start + duration,
     firstTokenAt: r.committedMs != null ? start + r.committedMs : null,
     stream: r.committedMs != null,
     outcome: outcomeOfStatus(r.status),
@@ -288,7 +297,7 @@ export function buildLiveModel(input: LiveInput): LiveModel {
   // 1. One draft per id; a durable row wins over the in-flight/settling row of the same id.
   const drafts = new Map<string, BarDraft>();
   for (const r of input.inflight) drafts.set(r.id, draftOfInflight(r));
-  for (const r of input.durable) drafts.set(r.id, draftOfDurable(r));
+  for (const r of input.durable) drafts.set(r.id, draftOfDurable(r, drafts.get(r.id)));
 
   // 2. Keep what is inside the window: running always, settled when it ended inside the window.
   const grouped = new Map<
@@ -311,15 +320,10 @@ export function buildLiveModel(input: LiveInput): LiveModel {
     grouped.set(g.key, entry);
   }
 
-  // 3. A group is active with a request running, or one that settled inside the grace.
-  const active = [...grouped.entries()].filter(([, g]) =>
-    g.drafts.some(
-      (d) =>
-        d.outcome === 'running' ||
-        d.outcome === 'settling' || // already inside the in-flight fold's own grace
-        (d.end !== null && now - d.end < LIVE_GRACE_MS),
-    ),
-  );
+  // 3. Every group with a bar in the window is a row: one with requests running ranks first, and
+  // a group whose requests have all settled stays for as long as its bars are inside the window
+  // (so opening the page after the work is done still shows it).
+  const active = [...grouped.entries()];
   const inflightOf = (g: { drafts: readonly BarDraft[] }): number =>
     g.drafts.filter((d) => d.outcome === 'running').length;
   active.sort(
@@ -623,7 +627,8 @@ export function legendOf(bars: readonly LiveBar[]): readonly LegendEntry[] {
 
 /** The latest settled requests (the "Just settled" band): newest first, at most `n`. */
 export function settledRecent(durable: readonly RequestRow[], n = 5): readonly RequestRow[] {
-  const endOf = (r: RequestRow): number => Date.parse(r.createdAt) + Math.max(0, r.durationMs);
+  // `created_at` is when the row was written, just after the request finished.
+  const endOf = (r: RequestRow): number => Date.parse(r.createdAt);
   return [...durable].sort((a, b) => endOf(b) - endOf(a)).slice(0, n);
 }
 

@@ -93,6 +93,9 @@ export function reconcile(s: InflightState, recentIds: ReadonlySet<string>): Inf
 export type InflightPhase = 'live' | 'settling';
 export interface InflightDisplayRow extends InflightRow {
   readonly phase: InflightPhase;
+  /** When the client saw the request finish (a `settling` row only): the best end it has until
+   * the durable row lands, so a bridged bar stops there instead of growing on. */
+  readonly settledAt?: number | undefined;
 }
 
 /** Rows to render ABOVE the completed list: settling (bridge) then live, minus any
@@ -106,7 +109,7 @@ export function inflightDisplay(
   for (const x of s.settling) {
     if (recentIds.has(x.row.id) || seen.has(x.row.id)) continue;
     seen.add(x.row.id);
-    out.push({ ...x.row, phase: 'settling' });
+    out.push({ ...x.row, phase: 'settling', settledAt: x.at });
   }
   for (const r of s.live) {
     if (recentIds.has(r.id) || seen.has(r.id)) continue;

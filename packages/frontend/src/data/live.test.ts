@@ -154,19 +154,36 @@ describe('rows: the active groups, ranked', () => {
       ['Charlie', 1],
     ]);
   });
-  it('a quiet group drops out after the grace; a recent one stays', () => {
+  it('a group whose requests all settled stays while its bars are in the window', () => {
     const recent = durable('d1', {
       agentId: 'agent-09',
       createdAt: new Date(NOW - 6_000).toISOString(),
-      durationMs: 2_000, // ended 4s ago, inside the 8s grace
+      durationMs: 2_000,
     });
-    const old = durable('d2', {
+    const earlier = durable('d2', {
       agentId: 'agent-10',
       createdAt: new Date(NOW - 30_000).toISOString(),
-      durationMs: 2_000, // ended 28s ago
+      durationMs: 2_000, // ended 28s ago, inside the 60s window
     });
-    const m = build([live('x', { agentId: 'agent-01' })], {}, memory(), [recent, old]);
-    expect(m.rows.map((r) => r.key).sort()).toEqual(['agent-01', 'agent-09']);
+    const outside = durable('d3', {
+      agentId: 'agent-11',
+      createdAt: new Date(NOW - 90_000).toISOString(),
+      durationMs: 2_000, // ended 88s ago, outside it
+    });
+    const m = build([live('x', { agentId: 'agent-01' })], {}, memory(), [recent, earlier, outside]);
+    expect(m.rows.map((r) => r.key).sort()).toEqual(['agent-01', 'agent-09', 'agent-10']);
+    expect(m.rows.find((r) => r.key === 'agent-10')!.inflight).toBe(0);
+  });
+  it('shows a settled-only board when nothing is in flight', () => {
+    const d = durable('d1', {
+      agentId: 'agent-09',
+      createdAt: new Date(NOW - 20_000).toISOString(),
+      durationMs: 3_000,
+    });
+    const m = build([], {}, memory(), [d]);
+    expect(m.rows).toHaveLength(1);
+    expect(m.rows[0]!.bars).toHaveLength(1);
+    expect(m.activeTotal).toBe(1);
   });
   it('an unattributed request still appears', () => {
     const m = build([live('x', { agentId: null })]);
@@ -198,7 +215,28 @@ describe('rows: the active groups, ranked', () => {
     const bars = m.all.filter((b) => b.id === 'same');
     expect(bars).toHaveLength(1);
     expect(bars[0]!.outcome).toBe('completed');
-    expect(bars[0]!.end).toBe(NOW - 1_000);
+    // The request was watched live, so settling keeps the start it was seen with: the bar does not
+    // move when its durable row lands (created_at is the INSERT time, after the request ended).
+    const seen = build([live('same')]).all.find((b) => b.id === 'same')!;
+    expect(bars[0]!.start).toBe(seen.start);
+    expect(bars[0]!.end).toBe(seen.start + 2_000);
+  });
+  it('a bridged request stops growing at the moment its end was seen', () => {
+    const m = build([live('gone', { phase: 'settling', settledAt: NOW - 2_000 })]);
+    const bar = m.all.find((b) => b.id === 'gone')!;
+    expect(bar.outcome).toBe('settling');
+    expect(bar.end).toBe(NOW - 2_000);
+  });
+  it('places a request it never watched from its row: created_at is the end', () => {
+    const m = build([], {}, memory(), [
+      durable('u1', {
+        createdAt: new Date(NOW - 5_000).toISOString(),
+        durationMs: 3_000,
+        committedMs: null,
+      }),
+    ]);
+    const bar = m.all.find((b) => b.id === 'u1')!;
+    expect([bar.start, bar.end]).toEqual([NOW - 8_000, NOW - 5_000]);
   });
   it('a settled streamed row keeps its hatched leg; a failure is stated by outcome', () => {
     const m = build([], {}, memory(), [
@@ -216,7 +254,7 @@ describe('rows: the active groups, ranked', () => {
     ]);
     const by = Object.fromEntries(m.all.map((b) => [b.id, b]));
     expect(by['s1']).toMatchObject({
-      firstTokenAt: NOW - 3_000,
+      firstTokenAt: NOW - 6_000, // start NOW-7000 (created_at is the end) + 1000
       stream: true,
       outcome: 'completed',
     });

@@ -610,9 +610,9 @@ const relWord = (s: number): string =>
       ? `${String(s / 60)}m`
       : `${String(Math.floor(s / 60))}m ${String(s % 60)}s`;
 
-/** The clock time a settled request finished, in the viewer's zone. */
-const settledTime = (r: { createdAt: string; durationMs: number }): string =>
-  new Date(Date.parse(r.createdAt) + Math.max(0, r.durationMs)).toTimeString().slice(0, 8);
+/** The clock time a settled request finished (the row's `created_at`), in the viewer's zone. */
+const settledTime = (r: { createdAt: string }): string =>
+  new Date(Date.parse(r.createdAt)).toTimeString().slice(0, 8);
 const settledStatus = (r: { status: string }): string =>
   r.status === 'error' ? 'Failed' : r.status === 'cancelled' ? 'Cancelled' : 'OK';
 

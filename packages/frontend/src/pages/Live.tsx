@@ -21,9 +21,11 @@ import type { InflightDisplayRow } from '../data/inflight';
 import { inflightCadenceMs } from '../data/inflight';
 import {
   barIds,
+  barText,
   buildLiveModel,
   elapsedText,
   inflightFigure,
+  legendOf,
   LIVE_GROUPING_NOUN,
   LIVE_LANE_MAX,
   LIVE_WINDOWS,
@@ -36,6 +38,7 @@ import {
   revealControls,
   revealFewer,
   revealMore,
+  settledRecent,
   stepAlt,
   stepSeries,
   type LaneMemory,
@@ -45,6 +48,7 @@ import {
   type LiveRow,
   type SeriesMemory,
 } from '../data/live';
+import { costText, requestCostState } from '../data/figures';
 import { createPoller } from '../data/poller';
 import { useApp } from '../state/context';
 
@@ -274,6 +278,7 @@ export function Live(props: { live: boolean }): JSX.Element {
     })),
   );
   const split = createMemo(() => providerSplit(state.inflightRows));
+  const settled = createMemo(() => settledRecent(state.liveRows, 5));
   const restoreTo = (): HTMLElement | null =>
     (selId() === null
       ? null
@@ -347,6 +352,24 @@ export function Live(props: { live: boolean }): JSX.Element {
       </Show>
 
       <div class="panel rs-live-board" data-testid="live-board">
+        <div class="rs-live-board-head">
+          <span class="t-section" id="live-board-title">
+            Requests over time
+          </span>
+          <span class="t-caption rs-live-head-label">
+            each bar is one request · hatched = waiting for first token · solid = streaming
+          </span>
+          <ul class="rs-live-key t-caption" aria-label="Provider colours" data-testid="live-key">
+            <For each={legendOf(model().all)}>
+              {(e) => (
+                <li>
+                  <span class="ms-swatch" data-slot={SERIES_ATTR[e.series]} aria-hidden="true" />
+                  {e.provider}
+                </li>
+              )}
+            </For>
+          </ul>
+        </div>
         <div class="rs-live-pinned">
           <Chart
             data={chartData()}
@@ -460,6 +483,49 @@ export function Live(props: { live: boolean }): JSX.Element {
         </div>
       </div>
 
+      <section
+        class="panel rs-live-settled"
+        aria-labelledby="live-settled-title"
+        data-testid="live-settled"
+      >
+        <div class="rs-live-board-head">
+          <span class="t-section" id="live-settled-title">
+            Just settled
+          </span>
+          <span class="t-caption rs-live-head-label">
+            the latest finished requests; the Requests log has the rest
+          </span>
+        </div>
+        <Show
+          when={settled().length > 0}
+          fallback={<div class="rs-live-empty t-body">Nothing has settled in this window</div>}
+        >
+          <ul class="rs-live-settled-list">
+            <For each={settled()}>
+              {(r) => (
+                <li>
+                  <button
+                    type="button"
+                    class="rs-live-settled-row t-body"
+                    data-testid="live-settled-row"
+                    onClick={() => app.select(r.id)}
+                  >
+                    <span class="figure rs-live-settled-time">{settledTime(r)}</span>
+                    <span class="rs-live-settled-agent">{r.agentLabel ?? 'Unattributed'}</span>
+                    <span class="figure rs-live-settled-model">{r.modelLabel ?? 'Unknown'}</span>
+                    <span class="rs-live-settled-status" data-status={r.status}>
+                      {settledStatus(r)}
+                    </span>
+                    <span class="figure rs-live-settled-latency">{elapsedText(r.durationMs)}</span>
+                    <span class="figure rs-live-settled-cost">{costText(requestCostState(r))}</span>
+                  </button>
+                </li>
+              )}
+            </For>
+          </ul>
+        </Show>
+      </section>
+
       <Show when={panelOpen()}>
         <LivePanel
           info={info()}
@@ -479,6 +545,12 @@ export function Live(props: { live: boolean }): JSX.Element {
     </div>
   );
 }
+
+/** The clock time a settled request finished, in the viewer's zone. */
+const settledTime = (r: { createdAt: string; durationMs: number }): string =>
+  new Date(Date.parse(r.createdAt) + Math.max(0, r.durationMs)).toTimeString().slice(0, 8);
+const settledStatus = (r: { status: string }): string =>
+  r.status === 'error' ? 'Failed' : r.status === 'cancelled' ? 'Cancelled' : 'OK';
 
 function LiveRowView(props: {
   row: LiveRow;
@@ -578,7 +650,7 @@ function BarView(props: {
         <span class="rs-live-dot" aria-hidden="true" />
       </Show>
       <span class="rs-live-bar-text t-dense" aria-hidden="true">
-        {word()}
+        {barText(props.bar, props.at)}
       </span>
     </button>
   );

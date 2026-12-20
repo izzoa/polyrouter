@@ -2974,7 +2974,8 @@ button:disabled[aria-busy='true'] {
 .endpoint-chip,
 .filter-chip,
 .live-pill,
-.rs-live-bar {
+.rs-live-bar,
+.rs-live-settled-row {
   min-height: 24px;
 }
 /* A select in a row of 24px controls (the Requests filter row, a Targets cell): one row, one
@@ -6063,4 +6064,122 @@ button:disabled[aria-busy='true'] {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: start;
+}
+/* The board's title line and its provider key, and the Just settled band under the board
+ * (add-live-concurrency-view follow-up: the approved mock names the model on every bar, keys the
+ * provider colours, and lists the latest settled requests). The key's swatches are the shared
+ * `ms-swatch` squares; a swatch is never the only name, the provider's word sits beside it. */
+.rs-live-board-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 12px 16px 0;
+}
+.rs-live-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  margin-inline-start: auto;
+  padding: 0;
+  list-style: none;
+  color: var(--text2);
+}
+.rs-live-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rs-live-settled {
+  padding: 0 0 4px;
+  overflow: hidden;
+}
+.rs-live-settled-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.rs-live-settled-row {
+  display: grid;
+  grid-template-columns: 4.5rem minmax(0, 1fr) minmax(0, 1.2fr) 4.5rem 4.5rem 5rem;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 16px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+.rs-live-settled-row:hover {
+  background: var(--chip);
+}
+.rs-live-settled-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rs-live-settled-time {
+  color: var(--text3);
+}
+.rs-live-settled-row .rs-live-settled-status[data-status='error'] {
+  color: var(--red-text);
+}
+@media (max-width: 768px), (any-pointer: coarse) {
+  .rs-live-settled-row {
+    min-height: 44px;
+  }
+}
+@media (max-width: 640px) {
+  .rs-live-settled-row {
+    grid-template-columns: minmax(0, 1fr) 4.5rem 5rem;
+  }
+  .rs-live-settled-time,
+  .rs-live-settled-agent,
+  .rs-live-settled-latency {
+    display: none;
+  }
+}
+
+/* "What is known so far" in the Live panel: a ruled list of offsets and what happened. */
+.rs-live-events {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+.rs-live-events li {
+  display: flex;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.rs-live-event-at {
+  flex: none;
+  width: 4rem;
+  color: var(--text3);
+}
+
+/* The Live panel's status line: the running dot (steady once settled), the word, the elapsed time. */
+.rs-live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rs-live-status-elapsed {
+  color: var(--text3);
+}
+.rs-live-dot.rs-live-dot-still {
+  animation: none;
+  background: var(--text3);
+}
+.rs-live-head-id {
+  margin-inline-start: 8px;
+  color: var(--text2);
+  font-weight: 400;
 }

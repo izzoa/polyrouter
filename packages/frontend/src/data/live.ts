@@ -604,3 +604,35 @@ export function elapsedText(ms: number): string {
   const m = Math.floor(s / 60);
   return `${String(m)}m ${String(Math.floor(s - m * 60)).padStart(2, '0')}s`;
 }
+
+/** One provider in the key beside the timeline, and the series slot its bars are drawn in. */
+export interface LegendEntry {
+  readonly provider: string;
+  readonly series: number;
+}
+
+/** The key: every provider with a bar in `bars`, by series slot (Other last) then name. A provider
+ * that shares the Other slot still gets its own entry, so each name is stated. */
+export function legendOf(bars: readonly LiveBar[]): readonly LegendEntry[] {
+  const seen = new Map<string, number>();
+  for (const b of bars) if (!seen.has(b.provider)) seen.set(b.provider, b.series);
+  return [...seen.entries()]
+    .map(([provider, series]) => ({ provider, series }))
+    .sort((a, b) => a.series - b.series || a.provider.localeCompare(b.provider));
+}
+
+/** The latest settled requests (the "Just settled" band): newest first, at most `n`. */
+export function settledRecent(durable: readonly RequestRow[], n = 5): readonly RequestRow[] {
+  const endOf = (r: RequestRow): number => Date.parse(r.createdAt) + Math.max(0, r.durationMs);
+  return [...durable].sort((a, b) => endOf(b) - endOf(a)).slice(0, n);
+}
+
+/** The text drawn on a bar: the model and the elapsed time (`· slow` past the slow bound), or the
+ * outcome word for a failed or cancelled request. The phase is the hatch and the accessible name. */
+export function barText(b: LiveBar, now: number): string {
+  const el = elapsedText((b.end ?? now) - b.start);
+  if (b.outcome === 'failed') return `failed · ${el}`;
+  if (b.outcome === 'cancelled') return `cancelled · ${el}`;
+  const slow = b.outcome === 'running' && now - b.start > LIVE_SLOW_MS;
+  return `${b.model} · ${el}${slow ? ' · slow' : ''}`;
+}

@@ -47,6 +47,28 @@ const outcomeWord = (i: LivePanelInfo): string => {
  * at the dock viewport (non-modal, a named `complementary` landmark, no scrim), otherwise the
  * shared drawer — a dialog with a scrim, which the stylesheet turns into the bottom sheet under
  * `narrow`. */
+/** The few moments the page itself knows, in order, as offsets from the start: nothing is
+ * invented, so a request that has no first token yet has no such line. */
+function eventsOf(i: LivePanelInfo, now: number): { at: string; text: string }[] {
+  const at = (t: number): string => `+${((t - i.start) / 1000).toFixed(2)}s`;
+  const out = [
+    {
+      at: at(i.start),
+      text: `Admitted · decided by ${i.layer}${i.tier === null ? '' : ` (${i.tier})`}`,
+    },
+    { at: at(i.start), text: `Labelled ${i.model} · ${i.provider}` },
+  ];
+  if (i.stream && i.firstTokenAt !== null)
+    out.push({ at: at(i.firstTokenAt), text: 'First token · model committed' });
+  if (i.end === null) out.push({ at: at(now), text: 'Now' });
+  else
+    out.push({
+      at: at(i.end),
+      text: i.outcome === 'failed' ? 'Failed' : i.outcome === 'cancelled' ? 'Cancelled' : 'Settled',
+    });
+  return out;
+}
+
 export function LivePanel(props: {
   info: LivePanelInfo | null;
   docked: boolean;
@@ -89,22 +111,25 @@ export function LivePanel(props: {
       >
         <div class="drawer-head rs-inspector-head">
           <div>
-            <div class="t-title">{props.info === null ? 'In flight' : props.info.agent}</div>
-            <Show when={props.info !== null}>
-              <div class="t-caption" style="color:var(--text3);margin-top:4px">
-                <span class="mono">{props.info!.id}</span>
-              </div>
-            </Show>
+            <div class="t-title">
+              {props.info === null ? (
+                'In flight'
+              ) : (
+                <>
+                  Request <span class="mono rs-live-head-id">{props.info.id}</span>
+                </>
+              )}
+            </div>
           </div>
           <div class="rs-inspector-actions">
             <Show when={props.info !== null}>
               <button
                 type="button"
-                class="drawer-close"
+                class="btn-ghost"
                 aria-label="Close request panel"
                 onClick={() => props.onClose()}
               >
-                <Icon name="close" size={13} />
+                Close
               </button>
             </Show>
             <Show when={props.info === null && modal()}>
@@ -175,8 +200,16 @@ export function LivePanel(props: {
           >
             {(info) => (
               <>
-                <div class="t-title" data-testid="live-phase" role="status">
-                  {outcomeWord(info())}
+                <div class="rs-live-status t-title">
+                  <span
+                    class={info().end === null ? 'rs-live-dot' : 'rs-live-dot rs-live-dot-still'}
+                    data-outcome={info().outcome}
+                    aria-hidden="true"
+                  />
+                  <span data-testid="live-phase" role="status">
+                    {outcomeWord(info())}
+                  </span>
+                  <span class="figure rs-live-status-elapsed t-body">{elapsed(info())}</span>
                 </div>
                 <dl class="rs-live-kv t-body">
                   <dt>Agent</dt>
@@ -201,11 +234,32 @@ export function LivePanel(props: {
                         : elapsedText(info().firstTokenAt! - info().start)}
                     </dd>
                   </Show>
-                  <Show when={info().outcome === 'running' || info().outcome === 'settling'}>
-                    <dt>Cost</dt>
-                    <dd>Priced when it settles</dd>
-                  </Show>
+                  <dt>Cost</dt>
+                  <dd>
+                    {info().outcome === 'running' || info().outcome === 'settling'
+                      ? 'Priced when it settles'
+                      : 'See the Request Inspector'}
+                  </dd>
                 </dl>
+                <section aria-labelledby="live-known">
+                  <h2 class="t-section" id="live-known">
+                    What is known so far
+                  </h2>
+                  <ol class="rs-live-events t-caption" data-testid="live-events">
+                    <For each={eventsOf(info(), props.now)}>
+                      {(e) => (
+                        <li>
+                          <span class="figure rs-live-event-at">{e.at}</span>
+                          <span>{e.text}</span>
+                        </li>
+                      )}
+                    </For>
+                  </ol>
+                  <p class="t-caption" style="color:var(--text3)">
+                    Cost, tokens and the full route trace appear in the Request Inspector once the
+                    request settles.
+                  </p>
+                </section>
                 <Show when={info().outcome !== 'running' && info().outcome !== 'settling'}>
                   <Show
                     when={info().inspectable}

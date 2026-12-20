@@ -324,7 +324,8 @@ describe('Live page', () => {
       const half = parseFloat(s.querySelector<HTMLElement>('.rs-live-hatch')!.style.width);
       expect(half).toBeGreaterThan(40);
       expect(half).toBeLessThan(60);
-      expect(w.textContent).toContain('Waiting');
+      // The bar names the model and the elapsed time; the phase is the hatch and the accessible name.
+      expect(w.textContent).toContain('gpt-4o · ');
     } finally {
       dispose();
     }
@@ -407,7 +408,14 @@ describe('Live page', () => {
         expect(panel.textContent).toContain('First token');
         expect(panel.textContent).toContain('not yet');
         expect(panel.textContent).toContain('Priced when it settles');
-        expect(panel.textContent).not.toMatch(/\$\d|tokens|route trace/i);
+        const events = [...panel.querySelectorAll('[data-testid="live-events"] li')].map(
+          (n) => n.textContent,
+        );
+        expect(events.some((e) => e?.includes('Admitted · decided by explicit'))).toBe(true);
+        expect(events.some((e) => e?.includes('Labelled gpt-4o · openai'))).toBe(true);
+        expect(events[events.length - 1]).toContain('Now');
+        // No figure: the note names cost, tokens and the trace as what arrives later, but states none.
+        expect(panel.textContent).not.toMatch(/\$\d|\d tokens/i);
       } finally {
         dispose();
       }
@@ -515,6 +523,51 @@ describe('Live page', () => {
     }
   });
 
+  it('names the model and the elapsed time on a bar, and keys every provider colour in words', async () => {
+    const rows = [
+      row('a', { providerLabel: 'openai', modelLabel: 'gpt-5' }),
+      row('b', { providerLabel: 'anthropic', modelLabel: 'sonnet-5-5', agentId: 'a1' }),
+    ];
+    const { host, dispose } = await open({
+      rows,
+      agents: [agent('a0', 'one'), agent('a1', 'two')],
+    });
+    try {
+      expect(host.querySelector('[data-bar-id="a"]')!.textContent).toMatch(/^gpt-5 · \d/);
+      const key = [...host.querySelectorAll('[data-testid="live-key"] li')].map((n) =>
+        n.textContent?.trim(),
+      );
+      expect(key.sort()).toEqual(['anthropic', 'openai']);
+      expect(host.querySelector('[data-testid="live-key"] .ms-swatch')).not.toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('lists the latest settled requests under the board and opens one in the inspector', async () => {
+    const now = Date.now();
+    const base = buildRequestRows(1)[0]!;
+    const requestRows = Array.from({ length: 7 }, (_, i) => ({
+      ...base,
+      id: `s${String(i)}`,
+      createdAt: new Date(now - 30_000 + i * 1_000).toISOString(),
+      durationMs: 2_000,
+      status: i === 6 ? ('error' as const) : ('success' as const),
+    }));
+    const { host, store, dispose } = await open({ requestRows });
+    try {
+      await flush();
+      const rows = [...host.querySelectorAll<HTMLElement>('[data-testid="live-settled-row"]')];
+      expect(rows).toHaveLength(5);
+      expect(rows[0]!.textContent).toContain('Failed'); // newest first
+      rows[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await flush();
+      expect(store.state.selId).toBe('s5');
+    } finally {
+      dispose();
+    }
+  });
+
   it('states a failed settled request with the word Failed in its bar and its name', async () => {
     const now = Date.now();
     const failed = {
@@ -539,7 +592,7 @@ describe('Live page', () => {
       await flush();
       const bar = host.querySelector<HTMLElement>('[data-bar-id="f1"]');
       expect(bar).not.toBeNull();
-      expect(bar!.textContent).toContain('Failed');
+      expect(bar!.textContent).toContain('failed · ');
       expect(bar!.getAttribute('aria-label')).toContain('Failed');
     } finally {
       dispose();

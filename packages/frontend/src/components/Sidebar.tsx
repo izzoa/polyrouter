@@ -27,6 +27,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     pages: [
       { page: 'overview', label: 'Overview' },
       { page: 'requests', label: 'Requests' },
+      { page: 'live', label: 'Live' },
       { page: 'costs', label: 'Costs' },
       { page: 'batches', label: 'Batches' },
     ],

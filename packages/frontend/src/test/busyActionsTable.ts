@@ -257,6 +257,21 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     cls: 'unmounts',
     why: 'the failure notice’s Retry: the load clears the failure it sits in',
   },
+  {
+    key: 'pages/Live.tsx app.loadLiveRows#1',
+    cls: 'not-a-button',
+    why: 'the mount load of the settled bars',
+  },
+  {
+    key: 'pages/Live.tsx app.loadLiveRows#2',
+    cls: 'not-a-button',
+    why: 'the window-change effect',
+  },
+  {
+    key: 'pages/Live.tsx app.loadLiveRows#3',
+    cls: 'unmounts',
+    why: "the failure notice's Retry clears the failure as its read restarts",
+  },
   { key: 'pages/Overview.tsx app.loadOverview#1', cls: 'not-a-button', why: 'the range effect' },
   { key: 'pages/Overview.tsx app.loadAgentStrip#1', cls: 'not-a-button', why: 'the range effect' },
   {

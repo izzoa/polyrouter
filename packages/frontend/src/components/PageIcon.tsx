@@ -105,9 +105,18 @@ const Batches = (): JSX.Element => (
   </>
 );
 
+/** Live: requests running side by side — a pulse across parallel tracks. One meaning (concurrency),
+ * drawn at page scale (add-live-concurrency-view). */
+const Live = (): JSX.Element => (
+  <>
+    <path d="M2 12h3l2-6 4 12 3-9 2 3h6" />
+  </>
+);
+
 export const PAGE_ICONS = {
   overview: Overview,
   requests: Requests,
+  live: Live,
   batches: Batches,
   costs: Costs,
   agents: Agents,

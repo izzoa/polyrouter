@@ -1998,6 +1998,44 @@ if (params.get('operating') === '1') {
   };
 }
 
+// The Live page's crowd (add-live-concurrency-view): `?live=crowd` is twelve active agents, one of
+// them a burst of forty overlapping streams, on the longest realistic names, so the row cap, the
+// lane cap, the density strip and the bounded scroll box are all in play. Times are relative to the
+// load; the page is opened by hash (`#/live`).
+if (params.get('live') === 'crowd') {
+  const now = Date.now();
+  const live = Array.from({ length: 12 }, (_, i) => ({
+    id: `live-agent-${String(i)}`,
+    name: i === 0 ? 'claude-code on a long-named workstation (production)' : `agent-${String(i)}`,
+    harness: 'claude_code' as const,
+    prefix: `poly_l${String(i)}`,
+    lastUsedAt: null,
+    createdAt: '2026-08-01T09:00:00.000Z',
+    bridgeReady: false,
+  }));
+  client.agents = [...client.agents, ...live];
+  const providers = ['openrouter', 'anthropic', 'openai', 'a-very-long-provider-label'];
+  const burst = Array.from({ length: 40 }, (_, k) => ({ agent: 0, k }));
+  const singles = Array.from({ length: 11 }, (_, i) => ({ agent: i + 1, k: i }));
+  client.inflightResult = {
+    available: true,
+    truncated: false,
+    items: [...burst, ...singles].map(({ agent, k }, n) => ({
+      id: `live-req-${String(n)}`,
+      startedAt: now - 1_000 - ((k * 1_300) % 52_000),
+      decisionLayer: 'explicit' as const,
+      tierAssigned: null,
+      modelLabel: 'anthropic/claude-3-5-sonnet-20241022',
+      providerLabel: providers[agent % providers.length]!,
+      protocol: 'openai' as const,
+      status: 'running' as const,
+      agentId: `live-agent-${String(agent)}`,
+      stream: k % 3 !== 0,
+      firstTokenAt: k % 2 === 0 ? now - 500 - ((k * 700) % 20_000) : null,
+    })),
+  };
+}
+
 const store = createAppStore(client);
 const host = document.getElementById('root');
 if (!host) throw new Error('harness root missing');
@@ -2024,6 +2062,10 @@ render(
 // (`rollupOptions.input`), so this cannot reach a shipped bundle. Assertions still run
 // against the real rendered surface; this only decides WHICH surface is on screen.
 (globalThis as unknown as { __harnessStore?: unknown }).__harnessStore = store;
+if (params.get('live') !== null) {
+  store.go('live');
+  void store.loadInflight();
+}
 
 // Signals readiness to Playwright. Waits for FONTS, not just a paint: Geist's metrics
 // decide every height and wrap point in this suite, and measuring against the fallback

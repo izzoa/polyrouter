@@ -433,6 +433,13 @@ describe('each series stroke clears 3:1 on the panel and on every band tint (des
   floors(pairs(SERIES_STROKES, ['panel', ...SERIES_TINTS], 3));
 });
 
+describe("a Live bar's word is Ink on its wash, and the failed word on the red wash (add-live-concurrency-view 5.3)", () => {
+  // The bar's text never takes a series colour: it is `--text` on the slot's tint, so it clears the
+  // 4.5:1 text floor in both themes without a per-slot fallback. The underline and hatch are marks
+  // (3:1, held by the stroke pairs above); the word carries the phase, so colour is never the cue.
+  floors(pairs(['text'], [...SERIES_TINTS, 'red-bg'], 4.5));
+});
+
 /* ── Separation: OKLab ΔE ×100 and colour-vision simulation ───────────────────────────────
  * The validator that chose these tokens lives outside the repo, so its two measures are
  * ported here and proven by reproducing D6's table before any shipped token is judged. ΔE is
@@ -2082,13 +2089,52 @@ interface SeriesRule {
   count: number;
 }
 /** The stylesheet rules that may name a series token (besides the `:root` tint derivations). */
-const SERIES_RULES: readonly SeriesRule[] = SERIES_SLOTS.map((slot): SeriesRule => ({
+const SWATCH_RULES: readonly SeriesRule[] = SERIES_SLOTS.map((slot): SeriesRule => ({
   why: `the key's swatch for slot ${slot}: a decorative square beside a series name`,
   selector: `.ms-swatch[data-slot='${slot}']`,
   props: ['background'],
   value: `var(--series-${slot})`,
   count: 1,
 }));
+
+/** The Live page's bars (add-live-concurrency-view task 5.1): a bar is a chart data mark, so it
+ * may spend its provider's slot, in three places only: the tint behind it, the 2px underline
+ * that names its colour, and the hatch that marks the wait for a first token. Each is its own
+ * selector so the count is exact; no custom property carries one. The density strip spends
+ * Other's tint as its area fill. */
+const LIVE_BAR_RULES: readonly SeriesRule[] = SERIES_SLOTS.flatMap((slot): SeriesRule[] => [
+  {
+    why: `a Live bar's tint, slot ${slot}`,
+    selector: `.rs-live-bar[data-series='${slot}']`,
+    props: ['background'],
+    value: `var(--series-${slot}-bg)`,
+    count: 1,
+  },
+  {
+    why: `a Live bar's underline, slot ${slot}`,
+    selector: `.rs-live-bar[data-series='${slot}'] .rs-live-edge`,
+    props: ['background'],
+    value: `var(--series-${slot})`,
+    count: 1,
+  },
+  {
+    why: `a Live bar's wait-for-first-token hatch, slot ${slot}`,
+    selector: `.rs-live-bar[data-series='${slot}'] .rs-live-hatch`,
+    props: ['background'],
+    value: `repeating-linear-gradient(135deg, var(--series-${slot}) 0 2px, transparent 2px 6px)`,
+    count: 1,
+  },
+]);
+const LIVE_DENSITY_RULE: SeriesRule = {
+  why: "the density strip's area under the requests not drawn as bars",
+  selector: '.rs-live-density path',
+  props: ['fill'],
+  value: 'var(--series-other-bg)',
+  count: 1,
+};
+
+/** Every stylesheet rule that may name a series token (besides the `:root` tint derivations). */
+const SERIES_RULES: readonly SeriesRule[] = [...SWATCH_RULES, ...LIVE_BAR_RULES, LIVE_DENSITY_RULE];
 
 /** `--series-N-bg` is the 10% mix of ITS OWN stroke into the panel, and nothing else. */
 const tintDerivation = (slot: string): string =>

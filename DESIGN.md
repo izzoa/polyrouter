@@ -843,6 +843,15 @@ This is how a page states its headline figures (Overview, Costs). It replaces a 
 - **Narrow:** below the narrow threshold the rows stack under the focal cell, ruled from it by a top hairline. Each row keeps its label, figure and qualification, and a long qualification wraps in its own column.
 - **No hero template:** no accent fill and no icon chips. The focal figure is plain Ink. Its prominence comes from size, never from color.
 
+### Live view
+The Live page states concurrency: how many requests are running at once, and where. It is one readout strip over one board; the board is a pinned step chart and time axis above a bounded scroll box of rows.
+- **The focal figure:** the number in flight now, in plain Ink at Display size. Beside it, as rows: waiting, streaming, slow (over 15s) and peak. A degraded read shows an en dash and says live data is unavailable, never `0`; a truncated read shows `100+` or `about N`; a buffered request is counted as running and the strip says so.
+- **Rows:** one per active group (agent by default, or provider, or model), ranked by in-flight count then name, **five** at first. `+ 5 more` reveals five more, `Show all` everything, `Show fewer` returns to five; `Showing 5 of 12 active agents` and `7 in flight in hidden agents` are always on screen, so a hidden crowd is never silent.
+- **Bars:** one per request, on a shared time axis ending at now: hatched while a stream waits for its first token, solid after, with the phase or outcome as a word in Ink. Colour is the provider's series slot and appears on the mark only. Overlap stacks into lanes (at most 6, fewer as more rows show); the rest become a one-line density strip that still counts them. A bar keeps its lane.
+- **Holding still:** the rows and bars freeze while the pointer is over them, while focus is inside them, and while Pause is on; a `Paused · N new` pill counts what arrives, and the figures stay live.
+- **The request panel:** activating a bar opens the docked inspector's frame (480px docked, the 440px drawer, the bottom sheet) with only what is known while it runs: phase in words, first-token time, `Priced when it settles`. No cost, tokens or trace exist yet, so none is drawn. When it settles it offers the Request Inspector.
+- **Reduced motion:** the running dots are steady; the words still state each phase.
+
 ### Live lamp
 A 6px dot in the top bar's 24px Live pill, followed by the word `Live` or `Polling`. The words carry the state, and the dot repeats it.
 - **Live:** a Signal Green dot that rests steady and **blinks once** each time an event arrives (opacity 1 → 0.35 → 1 over 600ms, ease-out). A burst of events gives at most one blink per second. The lamp moves only when something happened, so its motion is literally true.

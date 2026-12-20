@@ -121,6 +121,7 @@ function body(system: string, stream = false): Record<string, unknown> {
 const inflightCalls: Array<
   | { op: 'mark'; entry: InflightEntry }
   | { op: 'relabel'; labels: InflightLabels }
+  | { op: 'firstToken'; at: number }
   | { op: 'settle' }
 > = [];
 const recordingInflight = {
@@ -129,9 +130,12 @@ const recordingInflight = {
     return {
       settle: (): void => void inflightCalls.push({ op: 'settle' }),
       relabel: (labels: InflightLabels): void => void inflightCalls.push({ op: 'relabel', labels }),
+      firstToken: (at: number): void => void inflightCalls.push({ op: 'firstToken', at }),
     };
   },
 };
+const firstTokens = (): number[] =>
+  inflightCalls.flatMap((c) => (c.op === 'firstToken' ? [c.at] : []));
 const relabels = (): InflightLabels[] =>
   inflightCalls.flatMap((c) => (c.op === 'relabel' ? [c.labels] : []));
 
@@ -526,6 +530,11 @@ describe('cascade routing e2e', () => {
     // add-stream-keepalive: admitted on the cheap tier, never relabelled.
     expect(inflightCalls.filter((c) => c.op === 'mark')).toHaveLength(1);
     expect(relabels()).toEqual([]);
+    // add-live-concurrency-view: a buffered request never has a first token.
+    expect(inflightCalls.find((c) => c.op === 'mark')).toMatchObject({
+      entry: { stream: false, agentId: expect.any(String) },
+    });
+    expect(firstTokens()).toEqual([]);
     expect(res.status).toBe(200);
     const row = await log();
     expect(row.modelId).toBe(modelId['cheapGood']);
@@ -968,6 +977,15 @@ describe('cascade routing e2e', () => {
     expect(Number.isInteger(row.committedMs)).toBe(true);
     expect(row.committedMs!).toBeGreaterThanOrEqual(row.routeLegs![0]!.endedMs);
     expect(row.committedMs!).toBeLessThanOrEqual(row.durationMs);
+    // add-live-concurrency-view: the live entry's first token is the SAME commit instant the
+    // row records (not a cheap-leg event), written exactly once, and the entry says it streams.
+    const mark = inflightCalls.find((c) => c.op === 'mark');
+    expect(mark).toMatchObject({
+      entry: { stream: true, firstTokenAt: null, agentId: expect.any(String) },
+    });
+    expect(firstTokens()).toHaveLength(1);
+    const startedAt = (mark as { entry: InflightEntry }).entry.startedAt;
+    expect(Math.round(firstTokens()[0]! - startedAt)).toBe(row.committedMs);
   });
 
   // fix-bad-request-dead-end INVERTS A-21 for `bad_request`. The strong tier is

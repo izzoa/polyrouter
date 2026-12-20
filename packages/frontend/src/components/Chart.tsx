@@ -46,6 +46,9 @@ export interface ChartProps {
   /** The y axis gutter in CSS pixels (58 with `yFormat`, uPlot's own otherwise). */
   yAxisSize?: number;
   xExtent?: [number, number];
+  /** The plot's right inset in CSS pixels (uPlot picks its own from the last tick label otherwise),
+   * for a chart that shares its time axis with rows drawn beside it (the Live page). */
+  plotPadRight?: number;
   yExtent?: [number, number];
   yFormat?: (value: number) => string;
   utc?: boolean;
@@ -58,6 +61,12 @@ export interface ChartProps {
    * `series`, `accentFirst` and `measure` are ignored. A different slot sequence rebuilds the
    * plot (uPlot fixes its series at construction); the same one only redraws. */
   stack?: readonly ChartStackEntry[];
+  /** Draw the single series as a STEP (a count that holds until it changes, add-live-concurrency-view:
+   * requests in flight). x is still epoch seconds; the line steps after each point. */
+  stepped?: boolean;
+  /** A text alternative: the chart becomes `role="img"` with this name (the Live step chart states
+   * its current and peak counts here). Absent leaves the root as it was. */
+  alt?: string;
 }
 
 /** A colour slot of the series palette: the three hue tokens, and the neutral `Other`. */
@@ -224,6 +233,8 @@ export function Chart(props: ChartProps) {
       height: height(),
       legend: { show: false },
       cursor: { show: false },
+      // uPlot's plot inset as [top, right, bottom, left]: a canvas option, not a CSS spacing.
+      ...(props.plotPadRight !== undefined ? plotInset(props.plotPadRight) : {}),
       ...(props.referenceX !== undefined ? { hooks: { draw: [drawReference] } } : {}),
       ...(props.utc
         ? { tzDate: (ts: number) => uPlot.tzDate(new Date(ts * 1000), 'Etc/UTC') }
@@ -288,6 +299,7 @@ export function Chart(props: ChartProps) {
                 ...(accentFirst() ? { fill: cssVar('--accent-bg', '#eff0ff') } : {}),
                 width: 2,
                 points: firstPoints,
+                ...(props.stepped === true ? { paths: uPlot.paths.stepped!({ align: 1 }) } : {}),
               },
             ],
     };
@@ -345,7 +357,17 @@ export function Chart(props: ChartProps) {
       }}
       data-series={stacked() ? 'categorical' : accentFirst() ? 'focal' : 'neutral'}
       data-measure={stacked() ? 'model-stack' : accentFirst() ? props.measure : undefined}
+      role={props.alt === undefined ? undefined : 'img'}
+      aria-label={props.alt}
       style={{ width: '100%', height: `${String(height())}px` }}
     />
   );
 }
+
+/** The plot's right inset as uPlot's `padding` option (null leaves a side to uPlot). Built here,
+ * away from any style object, because it is canvas pixels and not a CSS spacing on the 4px scale. */
+function plotInset(right: number): Pick<uPlot.Options, 'padding'> {
+  const inset: [null, number, null, null] = [null, right, null, null];
+  return { [UPLOT_INSET]: inset };
+}
+const UPLOT_INSET = 'padding' as const;

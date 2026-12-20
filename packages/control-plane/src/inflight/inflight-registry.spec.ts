@@ -55,12 +55,31 @@ describe('InflightRegistry degradation', () => {
     expect(Date.now() - started).toBeLessThan(50);
   });
 
+  it('firstToken never throws when Redis rejects (add-live-concurrency-view)', async () => {
+    const reg = new InflightRegistry(failingClient());
+    const lease = reg.mark(principal, entry);
+    expect(() => lease.firstToken(Date.now())).not.toThrow();
+    expect(() => lease.settle()).not.toThrow();
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it('firstToken returns synchronously and awaits nothing when Redis hangs', () => {
+    const reg = new InflightRegistry(hungClient());
+    const lease = reg.mark(principal, entry);
+    const started = Date.now();
+    lease.firstToken(Date.now());
+    lease.firstToken(Date.now());
+    lease.settle();
+    expect(Date.now() - started).toBeLessThan(50);
+  });
+
   it('list returns an UNAVAILABLE snapshot (not empty-authoritative) when Redis rejects', async () => {
     const reg = new InflightRegistry(failingClient());
     await expect(reg.list(principal)).resolves.toEqual({
       items: [],
       available: false,
       truncated: false,
+      total: null, // add-live-concurrency-view: an unavailable read has no total
     });
   });
 
@@ -68,7 +87,7 @@ describe('InflightRegistry degradation', () => {
     const reg = new InflightRegistry(hungClient());
     const started = Date.now();
     const snap = await reg.list(principal);
-    expect(snap).toEqual({ items: [], available: false, truncated: false });
+    expect(snap).toEqual({ items: [], available: false, truncated: false, total: null });
     // Bounded by the read deadline — never the caller's patience.
     expect(Date.now() - started).toBeLessThan(2_000);
   });

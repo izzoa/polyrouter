@@ -1260,6 +1260,18 @@ export interface InflightRow {
   providerLabel: string | null;
   protocol: string;
   status: 'running';
+  /** add-live-concurrency-view: the AGENT's id (never its name), absent/null for a request no
+   * agent key made. Optional on the client so an older server (rolling upgrade) and every
+   * existing fixture still type; readers treat absent as `null`. */
+  agentId?: string | null;
+  /** The request streams (true) or is buffered (false/absent). */
+  stream?: boolean;
+  /** Epoch ms of the first upstream token, the same instant the durable row records as
+   * `committedMs`; null until it arrives and always null for a buffered request. The wire row also
+   * carries a derived `phase`, deliberately NOT typed here: `InflightDisplayRow.phase` already
+   * means live/settling, and the Live page derives waiting/streaming/running itself (`data/live.ts`)
+   * from `stream` + `firstTokenAt`, which is the one derivation both sides share. */
+  firstTokenAt?: number | null;
 }
 
 /** The in-flight read envelope with completeness flags, so a consumer never treats
@@ -1269,6 +1281,10 @@ export interface InflightSnapshot {
   items: InflightRow[];
   available: boolean;
   truncated: boolean;
+  /** add-live-concurrency-view: the registry's APPROXIMATE count of entries (an upper bound,
+   * since an expired entry may linger until a read reclaims it); null when the registry could not
+   * be read, absent from an older server. */
+  total?: number | null;
 }
 
 /** A `GET /requests` query. `decisionLayers` is sent as a comma-separated `layer`

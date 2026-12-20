@@ -76,6 +76,10 @@ const row = (id: string) => ({
   providerLabel: 'p',
   protocol: 'openai',
   status: 'running' as const,
+  agentId: null,
+  stream: false,
+  firstTokenAt: null,
+  phase: 'running' as const,
 });
 
 describe('GET /api/events', () => {
@@ -121,7 +125,11 @@ describe('GET /api/events', () => {
     user: string,
     ms: number,
     during?: () => void,
-  ): Promise<{ body: string; status: number; headers: Record<string, string | string[] | undefined> }> =>
+  ): Promise<{
+    body: string;
+    status: number;
+    headers: Record<string, string | string[] | undefined>;
+  }> =>
     new Promise((resolve) => {
       let body = '';
       const req = httpGet(

@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import type { Principal } from '@polyrouter/shared/server';
-import type { InflightEntry, InflightTransitions } from '../inflight/inflight-registry';
+import {
+  inflightRowOf,
+  type InflightEntry,
+  type InflightTransitions,
+} from '../inflight/inflight-registry';
 import { DashboardEvents } from './dashboard-events';
 
 /**
@@ -18,40 +22,16 @@ export class InflightTransitionsAdapter implements InflightTransitions {
   constructor(private readonly events: DashboardEvents) {}
 
   started(principal: Principal, entry: InflightEntry): void {
-    this.events.publishToOwner(principal, { type: 'inflight.started', row: rowOf(entry) });
+    this.events.publishToOwner(principal, { type: 'inflight.started', row: inflightRowOf(entry) });
   }
 
   /** add-stream-keepalive: a cascade escalation relabelled the entry. Same row shape
    * and id as `started`, so a subscriber updates the displayed row in place. */
   updated(principal: Principal, entry: InflightEntry): void {
-    this.events.publishToOwner(principal, { type: 'inflight.updated', row: rowOf(entry) });
+    this.events.publishToOwner(principal, { type: 'inflight.updated', row: inflightRowOf(entry) });
   }
 
   settled(principal: Principal, requestId: string): void {
     this.events.publishToOwner(principal, { type: 'inflight.settled', id: requestId });
   }
-}
-
-/** The one row shape `started` and `updated` share — the same id the durable row will
- * use, so a subscriber dedupes exactly as a snapshot consumer does. */
-function rowOf(entry: InflightEntry): {
-  id: string;
-  startedAt: number;
-  decisionLayer: string;
-  tierAssigned: string | null;
-  modelLabel: string | null;
-  providerLabel: string | null;
-  protocol: string;
-  status: 'running';
-} {
-  return {
-    id: entry.requestId,
-    startedAt: entry.startedAt,
-    decisionLayer: entry.decisionLayer,
-    tierAssigned: entry.tierAssigned,
-    modelLabel: entry.modelLabel,
-    providerLabel: entry.providerLabel,
-    protocol: entry.protocol,
-    status: 'running',
-  };
 }

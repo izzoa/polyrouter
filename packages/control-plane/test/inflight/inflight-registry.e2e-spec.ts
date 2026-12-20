@@ -91,6 +91,11 @@ describe('InflightRegistry (real Redis)', () => {
       providerLabel: 'Openrouter',
       protocol: 'openai',
       status: 'running',
+      // add-live-concurrency-view: the additive fields, defaulted for an entry with none.
+      agentId: null,
+      stream: false,
+      firstTokenAt: null,
+      phase: 'running',
     });
     // Metadata only (invariant 8): the stored value carries no body/usage/credential.
     const raw = (await client.get(inflightKeysFor(a, e.requestId).entry))!;
@@ -170,6 +175,8 @@ describe('InflightRegistry (real Redis)', () => {
     expect(snap.items).toHaveLength(100); // the cap
     expect(snap.truncated).toBe(true); // and it says so
     expect(snap.items[0]!.startedAt).toBeGreaterThan(snap.items[99]!.startedAt); // newest-first
+    // add-live-concurrency-view: the index cardinality rides along as the approximate total.
+    expect(snap.total).toBeGreaterThanOrEqual(105);
   });
 
   it('an index member whose entry expired is skipped and reclaimed', async () => {
@@ -217,6 +224,92 @@ describe('InflightRegistry (real Redis)', () => {
     // nor shortened by the relabel).
     expect(await client.pexpiretime(keys.entry)).toBe(expiryBefore);
     lease.settle();
+  });
+
+  it('stores agent, stream and first-token fields; an older entry maps to null/false/null', async () => {
+    const p = principal();
+    const withFields = entry({ agentId: 'agent-1', stream: true });
+    const legacy = entry();
+    reg.mark(p, withFields);
+    // Straight to Redis: an entry written by an older instance has none of the fields.
+    const lk = inflightKeysFor(p, 'legacy');
+    await client.set(lk.entry, JSON.stringify({ ...legacy, requestId: 'legacy' }));
+    await client.zadd(lk.index, legacy.startedAt, 'legacy');
+    expect(await waitFor(async () => (await reg.list(p)).items.length === 2)).toBe(true);
+    const items = (await reg.list(p)).items;
+    expect(items.find((r) => r.id === withFields.requestId)).toMatchObject({
+      agentId: 'agent-1',
+      stream: true,
+      firstTokenAt: null,
+      phase: 'waiting',
+    });
+    expect(items.find((r) => r.id === 'legacy')).toMatchObject({
+      agentId: null,
+      stream: false,
+      firstTokenAt: null,
+      phase: 'running',
+    });
+  });
+
+  it('firstToken is set once, keeps the lease expiry, and moves the phase to streaming', async () => {
+    const p = principal();
+    const e = entry({ agentId: 'agent-1', stream: true });
+    const keys = inflightKeysFor(p, e.requestId);
+    const lease = reg.mark(p, e);
+    expect(await waitFor(async () => (await client.exists(keys.entry)) === 1)).toBe(true);
+    const expiryBefore = await client.pexpiretime(keys.entry);
+    lease.firstToken(1_700_000_000_123);
+    lease.firstToken(1_700_000_999_999); // set-once: a later call changes nothing
+    expect(
+      await waitFor(async () => (await reg.list(p)).items[0]?.firstTokenAt === 1_700_000_000_123),
+    ).toBe(true);
+    const [row] = (await reg.list(p)).items;
+    expect(row).toMatchObject({ phase: 'streaming', agentId: 'agent-1', stream: true });
+    expect(await client.pexpiretime(keys.entry)).toBe(expiryBefore);
+    // A relabel afterwards must not erase the recorded first token.
+    lease.relabel(strong);
+    expect(
+      await waitFor(async () => (await reg.list(p)).items[0]?.modelLabel === 'mimo-v2.6-pro'),
+    ).toBe(true);
+    expect((await reg.list(p)).items[0]?.firstTokenAt).toBe(1_700_000_000_123);
+    lease.settle();
+  });
+
+  it('the script refuses a second first token, a missing entry and a settled request', async () => {
+    const p = principal();
+    const e = entry({ stream: true });
+    const keys = inflightKeysFor(p, e.requestId);
+    const ft = (at: number): Promise<number> =>
+      (
+        client as unknown as { inflightFirstToken: (...a: unknown[]) => Promise<number> }
+      ).inflightFirstToken(keys.entry, keys.marker, at);
+    // No entry, no marker: it never creates one.
+    expect(await ft(5)).toBe(0);
+    expect(await client.exists(keys.entry)).toBe(0);
+    expect(await client.zscore(keys.index, e.requestId)).toBeNull();
+    const lease = reg.mark(p, e);
+    expect(await waitFor(async () => (await client.exists(keys.entry)) === 1)).toBe(true);
+    expect(await ft(7)).toBe(1);
+    expect(await ft(9)).toBe(0); // set-once
+    lease.settle();
+    expect(await waitFor(async () => (await client.exists(keys.entry)) === 0)).toBe(true);
+    expect(await ft(11)).toBe(0); // settled marker
+    await settled();
+    expect(await client.exists(keys.entry)).toBe(0);
+    expect((await reg.list(p)).items).toEqual([]);
+  });
+
+  it('a first token after settle is a local no-op: nothing is created', async () => {
+    const p = principal();
+    const e = entry({ stream: true });
+    const keys = inflightKeysFor(p, e.requestId);
+    const lease = reg.mark(p, e);
+    expect(await waitFor(async () => (await client.exists(keys.entry)) === 1)).toBe(true);
+    lease.settle();
+    expect(await waitFor(async () => (await client.exists(keys.entry)) === 0)).toBe(true);
+    lease.firstToken(Date.now());
+    await settled();
+    expect(await client.exists(keys.entry)).toBe(0);
   });
 
   it('relabel is EXISTS-ONLY: it never creates an entry', async () => {

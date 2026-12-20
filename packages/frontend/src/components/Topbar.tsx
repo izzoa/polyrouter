@@ -25,6 +25,7 @@ export const pageTitle = (): HTMLElement | null => document.getElementById(PAGE_
 const TITLES: Record<Page, [string, string]> = {
   overview: ['Overview', 'last 24 hours'],
   requests: ['Requests', 'every routed call, with its why'],
+  live: ['Live', 'what is in flight right now'],
   batches: ['Batches', 'jobs the provider is still working through'],
   costs: ['Costs', 'where the money goes'],
   agents: ['Agents', 'things that call the router'],

@@ -15,6 +15,7 @@ import { Login } from './pages/Login';
 import { Overview } from './pages/Overview';
 import { Providers } from './pages/Providers';
 import { Batches } from './pages/Batches';
+import { Live } from './pages/Live';
 import { Requests } from './pages/Requests';
 import { Routing } from './pages/Routing';
 import { Settings } from './pages/Settings';
@@ -119,6 +120,9 @@ function Shell(props: { live: boolean }) {
             </Match>
             <Match when={state.page === 'requests'}>
               <Requests live={props.live} />
+            </Match>
+            <Match when={state.page === 'live'}>
+              <Live live={props.live} />
             </Match>
             <Match when={state.page === 'batches'}>
               <Batches live={props.live} />

@@ -154,6 +154,19 @@ describe('applyUpdated (inflight.updated)', () => {
     expect(durable.live[0]!.modelLabel).toBe('m'); // the durable row wins
   });
 
+  // add-live-concurrency-view (3.1): the first token arrives as an update and is applied in place.
+  it('applies a first token in place, and never to a settled or unseen row', () => {
+    let s = applyStarted(emptyStream(), row('a', { stream: true, agentId: 'ag1' }), NONE, 1);
+    s = applyUpdated(s, row('a', { stream: true, agentId: 'ag1', firstTokenAt: 5_000 }), NONE, 2);
+    expect(s.live).toHaveLength(1);
+    expect(s.live[0]).toMatchObject({ id: 'a', firstTokenAt: 5_000, agentId: 'ag1' });
+    const settled = applySettled(s, 'a', 3).next;
+    const late = applyUpdated(settled, row('a', { stream: true, firstTokenAt: 9_000 }), NONE, 4);
+    expect(late.live).toEqual([]);
+    expect(late.settling[0]!.row.firstTokenAt).toBe(5_000); // the bridge keeps what it had
+    expect(applyUpdated(emptyStream(), row('x', { firstTokenAt: 1 }), NONE, 1).live).toEqual([]);
+  });
+
   it('adds nothing for an id it is not displaying', () => {
     const s = applyUpdated(emptyStream(), row('x', strong), NONE, 1);
     expect(s.live).toEqual([]);

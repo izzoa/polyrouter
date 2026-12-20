@@ -947,6 +947,14 @@ const SCENARIOS: Record<string, Scenario> = {
     opts: { analyticsFailure: new ApiError(500, 'internal', 'analytics down') },
     find: (h) => byLabel(h.host, 'Retry'),
   },
+  'pages/Live.tsx app.loadLiveRows#3': {
+    page: 'live',
+    prepare: async (h) => {
+      h.store.setState('liveRowsError', 'requests unavailable');
+      await flush();
+    },
+    find: (h) => byLabel(h.host, 'Retry'),
+  },
   'pages/Overview.tsx app.loadOverview#2': {
     page: 'overview',
     opts: { analyticsFailure: new ApiError(500, 'internal', 'analytics down') },

@@ -2973,7 +2973,8 @@ button:disabled[aria-busy='true'] {
 .btn-ghost,
 .endpoint-chip,
 .filter-chip,
-.live-pill {
+.live-pill,
+.rs-live-bar {
   min-height: 24px;
 }
 /* A select in a row of 24px controls (the Requests filter row, a Targets cell): one row, one
@@ -5818,4 +5819,246 @@ button:disabled[aria-busy='true'] {
     align-items: flex-start;
     flex-direction: column;
   }
+}
+
+/* The Live page (add-live-concurrency-view; STYLESEED.md `live-*` rows, DESIGN.md Live view).
+ *
+ * One board: the pinned step chart and time axis, above a bounded scroll box of rows. The page
+ * never grows with the number of requests or clients — the box is the only thing that scrolls
+ * (`--live-scroll` = LIVE_SCROLL_BOX_PX). `--live-gutter` is the one left offset shared by the
+ * chart's y axis (its `yAxisSize`) and every row's lanes, so the three read the same time axis.
+ * Colour appears only on the bar marks (the three series hues and Other, as a tint with a 2px
+ * underline and, while a stream waits, a hatch); the words (Waiting, Streaming, Running, Failed)
+ * are Ink on the tint, so they state the phase without the colour and keep their contrast.
+ * A hatched run is the wait for the first token, a solid one the stream. A lane is a 24px target
+ * (the floor) in 28px, and 44px in 48px under a coarse pointer or at narrow width. */
+.rs-live {
+  --live-gutter: 32px;
+  --live-pad-end: 8px;
+  --live-scroll: 460px;
+  --live-lane: 28px;
+  --live-bar: 24px;
+}
+@media (max-width: 768px), (any-pointer: coarse) {
+  .rs-live {
+    --live-lane: 48px;
+    --live-bar: 44px;
+  }
+}
+.rs-live-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.rs-live-head-label {
+  color: var(--text3);
+}
+.rs-live-spacer {
+  margin-inline-start: auto;
+}
+.rs-live-board {
+  padding: 0;
+  overflow: hidden;
+}
+.rs-live-pinned {
+  padding: 12px 16px 4px;
+}
+.rs-live-scroll {
+  max-height: var(--live-scroll);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 4px 16px 8px;
+  border-top: 1px solid var(--border);
+}
+.rs-live-empty {
+  padding: 24px 16px;
+  color: var(--text3);
+}
+.rs-live-row {
+  padding: 8px 0 4px;
+  border-bottom: 1px solid var(--border);
+}
+.rs-live-row:last-child {
+  border-bottom: 0;
+}
+.rs-live-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+.rs-live-row-name {
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rs-live-row-meta {
+  color: var(--text3);
+}
+.rs-live-lanes {
+  position: relative;
+  margin-inline: var(--live-gutter) var(--live-pad-end);
+}
+.rs-live-bar {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--live-bar);
+  min-height: var(--live-bar);
+  min-width: 8px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--chip);
+  color: var(--text);
+  overflow: hidden;
+  cursor: pointer;
+  text-align: start;
+}
+.rs-live-bar[aria-pressed='true'] {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+.rs-live-bar[data-outcome='failed'] {
+  background: var(--red-bg);
+}
+.rs-live-edge {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--text3);
+  pointer-events: none;
+}
+.rs-live-bar[data-outcome='failed'] .rs-live-edge {
+  background: var(--red);
+}
+.rs-live-hatch {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  background: repeating-linear-gradient(135deg, var(--text3) 0 2px, transparent 2px 6px);
+  opacity: 0.35;
+  pointer-events: none;
+}
+.rs-live-bar[data-series='1'] {
+  background: var(--series-1-bg);
+}
+.rs-live-bar[data-series='1'] .rs-live-edge {
+  background: var(--series-1);
+}
+.rs-live-bar[data-series='1'] .rs-live-hatch {
+  background: repeating-linear-gradient(135deg, var(--series-1) 0 2px, transparent 2px 6px);
+}
+.rs-live-bar[data-series='2'] {
+  background: var(--series-2-bg);
+}
+.rs-live-bar[data-series='2'] .rs-live-edge {
+  background: var(--series-2);
+}
+.rs-live-bar[data-series='2'] .rs-live-hatch {
+  background: repeating-linear-gradient(135deg, var(--series-2) 0 2px, transparent 2px 6px);
+}
+.rs-live-bar[data-series='3'] {
+  background: var(--series-3-bg);
+}
+.rs-live-bar[data-series='3'] .rs-live-edge {
+  background: var(--series-3);
+}
+.rs-live-bar[data-series='3'] .rs-live-hatch {
+  background: repeating-linear-gradient(135deg, var(--series-3) 0 2px, transparent 2px 6px);
+}
+.rs-live-bar[data-series='other'] {
+  background: var(--series-other-bg);
+}
+.rs-live-bar[data-series='other'] .rs-live-edge {
+  background: var(--series-other);
+}
+.rs-live-bar[data-series='other'] .rs-live-hatch {
+  background: repeating-linear-gradient(135deg, var(--series-other) 0 2px, transparent 2px 6px);
+}
+.rs-live-bar[data-outcome='failed'] .rs-live-hatch {
+  background: repeating-linear-gradient(135deg, var(--red) 0 2px, transparent 2px 6px);
+}
+.rs-live-bar-text {
+  position: relative;
+  white-space: nowrap;
+}
+.rs-live-dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text3);
+  animation: pulse 1.5s ease-in-out infinite;
+}
+.rs-live-density {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 0;
+  margin-inline: var(--live-gutter) var(--live-pad-end);
+  color: var(--text3);
+}
+.rs-live-density svg {
+  flex: 1;
+  min-width: 0;
+  height: 12px;
+  color: var(--text3);
+}
+.rs-live-density path {
+  fill: var(--series-other-bg);
+  stroke: currentColor;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.rs-live-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+}
+.rs-live-count {
+  color: var(--text2);
+}
+.rs-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 8px;
+  border-radius: 6px;
+  background: var(--chip);
+  color: var(--text2);
+}
+.rs-live-kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 16px;
+}
+.rs-live-kv dt {
+  color: var(--text3);
+}
+.rs-live-kv dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* A "longest running" entry in the panel: one line that ends in an ellipsis, so a long model id or
+ * agent name never widens the 480px panel; the full text is the button's name. */
+.rs-live-pick {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
 }

@@ -74,7 +74,7 @@ describe('dashboard stream isolation (real Redis)', () => {
     await client.quit();
   });
 
-  it('never leaks one owner\'s entries, ids, or nudges into another owner\'s stream', async () => {
+  it("never leaks one owner's entries, ids, or nudges into another owner's stream", async () => {
     const a = userPrincipal(`u-stream-${randomUUID()}`);
     const b = userPrincipal(`u-stream-${randomUUID()}`);
     const sa = connect(a);
@@ -136,19 +136,48 @@ describe('dashboard stream isolation (real Redis)', () => {
     const payload = JSON.parse(started!.data) as { row: Record<string, unknown> };
     expect(Object.keys(payload.row).sort()).toEqual(
       [
+        'agentId', // add-live-concurrency-view: the id, never the agent's name
         'decisionLayer',
+        'firstTokenAt',
         'id',
         'modelLabel',
+        'phase',
         'protocol',
         'providerLabel',
         'startedAt',
         'status',
+        'stream',
         'tierAssigned',
       ].sort(),
     );
     // `settled` is deliberately ASYMMETRIC: the id only.
     expect(Object.keys(JSON.parse(done!.data) as Record<string, unknown>)).toEqual(['id']);
     s.off();
+  });
+
+  it('a first token publishes ONE inflight.updated to the OWNER only', async () => {
+    const p = userPrincipal(`u-stream-${randomUUID()}`);
+    const other = userPrincipal(`u-stream-${randomUUID()}`);
+    const s = connect(p);
+    const o = connect(other);
+    const lease = registry.mark(p, { ...entry(), agentId: 'agent-9', stream: true });
+    await settled();
+    lease.firstToken(Date.now());
+    lease.firstToken(Date.now() + 5); // set-once: no second event
+    await settled();
+    lease.settle();
+    await settled();
+    const updated = frames(s.res).filter((f) => f.type === 'inflight.updated');
+    expect(updated).toHaveLength(1);
+    expect((JSON.parse(updated[0]!.data) as { row: Record<string, unknown> }).row).toMatchObject({
+      agentId: 'agent-9',
+      stream: true,
+      phase: 'streaming',
+    });
+    // Tenant isolation (invariant 5): another principal's stream sees none of it.
+    expect(frames(o.res).filter((f) => f.type.startsWith('inflight.'))).toEqual([]);
+    s.off();
+    o.off();
   });
 
   it('a registry transition still succeeds when the bus has no subscriber at all', async () => {

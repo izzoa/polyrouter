@@ -42,6 +42,43 @@ describe('InflightTransitionsAdapter', () => {
       providerLabel: 'XiaomiMiMo',
       protocol: 'openai',
       status: 'running',
+      // add-live-concurrency-view: additive fields, defaulted for an entry without them.
+      agentId: null,
+      stream: false,
+      firstTokenAt: null,
+      phase: 'running',
     });
+  });
+
+  it('carries the agent, stream flag, first token and the derived phase', () => {
+    const publishToOwner = jest.fn();
+    const adapter = new InflightTransitionsAdapter({
+      publishToOwner,
+    } as unknown as DashboardEvents);
+    const owner = userPrincipal('u-1');
+    adapter.started(owner, { ...entry, agentId: 'agent-7', stream: true });
+    adapter.updated(owner, {
+      ...entry,
+      agentId: 'agent-7',
+      stream: true,
+      firstTokenAt: 1_700_000_004_000,
+    });
+    const calls = publishToOwner.mock.calls as Array<[unknown, { row: Record<string, unknown> }]>;
+    expect(calls[0]![1].row).toMatchObject({
+      agentId: 'agent-7',
+      stream: true,
+      firstTokenAt: null,
+      phase: 'waiting',
+    });
+    expect(calls[1]![1].row).toMatchObject({
+      agentId: 'agent-7',
+      stream: true,
+      firstTokenAt: 1_700_000_004_000,
+      phase: 'streaming',
+    });
+    // Metadata only: no name, no body.
+    expect(Object.keys(calls[1]![1].row)).not.toEqual(
+      expect.arrayContaining(['agentName', 'content']),
+    );
   });
 });

@@ -266,6 +266,11 @@ interface Prepared {
    * cascade hands the request to its escalation bundle, relabelling the live entry
    * with that bundle's first planned member. Fire-and-forget, never awaited. */
   onEscalate?: (meta: AttemptMeta | undefined) => void;
+  /** Set after the in-flight `mark` (add-live-concurrency-view); invoked with the commit
+   * instant the walker recorded when a STREAMED request's first output event is committed
+   * to the client. Fire-and-forget, set-once; never called for a buffered request, a
+   * keepalive, the early response commit or a cascade's cheap leg. */
+  onFirstToken?: (at: number) => void;
   protocol: ClientProtocol;
   routed: NormalizedRequest;
   /** The request's declared machine-parseable-output flag, captured ONCE at
@@ -527,7 +532,7 @@ export class ProxyService {
     // Publish in-flight presence (add-inflight-requests): fire-and-forget after
     // routing, settled via `onSettle` when the parent row records. The catch is a
     // backstop for an unexpected throw that bypassed record().
-    const lease = this.beginInflight(p);
+    const lease = this.beginInflight(p, false);
     try {
       return await this.completionServed(p, signal);
     } catch (err) {
@@ -601,7 +606,7 @@ export class ProxyService {
       agentCalibration,
       bridge,
     );
-    const lease = this.beginInflight(p);
+    const lease = this.beginInflight(p, true);
     try {
       return await this.streamServed(p, signal);
     } catch (err) {
@@ -644,6 +649,7 @@ export class ProxyService {
       ...this.servedContext(p, result, endedMs),
       committedMs: commitOffsetMs(result.committedAt, p.startedAt),
     };
+    p.onFirstToken?.(result.committedAt);
     const fellBack = result.failures.length > 0;
     void result.outcome.then((o) => {
       this.recorder.record(ctx, {
@@ -1252,6 +1258,7 @@ export class ProxyService {
       // (so it includes the whole cheap leg), set before any frame is pulled.
       committedMs: commitOffsetMs(result.committedAt, p.startedAt),
     };
+    p.onFirstToken?.(result.committedAt);
     const fellBack = result.failures.length > 0;
     void result.outcome.then((o) => {
       const requestId = this.recorder.record(ctx, {
@@ -2274,13 +2281,15 @@ export class ProxyService {
   /** Publish live presence for an admitted request (add-inflight-requests) and arm
    * its settle hook — the ONE admit-write site, after `prepare()` and before any
    * cascade delegation. Fire-and-forget; a no-op lease when the registry is absent. */
-  private beginInflight(p: Prepared): { settle: () => void } {
-    const lease = this.inflight?.mark(p.principal, this.inflightEntryOf(p)) ?? {
+  private beginInflight(p: Prepared, stream: boolean): { settle: () => void } {
+    const lease = this.inflight?.mark(p.principal, this.inflightEntryOf(p, stream)) ?? {
       settle: (): void => undefined,
       relabel: (): void => undefined,
+      firstToken: (): void => undefined,
     };
     p.onSettle = () => lease.settle();
     p.onEscalate = (meta) => lease.relabel(inflightLabelsOf(meta));
+    p.onFirstToken = (at) => lease.firstToken(at);
     return lease;
   }
 
@@ -2288,7 +2297,7 @@ export class ProxyService {
    * planned member of the bundle that executes first — the cheap bundle for a
    * cascade, the primary chain otherwise. A best-effort label; the durable row
    * corrects a fallback/escalation/breaker-skip. */
-  private inflightEntryOf(p: Prepared): InflightEntry {
+  private inflightEntryOf(p: Prepared, stream: boolean): InflightEntry {
     const m = (p.cascade?.cheap.meta ?? p.meta)[0];
     return {
       requestId: p.requestId,
@@ -2296,6 +2305,9 @@ export class ProxyService {
       decisionLayer: p.cascade !== undefined ? 'cascade' : p.decision.decisionLayer,
       ...inflightLabelsOf(m),
       protocol: p.protocol,
+      agentId: p.agentId,
+      stream,
+      firstTokenAt: null,
     };
   }
 

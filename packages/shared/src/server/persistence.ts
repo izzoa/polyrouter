@@ -1148,6 +1148,17 @@ export interface InflightRequestRow {
   providerLabel: string | null;
   protocol: string;
   status: 'running';
+  /** The owning agent's id (never its name), null when the request has none
+   * (add-live-concurrency-view). */
+  agentId: string | null;
+  /** Whether the client asked for a streamed response. */
+  stream: boolean;
+  /** Epoch ms of the client-visible first token, null until then and for ever for a
+   * buffered request. Set once, from the proxy's recorded commit instant. */
+  firstTokenAt: number | null;
+  /** Derived, never stored: `waiting` (streamed, no first token yet), `streaming`
+   * (first token received), `running` (a buffered request has no phase to report). */
+  phase: 'waiting' | 'streaming' | 'running';
 }
 
 /** The in-flight read envelope: a bounded, newest-first item list plus
@@ -1161,6 +1172,11 @@ export interface InflightSnapshot {
   available: boolean;
   /** True when the owner has more live entries than the returned cap. */
   truncated: boolean;
+  /** The owner index's cardinality read with the slice: an UPPER BOUND on live
+   * requests (expired members are reclaimed by the sweep, not at read time), null when
+   * the read was unavailable. Consumers show it as approximate and ignore it when
+   * `truncated` is false (add-live-concurrency-view). */
+  total?: number | null;
 }
 
 /** Owner-scoped analytics aggregation reads (#17). Every method is scoped to the

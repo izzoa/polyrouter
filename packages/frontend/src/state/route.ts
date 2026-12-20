@@ -21,6 +21,7 @@ import type { Page } from '../types';
 export const PAGES = [
   'overview',
   'requests',
+  'live',
   'batches',
   'costs',
   'agents',

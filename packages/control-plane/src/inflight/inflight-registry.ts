@@ -6,7 +6,12 @@ import {
   type OnApplicationShutdown,
   type OnModuleInit,
 } from '@nestjs/common';
-import { REDIS_CLIENT, type InflightSnapshot, type Principal } from '@polyrouter/shared/server';
+import {
+  REDIS_CLIENT,
+  type InflightRequestRow,
+  type InflightSnapshot,
+  type Principal,
+} from '@polyrouter/shared/server';
 import type { Redis } from 'ioredis';
 
 /**
@@ -28,6 +33,12 @@ export interface InflightEntry {
   readonly modelLabel: string | null;
   readonly providerLabel: string | null;
   readonly protocol: string;
+  /** The owning agent's id (never its name); null/absent = none (add-live-concurrency-view). */
+  readonly agentId?: string | null;
+  /** Whether the client asked for a streamed response; absent = false (an older entry). */
+  readonly stream?: boolean;
+  /** Epoch ms of the client-visible first token; null/absent until it arrives. */
+  readonly firstTokenAt?: number | null;
 }
 
 /** The labels a cascade escalation relabels (add-stream-keepalive). */
@@ -45,6 +56,10 @@ export interface InflightLabels {
 export interface InflightLease {
   settle(): void;
   relabel(labels: InflightLabels): void;
+  /** add-live-concurrency-view: record the client-visible first token (the proxy's own
+   * commit instant). Exists-only, set-once, refused once settled, lease expiry preserved,
+   * fire-and-forget on exactly `renew`'s and `relabel`'s terms. */
+  firstToken(at: number): void;
 }
 
 /**
@@ -169,6 +184,21 @@ redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
 return 1
 `;
 
+// KEYS: 1=entry 2=marker ; ARGV: 1=at (epoch ms). Exists-only, set-once and settle-aware:
+// it never creates an entry, a settled marker refuses it, a first token already recorded
+// wins, and KEEPTTL leaves the lease's PEXPIREAT exactly as it was
+// (add-live-concurrency-view).
+const FIRST_TOKEN_LUA = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local e = cjson.decode(raw)
+if e.firstTokenAt ~= nil and e.firstTokenAt ~= cjson.null then return 0 end
+e.firstTokenAt = tonumber(ARGV[1])
+redis.call('SET', KEYS[1], cjson.encode(e), 'KEEPTTL')
+return 1
+`;
+
 interface RegistryCommands {
   inflightMark(
     entryKey: string,
@@ -183,6 +213,7 @@ interface RegistryCommands {
   ): Promise<number>;
   inflightRenew(entryKey: string, markerKey: string, leaseMs: number): Promise<number>;
   inflightRelabel(entryKey: string, markerKey: string, json: string): Promise<number>;
+  inflightFirstToken(entryKey: string, markerKey: string, at: number): Promise<number>;
   inflightClear(
     entryKey: string,
     indexKey: string,
@@ -202,7 +233,31 @@ function entryJson(entry: InflightEntry): string {
     modelLabel: entry.modelLabel,
     providerLabel: entry.providerLabel,
     protocol: entry.protocol,
+    agentId: entry.agentId ?? null,
+    stream: entry.stream ?? false,
+    firstTokenAt: entry.firstTokenAt ?? null,
   });
+}
+
+/** The one DTO row shape the snapshot, `inflight.started` and `inflight.updated` share:
+ * metadata only, `phase` derived here and never stored (add-live-concurrency-view). */
+export function inflightRowOf(entry: InflightEntry): InflightRequestRow {
+  const stream = entry.stream ?? false;
+  const firstTokenAt = entry.firstTokenAt ?? null;
+  return {
+    id: entry.requestId,
+    startedAt: entry.startedAt,
+    decisionLayer: entry.decisionLayer,
+    tierAssigned: entry.tierAssigned,
+    modelLabel: entry.modelLabel,
+    providerLabel: entry.providerLabel,
+    protocol: entry.protocol,
+    status: 'running',
+    agentId: entry.agentId ?? null,
+    stream,
+    firstTokenAt,
+    phase: !stream ? 'running' : firstTokenAt === null ? 'waiting' : 'streaming',
+  };
 }
 
 @Injectable()
@@ -223,6 +278,7 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
     this.redis.defineCommand('inflightRenew', { numberOfKeys: 2, lua: RENEW_LUA });
     this.redis.defineCommand('inflightClear', { numberOfKeys: 3, lua: CLEAR_LUA });
     this.redis.defineCommand('inflightRelabel', { numberOfKeys: 2, lua: RELABEL_LUA });
+    this.redis.defineCommand('inflightFirstToken', { numberOfKeys: 2, lua: FIRST_TOKEN_LUA });
     this.cmds = this.redis as unknown as RegistryCommands;
   }
 
@@ -233,7 +289,7 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
     // EVALSHA→NOSCRIPT→EVAL retry that could reorder a relabel ahead of its own mark
     // does not occur in the common case. Never awaited; a failure changes nothing
     // (a later NOSCRIPT still degrades only to a stale label, never a ghost).
-    for (const lua of [MARK_LUA, RENEW_LUA, CLEAR_LUA, RELABEL_LUA]) {
+    for (const lua of [MARK_LUA, RENEW_LUA, CLEAR_LUA, RELABEL_LUA, FIRST_TOKEN_LUA]) {
       void Promise.resolve()
         .then(() => this.redis.script('LOAD', lua))
         .catch(() => undefined);
@@ -267,6 +323,9 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
     const mKey = markerKey(tag, entry.requestId);
     const admissionCutoff = entry.startedAt + this.cfg.admissionLifetimeMs + this.cfg.skewMs;
     const json = entryJson(entry);
+    // The lease's own copy of the entry: a relabel rewrites the whole JSON, so it must carry
+    // a first token already recorded, and `firstToken` must be set-once locally too.
+    let current: InflightEntry = entry;
     this.fire(() =>
       this.cmds.inflightMark(
         eKey,
@@ -303,8 +362,17 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
       },
       relabel: (labels: InflightLabels): void => {
         if (closed) return; // after settle: nothing to relabel, locally or in Redis
-        const next: InflightEntry = { ...entry, ...labels };
+        const next: InflightEntry = { ...current, ...labels };
+        current = next;
         this.fire(() => this.cmds.inflightRelabel(eKey, mKey, entryJson(next)));
+        this.publishTransition(() => this.transitions?.updated(principal, next));
+      },
+      firstToken: (at: number): void => {
+        if (closed) return; // after settle: nothing to mark, locally or in Redis
+        if (current.firstTokenAt != null) return; // set-once
+        const next: InflightEntry = { ...current, firstTokenAt: at };
+        current = next;
+        this.fire(() => this.cmds.inflightFirstToken(eKey, mKey, at));
         this.publishTransition(() => this.transitions?.updated(principal, next));
       },
     };
@@ -319,7 +387,7 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
     try {
       return await this.withTimeout(this.readSnapshot(tag, iKey), this.cfg.readTimeoutMs);
     } catch {
-      return { items: [], available: false, truncated: false };
+      return { items: [], available: false, truncated: false, total: null };
     }
   }
 
@@ -327,7 +395,7 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
     const total = await this.redis.zcard(iKey);
     const truncated = total > this.cfg.listCap;
     const ids = await this.redis.zrevrange(iKey, 0, this.cfg.listCap - 1);
-    if (ids.length === 0) return { items: [], available: true, truncated };
+    if (ids.length === 0) return { items: [], available: true, truncated, total };
     const raws = await this.redis.mget(...ids.map((id) => entryKey(tag, id)));
     const items: InflightSnapshot['items'] = [];
     const expired: string[] = [];
@@ -340,22 +408,13 @@ export class InflightRegistry implements OnModuleInit, OnApplicationShutdown {
       }
       try {
         const e = JSON.parse(raw) as InflightEntry;
-        items.push({
-          id: e.requestId,
-          startedAt: e.startedAt,
-          decisionLayer: e.decisionLayer,
-          tierAssigned: e.tierAssigned,
-          modelLabel: e.modelLabel,
-          providerLabel: e.providerLabel,
-          protocol: e.protocol,
-          status: 'running',
-        });
+        items.push(inflightRowOf(e));
       } catch {
         expired.push(id);
       }
     }
     if (expired.length > 0) this.fire(() => this.redis.zrem(iKey, ...expired));
-    return { items, available: true, truncated };
+    return { items, available: true, truncated, total };
   }
 
   /** Periodic bounded sweep: reclaim stale index members BELOW the read slice, so

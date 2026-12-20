@@ -117,6 +117,28 @@ radios are excluded — a floor there stretches the control, not its tap area.
 
 **Density is not relitigated by this.** The locked `compact` desktop rhythm stands; `density-narrow` applies only below `narrow`. `target-base` is the sole floor that touches desktop, because an accessibility minimum is not a density preference.
 
+### Live page (locked 2026-12-20; add-live-concurrency-view)
+
+| Token | Value | Applies to |
+|---|---|---|
+| `live-rows` | **5**, revealed **+5** at a time | Rows shown on the Live page before the user asks for more (`+ 5 more`, `Show all`, `Show fewer`); bounded only by the number of active groups, which the page always states |
+| `live-lanes` | budget **30**, clamp **2 to 6** | Lanes per row = `clamp(floor(30 / rowsShown), 2, 6)`; requests past it become the density strip, `+N running, not drawn`, and are still counted |
+| `live-scroll` | **460px** | The rows' scroll box; the step chart and time axis stay pinned above it, so the page never grows with the number of requests or clients |
+| `live-slow` | **15s** | A request running longer than this counts as slow |
+| `live-windows` | **30s / 60s (default) / 3min** | The selectable timeline windows |
+| `live-grace` | **8s** | A group stays a row this long after its last request settles (the in-flight fold's settling grace) |
+| `live-lane-height` | **28px**, **48px** under a coarse pointer or at `narrow` | A bar is a 24px target (44px under comfort) |
+| `live-gutter` | **32px** | The one left offset shared by the step chart's y axis and every row's lanes, so they read the same time axis |
+
+Bars are the chart's data marks, so they spend the series palette (`+categorical`): provider to
+slot, first three seen take the three hues and the rest are Other, stable for the session. A bar
+is the slot's wash with a 2px underline in the slot's stroke; a stream waiting for its first
+token is hatched, then solid. Its word (`Waiting`, `Streaming`, `Running`, `Failed`) is Ink on the
+wash, so the phase and the outcome never rest on colour. The focal figure is the in-flight count,
+in plain Ink at Display size; nothing else on the page is accented. The request panel reuses
+`inspector-dock` and `inspector-dock-width` (480px docked, the 440px drawer below, the sheet under
+`narrow`).
+
 ## How agents must use this lock
 
 - **One focal point per screen, spent by the Indigo Budget.** Each view (a page, or an open dialog or drawer) spends `#4F5DFF` on at most **one indigo-filled control** (its primary action) and **one indigo data series** (its focal measure; one measure repeated per record is one); everything else is greyscale plus green/amber/red for semantic status, and red for destructive intent. The one exception is `+categorical`: a chart that compares named series may colour them from the `--series-*` tokens (chart data series and their key swatches only, never indigo, never the view's focal measure), which is not a second emphasis hue. State marks are unbudgeted: the focus ring, a focused field's edge, the caret, `accent-color`, Deep Ink (`--accent-deep`) text and hover edges, and the Selected state. So is the brand mark's lit route, which is identity. Switches, running dots, the setup progress ring, hover fills and borders, icon chips and decorative accents are never indigo. Never introduce a second emphasis hue; never hardcode accent hexes — use `var(--accent)` and its derivations from `packages/frontend/src/styles.css`. The raw accent's allowed sites are guarded in `styles.contrast.test.ts`, and each view's count in `browser/indigoBudget.spec.ts`.

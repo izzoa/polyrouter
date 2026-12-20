@@ -42,6 +42,7 @@ import {
   type FieldId,
 } from './fieldChecks';
 import { DEFAULT_PAGE, hashForPage, pageFromHash } from './route';
+import { LIVE_WINDOW_DEFAULT, REVEAL_DEFAULT, type LiveGrouping } from '../data/live';
 import {
   agentToRequestParams,
   filterToRequestParams,
@@ -585,6 +586,17 @@ export interface AppState {
   recentRequestsLoaded: boolean;
   /** add-inflight-requests: live in-flight rows merged above the recent list. */
   inflightRows: InflightDisplayRow[];
+  /** add-live-concurrency-view: the completeness of the last in-flight read (the Live page's
+   * degraded / truncated / approximate-total figures); null before any read. */
+  inflightMeta: { available: boolean; truncated: boolean; total: number | null } | null;
+  /** The durable rows of the Live page's window (settled bars), and whether a read committed. */
+  liveRows: RequestRow[];
+  liveRowsLoaded: boolean;
+  liveRowsError: string | null;
+  /** Live page display preferences, kept for the session like `reqFilter`. */
+  liveGrouping: LiveGrouping;
+  liveWindowMs: number;
+  liveRevealed: number;
   /** add-batch-inference: live batch JOB rows — a SECOND live partition, combined
    * with `inflightRows` only at render (D11). */
   batchRows: BatchDisplayRow[];
@@ -1274,6 +1286,13 @@ function initialState(): AppState {
     recentRequestsError: null,
     recentRequestsLoaded: false,
     inflightRows: [],
+    inflightMeta: null,
+    liveRows: [],
+    liveRowsLoaded: false,
+    liveRowsError: null,
+    liveGrouping: 'agent',
+    liveWindowMs: LIVE_WINDOW_DEFAULT,
+    liveRevealed: REVEAL_DEFAULT,
     batchRows: [],
     streamHealth: 'polling',
     lastDataEventAt: null,
@@ -1498,6 +1517,11 @@ export interface AppStore {
   loadCosts: () => Promise<void>;
   loadRecentRequests: () => Promise<void>;
   loadInflight: () => Promise<void>;
+  /** add-live-concurrency-view: read the durable rows of the Live page's window (settled bars). */
+  loadLiveRows: () => Promise<void>;
+  setLiveGrouping: (g: LiveGrouping) => void;
+  setLiveWindow: (ms: number) => void;
+  setLiveRevealed: (n: number) => void;
   /** add-batch-inference: refresh the batch partition from its authoritative read. */
   loadBatchBand: () => Promise<void>;
   cancelBatch: (id: string) => Promise<void>;
@@ -2282,6 +2306,10 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.toast = null;
         s.modal = null;
         s.inflightRows = [];
+        s.inflightMeta = null;
+        s.liveRows = [];
+        s.liveRowsLoaded = false;
+        s.liveRowsError = null;
         s.batchRows = [];
         s.recentRequests = [];
         s.agentStrip = [];
@@ -2829,6 +2857,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
   const loadedRow = (id: string): RequestRow | null =>
     state.requestList.find((r) => r.id === id) ??
     state.recentRequests.find((r) => r.id === id) ??
+    // add-live-concurrency-view: a settled request opened from the Live page's panel.
+    state.liveRows.find((r) => r.id === id) ??
     null;
 
   /** The record `select(id)` captures: the loaded row, or — for the SAME id only — the record
@@ -3220,11 +3250,54 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     // A newer load, or ANY stream mutation, has since written the fold. Applying this
     // snapshot now would resurrect rows that settled or settle rows that just started.
     if (epoch !== inflightEpoch) return;
+    setInflightMeta(snap);
     const ids = recentIdSet();
     const { next, refresh } = applyStreamSnapshot(inflightState, snap, ids, Date.now());
     inflightState = next;
     setState('inflightRows', inflightDisplay(next, ids));
-    if (refresh) void loadRecentRequests(); // a settle was observed → durable refresh
+    if (refresh) afterSettle(); // a settle was observed → durable refresh
+  };
+
+  /** A settle was observed: refresh the durable list, and the Live page's window after the
+   * writer's flush gap (≤ 1s) so the settled bar's durable row exists to read. Event-driven, not a
+   * poll: it fires only when a request actually settled. */
+  let liveRowsTimer: ReturnType<typeof setTimeout> | undefined;
+  function afterSettle(): void {
+    void loadRecentRequests();
+    if (state.page !== 'live') return;
+    if (liveRowsTimer !== undefined) clearTimeout(liveRowsTimer);
+    liveRowsTimer = setTimeout(() => {
+      liveRowsTimer = undefined;
+      void loadLiveRows();
+    }, 1_500);
+  }
+
+  const setInflightMeta = (snap: InflightSnapshot): void => {
+    setState('inflightMeta', {
+      available: snap.available,
+      truncated: snap.truncated,
+      total: snap.total ?? null,
+    });
+  };
+
+  // add-live-concurrency-view: the Live page's own window read. NOT one of `runSlice`'s closed
+  // slices and not part of the polled fan-out: it runs from the Live page only, against the same
+  // `GET /requests` the Requests page reads, bounded to one page (the cap is the server's 100).
+  let liveEpoch = 0;
+  const loadLiveRows = async (): Promise<void> => {
+    const idGen = identityGen;
+    const epoch = ++liveEpoch;
+    if (state.liveRowsError !== null) setState('liveRowsError', null); // a Retry clears its notice
+    const to = new Date(Date.now() + 1_000).toISOString();
+    const from = new Date(Date.now() - state.liveWindowMs - 10_000).toISOString();
+    try {
+      const page = await client.requests({ from, to, limit: 100 });
+      if (idGen !== identityGen || epoch !== liveEpoch) return;
+      setState({ liveRows: page.rows, liveRowsLoaded: true, liveRowsError: null });
+    } catch (e) {
+      if (idGen !== identityGen || epoch !== liveEpoch) return;
+      setState('liveRowsError', err(e));
+    }
   };
 
   // ---------------------------------------------------------------------------
@@ -3544,11 +3617,12 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       onSnapshot: (snap) => {
         if (!fresh()) return;
         bumpInflight(); // supersede any poll still in flight
+        setInflightMeta(snap);
         const ids = recentIdSet();
         const { next, refresh } = applyStreamSnapshot(inflightState, snap, ids, Date.now());
         inflightState = next;
         setState('inflightRows', inflightDisplay(next, ids));
-        if (refresh) void loadRecentRequests();
+        if (refresh) afterSettle();
       },
       onStarted: (row) => {
         if (!fresh()) return;
@@ -3571,7 +3645,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         inflightState = next;
         setState('inflightRows', inflightDisplay(next, recentIdSet()));
         // An explicit settle is POSITIVE evidence — no waiting for a poll interval.
-        if (refresh) void loadRecentRequests();
+        if (refresh) afterSettle();
       },
       onInvalidated: () => {
         if (!fresh()) return;
@@ -3963,7 +4037,11 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
   /** A record is open in the inspector: the retained record the inspector renders (design D4,
    * D7) — never a lookup in the loaded lists, which a refresh can empty under an open panel. */
   const inspectorOpen = (): boolean => state.selRecord !== null;
-  const inspectorDocked = (): boolean => inspectorDockable() && inspectorOpen();
+  const inspectorDocked = (): boolean =>
+    (inspectorDockable() && inspectorOpen()) ||
+    // add-live-concurrency-view: the Live page's panel is docked beside it at the dock viewport
+    // even with nothing selected (its idle state shows the in-flight split).
+    (state.page === 'live' && state.dockViewport);
 
   /** The completed-row order a step moves through (design D8): the loaded request list on
    * Requests, the Overview card's recent requests there. No other page shows the inspector. */
@@ -4234,6 +4312,10 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     followDockViewport,
     inspectorDockable,
     inspectorDocked,
+    loadLiveRows,
+    setLiveGrouping: (g) => setState({ liveGrouping: g, liveRevealed: REVEAL_DEFAULT }),
+    setLiveWindow: (ms) => setState('liveWindowMs', ms),
+    setLiveRevealed: (n) => setState('liveRevealed', n),
     dismissSetupGuide: () => {
       try {
         localStorage.setItem('polyrouter-setup-dismissed', '1');

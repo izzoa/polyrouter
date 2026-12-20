@@ -13,6 +13,7 @@ import type { Page } from './types';
 const ALL_PAGES: Page[] = [
   'overview',
   'requests',
+  'live',
   'costs',
   'batches',
   'routing',

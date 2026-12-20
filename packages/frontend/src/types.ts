@@ -18,6 +18,7 @@ import type {
 export type Page =
   | 'overview'
   | 'requests'
+  | 'live'
   | 'batches'
   | 'costs'
   | 'agents'

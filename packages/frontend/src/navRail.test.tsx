@@ -219,7 +219,7 @@ describe('the sidebar groups its pages under three labels (task 11.1)', () => {
     const h = await mount('admin');
     try {
       expect(navGroups(h.host)).toEqual([
-        { name: 'Observe', items: ['Overview', 'Requests', 'Costs', 'Batches'] },
+        { name: 'Observe', items: ['Overview', 'Requests', 'Live', 'Costs', 'Batches'] },
         { name: 'Configure', items: ['Routing', 'Providers', 'Agents', 'Limits'] },
         { name: 'Admin', items: ['Settings', 'Users'] },
       ]);
@@ -231,7 +231,7 @@ describe('the sidebar groups its pages under three labels (task 11.1)', () => {
         expect(label.closest('[role="group"]')?.getAttribute('aria-labelledby')).toBe(label.id);
       }
       const items = h.host.querySelectorAll('#sidebar-nav .nav-item');
-      expect(items).toHaveLength(10);
+      expect(items).toHaveLength(11);
       for (const item of items)
         expect(item.closest('[role="group"]'), labelOf(item)).not.toBeNull();
       // The setup card sits below the groups until setup is complete.
@@ -251,7 +251,7 @@ describe('the sidebar groups its pages under three labels (task 11.1)', () => {
     const h = await mount('member');
     try {
       expect(navGroups(h.host)).toEqual([
-        { name: 'Observe', items: ['Overview', 'Requests', 'Costs', 'Batches'] },
+        { name: 'Observe', items: ['Overview', 'Requests', 'Live', 'Costs', 'Batches'] },
         { name: 'Configure', items: ['Routing', 'Providers', 'Agents', 'Limits'] },
         { name: 'Admin', items: ['Settings'] },
       ]);

@@ -6183,3 +6183,58 @@ button:disabled[aria-busy='true'] {
   color: var(--text2);
   font-weight: 400;
 }
+
+/* The rail layout (add-live-concurrency-view follow-up): once the board itself is 640px wide, each
+ * row's name and counts sit in a left rail beside its lanes, as in the approved mock, and the
+ * step chart's own left cell states the peak in words in place of a y axis. The chart hides its y
+ * axis and insets its plot by the same 8px the lanes use, so every plot shares one time axis.
+ * Below that width the rows stack and the 32px y axis is the gutter, as before. */
+.rs-live-row-sub {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+.rs-live-chart {
+  min-width: 0;
+}
+.rs-live-board[data-rail='true'] {
+  --live-gutter: 16px;
+  --live-pad-end: 16px;
+  --live-rail: 168px;
+}
+.rs-live-board[data-rail='true'] .rs-live-pinned {
+  display: grid;
+  grid-template-columns: var(--live-rail) minmax(0, 1fr);
+  align-items: center;
+}
+.rs-live-rail-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-inline-end: 12px;
+}
+.rs-live-board[data-rail='true'] .rs-live-row {
+  display: grid;
+  grid-template-columns: var(--live-rail) minmax(0, 1fr);
+  align-items: start;
+}
+.rs-live-board[data-rail='true'] .rs-live-row-head {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap; /* a wrapping column sizes each line to its widest item, so the name would never ellipsize */
+  align-items: stretch;
+  gap: 0;
+  margin: 0;
+  padding-inline-end: 12px;
+}
+.rs-live-board[data-rail='true'] .rs-live-row-sub {
+  display: flex;
+  flex-direction: column;
+}
+.rs-live-board[data-rail='true'] .rs-live-row-sub .rs-live-row-meta {
+  white-space: nowrap;
+}
+.rs-live-board[data-rail='true'] .rs-live-lanes,
+.rs-live-board[data-rail='true'] .rs-live-density {
+  grid-column: 2;
+}

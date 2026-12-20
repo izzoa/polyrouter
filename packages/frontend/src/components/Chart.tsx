@@ -49,6 +49,15 @@ export interface ChartProps {
   /** The plot's right inset in CSS pixels (uPlot picks its own from the last tick label otherwise),
    * for a chart that shares its time axis with rows drawn beside it (the Live page). */
   plotPadRight?: number;
+  /** The plot's left inset in CSS pixels, for a chart whose y axis is hidden (`hideYAxis`) and whose
+   * plot must still start where the rows beside it do (the Live page's rail layout). */
+  plotPadLeft?: number | undefined;
+  /** Fixed x tick positions (epoch seconds), read at draw time, instead of uPlot's own. */
+  xSplits?: () => readonly number[];
+  /** The label for an x tick (epoch seconds), read at draw time, replacing uPlot's date labels. */
+  xFormat?: (t: number) => string;
+  /** Hide the y axis; the caller states the range in words beside the chart. */
+  hideYAxis?: boolean;
   yExtent?: [number, number];
   yFormat?: (value: number) => string;
   utc?: boolean;
@@ -121,7 +130,7 @@ export function Chart(props: ChartProps) {
   // rebuilt). A change rebuilds the plot; anything else is a redraw.
   const signature = createMemo(
     (): string =>
-      `${props.stack?.map((e) => String(e.slot)).join(',') ?? ''}|${props.ySplits === undefined ? 'auto' : 'fixed'}`,
+      `${props.stack?.map((e) => String(e.slot)).join(',') ?? ''}|${props.ySplits === undefined ? 'auto' : 'fixed'}|${props.hideYAxis === true ? 'noy' : 'y'}`,
   );
   let builtSignature = '';
 
@@ -234,7 +243,7 @@ export function Chart(props: ChartProps) {
       legend: { show: false },
       cursor: { show: false },
       // uPlot's plot inset as [top, right, bottom, left]: a canvas option, not a CSS spacing.
-      ...(props.plotPadRight !== undefined ? plotInset(props.plotPadRight) : {}),
+      ...(props.plotPadRight !== undefined ? plotInset(props.plotPadRight, props.plotPadLeft) : {}),
       ...(props.referenceX !== undefined ? { hooks: { draw: [drawReference] } } : {}),
       ...(props.utc
         ? { tzDate: (ts: number) => uPlot.tzDate(new Date(ts * 1000), 'Etc/UTC') }
@@ -247,6 +256,10 @@ export function Chart(props: ChartProps) {
         {
           ...axis,
           ...(props.hideXAxis === true ? { show: false } : {}),
+          ...(props.xSplits !== undefined ? { splits: () => [...props.xSplits!()] } : {}),
+          ...(props.xFormat !== undefined
+            ? { values: (_u: uPlot, ticks: number[]) => ticks.map((t) => props.xFormat!(t)) }
+            : {}),
           ...(props.utc
             ? {
                 space: 75,
@@ -269,6 +282,7 @@ export function Chart(props: ChartProps) {
             : {}),
           ...(props.ySplits !== undefined ? { splits: () => [...props.ySplits!] } : {}),
           ...(props.yAxisSize !== undefined ? { size: props.yAxisSize } : {}),
+          ...(props.hideYAxis === true ? { show: false } : {}),
         },
       ],
       ...(stacked() ? { bands: stackBands } : {}),
@@ -366,8 +380,8 @@ export function Chart(props: ChartProps) {
 
 /** The plot's right inset as uPlot's `padding` option (null leaves a side to uPlot). Built here,
  * away from any style object, because it is canvas pixels and not a CSS spacing on the 4px scale. */
-function plotInset(right: number): Pick<uPlot.Options, 'padding'> {
-  const inset: [null, number, null, null] = [null, right, null, null];
+function plotInset(right: number, left?: number): Pick<uPlot.Options, 'padding'> {
+  const inset: [null, number, null, number | null] = [null, right, null, left ?? null];
   return { [UPLOT_INSET]: inset };
 }
 const UPLOT_INSET = 'padding' as const;

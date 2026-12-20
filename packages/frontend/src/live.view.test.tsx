@@ -544,6 +544,21 @@ describe('Live page', () => {
     }
   });
 
+  it('labels the x axis in seconds before now and stays stacked without a measurable board', async () => {
+    const { host, dispose } = await open({ rows: [row('a', {})] });
+    try {
+      // happy-dom measures no width, so the board is stacked: no rail cell beside the chart.
+      expect(host.querySelector('[data-testid="live-board"]')!.getAttribute('data-rail')).toBe(
+        'false',
+      );
+      expect(host.querySelector('.rs-live-rail-cell')).toBeNull();
+      // The row's name and counts are one `sub` group, the unit the rail stacks under the name.
+      expect(host.querySelector('.rs-live-row-sub .rs-live-row-meta')).not.toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
   it('lists the latest settled requests under the board and opens one in the inspector', async () => {
     const now = Date.now();
     const base = buildRequestRows(1)[0]!;

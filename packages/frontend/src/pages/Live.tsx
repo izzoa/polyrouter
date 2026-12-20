@@ -55,8 +55,14 @@ import { useApp } from '../state/context';
 /** The shared left offset (px): the chart's y axis and every row's lanes. Mirrors the stylesheet's
  * `--live-gutter`, which the chart's `yAxisSize` must equal for the two to share a time axis. */
 const GUTTER_PX = 32;
+/** In the rail layout the y axis is hidden and the plot starts this far in, as the lanes do. */
+const RAIL_INSET_PX = 16;
+/** The board is wide enough for a left rail (name and counts) beside the lanes. */
+const RAIL_MIN_BOARD_PX = 640;
 /** The plot's right inset, equal to `--live-pad-end`, so `now` is the same x on the chart and the rows. */
 const PLOT_PAD_RIGHT_PX = 8;
+/** The rail layout insets the plot's right end the same as its left, so `now` is not clipped. */
+const RAIL_PAD_RIGHT_PX = 16;
 /** The model recomputes at most this often (spec: once per frame or 250ms, whichever is longer). */
 const TICK_MS = 250;
 /** The count's live region announces at most once per second. */
@@ -224,6 +230,17 @@ export function Live(props: { live: boolean }): JSX.Element {
     return [pts.map((p) => p.t / 1000), pts.map((p) => p.n)];
   });
   const chartExtent = (): [number, number] => [(now() - state.liveWindowMs) / 1000, now() / 1000];
+  const xSplits = (): number[] => {
+    const [from, to] = chartExtent();
+    const step = TICK_STEP_S[state.liveWindowMs / 1000] ?? state.liveWindowMs / 4000;
+    const out: number[] = [];
+    for (let t = to; t >= from - 0.001; t -= step) out.unshift(t);
+    return out;
+  };
+  const xLabel = (t: number): string => {
+    const s = Math.round(chartExtent()[1] - t);
+    return s <= 0 ? 'now' : `\u2212${relWord(s)}`;
+  };
 
   // --- the reveal ----------------------------------------------------------------------------
   const controls = createMemo(() => revealControls(model(), state.liveGrouping));
@@ -279,6 +296,22 @@ export function Live(props: { live: boolean }): JSX.Element {
   );
   const split = createMemo(() => providerSplit(state.inflightRows));
   const settled = createMemo(() => settledRecent(state.liveRows, 5));
+  // The board's own width, not the viewport's: a docked panel narrows the board at any viewport.
+  // Without ResizeObserver the board stays stacked.
+  const [rail, setRail] = createSignal(false);
+  let boardEl: HTMLDivElement | undefined;
+  onMount(() => {
+    if (boardEl === undefined || typeof ResizeObserver === 'undefined') return;
+    const measure = (): void => {
+      setRail((boardEl?.clientWidth ?? 0) >= RAIL_MIN_BOARD_PX);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(boardEl);
+    onCleanup(() => {
+      ro.disconnect();
+    });
+  });
   const restoreTo = (): HTMLElement | null =>
     (selId() === null
       ? null
@@ -351,7 +384,14 @@ export function Live(props: { live: boolean }): JSX.Element {
         </Notice>
       </Show>
 
-      <div class="panel rs-live-board" data-testid="live-board">
+      <div
+        class="panel rs-live-board"
+        data-testid="live-board"
+        data-rail={rail() ? 'true' : 'false'}
+        ref={(el) => {
+          boardEl = el;
+        }}
+      >
         <div class="rs-live-board-head">
           <span class="t-section" id="live-board-title">
             Requests over time
@@ -371,18 +411,32 @@ export function Live(props: { live: boolean }): JSX.Element {
           </ul>
         </div>
         <div class="rs-live-pinned">
-          <Chart
-            data={chartData()}
-            label="in flight"
-            height={84}
-            accentFirst={false}
-            stepped
-            xExtent={chartExtent()}
-            yAxisSize={GUTTER_PX}
-            ySplits={[0, Math.max(1, figures().peak)]}
-            plotPadRight={PLOT_PAD_RIGHT_PX}
-            alt={stepAlt(figures().inflight, figures().peak, state.liveWindowMs)}
-          />
+          <Show when={rail()}>
+            <div class="rs-live-rail-cell">
+              <span class="t-body">In flight</span>
+              <span class="rs-live-row-meta figure t-caption">
+                {`peak ${String(figures().peak)} in window`}
+              </span>
+            </div>
+          </Show>
+          <div class="rs-live-chart">
+            <Chart
+              data={chartData()}
+              label="in flight"
+              height={84}
+              accentFirst={false}
+              stepped
+              xExtent={chartExtent()}
+              yAxisSize={GUTTER_PX}
+              hideYAxis={rail()}
+              xSplits={xSplits}
+              xFormat={xLabel}
+              ySplits={[0, Math.max(1, figures().peak)]}
+              plotPadRight={rail() ? RAIL_PAD_RIGHT_PX : PLOT_PAD_RIGHT_PX}
+              plotPadLeft={rail() ? RAIL_INSET_PX : undefined}
+              alt={stepAlt(figures().inflight, figures().peak, state.liveWindowMs)}
+            />
+          </div>
         </div>
         <div
           id="live-rows"
@@ -546,6 +600,16 @@ export function Live(props: { live: boolean }): JSX.Element {
   );
 }
 
+/** Seconds-before-now ticks for the step chart's x axis, and their words (`now` at the right edge),
+ * a fixed step per window so the labels do not shuffle as time passes. */
+const TICK_STEP_S: Readonly<Record<number, number>> = { 30: 10, 60: 15, 180: 60 };
+const relWord = (s: number): string =>
+  s < 60
+    ? `${String(s)}s`
+    : s % 60 === 0
+      ? `${String(s / 60)}m`
+      : `${String(Math.floor(s / 60))}m ${String(s % 60)}s`;
+
 /** The clock time a settled request finished, in the viewer's zone. */
 const settledTime = (r: { createdAt: string; durationMs: number }): string =>
   new Date(Date.parse(r.createdAt) + Math.max(0, r.durationMs)).toTimeString().slice(0, 8);
@@ -568,10 +632,12 @@ function LiveRowView(props: {
     <div class="rs-live-row" role="listitem" data-row={props.row.key}>
       <div class="rs-live-row-head t-caption">
         <span class="rs-live-row-name t-body">{props.row.label}</span>
-        <span class="rs-live-row-meta figure">{`${String(props.row.inflight)} in flight`}</span>
-        <Show when={props.row.oldestMs !== null}>
-          <span class="rs-live-row-meta figure">{`oldest ${elapsedText(props.row.oldestMs!)}`}</span>
-        </Show>
+        <span class="rs-live-row-sub">
+          <span class="rs-live-row-meta figure">{`${String(props.row.inflight)} in flight`}</span>
+          <Show when={props.row.oldestMs !== null}>
+            <span class="rs-live-row-meta figure">{`oldest ${elapsedText(props.row.oldestMs!)}`}</span>
+          </Show>
+        </span>
       </div>
       <div
         class="rs-live-lanes"

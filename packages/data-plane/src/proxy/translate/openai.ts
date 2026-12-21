@@ -141,12 +141,16 @@ function blocksToText(blocks: readonly ContentBlock[]): string | null {
 // --- tool choice ---
 
 /**
- * The OpenAI-tagged effort of a request: `reasoning_effort` as sent (kept opaque, as before),
- * else the OpenRouter-style `reasoning: { effort }` when that effort is a non-empty string.
- * No other member of `reasoning` is read (add-reasoning-effort-mapping).
+ * The OpenAI-tagged effort of a request: `reasoning_effort` as sent (kept opaque), else the
+ * OpenRouter-style `reasoning: { effort }` when that effort is a non-empty string. A `null`,
+ * empty or object `reasoning_effort` is no effort: it neither shadows the object form nor is
+ * sent on. No other member of `reasoning` is read (add-reasoning-effort-mapping).
  */
 function effortFromWire(wire: OaiRequest): unknown {
-  if (wire.reasoning_effort !== undefined) return wire.reasoning_effort;
+  const direct = wire.reasoning_effort;
+  if (direct !== undefined && direct !== null && direct !== '' && typeof direct !== 'object') {
+    return direct;
+  }
   const r = wire.reasoning;
   if (typeof r !== 'object' || r === null || Array.isArray(r)) return undefined;
   const effort = (r as Record<string, unknown>).effort;

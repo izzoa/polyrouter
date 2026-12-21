@@ -315,3 +315,23 @@ describe('OpenAI adapter — OpenRouter-style reasoning object (add-reasoning-ef
     expect(ir.reasoning).toEqual({ protocol: 'openai', effort: 'medium' });
   });
 });
+
+// add-reasoning-effort-mapping: an unusable `reasoning_effort` is no effort at all.
+describe('OpenAI adapter — an unusable reasoning_effort', () => {
+  const base = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
+
+  it.each([null, '', { effort: 'high' }, ['high']])(
+    'is neither sent on nor allowed to shadow the reasoning object (%j)',
+    (bad) => {
+      const alone = openaiAdapter.requestIn({ ...base, reasoning_effort: bad });
+      expect(alone.reasoning).toBeUndefined();
+      expect(openaiAdapter.requestOut(alone)).not.toHaveProperty('reasoning_effort');
+      const both = openaiAdapter.requestIn({
+        ...base,
+        reasoning_effort: bad,
+        reasoning: { effort: 'low' },
+      });
+      expect(both.reasoning).toEqual({ protocol: 'openai', effort: 'low' });
+    },
+  );
+});

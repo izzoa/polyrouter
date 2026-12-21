@@ -20,15 +20,7 @@ const ALL = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 describe('retagReasoningEffort', () => {
   it('has the documented scale', () => {
-    expect([...EFFORT_SCALE]).toEqual([
-      'none',
-      'minimal',
-      'low',
-      'medium',
-      'high',
-      'xhigh',
-      'max',
-    ]);
+    expect([...EFFORT_SCALE]).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   });
 
   describe('same family: passed, never validated or clamped', () => {
@@ -198,7 +190,9 @@ describe('retagReasoningEffort', () => {
   });
 
   it('unknown levels take precedence over an off-scale value', () => {
-    expect(retagReasoningEffort(openai('ultra'), 'anthropic', null).outcome).toBe('dropped_unknown');
+    expect(retagReasoningEffort(openai('ultra'), 'anthropic', null).outcome).toBe(
+      'dropped_unknown',
+    );
     expect(retagReasoningEffort(anthropic({ effort: 'ultra' }), 'openai', null).outcome).toBe(
       'dropped_unknown',
     );

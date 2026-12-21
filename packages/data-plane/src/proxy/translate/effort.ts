@@ -28,11 +28,7 @@ export type EffortFamily = 'openai' | 'anthropic';
 
 /** The five outcomes of the `polyrouter_reasoning_effort_total` counter. */
 export type EffortOutcome =
-  | 'passed'
-  | 'mapped'
-  | 'clamped'
-  | 'dropped_unknown'
-  | 'dropped_unmappable';
+  'passed' | 'mapped' | 'clamped' | 'dropped_unknown' | 'dropped_unmappable';
 
 export interface EffortRetag {
   /** The IR to serialize for this leg (the input, by reference, when nothing changed). */

@@ -218,9 +218,29 @@ describe('the Providers reasoning-effort editor', () => {
     button(h, 'Save levels')!.click();
     await flush();
     expect(efforts(h)).toEqual([{ reasoningEfforts: ['low', 'high'] }]);
-    // A saved row is replaced from the response, so its editor closes: the line is the result.
-    expect(h.host.querySelector('[data-effort-editor]')).toBeNull();
+    // The row is updated in place: the editor stays open, showing what was saved.
     expect(line(h)).toBe('Reasoning levels: low, high · you set this');
+    const after = h.host.querySelector<HTMLElement>('[data-effort-editor]')!;
+    expect(pressed(after)).toEqual(['low', 'high']);
+  });
+
+  it('keeps an unsaved price typed in the same row when the levels are saved', async () => {
+    const h = await mount([mkProvider({ kind: 'custom' })], { p1: [mkModel('m1')] });
+    await openModels(h);
+    const price = (): HTMLInputElement =>
+      h.host.querySelector<HTMLInputElement>(
+        'input[aria-label="Input price per 1M tokens (USD)"]',
+      )!;
+    price().value = '12.5';
+    price().dispatchEvent(new InputEvent('input', { bubbles: true }));
+    await flush();
+    const editor = await openEditor(h);
+    chip(editor, 'low').click();
+    await flush();
+    button(h, 'Save levels')!.click();
+    await flush();
+    expect(line(h)).toBe('Reasoning levels: low · you set this');
+    expect(price().value).toBe('12.5');
   });
 
   it('saves choosing none as an empty list, not as unset', async () => {

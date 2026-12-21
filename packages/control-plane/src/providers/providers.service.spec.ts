@@ -4095,7 +4095,11 @@ describe('ProvidersService — billing mode (stop-pricing-subscriptions D13)', (
       const updated = { ...m, inputPricePer1m: 2, outputPricePer1m: 4 };
       const port = {
         providers: { findById: () => Promise.resolve(p) },
-        models: { findById: () => Promise.resolve(m), update: () => Promise.resolve(updated) },
+        models: {
+          findById: () => Promise.resolve(m),
+          update: () => Promise.resolve(updated),
+          listForPrincipal: () => Promise.resolve([updated]),
+        },
         pricing: { priceAt: () => Promise.resolve(null) },
       } as unknown as PersistencePort;
       const svc = mkProvidersService(port, factory(), runtime('selfhosted'));
@@ -4108,7 +4112,11 @@ describe('ProvidersService — billing mode (stop-pricing-subscriptions D13)', (
       const bare = { ...m, inputPricePer1m: null, outputPricePer1m: null, isFree: false };
       const port2 = {
         providers: { findById: () => Promise.resolve(p) },
-        models: { findById: () => Promise.resolve(m), update: () => Promise.resolve(bare) },
+        models: {
+          findById: () => Promise.resolve(m),
+          update: () => Promise.resolve(bare),
+          listForPrincipal: () => Promise.resolve([bare]),
+        },
         pricing: { priceAt: () => Promise.resolve(null) },
       } as unknown as PersistencePort;
       const svc2 = mkProvidersService(port2, factory(), runtime('selfhosted'));
@@ -4379,7 +4387,12 @@ describe('ProvidersService — owner reasoning-effort levels (add-reasoning-effo
     ownerReasoningEfforts: null,
     ...over,
   });
-  const setup = (kind: string, baseUrl: string, externalModelId = 'm1') => {
+  const setup = (
+    kind: string,
+    baseUrl: string,
+    externalModelId = 'm1',
+    siblings: readonly string[] = [],
+  ) => {
     const p = provider({ kind, baseUrl });
     const m = model(externalModelId);
     const update = jest.fn((_pr: unknown, _id: string, patch: Record<string, unknown>) =>
@@ -4388,7 +4401,15 @@ describe('ProvidersService — owner reasoning-effort levels (add-reasoning-effo
     const svc = mkProvidersService(
       {
         providers: { findById: () => Promise.resolve(p) },
-        models: { findById: () => Promise.resolve(m), update },
+        models: {
+          findById: () => Promise.resolve(m),
+          update,
+          listForPrincipal: () =>
+            Promise.resolve([
+              m,
+              ...siblings.map((id) => ({ ...model(id), variant: 'batch' as const })),
+            ]),
+        },
         pricing: { priceAt: () => Promise.resolve(null) },
       } as unknown as PersistencePort,
       factory(),
@@ -4396,6 +4417,16 @@ describe('ProvidersService — owner reasoning-effort levels (add-reasoning-effo
     );
     return { svc, update };
   };
+
+  it('answers with the same batch capability the list reports, which needs the twin', async () => {
+    const openrouter = 'https://openrouter.ai/api/v1';
+    const alone = setup('api_key', openrouter, 'vendor/x');
+    const a = await alone.svc.updateModelPricing(principal, 'x', { reasoningEfforts: ['low'] });
+    expect(a.batchCapable).toBe(false);
+    const paired = setup('api_key', openrouter, 'vendor/x', ['vendor/x:batch']);
+    const b = await paired.svc.updateModelPricing(principal, 'x', { reasoningEfforts: ['low'] });
+    expect(b.batchCapable).toBe(true);
+  });
 
   it('sets the levels on an api_key model with no price field, reading source owner', async () => {
     const { svc, update } = setup('api_key', 'https://api.anthropic.com/v1');
@@ -4506,7 +4537,10 @@ describe('ProvidersService — owner reasoning-effort levels (add-reasoning-effo
     const out = await svc.listModels(principal, {});
     const by = (id: string) => out.find((m) => m.externalModelId === id)!;
     expect(by('gpt-6-sol')).toMatchObject({ reasoningEffortsSource: 'bundled' });
-    expect(by('gpt-6-luna')).toMatchObject({ reasoningEfforts: ['low'], reasoningEffortsSource: 'owner' });
+    expect(by('gpt-6-luna')).toMatchObject({
+      reasoningEfforts: ['low'],
+      reasoningEffortsSource: 'owner',
+    });
     expect(by('mystery')).not.toHaveProperty('reasoningEfforts');
   });
 });

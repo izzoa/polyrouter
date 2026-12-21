@@ -662,6 +662,17 @@ function batchCapableFor(
   });
 }
 
+/** Batch twins indexed by (provider, BASE external id). */
+function batchTwinIndex(rows: readonly ModelRow[]): Map<string, ModelRow> {
+  const twins = new Map<string, ModelRow>();
+  for (const r of rows) {
+    if (r.variant !== 'batch') continue;
+    const base = parseModelVariant(r.externalModelId)?.base;
+    if (base !== undefined) twins.set(`${r.providerId}\u0000${base}`, r);
+  }
+  return twins;
+}
+
 function toSafeModel(
   m: ModelRow,
   effectivePrice: EffectivePrice | null = null,
@@ -1755,12 +1766,7 @@ export class ProvidersService {
     // is the last-resort batch estimate and lives on the TWIN's own row, so resolving
     // batch mode without it reports null for exactly the aggregator models whose batch
     // rate is most often knowable. These rows are already in `rows`, so no query.
-    const twinByBase = new Map<string, ModelRow>();
-    for (const r of all) {
-      if (r.variant !== 'batch') continue;
-      const base = parseModelVariant(r.externalModelId)?.base;
-      if (base !== undefined) twinByBase.set(`${r.providerId}\u0000${base}`, r);
-    }
+    const twinByBase = batchTwinIndex(all);
     let safe = rows.map((r) => {
       const kind = ctx.kindOf(r);
       const catalogRow = ctx.catalogRowOf(r);
@@ -1892,14 +1898,22 @@ export class ProvidersService {
       );
       if (nativeKey !== null) nativeRow = await this.db.pricing.priceAt(nativeKey, now);
     }
+    // The client replaces its row with this response, so it must say what the list says:
+    // the batch capability and twin rate depend on the provider's OTHER models (an
+    // OpenRouter base is batch-capable only beside its twin), and any provider kind reaches
+    // this path through an efforts-only body (add-reasoning-effort-mapping).
+    const siblings = (await this.db.models.listForPrincipal(principal)).filter(
+      (r) => r.providerId === updated.providerId,
+    );
+    const twinByBase = batchTwinIndex(siblings);
     return toSafeModel(
       updated,
       toEffectivePrice(updated, provider.kind, catalogRow, nativeRow, null, provider.billingMode),
-      null,
-      providerBatchCapable(provider),
-      // Single-model read: no sibling set in hand, so the twin estimate is not
-      // available here. Catalog and native-family batch rates still resolve.
-      toEffectivePrice(updated, provider.kind, catalogRow, nativeRow, { twin: null }),
+      baseIdFor(updated, new Set(siblings.map((r) => r.externalModelId))),
+      batchCapableFor(updated, provider, twinByBase),
+      toEffectivePrice(updated, provider.kind, catalogRow, nativeRow, {
+        twin: twinByBase.get(`${updated.providerId}\u0000${updated.externalModelId}`) ?? null,
+      }),
       // Capabilities resolve on THIS path too, off the rows already fetched for
       // the price: the client optimistically replaces its model from this
       // response, so a `SafeModel` that described the model in the list and not

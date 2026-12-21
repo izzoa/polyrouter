@@ -5158,9 +5158,10 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     setModelEfforts: async (providerId, modelId, levels) => {
       try {
         const updated = await client.updateModelPricing(modelId, { reasoningEfforts: levels });
-        setState('models', providerId, (list) =>
-          (list ?? []).map((m) => (m.id === modelId ? updated : m)),
-        );
+        // Merged into the row rather than replacing it: a replaced row remounts and would
+        // silently drop an unsaved price typed in the same row, which Save price would then
+        // overwrite with the stored values.
+        setState('models', providerId, (m) => m.id === modelId, reconcile(updated));
         say('Reasoning levels updated');
       } catch (e) {
         sayFailure(err(e));

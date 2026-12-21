@@ -292,9 +292,8 @@ function ModelEffortLevels(props: {
   const onScale = (levels: readonly string[] | undefined): string[] =>
     REASONING_EFFORT_SCALE.filter((l) => (levels ?? []).includes(l));
   const [picked, setPicked] = createSignal<string[]>(onScale(props.model.reasoningEfforts));
-  // A saved row is replaced from the server's response and remounts with its editor closed; a
-  // failed save leaves it open with the owner's pick. Keep the chips in step with the model when
-  // the same row is updated in place.
+  // A saved level set is merged into the same row (so a half-typed price beside it survives);
+  // keep the chips in step with it. A failed save leaves the owner's pick as it was.
   createEffect(
     on(
       () => props.model.reasoningEfforts,
@@ -339,8 +338,9 @@ function ModelEffortLevels(props: {
           data-effort-editor={props.model.externalModelId}
         >
           <div class="t-caption" style="color:var(--text3)">
-            Choose the levels this model accepts. Choose none if it takes no effort. If the levels
-            are unknown, a client's effort passes only to a model of the same vendor family.
+            Choose the levels this model accepts. For a model that takes no effort at all, save with
+            nothing selected; the none chip means it accepts the value none. If the levels are
+            unknown, a client's effort passes only to a model of the same vendor family.
           </div>
           <div
             role="group"

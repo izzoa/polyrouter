@@ -56,7 +56,7 @@ const doc = (
 
 const OPENAI_MODEL_DOC = 'https://developers.openai.com/api/docs/models/';
 const ANTHROPIC_EFFORT_DOC = 'https://platform.claude.com/docs/en/build-with-claude/effort';
-const CHECKED = '2026-12-22';
+const CHECKED = '2026-12-21';
 const NONE_TO_MAX = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const NONE_TO_XHIGH = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
 
@@ -159,7 +159,5 @@ export function resolveReasoningEfforts(
 
 /** True for a value on the neutral scale (exact, case-sensitive). */
 export function isReasoningEffortLevel(value: unknown): value is ReasoningEffortLevel {
-  return (
-    typeof value === 'string' && (REASONING_EFFORT_SCALE as readonly string[]).includes(value)
-  );
+  return typeof value === 'string' && (REASONING_EFFORT_SCALE as readonly string[]).includes(value);
 }

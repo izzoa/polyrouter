@@ -72,15 +72,15 @@ describe('the bundled table', () => {
 
 describe('reasoningEffortKey', () => {
   it('prefers the pricing catalog key', () => {
-    expect(
-      reasoningEffortKey('anthropic:claude-x', 'https://api.anthropic.com', 'claude-x'),
-    ).toBe('anthropic:claude-x');
+    expect(reasoningEffortKey('anthropic:claude-x', 'https://api.anthropic.com', 'claude-x')).toBe(
+      'anthropic:claude-x',
+    );
   });
 
   it('keys a ChatGPT model through the local host map', () => {
-    expect(
-      reasoningEffortKey(null, 'https://chatgpt.com/backend-api/codex', 'GPT-6.2-Sol'),
-    ).toBe('chatgpt:gpt-6.2-sol');
+    expect(reasoningEffortKey(null, 'https://chatgpt.com/backend-api/codex', 'GPT-6.2-Sol')).toBe(
+      'chatgpt:gpt-6.2-sol',
+    );
     expect(reasoningEffortKey(null, 'https://chatgpt.com/x', 'chatgpt/gpt-6-sol')).toBe(
       'chatgpt:gpt-6-sol',
     );

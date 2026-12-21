@@ -530,8 +530,8 @@ const SCENARIOS: Record<string, Scenario> = {
       await flush();
     },
     find: (h) => byLabel(h.host, 'Save levels'),
-    // The saved row is replaced from the response, which closes its editor.
-    settled: 'gone',
+    // The saved row is updated in place, so its editor stays open with the button at rest.
+    settled: 'rest',
   },
   'pages/Providers.tsx props.onSetLevels#2': {
     page: 'providers',

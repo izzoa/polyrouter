@@ -372,6 +372,33 @@ describe('Live page', () => {
       }
     });
 
+    it('holds the in-flight chart with the rows, while the focal figure stays live', async () => {
+      const { rows, agents } = manyAgents(2);
+      const { host, store, dispose } = await open({ rows, agents });
+      try {
+        const chartLabel = (): string =>
+          host
+            .querySelector<HTMLElement>('[role="img"][aria-label^="Requests in flight"]')!
+            .getAttribute('aria-label')!;
+        const before = chartLabel();
+        expect(before).toContain('2 now, peak 2');
+        const box = host.querySelector<HTMLElement>('#live-rows')!;
+        fireEvent.pointerEnter(box);
+        await flush();
+        const more = [...rows, row('n1', { agentId: 'a0' }), row('n2', { agentId: 'a1' })];
+        await pushRows(store, more);
+        await flush();
+        // The figure moved on; the chart (its drawn series and its text alternative) did not.
+        expect(text(host, '[data-testid="live-figure"]')).toBe('4');
+        expect(chartLabel()).toBe(before);
+        fireEvent.pointerLeave(box);
+        await flush();
+        expect(chartLabel()).toContain('4 now, peak 4');
+      } finally {
+        dispose();
+      }
+    });
+
     it('freezes on keyboard focus inside the timeline, and on Pause', async () => {
       const { rows, agents } = manyAgents(2);
       const { host, dispose } = await open({ rows, agents });

@@ -224,12 +224,23 @@ export function Live(props: { live: boolean }): JSX.Element {
   };
 
   // --- the step chart ------------------------------------------------------------------------
+  // The chart follows the held view model and held time, so hovering the rows stops it with them;
+  // the focal figure (above) stays live. Its current and peak counts come from the same held series,
+  // so the y axis, the peak caption and the text alternative never disagree with what is drawn.
+  const chartSeries = createMemo(() => {
+    const h = shown();
+    return stepSeries(h.model.all, h.at, state.liveWindowMs);
+  });
   const chartData = createMemo((): [number[], ...(number | null)[][]] => {
-    const at = now();
-    const pts = stepSeries(liveModel().all, at, state.liveWindowMs);
+    const pts = chartSeries();
     return [pts.map((p) => p.t / 1000), pts.map((p) => p.n)];
   });
-  const chartExtent = (): [number, number] => [(now() - state.liveWindowMs) / 1000, now() / 1000];
+  const chartNow = (): number => chartSeries().at(-1)?.n ?? 0;
+  const chartPeak = (): number => Math.max(0, ...chartSeries().map((p) => p.n));
+  const chartExtent = (): [number, number] => [
+    (shown().at - state.liveWindowMs) / 1000,
+    shown().at / 1000,
+  ];
   const xSplits = (): number[] => {
     const [from, to] = chartExtent();
     const step = TICK_STEP_S[state.liveWindowMs / 1000] ?? state.liveWindowMs / 4000;
@@ -415,7 +426,7 @@ export function Live(props: { live: boolean }): JSX.Element {
             <div class="rs-live-rail-cell">
               <span class="t-body">In flight</span>
               <span class="rs-live-row-meta figure t-caption">
-                {`peak ${String(figures().peak)} in window`}
+                {`peak ${String(chartPeak())} in window`}
               </span>
             </div>
           </Show>
@@ -431,10 +442,10 @@ export function Live(props: { live: boolean }): JSX.Element {
               hideYAxis={rail()}
               xSplits={xSplits}
               xFormat={xLabel}
-              ySplits={[0, Math.max(1, figures().peak)]}
+              ySplits={[0, Math.max(1, chartPeak())]}
               plotPadRight={rail() ? RAIL_PAD_RIGHT_PX : PLOT_PAD_RIGHT_PX}
               plotPadLeft={rail() ? RAIL_INSET_PX : undefined}
-              alt={stepAlt(figures().inflight, figures().peak, state.liveWindowMs)}
+              alt={stepAlt(chartNow(), chartPeak(), state.liveWindowMs)}
             />
           </div>
         </div>

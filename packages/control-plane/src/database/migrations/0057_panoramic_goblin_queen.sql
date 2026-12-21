@@ -1,0 +1,1 @@
+ALTER TABLE "model" ADD COLUMN "owner_reasoning_efforts" text[];

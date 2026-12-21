@@ -281,3 +281,37 @@ describe('OpenAI adapter — the mid-conversation system golden (BR-8)', () => {
     roundTripRequest(normalized);
   });
 });
+
+describe('OpenAI adapter — OpenRouter-style reasoning object (add-reasoning-effort-mapping)', () => {
+  const msg = [{ role: 'user', content: 'hi' }];
+  const withWire = (extra: Record<string, unknown>) =>
+    a.requestIn({ model: 'gpt', messages: msg, ...extra });
+
+  it('reads only the string effort of reasoning as the OpenAI-tagged effort', () => {
+    const ir = withWire({ reasoning: { effort: 'low', max_tokens: 2000, exclude: true } });
+    expect(ir.reasoning).toEqual({ protocol: 'openai', effort: 'low' });
+    const out = a.requestOut(ir) as Record<string, unknown>;
+    expect(out.reasoning_effort).toBe('low');
+    expect(out.reasoning).toBeUndefined();
+  });
+
+  it('lets reasoning_effort win when both are present', () => {
+    const ir = withWire({ reasoning_effort: 'high', reasoning: { effort: 'low' } });
+    expect(ir.reasoning).toEqual({ protocol: 'openai', effort: 'high' });
+  });
+
+  it.each([
+    ['a non-string effort', { reasoning: { effort: 3 } }],
+    ['an empty effort', { reasoning: { effort: '' } }],
+    ['no effort key', { reasoning: { max_tokens: 100 } }],
+    ['a null reasoning', { reasoning: null }],
+    ['an array reasoning', { reasoning: ['low'] }],
+  ])('reads nothing from %s', (_n, extra) => {
+    expect(withWire(extra).reasoning).toBeUndefined();
+  });
+
+  it('is identical to before for a request using only reasoning_effort', () => {
+    const ir = withWire({ reasoning_effort: 'medium' });
+    expect(ir.reasoning).toEqual({ protocol: 'openai', effort: 'medium' });
+  });
+});

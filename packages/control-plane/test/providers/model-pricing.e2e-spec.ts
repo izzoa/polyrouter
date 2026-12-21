@@ -148,6 +148,68 @@ describe('custom/local model pricing (#18)', () => {
     expect((await patch(alice, id, { inputPricePer1m: -1, outputPricePer1m: 2 })).status).toBe(400);
   });
 
+  it('sets, reads and clears reasoning-effort levels on a model of any kind (add-reasoning-effort-mapping)', async () => {
+    const id = await mkModel(alice, 'api_key');
+    const set = await patch(alice, id, { reasoningEfforts: ['low', 'medium'] });
+    expect(set.status).toBe(200);
+    expect(set.body).toMatchObject({
+      reasoningEfforts: ['low', 'medium'],
+      reasoningEffortsSource: 'owner',
+    });
+    const list = await request(server)
+      .get(`/api/models?providerId=${set.body.providerId}`)
+      .set('x-test-user', alice);
+    expect(list.body[0]).toMatchObject({ reasoningEfforts: ['low', 'medium'] });
+    // Empty list = "takes no effort", distinct from unknown.
+    const none = await patch(alice, id, { reasoningEfforts: [] });
+    expect(none.body).toMatchObject({ reasoningEfforts: [], reasoningEffortsSource: 'owner' });
+    // Cleared: no bundled entry for this key, so unknown (absent), never an empty list.
+    const cleared = await patch(alice, id, { reasoningEfforts: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).not.toHaveProperty('reasoningEfforts');
+    expect(cleared.body).not.toHaveProperty('reasoningEffortsSource');
+    const { rows } = await pool.query<{ v: string[] | null }>(
+      'SELECT owner_reasoning_efforts AS v FROM model WHERE id = $1',
+      [id],
+    );
+    expect(rows[0]!.v).toBeNull();
+  });
+
+  it('refuses an invalid reasoning-effort list (400) and leaves the stored value unchanged', async () => {
+    const id = await mkModel(alice, 'custom');
+    expect((await patch(alice, id, { reasoningEfforts: ['high'] })).status).toBe(200);
+    for (const bad of [['low', 'extreme'], ['low', 'low'], 'low']) {
+      const res = await patch(alice, id, { reasoningEfforts: bad });
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(res.body)).toContain('reasoningEfforts');
+    }
+    const { rows } = await pool.query<{ v: string[] | null }>(
+      'SELECT owner_reasoning_efforts AS v FROM model WHERE id = $1',
+      [id],
+    );
+    expect(rows[0]!.v).toEqual(['high']);
+  });
+
+  it('reasoning-effort edits are owner-scoped: another tenant gets the same 404 as an unknown id', async () => {
+    const id = await mkModel(alice, 'custom');
+    const cross = await patch(bob, id, { reasoningEfforts: ['low'] });
+    const unknown = await patch(bob, randomUUID(), { reasoningEfforts: ['low'] });
+    expect(cross.status).toBe(404);
+    expect(unknown.status).toBe(404);
+    expect(cross.body).toEqual(unknown.body);
+    const { rows } = await pool.query<{ v: string[] | null }>(
+      'SELECT owner_reasoning_efforts AS v FROM model WHERE id = $1',
+      [id],
+    );
+    expect(rows[0]!.v).toBeNull();
+  });
+
+  it('the pricing body with no reasoningEfforts behaves exactly as before', async () => {
+    const id = await mkModel(alice, 'custom');
+    expect((await patch(alice, id, { inputPricePer1m: 1, outputPricePer1m: 2 })).status).toBe(200);
+    expect((await patch(alice, id, {})).status).toBe(422);
+  });
+
   it('rejects pricing a known-provider (api_key) model (422)', async () => {
     const id = await mkModel(alice, 'api_key');
     expect((await patch(alice, id, { isFree: true })).status).toBe(422);

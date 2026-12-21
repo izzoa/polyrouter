@@ -1738,6 +1738,8 @@ describe('batch cache-pricing columns migration (database-schema, add-batch-cach
     ...BRIDGE_FALLBACK_COLUMNS.batch_job,
     ...CACHE_POLICY_COLUMNS.batch_job,
     ...SYNC_PRICE_COLUMNS,
+    // add-reasoning-effort-mapping: the owner's effort levels on `model`.
+    'owner_reasoning_efforts',
   ];
   /** CHECKs a LATER migration adds that also read one of this migration's columns:
    * add-bridge-cache-policy requires the 1-hour rate beside a recorded basis. */
@@ -3748,4 +3750,141 @@ describe('client version mode migration', () => {
       }
     }
   }, 60_000);
+});
+
+describe('model.owner_reasoning_efforts migration (database-schema, add-reasoning-effort-mapping)', () => {
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_re_${Math.random().toString(36).slice(2, 8)}`;
+  let admin: Pool;
+  let pool: Pool;
+  const dirs: string[] = [];
+  const OWNER = 'u-mig-re';
+  const COLUMN = 'owner_reasoning_efforts';
+  const ADD_COLUMN = `ADD COLUMN "${COLUMN}"`;
+
+  const journalOf = (): { entries: { tag: string }[] } =>
+    JSON.parse(readFileSync(join(resolveMigrationsFolder(), 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+  /** The journal PREFIX `[0, upto)`: comparing against the prefix that ends right after THIS
+   * migration means a later change's migration can never perturb what is judged here. */
+  function prefixFolder(upto: number): string {
+    const full = resolveMigrationsFolder();
+    const journal = journalOf();
+    const entries = journal.entries.slice(0, upto);
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-re-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(join(dir, 'meta', '_journal.json'), JSON.stringify({ ...journal, entries }));
+    for (const e of entries) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+  const ownIndex = (): number => {
+    const full = resolveMigrationsFolder();
+    const at = journalOf().entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(ADD_COLUMN),
+    );
+    if (at < 0) throw new Error(`${COLUMN} migration not found in the journal`);
+    return at;
+  };
+
+  const modelColumns = async (): Promise<string[]> =>
+    (
+      await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'model' ORDER BY column_name`,
+      )
+    ).rows.map((r) => r.column_name);
+  const modelRows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM model ORDER BY id`)).rows;
+  const appliedCount = async (): Promise<number> =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
+      .rows[0]!.n;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('is an additive nullable column: every existing model row is untouched and reads NULL', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: prefixFolder(ownIndex()) });
+    expect(await modelColumns()).not.toContain(COLUMN); // the "before" world
+
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-re@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO provider (id, owner_user_id, name, kind, protocol)
+       VALUES ('P-re', $1, 'P-re', 'custom', 'openai_compatible')`,
+      [OWNER],
+    );
+    for (const id of ['M-1', 'M-2', 'M-3']) {
+      await pool.query(
+        `INSERT INTO model (id, provider_id, external_model_id) VALUES ($1, 'P-re', $1)`,
+        [id],
+      );
+    }
+    const colsBefore = await modelColumns();
+    const rowsBefore = await modelRows();
+    expect(rowsBefore).toHaveLength(3);
+
+    await migrate(drizzle(pool), { migrationsFolder: prefixFolder(ownIndex() + 1) });
+
+    // text[], nullable, no default: nothing is rewritten or backfilled.
+    const col = await pool.query(
+      `SELECT data_type, udt_name, is_nullable, column_default FROM information_schema.columns
+       WHERE table_name = 'model' AND column_name = $1`,
+      [COLUMN],
+    );
+    expect(col.rows).toEqual([
+      { data_type: 'ARRAY', udt_name: '_text', is_nullable: 'YES', column_default: null },
+    ]);
+    expect(await modelColumns()).toEqual([...colsBefore, COLUMN].sort());
+    const rowsAfter = await modelRows();
+    expect(rowsAfter).toHaveLength(3);
+    for (const r of rowsAfter) expect(r[COLUMN]).toBeNull();
+    expect(rowsAfter.map(({ [COLUMN]: _v, ...rest }) => rest)).toEqual(rowsBefore);
+  }, 120_000);
+
+  it('stores a list, an empty list and NULL as three distinct states, and a deleted provider leaves no orphan', async () => {
+    await pool.query(`UPDATE model SET ${COLUMN} = ARRAY['low','high'] WHERE id = 'M-1'`);
+    await pool.query(`UPDATE model SET ${COLUMN} = ARRAY[]::text[] WHERE id = 'M-2'`);
+    const rows = await pool.query<{ id: string; v: string[] | null }>(
+      `SELECT id, ${COLUMN} AS v FROM model ORDER BY id`,
+    );
+    expect(rows.rows).toEqual([
+      { id: 'M-1', v: ['low', 'high'] },
+      { id: 'M-2', v: [] },
+      { id: 'M-3', v: null },
+    ]);
+    await pool.query(`DELETE FROM provider WHERE id = 'P-re'`);
+    expect((await modelRows()).length).toBe(0);
+  }, 60_000);
+
+  it('a second boot-time migration run is a no-op: no error, nothing reapplied, schema unchanged', async () => {
+    await runMigrations(drizzle(pool));
+    const applied = await appliedCount();
+    const cols = await modelColumns();
+    const rowsBefore = await modelRows();
+    await runMigrations(drizzle(pool));
+    await runMigrations(drizzle(pool));
+    expect(await appliedCount()).toBe(applied);
+    expect(await modelColumns()).toEqual(cols);
+    expect(await modelRows()).toEqual(rowsBefore);
+  }, 120_000);
 });

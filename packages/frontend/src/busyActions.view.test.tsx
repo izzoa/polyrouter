@@ -519,6 +519,45 @@ const SCENARIOS: Record<string, Scenario> = {
     find: (h) => byLabel(h.host, 'Save price'),
     settled: 'rest',
   },
+  'pages/Providers.tsx props.onSetLevels#1': {
+    page: 'providers',
+    prepare: async (h) => {
+      byLabel(h.host, 'Models')?.click();
+      await flush();
+      h.host
+        .querySelector<HTMLButtonElement>('button[aria-expanded][aria-label^="Edit reasoning"]')
+        ?.click();
+      await flush();
+    },
+    find: (h) => byLabel(h.host, 'Save levels'),
+    // The saved row is replaced from the response, which closes its editor.
+    settled: 'gone',
+  },
+  'pages/Providers.tsx props.onSetLevels#2': {
+    page: 'providers',
+    // Use bundled value shows only for the owner's own setting, so the model carries one.
+    opts: {
+      models: {
+        p1: [
+          {
+            ...MODEL,
+            reasoningEfforts: ['low'],
+            reasoningEffortsSource: 'owner',
+          },
+        ],
+      },
+    },
+    prepare: async (h) => {
+      byLabel(h.host, 'Models')?.click();
+      await flush();
+      h.host
+        .querySelector<HTMLButtonElement>('button[aria-expanded][aria-label^="Edit reasoning"]')
+        ?.click();
+      await flush();
+    },
+    find: (h) => byLabel(h.host, 'Use bundled value'),
+    settled: 'gone',
+  },
   'pages/Providers.tsx app.testProviderById': {
     page: 'providers',
     find: (h) => byLabel(h.host, 'Test'),

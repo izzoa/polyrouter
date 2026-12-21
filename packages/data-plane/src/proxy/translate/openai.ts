@@ -140,6 +140,19 @@ function blocksToText(blocks: readonly ContentBlock[]): string | null {
 
 // --- tool choice ---
 
+/**
+ * The OpenAI-tagged effort of a request: `reasoning_effort` as sent (kept opaque, as before),
+ * else the OpenRouter-style `reasoning: { effort }` when that effort is a non-empty string.
+ * No other member of `reasoning` is read (add-reasoning-effort-mapping).
+ */
+function effortFromWire(wire: OaiRequest): unknown {
+  if (wire.reasoning_effort !== undefined) return wire.reasoning_effort;
+  const r = wire.reasoning;
+  if (typeof r !== 'object' || r === null || Array.isArray(r)) return undefined;
+  const effort = (r as Record<string, unknown>).effort;
+  return typeof effort === 'string' && effort.length > 0 ? effort : undefined;
+}
+
 function toolChoiceIn(tc: OaiToolChoice | undefined): NormalizedToolChoice | undefined {
   if (tc === undefined) return undefined;
   if (tc === 'none' || tc === 'auto' || tc === 'required') return tc;
@@ -225,8 +238,8 @@ function requestIn(wireInput: unknown, quirks: AdapterQuirks): NormalizedRequest
       ...(stopSequences !== undefined ? { stopSequences } : {}),
     },
     ...(wire.response_format !== undefined ? { responseFormat: wire.response_format } : {}),
-    ...(wire.reasoning_effort !== undefined
-      ? { reasoning: { protocol: 'openai' as const, effort: wire.reasoning_effort } }
+    ...(effortFromWire(wire) !== undefined
+      ? { reasoning: { protocol: 'openai' as const, effort: effortFromWire(wire) } }
       : {}),
     ...(wire.stream !== undefined ? { stream: wire.stream } : {}),
     // Client presentation preference (A-7). NOTE: this is intentionally NOT

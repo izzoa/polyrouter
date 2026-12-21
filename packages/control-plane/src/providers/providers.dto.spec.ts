@@ -3,6 +3,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import {
   CreateProviderDto,
+  UpdateModelPricingDto,
   UpdateProviderDto,
   providerMaxTokensQuirks,
   resolveMaxTokensSpelling,
@@ -207,5 +208,42 @@ describe('imitateClientIdentity DTO validation (allow-preset-client-identity)', 
       expect(await propsWithErrors(CreateProviderDto, { ...validCreate, ...body })).toContain(prop);
       expect(await propsWithErrors(UpdateProviderDto, body)).toContain(prop);
     }
+  });
+});
+
+describe('UpdateModelPricingDto.reasoningEfforts (add-reasoning-effort-mapping)', () => {
+  const bad = (reasoningEfforts: unknown) =>
+    propsWithErrors(UpdateModelPricingDto, { reasoningEfforts });
+
+  it.each([
+    [['low', 'medium']],
+    [['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
+    [[]],
+    [null],
+  ])('accepts %j', async (value) => {
+    expect(await bad(value)).toEqual([]);
+  });
+
+  it('accepts the field absent, alone, and beside a price pair', async () => {
+    expect(await propsWithErrors(UpdateModelPricingDto, {})).toEqual([]);
+    expect(
+      await propsWithErrors(UpdateModelPricingDto, {
+        inputPricePer1m: 1,
+        outputPricePer1m: 2,
+        reasoningEfforts: ['high'],
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    [['low', 'extreme']],
+    [['low', 'low']],
+    ['low'],
+    [['HIGH']],
+    [['ultra']],
+    [[1]],
+    [{ low: true }],
+  ])('refuses %j, naming reasoningEfforts', async (value) => {
+    expect(await bad(value)).toEqual(['reasoningEfforts']);
   });
 });

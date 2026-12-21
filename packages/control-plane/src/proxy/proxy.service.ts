@@ -120,6 +120,11 @@ import {
 } from '../inflight/inflight-registry';
 import { BodyCaptureService } from '../body-capture/body-capture.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
+import {
+  effortFamilyOf,
+  effortLevelsFor,
+  resolveModelReasoningLevels,
+} from '../providers/reasoning-levels';
 import { observeAdapter } from '../observability/observe-adapter';
 import { TRACER_NAME } from '../observability/tracing';
 import { loadRoutingSnapshot } from './routing-snapshot';
@@ -2057,6 +2062,17 @@ export class ProxyService {
         undefined
           ? { onPlanUsage: planUsageHook(this.breaker, t.providerId, usageGen) }
           : {}),
+        // add-reasoning-effort-mapping: THIS member's wire family (from its provider's protocol)
+        // and resolved effort levels, both read from rows already loaded (no query, invariant 9).
+        // The walker maps the request's effort per dispatched attempt and reports each outcome.
+        effort: {
+          family: effortFamilyOf(provider.protocol),
+          levels: effortLevelsFor(
+            effortFamilyOf(provider.protocol),
+            resolveModelReasoningLevels(model, provider),
+          ),
+          onOutcome: (outcome) => this.metrics.recordReasoningEffort(outcome),
+        },
       });
     }
     return { attempts, meta };

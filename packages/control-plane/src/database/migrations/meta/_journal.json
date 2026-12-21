@@ -400,6 +400,13 @@
       "when": 1797274819420,
       "tag": "0056_slippery_caretaker",
       "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1797887615389,
+      "tag": "0057_panoramic_goblin_queen",
+      "breakpoints": true
     }
   ]
 }

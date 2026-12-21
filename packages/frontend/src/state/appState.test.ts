@@ -706,6 +706,56 @@ describe('providers (create → test → sync, kind mapping, pricing)', () => {
     expect(free?.isFree).toBe(true);
     expect(fake.countOf('updateModelPricing')).toBe(2);
   });
+
+  it('sets and clears a model’s reasoning-effort levels with the efforts-only body', async () => {
+    const fake = new FakeApiClient({ session: DEFAULT_SESSION });
+    const s = createAppStore(fake);
+    await s.bootstrap();
+    await addProvider(s, LOCAL_FORM);
+    const prov = s.state.providers[0];
+    if (!prov) throw new Error('no provider');
+    await s.syncProvider(prov.id);
+    const model = s.state.models[prov.id]?.[0];
+    if (!model) throw new Error('no model');
+    const read = () => s.state.models[prov.id]?.find((m) => m.id === model.id);
+
+    await s.setModelEfforts(prov.id, model.id, ['low', 'high']);
+    expect(read()?.reasoningEfforts).toEqual(['low', 'high']);
+    expect(read()?.reasoningEffortsSource).toBe('owner');
+    expect(s.state.toast).toEqual({ kind: 'confirm', text: 'Reasoning levels updated' });
+
+    await s.setModelEfforts(prov.id, model.id, []);
+    expect(read()?.reasoningEfforts).toEqual([]);
+
+    await s.setModelEfforts(prov.id, model.id, null);
+    expect(read()?.reasoningEfforts).toBeUndefined();
+    expect(read()?.reasoningEffortsSource).toBeUndefined();
+    // Each call sent the efforts alone, never beside a price field.
+    expect(
+      fake.callLog.filter((c) => c.method === 'updateModelPricing').map((c) => c.args[1]),
+    ).toEqual([
+      { reasoningEfforts: ['low', 'high'] },
+      { reasoningEfforts: [] },
+      { reasoningEfforts: null },
+    ]);
+  });
+
+  it('a failed reasoning-level save rejects nothing and leaves the model as it was', async () => {
+    const fake = new FakeApiClient({ session: DEFAULT_SESSION });
+    const s = createAppStore(fake);
+    await s.bootstrap();
+    await addProvider(s, LOCAL_FORM);
+    const prov = s.state.providers[0];
+    if (!prov) throw new Error('no provider');
+    await s.syncProvider(prov.id);
+    const model = s.state.models[prov.id]?.[0];
+    if (!model) throw new Error('no model');
+    fake.updateModelPricing = () => Promise.reject(new ApiError(422, 'Unprocessable', 'bad level'));
+    await s.setModelEfforts(prov.id, model.id, ['low']);
+    expect(
+      s.state.models[prov.id]?.find((m) => m.id === model.id)?.reasoningEfforts,
+    ).toBeUndefined();
+  });
 });
 
 describe('onboarding (failure-aware walk)', () => {

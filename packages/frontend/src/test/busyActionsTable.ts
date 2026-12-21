@@ -307,6 +307,18 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'Save price, with both prices (the same button as #1)',
   },
   {
+    key: 'pages/Providers.tsx props.onSetLevels#1',
+    cls: 'busy',
+    busyLabel: 'Saving…',
+    why: 'Save levels (ModelEffortLevels; the card passes app.setModelEfforts)',
+  },
+  {
+    key: 'pages/Providers.tsx props.onSetLevels#2',
+    cls: 'busy',
+    busyLabel: 'Saving…',
+    why: 'Use bundled value, which clears the owner’s levels (the same editor as #1)',
+  },
+  {
     key: 'pages/Providers.tsx app.loadModels',
     cls: 'not-a-button',
     why: 'the Models disclosure opens the list, and the list reports its own read. See F3',

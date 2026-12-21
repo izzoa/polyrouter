@@ -171,3 +171,18 @@ export type {
   RouteLegName,
   RouteStopper,
 } from './route-legs';
+// Supported reasoning-effort levels: owner setting, bundled exact-key table, else unknown
+// (add-reasoning-effort-mapping). Browser-safe.
+export {
+  BUNDLED_REASONING_EFFORTS,
+  REASONING_EFFORT_SCALE,
+  isReasoningEffortLevel,
+  reasoningEffortKey,
+  resolveReasoningEfforts,
+} from './reasoning-efforts';
+export type {
+  BundledReasoningEfforts,
+  ReasoningEffortLevel,
+  ReasoningEffortsSource,
+  ResolvedReasoningEfforts,
+} from './reasoning-efforts';

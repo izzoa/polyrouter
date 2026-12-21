@@ -21,6 +21,7 @@ import {
   type ProviderConfig,
   type RouteDecision,
   type RouteEntry,
+  retagReasoningEffort,
 } from '@polyrouter/data-plane';
 import {
   DOCUMENTED_1H_WRITE_RULE,
@@ -54,6 +55,11 @@ import { attemptDeadlineAt, turnDeadlineOf } from '../bridge/deadline-rule';
 import { attemptTurnOutcome, concludeTurn, type TurnEndEffects } from '../bridge/turn-end';
 import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/walk-rule';
 import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-builder';
+import {
+  effortFamilyOf,
+  effortLevelsFor,
+  resolveModelReasoningLevels,
+} from '../providers/reasoning-levels';
 import { observeBatch } from '../observability/observe-adapter';
 import {
   ProxyMetrics,
@@ -1068,6 +1074,30 @@ export class BatchService {
   }
 
   /**
+   * The items as THIS job's target will send them (add-reasoning-effort-mapping): each item's
+   * reasoning effort mapped for the target provider's wire family and the model's resolved levels,
+   * from the item's original request, so a bridged hop to another vendor maps on its own levels.
+   * Inline batches, bridge claims and bridge hops all reach their one `batch.submit` here. One
+   * outcome is counted per item that carried an effort (an item with none moves nothing); the
+   * caller's request objects are never mutated.
+   */
+  private itemsForTarget(
+    target: ResolvedTarget,
+    items: ParsedBatchSubmission['items'],
+  ): { customId: string; request: NormalizedRequest }[] {
+    const family = effortFamilyOf(target.provider.protocol);
+    const levels = effortLevelsFor(
+      family,
+      resolveModelReasoningLevels(target.model, target.provider),
+    );
+    return items.map((i) => {
+      const mapped = retagReasoningEffort(i.request, family, levels);
+      if (mapped.outcome !== undefined) this.metrics?.recordReasoningEffort(mapped.outcome);
+      return { customId: i.customId, request: mapped.ir };
+    });
+  }
+
+  /**
    * Steps (2) to (4) of the D6 order, after the row exists: the atomic check-and-reserve, the
    * upstream create, and the persisted id. Shared by `/v1/batches` and the bridge, so neither
    * can reserve, release or persist differently; every bridged difference is a branch on
@@ -1148,7 +1178,7 @@ export class BatchService {
     try {
       result = await batch.submit(
         {
-          items: job.items.map((i) => ({ customId: i.customId, request: i.request })),
+          items: this.itemsForTarget(target, job.items),
           model: model.externalModelId,
           jobId,
           // Configured `anthropic-beta` values ride a bridged 1-hour item's create and no other

@@ -5,6 +5,7 @@ import {
   BRIDGE_CACHE_POLICY_OUTCOMES,
   BRIDGE_CACHE_TOKEN_KINDS,
   ProxyMetrics,
+  REASONING_EFFORT_OUTCOMES,
 } from './proxy-metrics';
 
 describe('ProxyMetrics (#21)', () => {
@@ -669,6 +670,53 @@ describe('ProxyMetrics (#21)', () => {
         m.setBatchAdmissionUsed('p', 'tokens', 1);
         // @ts-expect-error nor does a refusal by one
         m.recordBatchAdmissionRefusal('p', 'tokens');
+      };
+      expect(never).toBeInstanceOf(Function);
+    });
+  });
+
+  // add-reasoning-effort-mapping: one series, one label from a closed list.
+  describe('the reasoning-effort series (add-reasoning-effort-mapping)', () => {
+    const NAME = 'polyrouter_reasoning_effort_total';
+    const seriesOf = async (m: ProxyMetrics): Promise<string[]> =>
+      (await m.metricsText()).split('\n').filter((l) => l.startsWith(`${NAME}{`));
+
+    it("closes the label set to the spec's five outcomes", () => {
+      expect([...REASONING_EFFORT_OUTCOMES]).toEqual([
+        'passed',
+        'mapped',
+        'clamped',
+        'dropped_unknown',
+        'dropped_unmappable',
+      ]);
+    });
+
+    it('counts each outcome under its own label value and carries no other label', async () => {
+      for (const outcome of REASONING_EFFORT_OUTCOMES) {
+        const m = new ProxyMetrics();
+        m.recordReasoningEffort(outcome);
+        const lines = await seriesOf(m);
+        expect(lines).toEqual([`${NAME}{outcome="${outcome}"} 1`]);
+        expect(lines[0]).toMatch(/^[a-z_]+\{outcome="[a-z_]+"\} 1$/);
+      }
+    });
+
+    it('adds up across attempts, and a registry that saw no effort exposes no sample', async () => {
+      const m = new ProxyMetrics();
+      expect(await seriesOf(m)).toEqual([]);
+      m.recordReasoningEffort('passed');
+      m.recordReasoningEffort('passed');
+      m.recordReasoningEffort('dropped_unknown');
+      expect(await seriesOf(m)).toEqual([
+        `${NAME}{outcome="passed"} 2`,
+        `${NAME}{outcome="dropped_unknown"} 1`,
+      ]);
+    });
+
+    it('cannot express an outcome outside the closed set (a compile-time fact)', () => {
+      const never = (m: ProxyMetrics): void => {
+        // @ts-expect-error an unknown outcome does not type-check
+        m.recordReasoningEffort('bogus');
       };
       expect(never).toBeInstanceOf(Function);
     });

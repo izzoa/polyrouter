@@ -9,6 +9,9 @@
 import { SsrfError } from '@polyrouter/shared/server';
 import {
   mergePartialUsage,
+  retagReasoningEffort,
+  type EffortFamily,
+  type EffortOutcome,
   type ProtocolAdapter,
   type NormalizedRequest,
   type NormalizedResponse,
@@ -553,6 +556,36 @@ export interface ChainAttempt {
    * own callback; a circuit-open or plan-cooldown skip never reaches the adapter, so invokes
    * none. Absent = the context is exactly what it was before. */
   readonly onPlanUsage?: (obs: PlanUsageObservation) => void;
+  /** THIS attempt's reasoning-effort mapping (add-reasoning-effort-mapping): the wire family of
+   * the member's provider and its model's resolved supported levels (`null` = unknown), set by the
+   * control plane from the provider and model rows. The walkers re-tag the request's effort for
+   * THIS member at the dispatch point, from the ORIGINAL request, so each leg of a chain maps on
+   * its own levels; `onOutcome` is told what happened once per dispatched attempt that carried an
+   * effort. Absent = the request goes through exactly as it was built (no mapping, no count). */
+  readonly effort?: {
+    readonly family: EffortFamily;
+    readonly levels: readonly string[] | null;
+    readonly onOutcome?: (outcome: EffortOutcome) => void;
+  };
+}
+
+/** The request one DISPATCHED attempt sends (add-reasoning-effort-mapping): the member's request
+ * with its effort mapped for its own wire family and levels. Pure apart from the outcome callback,
+ * which is exception-safe (a metrics fault never reaches a request). Called only after the member
+ * was admitted and its adapter built, so a circuit-open or plan-cooldown skip is neither mapped nor
+ * counted. */
+function dispatchRequest(request: NormalizedRequest, attempt: ChainAttempt): NormalizedRequest {
+  const effort = attempt.effort;
+  if (effort === undefined) return request;
+  const mapped = retagReasoningEffort(request, effort.family, effort.levels);
+  if (mapped.outcome !== undefined && effort.onOutcome !== undefined) {
+    try {
+      effort.onOutcome(mapped.outcome);
+    } catch {
+      // observability never throws into a request
+    }
+  }
+  return mapped.ir;
 }
 
 /** Whether a provider could have billed one chain attempt (zero-cost-unbilled-
@@ -884,7 +917,7 @@ export async function runBufferedChain(
             // A signal that fired during admission or build means the member was never
             // sent: the adapter's own entry check throws before any request leaves.
             snap.sent = !signal.aborted;
-            return await adapter.chat(req, {
+            return await adapter.chat(dispatchRequest(req, attempt), {
               signal,
               onBytes: admission.renewOnActivity,
               ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),
@@ -1171,7 +1204,7 @@ async function* buildThenStream(
   try {
     const adapter = await attempt.buildAdapter(admission);
     snap.sent = !signal.aborted;
-    yield* adapter.chatStream(request, {
+    yield* adapter.chatStream(dispatchRequest(request, attempt), {
       signal,
       onBytes,
       ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),

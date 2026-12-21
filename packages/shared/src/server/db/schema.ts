@@ -490,6 +490,13 @@ export const models = pgTable(
     // never pruned for it — history, tiers, and rules keep referencing it — and it is
     // never a routing input: display + guarded removal only.
     unlistedSince: timestamp('unlisted_since', { withTimezone: true }),
+    // The OWNER's statement of the reasoning-effort levels this model supports
+    // (add-reasoning-effort-mapping). Provenance is in the name, like `owner_*`/`listed_*`:
+    // it is never written by sync (the upsert's ON CONFLICT allow-list omits it) and
+    // survives a provider re-point. null = unset (resolution falls to the bundled table, then
+    // unknown); an EMPTY array means "this model takes no effort", a distinct state. Used only
+    // to map an effort ACROSS vendors; a same-family effort is never validated against it.
+    ownerReasoningEfforts: text('owner_reasoning_efforts').array(),
   },
   (t) => [
     uniqueIndex('model_provider_external_unique').on(t.providerId, t.externalModelId),

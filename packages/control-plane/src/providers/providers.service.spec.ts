@@ -186,6 +186,7 @@ function makePort(): FakePort {
         listedCapabilitiesCapturedAt: null,
         lastSyncedAt: values.lastSyncedAt ?? null,
         unlistedSince: null,
+        ownerReasoningEfforts: null,
       }),
   );
   const reconcileListing = jest.fn(
@@ -4332,5 +4333,180 @@ describe('ProvidersService — a subscription model carries the included price (
       );
       expect(update).not.toHaveBeenCalled();
     });
+  });
+});
+
+// add-reasoning-effort-mapping (provider-management): the owner states a model's supported
+// reasoning-effort levels through the same PATCH, on a model of ANY provider kind.
+describe('ProvidersService — owner reasoning-effort levels (add-reasoning-effort-mapping)', () => {
+  const provider = (over: Record<string, unknown> = {}) => ({
+    id: 'p-eff',
+    ownerUserId: 'u1',
+    orgId: null,
+    name: 'P',
+    kind: 'custom',
+    protocol: 'openai_compatible',
+    baseUrl: 'https://1.1.1.1/v1',
+    encryptedCredentials: null,
+    status: 'ok',
+    billingMode: 'per_token',
+    oauthPreset: null,
+    credentialExpiresAt: null,
+    credentialError: null,
+    createdAt: new Date(),
+    ...over,
+  });
+  const model = (id: string, over: Record<string, unknown> = {}) => ({
+    id: `m-${id}`,
+    providerId: 'p-eff',
+    externalModelId: id,
+    displayName: null,
+    isFree: false,
+    inputPricePer1m: null,
+    outputPricePer1m: null,
+    listedInputPricePer1m: null,
+    listedOutputPricePer1m: null,
+    listedIsFree: null,
+    listedPriceCapturedAt: null,
+    listedSupportsTools: null,
+    listedSupportsVision: null,
+    listedSupportsReasoning: null,
+    listedContextWindow: null,
+    listedCapabilitiesCapturedAt: null,
+    variant: null,
+    lastSyncedAt: null,
+    unlistedSince: null,
+    ownerReasoningEfforts: null,
+    ...over,
+  });
+  const setup = (kind: string, baseUrl: string, externalModelId = 'm1') => {
+    const p = provider({ kind, baseUrl });
+    const m = model(externalModelId);
+    const update = jest.fn((_pr: unknown, _id: string, patch: Record<string, unknown>) =>
+      Promise.resolve({ ...m, ...patch }),
+    );
+    const svc = mkProvidersService(
+      {
+        providers: { findById: () => Promise.resolve(p) },
+        models: { findById: () => Promise.resolve(m), update },
+        pricing: { priceAt: () => Promise.resolve(null) },
+      } as unknown as PersistencePort,
+      factory(),
+      runtime('selfhosted'),
+    );
+    return { svc, update };
+  };
+
+  it('sets the levels on an api_key model with no price field, reading source owner', async () => {
+    const { svc, update } = setup('api_key', 'https://api.anthropic.com/v1');
+    const out = await svc.updateModelPricing(principal, 'm-m1', {
+      reasoningEfforts: ['low', 'medium'],
+    });
+    expect(update).toHaveBeenCalledWith(principal, 'm-m1', {
+      ownerReasoningEfforts: ['low', 'medium'],
+    });
+    expect(out.reasoningEfforts).toEqual(['low', 'medium']);
+    expect(out.reasoningEffortsSource).toBe('owner');
+  });
+
+  it('sets the levels on a subscription model (no custom/local gate)', async () => {
+    const { svc } = setup('subscription', 'https://chatgpt.com/backend-api/codex', 'gpt-6-luna');
+    const out = await svc.updateModelPricing(principal, 'm-gpt-6-luna', {
+      reasoningEfforts: ['low'],
+    });
+    expect(out.reasoningEffortsSource).toBe('owner');
+  });
+
+  it('clearing with null returns the bundled levels, else none', async () => {
+    const bundled = setup('subscription', 'https://chatgpt.com/backend-api/codex', 'gpt-6-luna');
+    const a = await bundled.svc.updateModelPricing(principal, 'x', { reasoningEfforts: null });
+    expect(bundled.update).toHaveBeenCalledWith(principal, 'x', { ownerReasoningEfforts: null });
+    expect(a.reasoningEffortsSource).toBe('bundled');
+    expect(a.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+
+    const unknown = setup('custom', 'https://1.1.1.1/v1', 'mystery');
+    const b = await unknown.svc.updateModelPricing(principal, 'x', { reasoningEfforts: null });
+    expect(b).not.toHaveProperty('reasoningEfforts');
+    expect(b).not.toHaveProperty('reasoningEffortsSource');
+  });
+
+  it('an empty list is the owner saying the model takes no effort, distinct from unknown', async () => {
+    const { svc } = setup('custom', 'https://1.1.1.1/v1');
+    const out = await svc.updateModelPricing(principal, 'x', { reasoningEfforts: [] });
+    expect(out.reasoningEfforts).toEqual([]);
+    expect(out.reasoningEffortsSource).toBe('owner');
+  });
+
+  it('the pricing rules and the plan-model refusal are unchanged without reasoningEfforts', async () => {
+    const { svc, update } = setup('subscription', 'https://chatgpt.com/backend-api/codex');
+    const err = await svc
+      .updateModelPricing(principal, 'x', { inputPricePer1m: 1, outputPricePer1m: 2 })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UnprocessableEntityException);
+    const empty = await svc.updateModelPricing(principal, 'x', {}).catch((e: unknown) => e);
+    expect(empty).toBeInstanceOf(UnprocessableEntityException);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('a price body sent with reasoningEfforts still passes the custom/local gate and pairs', async () => {
+    const { svc, update } = setup('custom', 'https://1.1.1.1/v1');
+    await svc.updateModelPricing(principal, 'x', {
+      inputPricePer1m: 1,
+      outputPricePer1m: 2,
+      reasoningEfforts: ['high'],
+    });
+    expect(update).toHaveBeenCalledWith(principal, 'x', {
+      inputPricePer1m: 1,
+      outputPricePer1m: 2,
+      isFree: false,
+      ownerReasoningEfforts: ['high'],
+    });
+    const api = setup('api_key', 'https://api.openai.com/v1');
+    const err = await api.svc
+      .updateModelPricing(principal, 'x', {
+        inputPricePer1m: 1,
+        outputPricePer1m: 2,
+        reasoningEfforts: ['high'],
+      })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UnprocessableEntityException);
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it('a model absent for the caller is a 404 and writes nothing', async () => {
+    const update = jest.fn();
+    const svc = mkProvidersService(
+      {
+        providers: { findById: () => Promise.resolve(null) },
+        models: { findById: () => Promise.resolve(null), update },
+      } as unknown as PersistencePort,
+      factory(),
+      runtime('selfhosted'),
+    );
+    await expect(
+      svc.updateModelPricing(principal, 'other-tenants', { reasoningEfforts: ['low'] }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('lists the resolved levels with their source, and none for an unknown model', async () => {
+    const p = provider({ kind: 'subscription', baseUrl: 'https://chatgpt.com/backend-api/codex' });
+    const known = model('gpt-6-sol');
+    const owned = model('gpt-6-luna', { ownerReasoningEfforts: ['low'] });
+    const unknown = model('mystery');
+    const svc = mkProvidersService(
+      {
+        providers: { list: () => Promise.resolve([p]), findById: () => Promise.resolve(p) },
+        models: { listForPrincipal: () => Promise.resolve([known, owned, unknown]) },
+        pricing: { priceAtMany: () => Promise.resolve([]) },
+      } as unknown as PersistencePort,
+      factory(),
+      runtime('selfhosted'),
+    );
+    const out = await svc.listModels(principal, {});
+    const by = (id: string) => out.find((m) => m.externalModelId === id)!;
+    expect(by('gpt-6-sol')).toMatchObject({ reasoningEffortsSource: 'bundled' });
+    expect(by('gpt-6-luna')).toMatchObject({ reasoningEfforts: ['low'], reasoningEffortsSource: 'owner' });
+    expect(by('mystery')).not.toHaveProperty('reasoningEfforts');
   });
 });

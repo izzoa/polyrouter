@@ -1649,6 +1649,9 @@ export interface AppStore {
    * so the control reads the stored mode again. */
   setProviderBilling: (providerId: string, mode: ApiBillingMode) => Promise<void>;
   setModelPrice: (providerId: string, modelId: string, body: ModelPricingInput) => Promise<void>;
+  /** Set (a list of scale levels) or clear (`null`) the owner's reasoning-effort levels on a
+   * model of any provider kind (add-reasoning-effort-mapping). */
+  setModelEfforts: (providerId: string, modelId: string, levels: string[] | null) => Promise<void>;
   /** Remove a model the provider no longer lists (add-live-subscription-models), after
    * a confirmation that states how many tier entries and rules the removal affects.
    *
@@ -5148,6 +5151,17 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
           (list ?? []).map((m) => (m.id === modelId ? updated : m)),
         );
         say('Price updated');
+      } catch (e) {
+        sayFailure(err(e));
+      }
+    },
+    setModelEfforts: async (providerId, modelId, levels) => {
+      try {
+        const updated = await client.updateModelPricing(modelId, { reasoningEfforts: levels });
+        setState('models', providerId, (list) =>
+          (list ?? []).map((m) => (m.id === modelId ? updated : m)),
+        );
+        say('Reasoning levels updated');
       } catch (e) {
         sayFailure(err(e));
       }

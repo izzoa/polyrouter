@@ -407,6 +407,53 @@ describe('BatchService.submitOne', () => {
     expect(jobId).toBe(row.id);
   });
 
+  // add-reasoning-effort-mapping: the one `batch.submit` maps each item's effort for the target.
+  describe('reasoning effort mapping at the submit seam', () => {
+    const scrape = async (m: ProxyMetrics): Promise<string[]> =>
+      (await m.metricsText())
+        .split('\n')
+        .filter((l) => l.startsWith('polyrouter_reasoning_effort_total{'));
+
+    it('passes an OpenAI-sourced effort to an OpenAI-family target and counts it once', async () => {
+      const metrics = new ProxyMetrics();
+      const r = rig({ metrics });
+      const request = ir({ reasoning: { protocol: 'openai', effort: 'high' } });
+      await r.svc.submitOne(PRINCIPAL, AGENT, input({ request }));
+      expect(r.creates[0]!.input.items[0]!.request.reasoning).toEqual({
+        protocol: 'openai',
+        effort: 'high',
+      });
+      expect(await scrape(metrics)).toEqual([
+        'polyrouter_reasoning_effort_total{outcome="passed"} 1',
+      ]);
+    });
+
+    it('drops an Anthropic-sourced effort for an OpenAI-family target of unknown levels', async () => {
+      const metrics = new ProxyMetrics();
+      const r = rig({ metrics });
+      const request = ir({ outputConfig: { protocol: 'anthropic', value: { effort: 'high' } } });
+      const before = structuredClone(request);
+      await r.svc.submitOne(PRINCIPAL, AGENT, input({ request }));
+      const sent = r.creates[0]!.input.items[0]!.request;
+      expect(sent.outputConfig).toBeUndefined();
+      expect(sent.reasoning).toBeUndefined();
+      expect(request).toStrictEqual(before); // the caller's request is never mutated
+      expect(await scrape(metrics)).toEqual([
+        'polyrouter_reasoning_effort_total{outcome="dropped_unknown"} 1',
+      ]);
+    });
+
+    it('an item with no effort leaves the request and the series untouched', async () => {
+      const metrics = new ProxyMetrics();
+      const r = rig({ metrics });
+      await r.svc.submitOne(PRINCIPAL, AGENT, input());
+      const sent = r.creates[0]!.input.items[0]!.request;
+      expect(sent.reasoning).toBeUndefined();
+      expect(sent.outputConfig).toBeUndefined();
+      expect(await scrape(metrics)).toEqual([]);
+    });
+  });
+
   it('derives the item id from the job id the row carries, and stores it nowhere', async () => {
     const r = rig();
     const row = await r.svc.submitOne(PRINCIPAL, AGENT, input());

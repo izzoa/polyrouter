@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ResolvedReasoningEfforts } from '@polyrouter/shared';
 import {
   HttpException,
   Inject,
@@ -50,6 +51,7 @@ import {
   recordProviderHealth,
   type DisplayedHealth,
 } from './provider-health';
+import { resolveModelReasoningLevels } from './reasoning-levels';
 import {
   MAX_MODEL_ID_LEN,
   MAX_PARSED_MODELS,
@@ -323,6 +325,12 @@ export interface SafeModel {
    * when no batch price resolves from any source. Null is a state to report, never
    * a reason to substitute the synchronous price. */
   batchEffectivePrice: EffectivePrice | null;
+  /** The reasoning-effort levels this model supports, resolved owner setting then bundled table
+   * (add-reasoning-effort-mapping). ABSENT = unknown (never an empty list for unknown); an empty
+   * list with source `owner` is the owner saying the model takes no effort. Used only to map an
+   * effort across vendors. */
+  reasoningEfforts?: string[];
+  reasoningEffortsSource?: 'owner' | 'bundled';
   lastSyncedAt: Date | null;
   /** add-live-subscription-models: when the provider's listing FIRST stopped
    * offering this model, or null while it is offered. Display + guarded removal
@@ -661,6 +669,7 @@ function toSafeModel(
   batchCapable = false,
   batchEffectivePrice: EffectivePrice | null = null,
   capabilities: EffectiveCapabilities = { estimated: false },
+  reasoning: ResolvedReasoningEfforts | null = null,
 ): SafeModel {
   return {
     id: m.id,
@@ -704,6 +713,9 @@ function toSafeModel(
     // model's own included state (stop-pricing-subscriptions provider-management). A model priced
     // `model` (its own price wins), or `provider`-free, keeps what the batch resolution found.
     batchEffectivePrice: effectivePrice?.source === 'included' ? null : batchEffectivePrice,
+    ...(reasoning !== null
+      ? { reasoningEfforts: [...reasoning.levels], reasoningEffortsSource: reasoning.source }
+      : {}),
     lastSyncedAt: m.lastSyncedAt,
     unlistedSince: m.unlistedSince,
   };
@@ -1771,6 +1783,7 @@ export class ProvidersService {
         // costs no query of its own. The provider-listed claim joins as the last
         // tier once sync captures it (task 6.5).
         toEffectiveCapabilities(catalogRow, nativeRow, listedCapabilityClaim(r)),
+        resolveModelReasoningLevels(r, ctx.providerOf(r)),
       );
     });
     // The is_free filter applies to the EFFECTIVE price (resolve, then filter), so a
@@ -1823,31 +1836,45 @@ export class ProvidersService {
     if (!model) throw new NotFoundException();
     const provider = await this.db.providers.findById(principal, model.providerId);
     if (!provider) throw new NotFoundException();
-    if (provider.kind !== 'custom' && provider.kind !== 'local') {
-      // A subscription model has no per-token price at all (its traffic is included with the plan),
-      // so "comes from the catalog" would be wrong for it; every other known kind still does
-      // (stop-pricing-subscriptions provider-management).
-      throw new UnprocessableEntityException(
-        provider.kind === 'subscription'
-          ? 'prices can only be set for custom or local models; a subscription model has no per-token price, its traffic is included with the plan'
-          : 'prices can only be set for custom or local models; known-provider prices come from the catalog',
-      );
-    }
-    const hasInput = dto.inputPricePer1m !== undefined;
-    const hasOutput = dto.outputPricePer1m !== undefined;
+    // The reasoning-effort levels are the owner's statement about ANY model, so they never take the
+    // custom/local gate and may travel alone; the pricing rules below apply only when a price
+    // field is present (add-reasoning-effort-mapping). A body with no field at all falls to the
+    // pricing path, whose refusal is unchanged.
+    const hasPricingFields =
+      dto.inputPricePer1m !== undefined ||
+      dto.outputPricePer1m !== undefined ||
+      dto.isFree !== undefined;
+    const effortsOnly = dto.reasoningEfforts !== undefined && !hasPricingFields;
     let patch: ModelPatch;
-    if (dto.isFree === true && !hasInput && !hasOutput) {
-      patch = { inputPricePer1m: 0, outputPricePer1m: 0, isFree: true };
-    } else if (hasInput && hasOutput && dto.isFree === undefined) {
-      patch = {
-        inputPricePer1m: dto.inputPricePer1m,
-        outputPricePer1m: dto.outputPricePer1m,
-        isFree: false,
-      };
+    if (effortsOnly) {
+      patch = { ownerReasoningEfforts: dto.reasoningEfforts };
     } else {
-      throw new UnprocessableEntityException(
-        'provide exactly one of { isFree: true } or both { inputPricePer1m, outputPricePer1m }',
-      );
+      if (provider.kind !== 'custom' && provider.kind !== 'local') {
+        // A subscription model has no per-token price at all (its traffic is included with the plan),
+        // so "comes from the catalog" would be wrong for it; every other known kind still does
+        // (stop-pricing-subscriptions provider-management).
+        throw new UnprocessableEntityException(
+          provider.kind === 'subscription'
+            ? 'prices can only be set for custom or local models; a subscription model has no per-token price, its traffic is included with the plan'
+            : 'prices can only be set for custom or local models; known-provider prices come from the catalog',
+        );
+      }
+      const hasInput = dto.inputPricePer1m !== undefined;
+      const hasOutput = dto.outputPricePer1m !== undefined;
+      if (dto.isFree === true && !hasInput && !hasOutput) {
+        patch = { inputPricePer1m: 0, outputPricePer1m: 0, isFree: true };
+      } else if (hasInput && hasOutput && dto.isFree === undefined) {
+        patch = {
+          inputPricePer1m: dto.inputPricePer1m,
+          outputPricePer1m: dto.outputPricePer1m,
+          isFree: false,
+        };
+      } else {
+        throw new UnprocessableEntityException(
+          'provide exactly one of { isFree: true } or both { inputPricePer1m, outputPricePer1m }',
+        );
+      }
+      if (dto.reasoningEfforts !== undefined) patch.ownerReasoningEfforts = dto.reasoningEfforts;
     }
     const updated = await this.db.models.update(principal, id, patch);
     if (!updated) throw new NotFoundException();
@@ -1878,6 +1905,7 @@ export class ProvidersService {
       // response, so a `SafeModel` that described the model in the list and not
       // here would make a pricing edit look like a capability regression.
       toEffectiveCapabilities(catalogRow, nativeRow, listedCapabilityClaim(updated)),
+      resolveModelReasoningLevels(updated, provider),
     );
   }
 

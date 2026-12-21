@@ -97,6 +97,18 @@ export type BridgeCachePolicyOutcome = (typeof BRIDGE_CACHE_POLICY_OUTCOMES)[num
 export const BRIDGE_CACHE_TOKEN_KINDS = ['read', 'write_5m', 'write_1h', 'fresh'] as const;
 export type BridgeCacheTokenKind = (typeof BRIDGE_CACHE_TOKEN_KINDS)[number];
 
+/** What the reasoning-effort mapping did with one upstream attempt's effort
+ * (add-reasoning-effort-mapping): the ONLY label of `polyrouter_reasoning_effort_total`, a closed
+ * set so no model, provider, agent or effort value can ride it. */
+export const REASONING_EFFORT_OUTCOMES = [
+  'passed',
+  'mapped',
+  'clamped',
+  'dropped_unknown',
+  'dropped_unmappable',
+] as const;
+export type ReasoningEffortOutcome = (typeof REASONING_EFFORT_OUTCOMES)[number];
+
 /**
  * The proxy's Prometheus registry (#21, spec §3.2.6). One registry PER Nest app
  * (never prom-client's global default — Jest builds many apps per process, and a
@@ -316,6 +328,15 @@ export class ProxyMetrics {
     labelNames: ['outcome'] as const,
     registers: [this.registry],
   });
+  /** One per upstream attempt whose request carried a reasoning effort (add-reasoning-effort-mapping):
+   * what the mapping did with it. The only label is `outcome`, from a closed list; an attempt with
+   * no effort moves nothing. */
+  private readonly reasoningEffort = new Counter({
+    name: 'polyrouter_reasoning_effort_total',
+    help: 'Upstream attempts that carried a reasoning effort, by what the mapping did: passed, mapped, clamped, dropped_unknown, dropped_unmappable',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
   private readonly bridgeCacheTokens = new Counter({
     name: 'polyrouter_bridge_cache_tokens_total',
     help: 'Input tokens of landed bridged items by cache kind: read, write_5m, write_1h, fresh',
@@ -473,6 +494,11 @@ export class ProxyMetrics {
   /** One decision of the bridge cache policy (add-bridge-cache-policy D15). */
   recordBridgeCachePolicy(outcome: BridgeCachePolicyOutcome): void {
     this.safe(() => this.bridgeCachePolicy.inc({ outcome }));
+  }
+
+  /** One upstream attempt whose request carried a reasoning effort. */
+  recordReasoningEffort(outcome: ReasoningEffortOutcome): void {
+    this.safe(() => this.reasoningEffort.inc({ outcome }));
   }
 
   /** Tokens of one kind on a landed bridged item; nothing for an amount that is not a positive

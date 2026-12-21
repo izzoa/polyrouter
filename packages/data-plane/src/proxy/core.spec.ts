@@ -3286,3 +3286,221 @@ describe('the commit instant is read at the gate (record-commit-time D1)', () =>
     await collect(replay.frames);
   });
 });
+
+// add-reasoning-effort-mapping (protocol-translation, observability): each DISPATCHED attempt maps
+// the request's effort on its own wire family and levels, from the original request, and tells its
+// outcome once. A skipped member is neither mapped nor counted.
+describe('the reasoning effort is mapped per dispatched attempt (add-reasoning-effort-mapping)', () => {
+  const client = getAdapter('openai');
+  const effortReq = (value: string): NormalizedRequest => ({
+    model: 'x',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    params: {},
+    reasoning: { protocol: 'openai', effort: value },
+  });
+  const ok = (): NormalizedResponse => ({
+    id: 'r',
+    model: 'm',
+    content: [{ type: 'text', text: 'ok' }],
+    stopReason: 'stop',
+  });
+
+  /** One member that records the request it is handed (buffered and streamed) and reports
+   * outcomes to a shared list. `fail` makes its call reject so the walk moves on. */
+  const make = (
+    providerId: string,
+    effort: ChainAttempt['effort'] | undefined,
+    seen: NormalizedRequest[],
+    fail = false,
+    extra: Partial<ChainAttempt> = {},
+  ): ChainAttempt => ({
+    providerId,
+    externalModelId: `${providerId}-model`,
+    buildAdapter: () =>
+      Promise.resolve({
+        protocol: 'openai_compatible',
+        chat: (req: NormalizedRequest) => {
+          seen.push(req);
+          return fail
+            ? Promise.reject(new ProviderError('rate_limit', 'slow'))
+            : Promise.resolve(ok());
+        },
+        chatStream: async function* (req: NormalizedRequest) {
+          seen.push(req);
+          if (fail) throw new ProviderError('rate_limit', 'slow');
+          yield START;
+          yield TEXT;
+          yield STOP;
+          yield END;
+        },
+        listModels: () => Promise.resolve([]),
+        testConnection: () => Promise.resolve({ ok: true, models: 0 }),
+      } as unknown as ProviderAdapter),
+    ...(effort !== undefined ? { effort } : {}),
+    ...extra,
+  });
+
+  const walkBuffered = (
+    breaker: CircuitBreaker,
+    attempts: ChainAttempt[],
+    req: NormalizedRequest,
+  ) =>
+    runBufferedChain(breaker, attempts, client, req, { created: 1 }, new AbortController().signal);
+  const walkStream = async (
+    breaker: CircuitBreaker,
+    attempts: ChainAttempt[],
+    req: NormalizedRequest,
+  ) => {
+    const r = await openStreamChain(breaker, attempts, client, req, OPTS);
+    if (r.kind === 'stream') await collect(r.frames);
+    return r;
+  };
+  const newBreaker = (): CircuitBreaker => new CircuitBreaker(new InMemoryBreakerStore());
+
+  for (const [label, walk] of [
+    ['buffered', walkBuffered],
+    ['streamed', walkStream],
+  ] as const) {
+    describe(label, () => {
+      it('maps each leg of a mixed-vendor chain on its own levels, from the original request', async () => {
+        const seenA: NormalizedRequest[] = [];
+        const seenB: NormalizedRequest[] = [];
+        const outcomes: string[] = [];
+        const onOutcome = (o: string): void => void outcomes.push(o);
+        const original = effortReq('max');
+        const snapshot = JSON.stringify(original);
+        await walk(
+          newBreaker(),
+          [
+            make(
+              'chat',
+              { family: 'openai', levels: ['low', 'medium', 'high'], onOutcome },
+              seenA,
+              true,
+            ),
+            make(
+              'claude',
+              { family: 'anthropic', levels: ['low', 'medium', 'high'], onOutcome },
+              seenB,
+            ),
+          ],
+          original,
+        );
+        // The first leg is the same family: the effort passes as sent, even though `max` is not
+        // among its listed levels.
+        expect(seenA[0]!.reasoning).toEqual({ protocol: 'openai', effort: 'max' });
+        // The second is another vendor: clamped to its own highest level, re-tagged for it, and
+        // the stale OpenAI-tagged control is gone.
+        expect(seenB[0]!.outputConfig).toEqual({
+          protocol: 'anthropic',
+          value: { effort: 'high' },
+        });
+        expect(seenB[0]!.reasoning).toBeUndefined();
+        expect(outcomes).toEqual(['passed', 'clamped']);
+        // The caller's request is never mutated by a leg.
+        expect(JSON.stringify(original)).toBe(snapshot);
+      });
+
+      it('drops across vendors when the levels are unknown, and counts it', async () => {
+        const seen: NormalizedRequest[] = [];
+        const outcomes: string[] = [];
+        await walk(
+          newBreaker(),
+          [
+            make(
+              'claude',
+              { family: 'anthropic', levels: null, onOutcome: (o) => void outcomes.push(o) },
+              seen,
+            ),
+          ],
+          effortReq('high'),
+        );
+        expect(seen[0]!.reasoning).toBeUndefined();
+        expect(seen[0]!.outputConfig).toBeUndefined();
+        expect(outcomes).toEqual(['dropped_unknown']);
+      });
+
+      it('leaves a request with no effort untouched and counts nothing', async () => {
+        const seen: NormalizedRequest[] = [];
+        const outcomes: string[] = [];
+        const req: NormalizedRequest = {
+          model: 'x',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          params: {},
+        };
+        await walk(
+          newBreaker(),
+          [
+            make(
+              'claude',
+              { family: 'anthropic', levels: ['low'], onOutcome: (o) => void outcomes.push(o) },
+              seen,
+            ),
+          ],
+          req,
+        );
+        expect(seen[0]!.reasoning).toBeUndefined();
+        expect(seen[0]!.outputConfig).toBeUndefined();
+        expect(outcomes).toEqual([]);
+      });
+
+      it('a member without the field gets exactly the request it got before', async () => {
+        const seen: NormalizedRequest[] = [];
+        await walk(newBreaker(), [make('plain', undefined, seen)], effortReq('high'));
+        expect(seen[0]!.reasoning).toEqual({ protocol: 'openai', effort: 'high' });
+      });
+
+      it('a throwing outcome callback never reaches the request', async () => {
+        const seen: NormalizedRequest[] = [];
+        const r = await walk(
+          newBreaker(),
+          [
+            make(
+              'chat',
+              {
+                family: 'openai',
+                levels: null,
+                onOutcome: () => {
+                  throw new Error('metrics down');
+                },
+              },
+              seen,
+            ),
+          ],
+          effortReq('high'),
+        );
+        expect(seen).toHaveLength(1);
+        expect(JSON.stringify(r)).not.toContain('metrics down');
+      });
+
+      it('a plan-cooldown skip is neither mapped nor counted', async () => {
+        const store = new InMemoryPlanCooldownStore();
+        await store.record('paused', { kind: 'quota_exhausted', default: 15 * 60_000 });
+        const breaker = new CircuitBreaker(new InMemoryBreakerStore(), { planCooldowns: store });
+        const skippedSeen: NormalizedRequest[] = [];
+        const servedSeen: NormalizedRequest[] = [];
+        const outcomes: string[] = [];
+        const onOutcome = (o: string): void => void outcomes.push(o);
+        await walk(
+          breaker,
+          [
+            make(
+              'paused',
+              { family: 'anthropic', levels: ['low'], onOutcome },
+              skippedSeen,
+              false,
+              {
+                planCooldown: true,
+              },
+            ),
+            make('chat', { family: 'openai', levels: null, onOutcome }, servedSeen),
+          ],
+          effortReq('high'),
+        );
+        expect(skippedSeen).toEqual([]);
+        expect(servedSeen).toHaveLength(1);
+        expect(outcomes).toEqual(['passed']); // once, for the dispatched member only
+      });
+    });
+  }
+});

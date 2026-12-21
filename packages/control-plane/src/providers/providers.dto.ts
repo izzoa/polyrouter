@@ -1,5 +1,7 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayUnique,
+  IsArray,
   IsBoolean,
   IsIn,
   IsInt,
@@ -13,6 +15,7 @@ import {
   MinLength,
   ValidateIf,
 } from 'class-validator';
+import { REASONING_EFFORT_SCALE } from '@polyrouter/shared';
 import { BILLING_MODES, type BillingMode } from '@polyrouter/shared/server';
 
 export const PROVIDER_KINDS = ['api_key', 'subscription', 'custom', 'local'] as const;
@@ -238,4 +241,14 @@ export class UpdateModelPricingDto {
   @IsOptional()
   @IsBoolean()
   isFree?: boolean;
+
+  /** The owner's statement of the reasoning-effort levels this model supports
+   * (add-reasoning-effort-mapping): distinct levels from the neutral scale, or `null` to clear
+   * (back to the bundled table, else unknown). An empty list means "takes no effort". Applies
+   * to a model of ANY provider kind and may be sent alone, without any price field. */
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(REASONING_EFFORT_SCALE as readonly string[], { each: true })
+  reasoningEfforts?: string[] | null;
 }

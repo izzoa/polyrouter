@@ -4,6 +4,7 @@ import {
   createSignal,
   createUniqueId,
   For,
+  on,
   onCleanup,
   onMount,
   Show,
@@ -13,7 +14,7 @@ import { fmtUntil, fmtUsd } from '../data/format';
 import { MAX_USAGE_TICK_MS, nextTickAt, planUsageView } from '../data/planUsage';
 import { unlistedText } from '../data/unlisted';
 import { FROM_DIALOG, isPriceEditableKind, providerKindLabel } from '../state/appState';
-import { isNonRoutableVariant } from '@polyrouter/shared';
+import { isNonRoutableVariant, REASONING_EFFORT_SCALE } from '@polyrouter/shared';
 import { useApp } from '../state/context';
 import type { Model, Provider } from '../types';
 import { activePause, providerHealthView, type HealthTone } from '../data/providerHealth';
@@ -259,6 +260,130 @@ function ModelPriceEditor(props: {
       >
         <StackedLabel alt={saving.busy()} rest="Save price" altLabel="Saving…" />
       </button>
+    </div>
+  );
+}
+
+/** The collapsed caption: the resolved reasoning-effort levels and where they came from. ABSENT
+ * levels read "unknown", never an empty list; an owner's empty list reads "takes no effort", a
+ * different statement (add-reasoning-effort-mapping). */
+function effortLine(m: Model): string {
+  const levels = m.reasoningEfforts;
+  if (levels === undefined) return 'Reasoning levels: unknown';
+  const source = m.reasoningEffortsSource === 'owner' ? 'you set this' : 'bundled';
+  const what = levels.length === 0 ? 'takes no effort' : levels.join(', ');
+  return `Reasoning levels: ${what} · ${source}`;
+}
+
+/** A model's supported reasoning-effort levels (add-reasoning-effort-mapping task 3.7), on every
+ * model row whatever the provider's kind. One caption line, with an Edit button that opens the
+ * editor: a toggle chip per level of the neutral scale (plain `aria-pressed` buttons, the
+ * Users-page pattern), Save levels, and, once the owner has set levels, a way back to the bundled
+ * value. Only scale levels are selectable; a bundled vendor word off the scale is shown in the
+ * line but never written back. */
+function ModelEffortLevels(props: {
+  model: Model;
+  /** `null` clears the owner's setting; a list (possibly empty) sets it. */
+  onSetLevels: (levels: string[] | null) => Promise<void>;
+}) {
+  const [open, setOpen] = createSignal(false);
+  const saving = createBusy();
+  const clearing = createBusy();
+  const onScale = (levels: readonly string[] | undefined): string[] =>
+    REASONING_EFFORT_SCALE.filter((l) => (levels ?? []).includes(l));
+  const [picked, setPicked] = createSignal<string[]>(onScale(props.model.reasoningEfforts));
+  // A saved row is replaced from the server's response and remounts with its editor closed; a
+  // failed save leaves it open with the owner's pick. Keep the chips in step with the model when
+  // the same row is updated in place.
+  createEffect(
+    on(
+      () => props.model.reasoningEfforts,
+      (levels) => {
+        setPicked(onScale(levels));
+      },
+      { defer: true },
+    ),
+  );
+  const toggle = (level: string): void => {
+    setPicked((cur) =>
+      cur.includes(level) ? cur.filter((l) => l !== level) : onScale([...cur, level]),
+    );
+  };
+  const name = (): string => props.model.displayName ?? props.model.externalModelId;
+  const working = (): boolean => saving.busy() || clearing.busy();
+
+  return (
+    <div style="display:flex;flex-direction:column;gap:4px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span
+          class="t-caption"
+          style="color:var(--text3);min-width:0"
+          data-effort-line={props.model.externalModelId}
+        >
+          {effortLine(props.model)}
+        </span>
+        <button
+          type="button"
+          class="btn-ghost"
+          style="flex:none"
+          aria-expanded={open()}
+          aria-label={`${open() ? 'Close' : 'Edit'} reasoning levels for ${name()}`}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open() ? 'Close' : 'Edit'}
+        </button>
+      </div>
+      <Show when={open()}>
+        <div
+          style="display:flex;flex-direction:column;gap:8px"
+          data-effort-editor={props.model.externalModelId}
+        >
+          <div class="t-caption" style="color:var(--text3)">
+            Choose the levels this model accepts. Choose none if it takes no effort. If the levels
+            are unknown, a client's effort passes only to a model of the same vendor family.
+          </div>
+          <div
+            role="group"
+            aria-label={`Reasoning levels for ${name()}`}
+            style="display:flex;flex-wrap:wrap;gap:4px"
+          >
+            <For each={REASONING_EFFORT_SCALE}>
+              {(level) => (
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  aria-pressed={picked().includes(level)}
+                  onClick={() => toggle(level)}
+                >
+                  {level}
+                </button>
+              )}
+            </For>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+            <button
+              type="button"
+              class="btn-ghost"
+              disabled={working()}
+              aria-busy={saving.busy() ? true : undefined}
+              onClick={() => void saving.run(() => props.onSetLevels(picked()))}
+            >
+              <StackedLabel alt={saving.busy()} rest="Save levels" altLabel="Saving…" />
+            </button>
+            <Show when={props.model.reasoningEffortsSource === 'owner'}>
+              <button
+                type="button"
+                class="btn-ghost"
+                disabled={working()}
+                aria-busy={clearing.busy() ? true : undefined}
+                onClick={() => void clearing.run(() => props.onSetLevels(null))}
+              >
+                <StackedLabel alt={clearing.busy()} rest="Use bundled value" altLabel="Saving…" />
+              </button>
+            </Show>
+          </div>
+        </div>
+      </Show>
     </div>
   );
 }
@@ -835,6 +960,10 @@ function ProviderCard(props: { p: Provider }) {
                   >
                     {priceProvenance(m)}
                   </div>
+                  <ModelEffortLevels
+                    model={m}
+                    onSetLevels={(levels) => app.setModelEfforts(props.p.id, m.id, levels)}
+                  />
                   <Show when={editable()}>
                     <ModelPriceEditor
                       model={m}

@@ -36,6 +36,9 @@ export { minCacheableTokens } from './cache-minimums';
 export { canonRequest, canonResponse } from './canon';
 export { sseFrames, formatSseData, formatSseEvent, fromChunks, collect } from './stream';
 export { mergePartialUsage } from './usage';
+// Reasoning-effort mapping across wire families (add-reasoning-effort-mapping).
+export { retagReasoningEffort, EFFORT_SCALE } from './effort';
+export type { EffortFamily, EffortLevel, EffortOutcome, EffortRetag } from './effort';
 
 /** The default (nominal, no-quirk) adapter for a protocol. */
 export function getAdapter(protocol: Protocol): ProtocolAdapter {

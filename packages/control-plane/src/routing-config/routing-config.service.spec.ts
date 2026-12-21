@@ -66,6 +66,7 @@ function model(id: string, variant: string | null = null, externalModelId?: stri
     variant,
     lastSyncedAt: null,
     unlistedSince: null,
+    ownerReasoningEfforts: null,
   };
 }
 

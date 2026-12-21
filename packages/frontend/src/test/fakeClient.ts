@@ -46,6 +46,7 @@ import type {
   CreateTierInput,
   LoginConfig,
   ModelDto,
+  ModelEffortsInput,
   ModelPricingInput,
   ModelStackMetric,
   ModelStackView,
@@ -1854,11 +1855,24 @@ export class FakeApiClient implements ApiClient {
     return Promise.reject(new ApiError(404, 'not_found', 'not found'));
   }
 
-  updateModelPricing(id: string, body: ModelPricingInput): Promise<ModelDto> {
+  updateModelPricing(id: string, body: ModelPricingInput | ModelEffortsInput): Promise<ModelDto> {
     this.record('updateModelPricing', id, body);
     for (const [pid, list] of Object.entries(this.models)) {
       const model = list.find((m) => m.id === id);
       if (model) {
+        if ('reasoningEfforts' in body) {
+          // The efforts-only body: a list is the owner's setting; null drops the owner's setting
+          // (the fake carries no bundled table, so the model returns to unknown).
+          const next: ModelDto = { ...model };
+          delete next.reasoningEfforts;
+          delete next.reasoningEffortsSource;
+          if (body.reasoningEfforts !== null) {
+            next.reasoningEfforts = [...body.reasoningEfforts];
+            next.reasoningEffortsSource = 'owner';
+          }
+          this.models[pid] = list.map((m) => (m.id === id ? next : m));
+          return Promise.resolve(next);
+        }
         const updated: ModelDto =
           'isFree' in body
             ? {

@@ -473,11 +473,24 @@ export interface ModelDto {
    * this model (ISO), or null while it is offered. Display + guarded removal only —
    * routing still dispatches it. */
   unlistedSince: string | null;
+  /** The reasoning-effort levels this model takes (add-reasoning-effort-mapping), resolved
+   * server-side: the owner's setting, else the bundled table. ABSENT (with the source) means
+   * UNKNOWN, never an empty list; `[]` with source `owner` means the owner said "this model
+   * takes no effort". A bundled set may carry a vendor word off the neutral scale. */
+  reasoningEfforts?: string[];
+  reasoningEffortsSource?: 'owner' | 'bundled';
 }
 
 /** Exactly one of these two shapes (enforced server-side, request-shape 422). */
 export type ModelPricingInput =
   { isFree: true } | { inputPricePer1m: number; outputPricePer1m: number };
+
+/** The efforts-only body of `PATCH /api/models/:id` (any provider kind): distinct levels from the
+ * neutral scale, or `null` to clear the owner's setting (back to the bundled value, else unknown).
+ * Sent alone, never beside a price field. */
+export interface ModelEffortsInput {
+  reasoningEfforts: string[] | null;
+}
 
 /** Sanitized provider action result — HTTP 200 even on failure; branch on `ok`. */
 export interface ActionResult {
@@ -1487,7 +1500,7 @@ export interface ApiClient {
   testProvider(id: string): Promise<ActionResult>;
   syncModels(id: string): Promise<ActionResult>;
   listModels(providerId?: string): Promise<ModelDto[]>;
-  updateModelPricing(id: string, body: ModelPricingInput): Promise<ModelDto>;
+  updateModelPricing(id: string, body: ModelPricingInput | ModelEffortsInput): Promise<ModelDto>;
   /** Remove a model the provider no longer lists (204); 409 while it is still listed. */
   removeModel(id: string): Promise<void>;
   listTiers(): Promise<TierDto[]>;

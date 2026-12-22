@@ -120,8 +120,8 @@ The neutral scale is `none < minimal < low < medium < high < xhigh < max`.
   known. A level the model lacks is clamped to the highest supported one below it, else the
   lowest one above it. A value off the scale, and a `none` the model cannot express, are
   dropped. If the levels are **unknown**, the effort is dropped.
-- **Anthropic targets** currently read as unknown levels, so an effort from an OpenAI client is
-  dropped there. An Anthropic client's effort to an Anthropic model passes unchanged.
+- **Anthropic targets** receive a mapped effort as `output_config.effort`. polyrouter has not
+  tested this against the live Anthropic API; it follows Anthropic's documentation.
 - **`thinking` is never mapped** to or from an effort.
 
 **A model's levels** come from your own setting first (Providers page, the model row's

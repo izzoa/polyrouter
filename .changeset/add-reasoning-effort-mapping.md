@@ -12,7 +12,9 @@ A client's reasoning effort now follows the request to the provider that serves 
   become the lowest level (`low` when the model's levels are unknown), `ultra` and `persistent`
   the highest.
 - Across vendors the effort is mapped or clamped when the target model's levels are known, else
-  dropped as before. An Anthropic target is not mapped to yet.
+  dropped as before. An Anthropic target
+  receives `output_config.effort`; this follows Anthropic's documentation and has not been tested
+  against the live API.
 - An OpenRouter-style `reasoning: { effort }` on OpenAI Chat input is now read. A `null`, empty or
   object `reasoning_effort` is no longer forwarded.
 - Levels come from your own setting (Providers page, or `PATCH /api/models/:id` with

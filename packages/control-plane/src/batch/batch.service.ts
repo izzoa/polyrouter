@@ -58,7 +58,6 @@ import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-
 import {
   effortFamilyOf,
   effortFitsSameFamily,
-  effortLevelsFor,
   resolveModelReasoningLevels,
 } from '../providers/reasoning-levels';
 import { observeBatch } from '../observability/observe-adapter';
@@ -1087,10 +1086,7 @@ export class BatchService {
     items: ParsedBatchSubmission['items'],
   ): { customId: string; request: NormalizedRequest }[] {
     const family = effortFamilyOf(target.provider.protocol);
-    const levels = effortLevelsFor(
-      family,
-      resolveModelReasoningLevels(target.model, target.provider),
-    );
+    const levels = resolveModelReasoningLevels(target.model, target.provider)?.levels ?? null;
     return items.map((i) => {
       const mapped = retagReasoningEffort(i.request, family, levels, {
         fitSameFamily: effortFitsSameFamily(target.provider.protocol),

@@ -39,25 +39,6 @@ export function effortFamilyOf(protocol: string): EffortFamily {
 }
 
 /**
- * Whether an effort may be mapped INTO an Anthropic target. The Anthropic `output_config.effort`
- * wire is documented but has not been probed live (task 1.8, R6, needs the owner's key); until it
- * is recorded or waived, an Anthropic target's levels read as unknown, so a cross-vendor effort is
- * dropped there exactly as it is today, and an Anthropic-sourced effort still passes as sent.
- * Flipping this is task 4.4.
- */
-export const ANTHROPIC_EFFORT_TARGET_VERIFIED = false;
-
-/** The levels the walker maps an effort onto for one member: the resolved set, withheld
- * (unknown) for an Anthropic target until {@link ANTHROPIC_EFFORT_TARGET_VERIFIED}. */
-export function effortLevelsFor(
-  family: EffortFamily,
-  resolved: ResolvedReasoningEfforts | null,
-): readonly string[] | null {
-  if (family === 'anthropic' && !ANTHROPIC_EFFORT_TARGET_VERIFIED) return null;
-  return resolved === null ? null : resolved.levels;
-}
-
-/**
  * Whether a provider's backend rejects effort values its model lacks, so that even a same-family
  * effort must be fitted to the closest accepted one. Only the ChatGPT backend (the sole
  * `openai_responses` provider): probed 2026-12-21, see `scripts/verify-chatgpt-oauth.md`.

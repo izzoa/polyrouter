@@ -1,8 +1,6 @@
 import {
-  ANTHROPIC_EFFORT_TARGET_VERIFIED,
   effortFamilyOf,
   effortFitsSameFamily,
-  effortLevelsFor,
   resolveModelReasoningLevels,
 } from './reasoning-levels';
 
@@ -55,20 +53,6 @@ describe('effortFamilyOf', () => {
     expect(effortFamilyOf('openai_compatible')).toBe('openai');
     expect(effortFamilyOf('openai_responses')).toBe('openai');
     expect(effortFamilyOf('anthropic_compatible')).toBe('anthropic');
-  });
-});
-
-describe('effortLevelsFor', () => {
-  const resolved = { levels: ['low', 'high'], source: 'owner' as const };
-
-  it('is the resolved set for an OpenAI-family target', () => {
-    expect(effortLevelsFor('openai', resolved)).toEqual(['low', 'high']);
-    expect(effortLevelsFor('openai', null)).toBeNull();
-  });
-
-  it('withholds the levels of an Anthropic target until R6 is recorded', () => {
-    expect(ANTHROPIC_EFFORT_TARGET_VERIFIED).toBe(false);
-    expect(effortLevelsFor('anthropic', resolved)).toBeNull();
   });
 });
 

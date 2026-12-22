@@ -123,7 +123,6 @@ import { ProxyMetrics } from '../observability/proxy-metrics';
 import {
   effortFamilyOf,
   effortFitsSameFamily,
-  effortLevelsFor,
   resolveModelReasoningLevels,
 } from '../providers/reasoning-levels';
 import { observeAdapter } from '../observability/observe-adapter';
@@ -2068,10 +2067,7 @@ export class ProxyService {
         // The walker maps the request's effort per dispatched attempt and reports each outcome.
         effort: {
           family: effortFamilyOf(provider.protocol),
-          levels: effortLevelsFor(
-            effortFamilyOf(provider.protocol),
-            resolveModelReasoningLevels(model, provider),
-          ),
+          levels: resolveModelReasoningLevels(model, provider)?.levels ?? null,
           fitSameFamily: effortFitsSameFamily(provider.protocol),
           onOutcome: (outcome) => this.metrics.recordReasoningEffort(outcome),
         },

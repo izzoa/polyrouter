@@ -1,5 +1,6 @@
 import { createAnthropicProviderAdapter } from './anthropic-adapter';
 import type { NormalizedRequest } from '../proxy/translate';
+import { retagReasoningEffort } from '../proxy/translate/effort';
 import {
   recordingClient,
   jsonResponse,
@@ -217,5 +218,35 @@ describe('Anthropic provider adapter — a refused reasoning effort', () => {
     expect(calls).toHaveLength(1);
     const body = JSON.parse(calls[0]!.init.body as string) as Record<string, unknown>;
     expect(body['output_config']).toEqual({ effort: 'x' });
+  });
+});
+
+describe('Anthropic provider adapter — a mapped reasoning effort', () => {
+  const send = async (ir: NormalizedRequest) => {
+    const { client, calls } = recordingClient(() => jsonResponse(ANT_RESPONSE));
+    await createAnthropicProviderAdapter(config, { httpClient: client }).chat(ir);
+    const call = calls[0]!;
+    return { headers: call.init.headers, raw: call.init.body as string };
+  };
+
+  it('sends output_config.effort with no thinking, under unchanged headers', async () => {
+    const plain = await send(request);
+    const mapped = await send(
+      retagReasoningEffort(
+        { ...request, reasoning: { protocol: 'openai', effort: 'high' } },
+        'anthropic',
+        ['low', 'high'],
+      ).ir,
+    );
+    const body = JSON.parse(mapped.raw) as Record<string, unknown>;
+    expect(body['output_config']).toEqual({ effort: 'high' });
+    expect(body).not.toHaveProperty('thinking');
+    expect(mapped.headers).toEqual(plain.headers);
+  });
+
+  it('is byte-identical for a request with no effort', async () => {
+    const plain = await send(request);
+    const retagged = await send(retagReasoningEffort(request, 'anthropic', ['low', 'high']).ir);
+    expect(retagged.raw).toBe(plain.raw);
   });
 });

@@ -83,12 +83,20 @@ a protocol that lacks them** (see `request-fidelity.spec.ts`):
   the marker exactly as a synchronous request does.
 - `response_format` (OpenAI structured output) — carried OpenAI→OpenAI;
   **dropped** crossing to Anthropic.
-- reasoning controls — OpenAI `reasoning_effort` and Anthropic `thinking` are
-  tagged with their source protocol in the IR and emitted **only** back to that
-  protocol; each is **dropped** crossing to the other (no semantic map).
-- `output_config` (Anthropic effort / format) — source-tagged opaque
-  passthrough carried Anthropic→Anthropic; **dropped** crossing to OpenAI (no
-  semantic map; the translator never interprets the payload).
+- reasoning effort — OpenAI `reasoning_effort` (or an OpenRouter-style
+  `reasoning.effort` on Chat input) and Anthropic `output_config.effort`. A
+  serializer emits only the control tagged for its own family; the retag step
+  (`translate/effort.ts`), applied per upstream attempt, is what crosses families.
+  It uses the neutral scale `none < minimal < low < medium < high < xhigh < max`.
+  Same family: passed as sent (the ChatGPT backend excepted, where the value is
+  fitted to the closest one the model accepts). Across families: **mapped or
+  clamped** when the target model's levels are known, else **dropped**; a `none`
+  the model cannot express is dropped, never raised. The Chat
+  and Responses wires both carry the OpenAI effort.
+- Anthropic `thinking` — source-tagged, emitted only back to Anthropic;
+  **dropped** crossing to OpenAI (never mapped to or from an effort).
+- `output_config` other than `effort` (for example `format`) — source-tagged
+  opaque passthrough carried Anthropic→Anthropic; **dropped** crossing to OpenAI.
 - `temperature` — **clamped to `[0, 1]`** when serializing to Anthropic (OpenAI
   ranges 0–2), a documented lossy mapping so a legal OpenAI request doesn't 400.
 

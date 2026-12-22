@@ -97,6 +97,17 @@ verification too. An agent is created with its harness and it cannot be changed 
 agent made under another harness keeps it, and the Agents page's recipes list still includes the
 Claude Code recipe.
 
+### Reasoning effort
+
+Set the effort the way your agent already does: `reasoning_effort` (OpenAI Chat), an
+OpenRouter-style `reasoning: { effort }`, or `output_config.effort` (Anthropic). polyrouter
+passes it as sent to a provider of the same vendor family. To the other family it goes only when
+the target model's levels are known, and is dropped otherwise; `thinking` is not translated. A
+higher effort uses more tokens, and on a ChatGPT subscription more of the plan's quota. On a
+ChatGPT model, a value it does not accept becomes the closest one it does, so `none` or
+`minimal` can turn into `low`. See [Reasoning effort](./routing.md#reasoning-effort) for the
+rules across vendors.
+
 ### Unattended agents on the batch bridge
 
 An agent that can wait minutes to hours for an answer can be served by a provider's discounted

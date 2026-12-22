@@ -203,3 +203,19 @@ describe('Anthropic provider adapter', () => {
     expect(body.max_completion_tokens).toBeUndefined();
   });
 });
+
+// add-reasoning-effort-mapping: a refused effort is one ordinary 400, never retried without it.
+describe('Anthropic provider adapter — a refused reasoning effort', () => {
+  it('makes one call and surfaces a bad_request', async () => {
+    const { client, calls } = recordingClient(() =>
+      errorResponse(400, '{"type":"error","error":{"type":"invalid_request_error"}}'),
+    );
+    const adapter = createAnthropicProviderAdapter(config, { httpClient: client });
+    await expect(
+      adapter.chat({ ...request, outputConfig: { protocol: 'anthropic', value: { effort: 'x' } } }),
+    ).rejects.toMatchObject({ kind: 'bad_request' });
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(calls[0]!.init.body as string) as Record<string, unknown>;
+    expect(body['output_config']).toEqual({ effort: 'x' });
+  });
+});

@@ -1,6 +1,7 @@
 import {
   ANTHROPIC_EFFORT_TARGET_VERIFIED,
   effortFamilyOf,
+  effortFitsSameFamily,
   effortLevelsFor,
   resolveModelReasoningLevels,
 } from './reasoning-levels';
@@ -68,5 +69,13 @@ describe('effortLevelsFor', () => {
   it('withholds the levels of an Anthropic target until R6 is recorded', () => {
     expect(ANTHROPIC_EFFORT_TARGET_VERIFIED).toBe(false);
     expect(effortLevelsFor('anthropic', resolved)).toBeNull();
+  });
+});
+
+describe('effortFitsSameFamily', () => {
+  it('is only the ChatGPT Responses backend', () => {
+    expect(effortFitsSameFamily('openai_responses')).toBe(true);
+    expect(effortFitsSameFamily('openai_compatible')).toBe(false);
+    expect(effortFitsSameFamily('anthropic_compatible')).toBe(false);
   });
 });

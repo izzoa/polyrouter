@@ -565,6 +565,8 @@ export interface ChainAttempt {
   readonly effort?: {
     readonly family: EffortFamily;
     readonly levels: readonly string[] | null;
+    /** This member's backend rejects values its model lacks: fit even a same-family effort. */
+    readonly fitSameFamily?: boolean;
     readonly onOutcome?: (outcome: EffortOutcome) => void;
   };
 }
@@ -577,7 +579,9 @@ export interface ChainAttempt {
 function dispatchRequest(request: NormalizedRequest, attempt: ChainAttempt): NormalizedRequest {
   const effort = attempt.effort;
   if (effort === undefined) return request;
-  const mapped = retagReasoningEffort(request, effort.family, effort.levels);
+  const mapped = retagReasoningEffort(request, effort.family, effort.levels, {
+    fitSameFamily: effort.fitSameFamily === true,
+  });
   if (mapped.outcome !== undefined && effort.onOutcome !== undefined) {
     try {
       effort.onOutcome(mapped.outcome);

@@ -99,3 +99,37 @@ requests and spend down per class; its savings basis stays the **generic** stron
 contributes no evidence to the optional learning loop. Everything degrades: a missing
 model, a classifier fault, or a saturated embedder leaves the request on the ordinary
 `auto` path — never an error.
+
+## Reasoning effort
+
+A client states how hard a model should think with OpenAI Chat's `reasoning_effort` (or an
+OpenRouter-style `reasoning: { effort }`; `reasoning_effort` wins when both are sent) or
+Anthropic's `output_config.effort`. polyrouter carries it to whichever provider serves each
+attempt, so a fallback chain that crosses vendors maps every leg on its own.
+
+The neutral scale is `none < minimal < low < medium < high < xhigh < max`.
+
+- **Same vendor family:** the value passes as you sent it. polyrouter never validates or clamps
+  it; the provider's answer is the only judge.
+- **ChatGPT subscription models** are the exception, because that backend answers 400 to a value
+  it does not accept. The value becomes the closest level the model accepts: one below its range
+  (such as `none` or `minimal`) becomes its lowest, and `ultra` or `persistent` its highest. A
+  value with no closest match is dropped. A ChatGPT model with unknown levels is treated as
+  accepting `low` to `max`.
+- **Across vendors:** the value is mapped only when the target model's supported levels are
+  known. A level the model lacks is clamped to the highest supported one below it, else the
+  lowest one above it. A value off the scale, and a `none` the model cannot express, are
+  dropped. If the levels are **unknown**, the effort is dropped.
+- **Anthropic targets** currently read as unknown levels, so an effort from an OpenAI client is
+  dropped there. An Anthropic client's effort to an Anthropic model passes unchanged.
+- **`thinking` is never mapped** to or from an effort.
+
+**A model's levels** come from your own setting first (Providers page, the model row's
+**Reasoning levels**, or `PATCH /api/models/:id` with `reasoningEfforts`), then a bundled table
+of levels that vendors document, else unknown. Saving nothing selected means "this model takes
+no effort". **Use bundled value** (`reasoningEfforts: null`) removes your setting. Re-syncing
+models never overwrites it.
+
+`/metrics` counts every attempt that carried an effort as
+`polyrouter_reasoning_effort_total{outcome}`: `passed`, `mapped`, `clamped`, `dropped_unknown`
+or `dropped_unmappable`. Batch and bridged items are mapped the same way, once per item.

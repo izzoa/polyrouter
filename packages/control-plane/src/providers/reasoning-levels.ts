@@ -56,3 +56,12 @@ export function effortLevelsFor(
   if (family === 'anthropic' && !ANTHROPIC_EFFORT_TARGET_VERIFIED) return null;
   return resolved === null ? null : resolved.levels;
 }
+
+/**
+ * Whether a provider's backend rejects effort values its model lacks, so that even a same-family
+ * effort must be fitted to the closest accepted one. Only the ChatGPT backend (the sole
+ * `openai_responses` provider): probed 2026-12-21, see `scripts/verify-chatgpt-oauth.md`.
+ */
+export function effortFitsSameFamily(protocol: string): boolean {
+  return protocol === 'openai_responses';
+}

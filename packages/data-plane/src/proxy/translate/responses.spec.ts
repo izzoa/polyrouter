@@ -563,3 +563,30 @@ describe('openai_responses — streaming (golden)', () => {
     expect(events.at(-1)?.type).toBe('message_stop');
   });
 });
+
+describe('openai_responses — the reasoning effort (add-reasoning-effort-mapping)', () => {
+  const base: NormalizedRequest = {
+    model: 'gpt-6.2-sol',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    params: {},
+  };
+  const out = (ir: NormalizedRequest): Record<string, unknown> =>
+    adapter.requestOut(ir) as Record<string, unknown>;
+
+  it('emits reasoning.effort and nothing else under reasoning, changing no other field', () => {
+    const body = out({ ...base, reasoning: { protocol: 'openai', effort: 'high' } });
+    expect(body['reasoning']).toEqual({ effort: 'high' });
+    const { reasoning: _r, ...rest } = body;
+    expect(rest).toEqual(out(base));
+  });
+
+  it.each([null, '', { effort: 'high' }, 3])('emits nothing for an unusable effort (%j)', (bad) => {
+    expect(out({ ...base, reasoning: { protocol: 'openai', effort: bad } })).not.toHaveProperty(
+      'reasoning',
+    );
+  });
+
+  it('emits nothing for a request with no reasoning control', () => {
+    expect(out(base)).not.toHaveProperty('reasoning');
+  });
+});

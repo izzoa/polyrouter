@@ -57,6 +57,7 @@ import { decideTurnStep, isWalkTrigger, type AttemptOutcome } from '../bridge/wa
 import { AdapterBuildError, ProviderAdapterBuilder } from '../providers/adapter-builder';
 import {
   effortFamilyOf,
+  effortFitsSameFamily,
   effortLevelsFor,
   resolveModelReasoningLevels,
 } from '../providers/reasoning-levels';
@@ -1091,7 +1092,9 @@ export class BatchService {
       resolveModelReasoningLevels(target.model, target.provider),
     );
     return items.map((i) => {
-      const mapped = retagReasoningEffort(i.request, family, levels);
+      const mapped = retagReasoningEffort(i.request, family, levels, {
+        fitSameFamily: effortFitsSameFamily(target.provider.protocol),
+      });
       if (mapped.outcome !== undefined) this.metrics?.recordReasoningEffort(mapped.outcome);
       return { customId: i.customId, request: mapped.ir };
     });

@@ -240,3 +240,66 @@ describe('retagReasoningEffort', () => {
     });
   });
 });
+
+// ChatGPT rejects some values with a 400 (probe 2026-12-21): a same-family effort is fitted.
+describe('retagReasoningEffort — a same-family effort fitted to the backend', () => {
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const req = (effort: string): NormalizedRequest => ({
+    model: 'm',
+    messages: [],
+    params: {},
+    reasoning: { protocol: 'openai', effort },
+  });
+  const run = (effort: string, known: readonly string[] | null) =>
+    retagReasoningEffort(req(effort), 'openai', known, { fitSameFamily: true });
+
+  it.each([
+    ['none', 'low', 'clamped'],
+    ['minimal', 'low', 'clamped'],
+    ['medium', 'medium', 'passed'],
+    ['ultra', 'max', 'clamped'],
+    ['persistent', 'max', 'clamped'],
+  ] as const)('%s becomes %s (%s)', (sent, got, outcome) => {
+    const r = run(sent, levels);
+    expect(r.ir.reasoning).toEqual({ protocol: 'openai', effort: got });
+    expect(r.outcome).toBe(outcome);
+  });
+
+  it('clamps down to the highest accepted level not above the request', () => {
+    expect(run('xhigh', ['low', 'high']).ir.reasoning).toEqual({
+      protocol: 'openai',
+      effort: 'high',
+    });
+  });
+
+  it.each([
+    ['none', 'low', 'clamped'],
+    ['minimal', 'low', 'clamped'],
+    ['high', 'high', 'passed'],
+    ['ultra', 'max', 'clamped'],
+  ] as const)('assumes low to max when the levels are unknown: %s → %s', (sent, got, outcome) => {
+    const r = run(sent, null);
+    expect(r.ir.reasoning).toEqual({ protocol: 'openai', effort: got });
+    expect(r.outcome).toBe(outcome);
+  });
+
+  it.each([
+    ['bogus', levels],
+    ['HIGH', levels],
+    ['high', []],
+    ['ultra', []],
+  ] as const)('drops %s when nothing is close (%j)', (sent, known) => {
+    const original = req(sent);
+    const r = retagReasoningEffort(original, 'openai', known, { fitSameFamily: true });
+    expect(r.ir.reasoning).toBeUndefined();
+    expect(r.outcome).toBe('dropped_unmappable');
+    expect(original.reasoning).toEqual({ protocol: 'openai', effort: sent });
+  });
+
+  it('never applies to a leg without the option', () => {
+    const original = req('none');
+    const r = retagReasoningEffort(original, 'openai', levels);
+    expect(r.ir).toBe(original);
+    expect(r.outcome).toBe('passed');
+  });
+});

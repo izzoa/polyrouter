@@ -1,5 +1,7 @@
 import { openaiAdapter } from './openai';
 import { anthropicAdapter } from './anthropic';
+import { createResponsesAdapter } from './responses';
+import { retagReasoningEffort } from './effort';
 import { canonRequest } from './canon';
 import type { ContentBlock, NormalizedResponse, NormalizedUsage } from './ir';
 import oaiTools from './golden/openai/tools-multiturn.json';
@@ -11,6 +13,7 @@ import oaiCacheWrite from './golden/openai/cache-write.json';
 
 const oai = openaiAdapter;
 const ant = anthropicAdapter;
+const responsesAdapter = createResponsesAdapter();
 
 describe('cross-translation — request (OpenAI → Anthropic)', () => {
   const ir = oai.requestIn(oaiTools.request);
@@ -233,5 +236,44 @@ describe('cross-translation — response usage matrix', () => {
     expect(ir.usage).toBeUndefined();
     const antWire = ant.responseOut(ir) as { usage?: unknown };
     expect(antWire.usage).toBeUndefined();
+  });
+});
+
+// add-reasoning-effort-mapping: one effort, each direction, and no other field moves.
+describe('cross-translation — reasoning effort', () => {
+  const chatIn = { model: 'm', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] };
+  const antIn = { model: 'm', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] };
+  const without = (body: unknown, key: string): unknown => {
+    const copy = { ...(body as Record<string, unknown>) };
+    delete copy[key];
+    return copy;
+  };
+
+  it('an OpenAI Chat effort reaches a Responses upstream', () => {
+    const body = responsesAdapter.requestOut(
+      oai.requestIn({ ...chatIn, reasoning_effort: 'high' }),
+    );
+    expect(body).toHaveProperty('reasoning', { effort: 'high' });
+    expect(without(body, 'reasoning')).toEqual(responsesAdapter.requestOut(oai.requestIn(chatIn)));
+  });
+
+  it('an Anthropic output_config effort reaches both OpenAI wires once mapped', () => {
+    const ir = ant.requestIn({ ...antIn, output_config: { effort: 'high' } });
+    const mapped = retagReasoningEffort(ir, 'openai', ['low', 'high']).ir;
+    const plain = ant.requestIn(antIn);
+    const chat = oai.requestOut(mapped);
+    expect(chat).toHaveProperty('reasoning_effort', 'high');
+    expect(without(chat, 'reasoning_effort')).toEqual(oai.requestOut(plain));
+    const responses = responsesAdapter.requestOut(mapped);
+    expect(responses).toHaveProperty('reasoning', { effort: 'high' });
+    expect(without(responses, 'reasoning')).toEqual(responsesAdapter.requestOut(plain));
+  });
+
+  it('an OpenAI effort reaches an Anthropic upstream as output_config once mapped', () => {
+    const ir = oai.requestIn({ ...chatIn, reasoning_effort: 'high' });
+    const body = ant.requestOut(retagReasoningEffort(ir, 'anthropic', ['low', 'high']).ir);
+    expect(body).toHaveProperty('output_config', { effort: 'high' });
+    expect(body).not.toHaveProperty('thinking');
+    expect(without(body, 'output_config')).toEqual(ant.requestOut(oai.requestIn(chatIn)));
   });
 });

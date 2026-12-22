@@ -9,6 +9,8 @@
  *
  * - Same family: the IR is returned untouched and the value is never validated or clamped
  *   (the vocabulary changes with models; a stale table must not downgrade a valid value).
+ *   One exception, for a backend probed to reject values with a 400 (ChatGPT, 2026-12-21):
+ *   with `fitSameFamily` the value becomes the closest one the model accepts.
  * - Other family with unknown levels: the control the target cannot carry is removed.
  * - Other family with known levels: the value is mapped on {@link EFFORT_SCALE}, clamped to the
  *   highest supported level not above the request (else the lowest supported), and a `none`
@@ -74,6 +76,30 @@ function clamp(value: string, levels: readonly string[]): string | undefined {
   return notAbove.length > 0 ? notAbove[notAbove.length - 1] : supported[0];
 }
 
+/** Words a vendor's catalog lists above {@link EFFORT_SCALE} that its API refuses on the wire. */
+const ABOVE_SCALE: readonly string[] = ['ultra', 'persistent'];
+
+/** What a fitting backend is assumed to accept when a model's levels are unknown: every `list`
+ * model of the probed ChatGPT catalog states at least these, and none states `none`/`minimal`. */
+const FIT_WHEN_UNKNOWN: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * The closest value a same-family backend that refuses some values will accept: the model's known
+ * levels on the scale, or {@link FIT_WHEN_UNKNOWN} when they are unknown. Unlike {@link clamp}, `none`
+ * moves to the lowest accepted level too (owner decision 2026-12-21: closest approximation), and
+ * a word above the scale becomes the highest. `undefined` means no closest value exists.
+ */
+function fit(value: string, levels: readonly string[] | null): string | undefined {
+  const accepted = (levels ?? FIT_WHEN_UNKNOWN)
+    .filter((l) => rank(l) >= 0)
+    .sort((a, b) => rank(a) - rank(b));
+  if (ABOVE_SCALE.includes(value)) return accepted[accepted.length - 1];
+  const want = rank(value);
+  if (want < 0 || accepted.length === 0) return undefined;
+  const notAbove = accepted.filter((l) => rank(l) <= want);
+  return notAbove.length > 0 ? notAbove[notAbove.length - 1] : accepted[0];
+}
+
 /** `ir` with the listed members removed (the input object is never mutated). */
 function without(
   ir: NormalizedRequest,
@@ -89,15 +115,31 @@ function without(
  *
  * @param levels the resolved supported levels of the leg's model, or `null` when unknown
  *   (an empty array means the model takes no effort, which is distinct from unknown).
+ * @param options `fitSameFamily`: the leg's backend rejects values its model lacks, so a
+ *   same-family OpenAI effort is fitted instead of passed as sent.
  */
 export function retagReasoningEffort(
   ir: NormalizedRequest,
   targetFamily: EffortFamily,
   levels: readonly string[] | null,
+  options: { readonly fitSameFamily?: boolean } = {},
 ): EffortRetag {
   const source = sourceOf(ir);
   if (source === undefined) return { ir };
-  if (source.family === targetFamily) return { ir, outcome: 'passed' };
+  if (source.family === targetFamily) {
+    if (options.fitSameFamily !== true || targetFamily !== 'openai') {
+      return { ir, outcome: 'passed' };
+    }
+    const fitted = fit(source.value, levels);
+    if (fitted === undefined) {
+      return { ir: without(ir, ['reasoning']), outcome: 'dropped_unmappable' };
+    }
+    if (fitted === source.value) return { ir, outcome: 'passed' };
+    return {
+      ir: { ...ir, reasoning: { protocol: 'openai', effort: fitted } },
+      outcome: 'clamped',
+    };
+  }
 
   // The control the target cannot carry is removed whatever happens next, so a leg never
   // carries both vocabularies.

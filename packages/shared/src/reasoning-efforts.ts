@@ -6,8 +6,9 @@
  * a model id, a provider family, or a provider listing: an entry exists only where a document
  * (or a recorded probe) states the levels, and carries that source and the date it was checked.
  *
- * The levels are used ONLY to map an effort across vendors (a same-family effort is passed as
- * sent, never validated against this table). Browser-safe: no server imports.
+ * The levels are used to map an effort across vendors, and, for the ChatGPT backend only (which
+ * rejects values it does not accept), to fit a same-family effort to the closest one. Every
+ * other same-family effort is passed as sent. Browser-safe: no server imports.
  */
 
 /** The neutral scale, lowest to highest. Owner-set levels are drawn from it. */
@@ -39,7 +40,7 @@ export interface BundledReasoningEfforts {
 
 const CHATGPT_CATALOG_SOURCE = 'https://chatgpt.com/backend-api/codex/models';
 const CHATGPT_NOTE =
-  'Stated by the ChatGPT Codex catalog (supported_reasoning_levels), probe R0 in scripts/verify-chatgpt-oauth.md; one account, client_version 0.177.4.';
+  'Stated by the ChatGPT Codex catalog (supported_reasoning_levels), probe R0 in scripts/verify-chatgpt-oauth.md; one account, client_version 0.177.4. The catalog also lists ultra and persistent; they are left out because the API rejects both (probe R2).';
 
 const chatgpt = (levels: readonly string[]): BundledReasoningEfforts => ({
   levels,
@@ -60,7 +61,6 @@ const CHECKED = '2026-12-21';
 const NONE_TO_MAX = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const NONE_TO_XHIGH = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
 
-const TO_ULTRA = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const TO_MAX = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 /**
@@ -69,13 +69,13 @@ const TO_MAX = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
  * pricing-catalog key, see {@link reasoningEffortKey}).
  */
 export const BUNDLED_REASONING_EFFORTS: Readonly<Record<string, BundledReasoningEfforts>> = {
-  'chatgpt:gpt-6.3-astra': chatgpt([...TO_ULTRA, 'persistent']),
-  'chatgpt:gpt-6.2-astra': chatgpt(TO_ULTRA),
-  'chatgpt:gpt-6.2-sol': chatgpt(TO_ULTRA),
-  'chatgpt:gpt-6.1-terra': chatgpt(TO_ULTRA),
-  'chatgpt:gpt-6.1-sol': chatgpt(TO_ULTRA),
-  'chatgpt:gpt-6-astra': chatgpt(TO_ULTRA),
-  'chatgpt:gpt-6-sol': chatgpt(TO_ULTRA),
+  'chatgpt:gpt-6.3-astra': chatgpt(TO_MAX),
+  'chatgpt:gpt-6.2-astra': chatgpt(TO_MAX),
+  'chatgpt:gpt-6.2-sol': chatgpt(TO_MAX),
+  'chatgpt:gpt-6.1-terra': chatgpt(TO_MAX),
+  'chatgpt:gpt-6.1-sol': chatgpt(TO_MAX),
+  'chatgpt:gpt-6-astra': chatgpt(TO_MAX),
+  'chatgpt:gpt-6-sol': chatgpt(TO_MAX),
   'chatgpt:gpt-6-luna': chatgpt(TO_MAX),
   'chatgpt:gpt-5.6-luna': chatgpt(TO_MAX),
 

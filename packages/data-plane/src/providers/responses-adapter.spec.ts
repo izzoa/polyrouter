@@ -273,3 +273,47 @@ describe('Responses provider adapter (add-chatgpt-responses)', () => {
     expect(createProviderAdapter(config).protocol).toBe('openai_responses');
   });
 });
+
+// add-reasoning-effort-mapping: the adapter sends the translated body as is, under the same
+// headers, and a refusal of the field is one ordinary 400.
+describe('Responses provider adapter — the reasoning effort', () => {
+  const effortful: NormalizedRequest = {
+    ...request,
+    reasoning: { protocol: 'openai', effort: 'low' },
+  };
+  const send = async (ir: NormalizedRequest, streamed: boolean) => {
+    const { client, calls } = recordingClient(() => sseResponse(OK_STREAM));
+    const adapter = createResponsesProviderAdapter(config, { httpClient: client });
+    if (streamed) {
+      for await (const _event of adapter.chatStream(ir)) void _event;
+    } else {
+      await adapter.chat(ir);
+    }
+    const call = calls[0]!;
+    return {
+      headers: Object.keys(call.init.headers).sort(),
+      body: JSON.parse(call.init.body as string) as Record<string, unknown>,
+    };
+  };
+
+  it.each([false, true])('sends reasoning.effort and nothing new (streamed: %s)', async (s) => {
+    const withEffort = await send(effortful, s);
+    const plain = await send(request, s);
+    expect(withEffort.body['reasoning']).toEqual({ effort: 'low' });
+    expect(withEffort.body['store']).toBe(false);
+    for (const key of ['summary', 'include', 'max_output_tokens', 'temperature', 'top_p']) {
+      expect(withEffort.body).not.toHaveProperty(key);
+    }
+    expect(withEffort.headers).toEqual(plain.headers);
+    expect(plain.body).not.toHaveProperty('reasoning');
+  });
+
+  it('makes one call for a refused effort and surfaces a bad_request', async () => {
+    const { client, calls } = recordingClient(() =>
+      errorResponse(400, '{"error":{"code":"unsupported_value","param":"reasoning.effort"}}'),
+    );
+    const adapter = createResponsesProviderAdapter(config, { httpClient: client });
+    await expect(adapter.chat(effortful)).rejects.toMatchObject({ kind: 'bad_request' });
+    expect(calls).toHaveLength(1);
+  });
+});

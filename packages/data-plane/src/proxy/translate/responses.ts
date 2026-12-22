@@ -169,6 +169,15 @@ function requestOut(ir: NormalizedRequest): unknown {
   // ("Unsupported parameter") — the IR's maxOutputTokens/sampling params are
   // documented DROPS on this wire, exactly like stopSequences. Token caps cannot
   // be enforced upstream on this backend.
+  //
+  // The reasoning effort is the one request control carried (add-reasoning-effort-mapping,
+  // probed 2026-12-21): `reasoning.effort` and nothing else under `reasoning`. No `summary` and
+  // no `include` — reasoning output is never requested. An Anthropic `thinking` control stays a
+  // drop. The value was already fitted to this backend where the request is dispatched.
+  const effort =
+    ir.reasoning?.protocol === 'openai' && typeof ir.reasoning.effort === 'string'
+      ? ir.reasoning.effort
+      : '';
   return {
     model: ir.model,
     ...(instructions !== undefined ? { instructions } : {}),
@@ -176,6 +185,7 @@ function requestOut(ir: NormalizedRequest): unknown {
     ...(tools !== undefined ? { tools } : {}),
     ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
     ...(ir.allowParallelTools !== undefined ? { parallel_tool_calls: ir.allowParallelTools } : {}),
+    ...(effort !== '' ? { reasoning: { effort } } : {}),
     store: false, // ALWAYS — never ask the backend to retain conversations
     stream: ir.stream === true,
   };

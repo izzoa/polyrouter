@@ -905,7 +905,13 @@ Honest caveats:
   reasoning-heavy models. The backend also **rejects `max_tokens` and sampling
   parameters** (`temperature`/`top_p`) — requests through this provider ignore them
   (verified live; usage is flat-rate, so no billing surprise), and it only serves
-  streaming upstream (polyrouter buffers transparently for non-streaming clients).
+  streaming upstream (polyrouter buffers transparently for non-streaming clients). The one
+  control it does carry is the **reasoning effort**. When probed (2026-12-21), the models tried
+  accepted `low`; `gpt-6.2-sol`, the one swept, accepted `low` to `max` and refused `none` and
+  `minimal`; the API refused `ultra` and `persistent`. polyrouter sends the closest value the model
+  accepts. An Anthropic client's `output_config.effort` reaches these models only when the model's
+  levels are known, and `thinking` is not translated
+  ([Reasoning effort](./routing.md#reasoning-effort)).
 - **The ToS compliance note above applies** — pair a subscription with a pay-per-token
   fallback provider.
 - **The card's Terms risk notice can be dismissed once per provider.** Its `×` records the

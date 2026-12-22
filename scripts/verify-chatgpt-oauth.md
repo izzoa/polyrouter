@@ -145,3 +145,25 @@ documented headers and `User-Agent: polyrouter/0.34.0`.
 
 P2 settled Branch A of design Decision 7. The second chat probe would have used additional
 plan quota, so the recorded live inference result covers one model on one account.
+
+### Re-verified 2026-12-21 (add-reasoning-effort-mapping: `reasoning.effort`)
+
+The owner approved R0-R5 against one account. Each call sent the three documented headers. The
+POSTs went to `/backend-api/codex/responses` with `store: false`, `stream: true`, a one-line
+`instructions` and one user message. One account, these models, this day.
+
+| Probe                                            | Result                                                                                                                                                                                  |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R0: catalog, `client_version=0.177.4`            | HTTP 200, 13 entries. The 9 `list` entries state `supported_reasoning_levels` and `default_reasoning_level`; some list `ultra` or `persistent`.                                         |
+| R1: `gpt-6.2-sol`, `effort: low`                 | HTTP 200, `response.completed`, the response echoes `effort: low`.                                                                                                                      |
+| R2: `medium`, `high`, `xhigh`, `max`             | HTTP 200 each, value echoed.                                                                                                                                                            |
+| R2: `none`, `minimal`                            | HTTP 400 `unsupported_value`: not supported with `gpt-6.2-sol`; its values are `low`, `medium`, `high`, `xhigh`, `max`.                                                                 |
+| R2: `ultra`, `persistent`                        | HTTP 400 `invalid_value`: the API's values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, although the catalog lists both. Sent to `gpt-6.2-sol` only.                 |
+| R3: `bogus`                                      | HTTP 400, `type: invalid_request_error`, `code: invalid_value`, `param: reasoning.effort`.                                                                                              |
+| R4: `low` on the other 8 `list` models           | HTTP 200 on all: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.                                            |
+| R5: one puzzle on `gpt-6.2-sol`, twice per level | `low`: 43 and 47 reasoning tokens (197, 201 output; 5.5 s, 5.2 s). `high`: 74 and 53 (228, 215 output; 6.5 s, 6.1 s). The control has a measurable but small effect on this small task. |
+
+**Branch C** (design Appendix C): accepted only for some values. By the owner's decision,
+polyrouter sends the closest value the model accepts: `none` and `minimal` become its lowest
+level (`low` when its levels are unknown), `ultra` and `persistent` its highest, and a value with
+no closest match is dropped.

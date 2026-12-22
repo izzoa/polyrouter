@@ -3504,3 +3504,41 @@ describe('the reasoning effort is mapped per dispatched attempt (add-reasoning-e
     });
   }
 });
+
+// add-reasoning-effort-mapping: a refused effort is a model's 400, never a mark against the provider.
+describe('a refused reasoning effort does not open the breaker', () => {
+  it('keeps calling the provider after a bad_request, even at a threshold of one', async () => {
+    const breaker = new CircuitBreaker(new InMemoryBreakerStore(), {
+      config: { ...DEFAULT_BREAKER_CONFIG, threshold: 1 },
+    });
+    let calls = 0;
+    const attempt: ChainAttempt = {
+      providerId: 'refuses',
+      externalModelId: 'm',
+      buildAdapter: () =>
+        Promise.resolve(
+          providerFrom(
+            async function* () {
+              /* unused */
+            },
+            () => {
+              calls += 1;
+              return Promise.reject(new ProviderError('bad_request', 'unsupported_value'));
+            },
+          ),
+        ),
+    };
+    const walk = () =>
+      runBufferedChain(
+        breaker,
+        [attempt],
+        getAdapter('openai'),
+        { model: 'x', messages: [], params: {} },
+        { created: 1 },
+        new AbortController().signal,
+      );
+    await walk();
+    await walk();
+    expect(calls).toBe(2);
+  });
+});

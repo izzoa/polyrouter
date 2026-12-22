@@ -122,6 +122,7 @@ import { BodyCaptureService } from '../body-capture/body-capture.service';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import {
   effortFamilyOf,
+  effortFitsSameFamily,
   effortLevelsFor,
   resolveModelReasoningLevels,
 } from '../providers/reasoning-levels';
@@ -2071,6 +2072,7 @@ export class ProxyService {
             effortFamilyOf(provider.protocol),
             resolveModelReasoningLevels(model, provider),
           ),
+          fitSameFamily: effortFitsSameFamily(provider.protocol),
           onOutcome: (outcome) => this.metrics.recordReasoningEffort(outcome),
         },
       });

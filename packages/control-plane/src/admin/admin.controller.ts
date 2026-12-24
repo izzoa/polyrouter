@@ -19,7 +19,7 @@ import {
   type ClientVersionMode,
   type ClientVersionSettings,
 } from '@polyrouter/shared';
-import { IsBoolean, IsEmail, IsIn } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsInt, Max, Min, ValidateIf } from 'class-validator';
 import {
   IDENTITY_PORT,
   REGISTRATION_MODES,
@@ -34,6 +34,10 @@ import { InvitesService, type IssuedInvite } from '../auth/invites.service';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { ClientVersionsService } from '../client-versions/client-versions.service';
 import { SystemMailer } from '../producers/system-mailer';
+import {
+  BreakerThresholdService,
+  type BreakerThresholdStatus,
+} from '../proxy/breaker-threshold.service';
 
 class CreateInviteDto {
   @IsEmail()
@@ -60,6 +64,15 @@ class SetClientVersionModeDto {
   mode!: ClientVersionMode;
 }
 
+class SetBreakerThresholdDto {
+  /** Required: a number saves, `null` resets to the environment or default value. */
+  @ValidateIf((_dto, value) => value !== null)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  threshold!: number | null;
+}
+
 /** `/api/admin` (user-administration): the guest list, not the tenants. Every
  * endpoint re-verifies an ENABLED admin server-side and operates only over
  * user/invite/settings records via the narrow identity port — no tenant data
@@ -72,6 +85,7 @@ export class AdminController {
     private readonly invites: InvitesService,
     private readonly mailer: SystemMailer,
     private readonly clientVersions: ClientVersionsService,
+    private readonly breakerThreshold: BreakerThresholdService,
   ) {}
 
   @Get('users')
@@ -181,6 +195,35 @@ export class AdminController {
     }
     await this.clientVersions.setMode(dto.mode);
     return this.clientVersions.status();
+  }
+
+  @Get('breaker')
+  @Header('Cache-Control', 'no-store')
+  async getBreaker(@CurrentPrincipal() p: Principal): Promise<BreakerThresholdStatus> {
+    await this.requireSelfHostedAdmin(p);
+    // Another instance may have saved since this one last read.
+    await this.breakerThreshold.refresh();
+    return this.breakerThreshold.status();
+  }
+
+  @Put('breaker')
+  @Header('Cache-Control', 'no-store')
+  async setBreaker(
+    @CurrentPrincipal() p: Principal,
+    @Body() dto: SetBreakerThresholdDto,
+  ): Promise<BreakerThresholdStatus> {
+    await this.requireSelfHostedAdmin(p);
+    await this.breakerThreshold.save(dto.threshold);
+    return this.breakerThreshold.status();
+  }
+
+  /** The threshold affects every tenant: as for the pricing catalog, cloud mode
+   * refuses it and only an admin of a self-hosted instance may reach it. */
+  private async requireSelfHostedAdmin(principal: Principal): Promise<void> {
+    if (this.breakerThreshold.mode !== 'selfhosted') {
+      throw new ForbiddenException('the breaker threshold is disabled in cloud mode');
+    }
+    await this.requireAdmin(principal);
   }
 
   private async requireAdmin(principal: Principal): Promise<void> {

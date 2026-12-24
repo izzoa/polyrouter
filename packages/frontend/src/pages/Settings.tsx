@@ -5,6 +5,7 @@ import { BASE_URL } from '../data/catalog';
 import { FROM_DIALOG } from '../state/appState';
 import { useApp } from '../state/context';
 import { BodyCaptureCard } from '../components/BodyCaptureCard';
+import { BreakerCard } from '../components/BreakerCard';
 import { ClientVersionsCard } from '../components/ClientVersionsCard';
 import { StackedLabel } from '../components/StackedLabel';
 import { pageTitle } from '../components/Topbar';
@@ -354,6 +355,9 @@ export function Settings() {
               </Show>
             </div>
             <ClientVersionsCard />
+            <Show when={session()?.mode === 'selfhosted'}>
+              <BreakerCard />
+            </Show>
           </Show>
         </div>
       </div>

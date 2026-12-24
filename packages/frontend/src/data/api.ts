@@ -1437,6 +1437,13 @@ export interface RequestBodyContent {
   partial: boolean;
 }
 
+/** The circuit breaker's effective trip threshold and where it comes from
+ * (add-breaker-threshold-setting; `GET`/`PUT /api/admin/breaker`). */
+export interface BreakerSettings {
+  threshold: number;
+  source: 'setting' | 'env' | 'default';
+}
+
 export interface ApiClient {
   me(): Promise<SessionInfo>;
   loginConfig(): Promise<LoginConfig>;
@@ -1450,6 +1457,9 @@ export interface ApiClient {
   adminRevokeInvite(inviteId: string): Promise<void>;
   adminGetRegistration(): Promise<RegistrationSettingsDto>;
   adminSetRegistration(mode: 'open' | 'invite_only'): Promise<void>;
+  adminGetBreaker(): Promise<BreakerSettings>;
+  /** `null` clears the saved setting (back to the environment or default value). */
+  adminSetBreaker(threshold: number | null): Promise<BreakerSettings>;
   adminGetClientVersions(): Promise<ClientVersionSettings>;
   adminSetClientVersionMode(mode: ClientVersionMode): Promise<ClientVersionSettings>;
   signInEmail(input: { email: string; password: string }): Promise<void>;
@@ -1681,6 +1691,9 @@ export const realClient: ApiClient = {
       `${API_BASE}/admin/settings/registration`,
       jsonInit('PUT', { mode }),
     ).then(() => undefined),
+  adminGetBreaker: () => http<BreakerSettings>(`${API_BASE}/admin/breaker`),
+  adminSetBreaker: (threshold) =>
+    http<BreakerSettings>(`${API_BASE}/admin/breaker`, jsonInit('PUT', { threshold })),
   adminGetClientVersions: () =>
     http<ClientVersionSettings>(`${API_BASE}/admin/settings/client-versions`),
   adminSetClientVersionMode: (mode) =>

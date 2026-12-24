@@ -120,3 +120,33 @@ describe('withBreaker / withBreakerStream — onOpen (#15b)', () => {
     expect(opened).toEqual(['p']);
   });
 });
+
+describe('CircuitBreaker live threshold (add-breaker-threshold-setting)', () => {
+  const fail = async (b: CircuitBreaker): Promise<boolean> => {
+    const { decision, token } = await b.before('p');
+    if (decision === 'skip') return false;
+    return (await b.complete(token, 'trip')).justOpened;
+  };
+
+  it('reads the getter at completion, over the configured threshold', async () => {
+    let threshold = 5;
+    const b = new CircuitBreaker(new InMemoryBreakerStore(), {
+      config: cfg,
+      threshold: () => threshold,
+    });
+    for (let i = 0; i < 4; i += 1) expect(await fail(b)).toBe(false);
+    threshold = 2; // lowered: applies from the next failure
+    expect(await fail(b)).toBe(true);
+  });
+
+  it('leaves an open breaker open when the threshold is raised', async () => {
+    let threshold = 1;
+    const b = new CircuitBreaker(new InMemoryBreakerStore(), {
+      config: cfg,
+      threshold: () => threshold,
+    });
+    expect(await fail(b)).toBe(true);
+    threshold = 100;
+    expect((await b.before('p')).decision).toBe('skip');
+  });
+});

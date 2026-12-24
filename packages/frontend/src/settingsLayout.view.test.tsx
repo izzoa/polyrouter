@@ -115,6 +115,7 @@ describe('Settings layout: container and panel order', () => {
       'Notifications',
       'Pricing catalog',
       'Client versions',
+      'Circuit breaker',
     ]);
   });
 
@@ -132,6 +133,7 @@ describe('Settings layout: container and panel order', () => {
       'Notifications',
       'Pricing catalog',
       'Client versions',
+      'Circuit breaker',
     ]);
   });
 

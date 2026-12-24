@@ -91,6 +91,9 @@ export interface UserAdminAccessor {
   setRegistrationMode(mode: RegistrationMode): Promise<void>;
   getClientVersionMode(): Promise<ClientVersionMode>;
   setClientVersionMode(mode: ClientVersionMode): Promise<void>;
+  /** The saved breaker trip threshold, or null when none is saved. */
+  getBreakerThreshold(): Promise<number | null>;
+  setBreakerThreshold(threshold: number | null): Promise<void>;
   /** Bootstrap admission: whether ANY user exists (gate engages after the first). */
   anyUserExists(): Promise<boolean>;
   /** Bootstrap single-winner: atomically claim the right to create the FIRST

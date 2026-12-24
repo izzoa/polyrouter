@@ -50,6 +50,7 @@ import {
 } from '../data/analytics';
 import { stepTarget, type StepDirection } from '../data/step';
 import {
+  type BreakerSettings,
   EVENT_TYPES,
   type AdminInviteDto,
   type AdminUserDto,
@@ -664,6 +665,13 @@ export interface AppState {
     loadError: string | null;
     refreshError: string | null;
     busy: boolean;
+  };
+  breaker: {
+    status: BreakerSettings | null;
+    loading: boolean;
+    saving: boolean;
+    loadError: string | null;
+    saveError: string | null;
   };
   clientVersions: {
     status: ClientVersionSettings | null;
@@ -1330,6 +1338,13 @@ function initialState(): AppState {
     calHistory: { rows: [], loaded: false, error: null },
     semLearn: { status: null, loaded: false, error: null },
     pc: { status: null, loaded: false, loadError: null, refreshError: null, busy: false },
+    breaker: {
+      status: null,
+      loading: false,
+      saving: false,
+      loadError: null,
+      saveError: null,
+    },
     clientVersions: {
       status: null,
       loading: false,
@@ -1449,6 +1464,8 @@ export interface AppStore {
   /** Pricing catalog (add-pricing-refresh-ui). */
   loadPricingStatus: () => Promise<void>;
   runPricingRefresh: () => Promise<void>;
+  loadBreaker: () => Promise<void>;
+  setBreakerThreshold: (threshold: number | null) => Promise<boolean>;
   loadClientVersions: () => Promise<void>;
   setClientVersionMode: (mode: ClientVersionMode) => Promise<boolean>;
   /** Body capture (add-body-capture). */
@@ -2196,6 +2213,13 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
 
   const resetIdentityScoped = (): void => {
     identityGen += 1;
+    setState('breaker', {
+      status: null,
+      loading: false,
+      saving: false,
+      loadError: null,
+      saveError: null,
+    });
     setState('clientVersions', {
       status: null,
       loading: false,
@@ -2669,6 +2693,44 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     } catch (e) {
       if (gen !== identityGen) return;
       setState('pc', (c) => ({ ...c, loaded: true, loadError: err(e) }));
+    }
+  };
+
+  /** Instance-wide, so admin and self-host only (the API refuses anyone else). */
+  const breakerAllowed = (): boolean =>
+    state.session?.role === 'admin' && state.session.mode === 'selfhosted';
+
+  const loadBreaker = async (): Promise<void> => {
+    if (!breakerAllowed() || state.breaker.loading || state.breaker.saving) return;
+    const gen = identityGen;
+    setState('breaker', 'loading', true);
+    try {
+      const status = await client.adminGetBreaker();
+      if (gen === identityGen && breakerAllowed()) {
+        setState('breaker', { status, loadError: null, saveError: null });
+      }
+    } catch (error) {
+      if (gen === identityGen) setState('breaker', { status: null, loadError: err(error) });
+    } finally {
+      if (gen === identityGen) setState('breaker', 'loading', false);
+    }
+  };
+
+  const setBreakerThreshold = async (threshold: number | null): Promise<boolean> => {
+    const { status, loading, saving } = state.breaker;
+    if (!breakerAllowed() || loading || saving || !status) return false;
+    const gen = identityGen;
+    setState('breaker', { saving: true, saveError: null });
+    try {
+      const updated = await client.adminSetBreaker(threshold);
+      if (gen !== identityGen || !breakerAllowed()) return false;
+      setState('breaker', 'status', updated);
+      return true;
+    } catch (error) {
+      if (gen === identityGen) setState('breaker', 'saveError', err(error));
+      return false;
+    } finally {
+      if (gen === identityGen) setState('breaker', 'saving', false);
     }
   };
 
@@ -5800,6 +5862,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     },
     loadSemanticLearning,
     loadPricingStatus,
+    loadBreaker,
+    setBreakerThreshold,
     loadClientVersions,
     setClientVersionMode,
     runPricingRefresh,

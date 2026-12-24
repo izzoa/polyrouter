@@ -407,6 +407,13 @@
       "when": 1797887615389,
       "tag": "0057_panoramic_goblin_queen",
       "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1798125196504,
+      "tag": "0058_medical_guardsmen",
+      "breakpoints": true
     }
   ]
 }

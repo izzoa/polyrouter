@@ -60,6 +60,9 @@ export const proxyConfigSchema = z.object({
   // 60 s, and Claude Code gives up at once on a larger value. At least 1, because 0 would
   // invite an immediate retry into the process that is dying.
   PROXY_DRAIN_RETRY_AFTER_S: z.coerce.number().int().min(1).max(60).default(60),
+  // add-breaker-threshold-setting: consecutive tripping failures that open a closed breaker.
+  // Unset by default; a threshold saved on the Settings page wins over it.
+  PROXY_BREAKER_THRESHOLD: z.coerce.number().int().min(1).max(100).optional(),
 });
 
 registerConfig('proxy', proxyConfigSchema);
@@ -72,6 +75,7 @@ export type ProxyRawConfig = {
   PROXY_STREAM_HEARTBEAT_MS: number;
   PROXY_STREAM_EARLY_COMMIT_MS: number;
   PROXY_DRAIN_RETRY_AFTER_S: number;
+  PROXY_BREAKER_THRESHOLD?: number | undefined;
 };
 
 /** The `/v1` stream keepalive settings (add-stream-keepalive). `0` = disabled. */

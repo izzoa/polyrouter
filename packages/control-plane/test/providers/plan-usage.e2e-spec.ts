@@ -63,6 +63,7 @@ import {
   PROXY_RUNTIME,
   loadProxyRuntime,
 } from '../../src/proxy/proxy.config';
+import { BreakerThresholdModule } from '../../src/proxy/breaker-threshold.module';
 import { PROXY_BREAKER_PROVIDER } from '../../src/proxy/proxy.module';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../../src/proxy/routing.config';
 import {
@@ -274,6 +275,7 @@ async function bootApp(): Promise<Booted> {
       PlanCooldownModule,
       PlanUsageModule,
       ProvidersModule,
+      BreakerThresholdModule,
     ],
     controllers: [ChatCompletionsController, MessagesController],
     providers: [

@@ -768,6 +768,26 @@ const SCENARIOS: Record<string, Scenario> = {
     find: (h) => byLabel(h.host, 'Retry'),
     settled: 'gone',
   },
+  'components/BreakerCard.tsx app.loadBreaker#2': {
+    page: 'settings',
+    prepare: async (h) => {
+      h.store.setState('breaker', { status: null, loadError: 'breaker unavailable' });
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '.rs-breaker'), 'Retry'),
+    settled: 'gone',
+  },
+  'components/BreakerCard.tsx submit': {
+    page: 'settings',
+    find: (h) => byLabel(within(h, '.rs-breaker'), 'Save'),
+    settled: 'rest',
+  },
+  'components/BreakerCard.tsx reset': {
+    page: 'settings',
+    opts: { breaker: { threshold: 3, source: 'setting' } },
+    find: (h) => byLabel(within(h, '.rs-breaker'), 'Reset'),
+    settled: 'gone',
+  },
   'components/ClientVersionsCard.tsx app.loadClientVersions#2': {
     page: 'settings',
     prepare: async (h) => {

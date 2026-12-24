@@ -502,6 +502,9 @@ export interface BreakerAdmission {
 
 export interface CircuitBreakerOptions {
   readonly config?: BreakerConfig;
+  /** A live trip threshold (add-breaker-threshold-setting), read at each completion in place
+   * of `config.threshold`. Must be synchronous and cheap: it runs on the hot path. */
+  readonly threshold?: () => number;
   readonly fallback?: BreakerStore;
   readonly now?: () => number;
   readonly onError?: (err: unknown) => void;
@@ -523,6 +526,7 @@ export interface CircuitBreakerOptions {
 
 export class CircuitBreaker {
   private readonly cfg: BreakerConfig;
+  private readonly threshold: () => number;
   private readonly fallback: BreakerStore;
   private readonly now: () => number;
   private readonly onError: (err: unknown) => void;
@@ -535,6 +539,7 @@ export class CircuitBreaker {
     opts: CircuitBreakerOptions = {},
   ) {
     this.cfg = opts.config ?? DEFAULT_BREAKER_CONFIG;
+    this.threshold = opts.threshold ?? (() => this.cfg.threshold);
     this.fallback = opts.fallback ?? new InMemoryBreakerStore();
     this.now = opts.now ?? (() => Date.now());
     this.onError = opts.onError ?? (() => undefined);
@@ -677,7 +682,7 @@ export class CircuitBreaker {
         token.generation,
         outcome,
         this.now(),
-        this.cfg,
+        { ...this.cfg, threshold: this.threshold() },
       );
       return token.isPrimary
         ? { ...res, source: 'primary' }

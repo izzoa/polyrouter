@@ -60,6 +60,7 @@ import {
   loadProxyRuntime,
 } from '../../src/proxy/proxy.config';
 import { PlanUsageModule } from '../../src/plan-usage/plan-usage.module';
+import { BreakerThresholdModule } from '../../src/proxy/breaker-threshold.module';
 import { PROXY_BREAKER_PROVIDER } from '../../src/proxy/proxy.module';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../../src/proxy/routing.config';
 import {
@@ -298,7 +299,7 @@ describe('plan cooldown e2e (classify-plan-quota-errors)', () => {
     // The production wiring: the real PROXY_BREAKER factory over the real PlanCooldownModule and PlanUsageModule.
     real = await bootApp({
       breaker: PROXY_BREAKER_PROVIDER,
-      extraImports: [PlanCooldownModule, PlanUsageModule, ProvidersModule],
+      extraImports: [PlanCooldownModule, PlanUsageModule, ProvidersModule, BreakerThresholdModule],
     });
     // Short windows over the same Redis, built from the same pieces.
     short = await bootApp({

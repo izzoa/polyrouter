@@ -79,6 +79,7 @@ import type {
   UpdateProviderInput,
   UpdateTierInput,
   TierEntryInput,
+  BreakerSettings,
 } from '../data/api';
 
 export const DEFAULT_SESSION: SessionInfo = {
@@ -792,6 +793,7 @@ export interface FakeOptions {
   adminInvites?: AdminInviteDto[];
   registration?: RegistrationSettingsDto;
   clientVersions?: ClientVersionSettings;
+  breaker?: BreakerSettings;
   session?: SessionInfo | null;
   meFailure?: ApiError | null;
   loginConfig?: LoginConfig;
@@ -1105,6 +1107,7 @@ export class FakeApiClient implements ApiClient {
   adminInvites: AdminInviteDto[];
   registration: RegistrationSettingsDto;
   clientVersions: ClientVersionSettings;
+  breaker: BreakerSettings;
   /** When set, adminSetRole rejects with a 409 carrying this message (last-admin refusal). */
   adminSetRoleFailure: string | null = null;
   agents: AgentDto[];
@@ -1197,6 +1200,7 @@ export class FakeApiClient implements ApiClient {
     };
     this.pricingStatusResult = opts.pricingStatus ?? { ...DEFAULT_PRICING_STATUS };
     this.clientVersions = opts.clientVersions ?? DEFAULT_CLIENT_VERSIONS;
+    this.breaker = opts.breaker ?? { threshold: 5, source: 'default' };
     this.pricingRefreshAdded = opts.pricingRefreshAdded ?? 124;
     this.channelTestResult = opts.channelTestResult ?? { ok: true };
     this.testResult = opts.testResult ?? okResult();
@@ -1349,6 +1353,19 @@ export class FakeApiClient implements ApiClient {
     this.record('adminSetRegistration', mode);
     this.registration = { ...this.registration, mode };
     return Promise.resolve();
+  }
+
+  adminGetBreaker(): Promise<BreakerSettings> {
+    this.record('adminGetBreaker');
+    return Promise.resolve(this.breaker);
+  }
+
+  /** A reset lands on the built-in default: the fake has no environment variable. */
+  adminSetBreaker(threshold: number | null): Promise<BreakerSettings> {
+    this.record('adminSetBreaker', threshold);
+    this.breaker =
+      threshold === null ? { threshold: 5, source: 'default' } : { threshold, source: 'setting' };
+    return Promise.resolve(this.breaker);
   }
 
   adminGetClientVersions(): Promise<ClientVersionSettings> {

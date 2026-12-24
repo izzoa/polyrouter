@@ -3729,8 +3729,20 @@ describe('client version mode migration', () => {
 
       await runMigrations(drizzle(pool));
       expect((await pool.query(`SELECT * FROM instance_settings`)).rows).toEqual([
-        { ...before[0], client_version_mode: 'pinned' },
+        // breaker_threshold (add-breaker-threshold-setting) leaves existing rows null.
+        { ...before[0], client_version_mode: 'pinned', breaker_threshold: null },
       ]);
+      for (const bad of [0, 101]) {
+        await expect(
+          pool.query(`UPDATE instance_settings SET breaker_threshold = $1`, [bad]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'instance_settings_breaker_threshold',
+        });
+      }
+      for (const good of [1, 100, null]) {
+        await pool.query(`UPDATE instance_settings SET breaker_threshold = $1`, [good]);
+      }
       await expect(
         pool.query(`UPDATE instance_settings SET client_version_mode = 'unknown'`),
       ).rejects.toMatchObject({

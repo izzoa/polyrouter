@@ -5,6 +5,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AdminModule } from '../../src/admin/admin.module';
 import { AccountModule } from '../../src/account/account.module';
+import { BreakerThresholdService } from '../../src/proxy/breaker-threshold.service';
 import {
   applyAuthEnv,
   clearRateLimits,
@@ -186,6 +187,142 @@ describe('user administration (user-administration)', () => {
         await pool.query(`UPDATE instance_settings SET client_version_mode = 'pinned'`);
         await pool.end();
       }
+    });
+  });
+
+  describe('breaker threshold (add-breaker-threshold-setting)', () => {
+    const path = '/api/admin/breaker';
+
+    const reopen = async (
+      mode: 'cloud' | 'selfhosted',
+      env?: string,
+      bindAddress?: string,
+    ): Promise<void> => {
+      await closeApp(app);
+      applyAuthEnv({
+        MODE: mode,
+        realSecrets: true,
+        ...(bindAddress === undefined ? {} : { BIND_ADDRESS: bindAddress }),
+      });
+      if (env !== undefined) process.env['PROXY_BREAKER_THRESHOLD'] = env;
+      try {
+        app = await createAuthApp([AdminModule]);
+        server = app.getHttpServer() as App;
+      } finally {
+        delete process.env['PROXY_BREAKER_THRESHOLD'];
+        applyAuthEnv({ MODE: 'cloud', realSecrets: true });
+      }
+    };
+
+    const sql = async (query: string): Promise<unknown[]> => {
+      const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+      try {
+        return (await pool.query(query)).rows;
+      } finally {
+        await pool.end();
+      }
+    };
+
+    afterEach(async () => {
+      await sql(`UPDATE instance_settings SET breaker_threshold = NULL`);
+    });
+
+    it('lets an admin save and reset, the setting winning over the variable', async () => {
+      await reopen('selfhosted', '4');
+      const admin = await signUp(uniqueEmail('breaker-admin'));
+      const read = () => request(server).get(path).set('Cookie', admin.cookie);
+      const put = (body: object) =>
+        request(server).put(path).set('Cookie', admin.cookie).send(body);
+      const holder = app.get(BreakerThresholdService);
+
+      expect((await read().expect(200)).body).toEqual({ threshold: 4, source: 'env' });
+      expect((await put({ threshold: 3 }).expect(200)).body).toEqual({
+        threshold: 3,
+        source: 'setting',
+      });
+      expect(holder.current()).toBe(3);
+      expect(await sql(`SELECT breaker_threshold FROM instance_settings`)).toEqual([
+        { breaker_threshold: 3 },
+      ]);
+      expect((await put({ threshold: null }).expect(200)).body).toEqual({
+        threshold: 4,
+        source: 'env',
+      });
+      expect(await sql(`SELECT breaker_threshold FROM instance_settings`)).toEqual([
+        { breaker_threshold: null },
+      ]);
+
+      // A save made elsewhere is loaded by the next read.
+      await sql(`UPDATE instance_settings SET breaker_threshold = 7`);
+      expect((await read().expect(200)).body).toEqual({ threshold: 7, source: 'setting' });
+    });
+
+    it('loads the saved value at boot, and reports the default with nothing set', async () => {
+      await reopen('selfhosted');
+      const admin = await signUp(uniqueEmail('breaker-admin'));
+      const res = await request(server).get(path).set('Cookie', admin.cookie).expect(200);
+      expect(res.body).toEqual({ threshold: 5, source: 'default' });
+
+      await sql(`UPDATE instance_settings SET breaker_threshold = 2`);
+      await reopen('selfhosted');
+      expect(app.get(BreakerThresholdService).current()).toBe(2);
+    });
+
+    it.each([
+      {},
+      { threshold: 0 },
+      { threshold: 101 },
+      { threshold: 2.5 },
+      { threshold: '3' },
+      { threshold: true },
+      { threshold: 3, extra: 1 },
+    ])('answers 400 to %j and saves nothing', async (body) => {
+      await reopen('selfhosted');
+      const admin = await signUp(uniqueEmail('breaker-admin'));
+      await request(server).put(path).set('Cookie', admin.cookie).send(body).expect(400);
+      expect(await sql(`SELECT breaker_threshold FROM instance_settings`)).toEqual([
+        { breaker_threshold: null },
+      ]);
+    });
+
+    it('refuses a member with 403 and an agent key with 401', async () => {
+      // Not loopback-bound, so no auto-login stands in for the missing session.
+      await reopen('selfhosted', undefined, '0.0.0.0');
+      const admin = await signUp(uniqueEmail('breaker-admin'));
+      await setRegistrationMode(databaseUrl, 'open');
+      const member = await signUp(uniqueEmail('breaker-member'));
+      await request(server).get(path).set('Cookie', member.cookie).expect(403);
+      await request(server)
+        .put(path)
+        .set('Cookie', member.cookie)
+        .send({ threshold: 3 })
+        .expect(403);
+
+      const agent = await request(server)
+        .post('/api/agents')
+        .set('Cookie', admin.cookie)
+        .send({ name: 'breaker-agent', harness: 'curl' })
+        .expect(201);
+      const bearer = `Bearer ${(agent.body as { key: string }).key}`;
+      await request(server).get(path).set('Authorization', bearer).expect(401);
+      await request(server)
+        .put(path)
+        .set('Authorization', bearer)
+        .send({ threshold: 3 })
+        .expect(401);
+      expect(await sql(`SELECT breaker_threshold FROM instance_settings`)).toEqual([
+        { breaker_threshold: null },
+      ]);
+    });
+
+    it('refuses cloud mode with 403, admin included', async () => {
+      const admin = await signUp(uniqueEmail('breaker-admin'));
+      await request(server).get(path).set('Cookie', admin.cookie).expect(403);
+      await request(server)
+        .put(path)
+        .set('Cookie', admin.cookie)
+        .send({ threshold: 3 })
+        .expect(403);
     });
   });
 

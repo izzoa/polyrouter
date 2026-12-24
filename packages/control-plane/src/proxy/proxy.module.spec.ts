@@ -24,6 +24,7 @@ import {
   PLAN_USAGE_STORE,
   PlanUsageModule,
 } from '../plan-usage/plan-usage.module';
+import { BreakerThresholdService } from './breaker-threshold.service';
 import { PROXY_BREAKER } from './proxy.config';
 import { PROXY_BREAKER_PROVIDER, ProxyModule } from './proxy.module';
 import { ResponsesController } from './responses.controller';
@@ -56,10 +57,19 @@ describe('ProxyModule plan-usage wiring', () => {
     eval: () => new Promise<never>(() => undefined),
   };
 
+  /** Mutable: the breaker must read the holder on every completion, not once. */
+  let threshold = 5;
+
   beforeEach(async () => {
+    threshold = 5;
     moduleRef = await Test.createTestingModule({
       imports: [RedisModule, ObservabilityModule, PlanCooldownModule, PlanUsageModule],
-      providers: [PROXY_BREAKER_PROVIDER, StoreConsumer],
+      providers: [
+        PROXY_BREAKER_PROVIDER,
+        StoreConsumer,
+        // The real one reads the database, which this wiring spec does not boot.
+        { provide: BreakerThresholdService, useValue: { current: () => threshold } },
+      ],
     })
       .overrideProvider(REDIS_CLIENT)
       .useValue(quietRedis)
@@ -76,6 +86,19 @@ describe('ProxyModule plan-usage wiring', () => {
     const store = moduleRef.get<PlanUsageStore>(PLAN_USAGE_STORE);
     expect(store).toBeInstanceOf(FailoverPlanUsageStore);
     expect(consumer.store).toBe(store);
+  });
+
+  it('the breaker trips at the holder’s threshold (add-breaker-threshold-setting)', async () => {
+    const breaker = moduleRef.get<CircuitBreaker>(PROXY_BREAKER);
+    const fail = async (): Promise<boolean> => {
+      const { token } = await breaker.before('prov-trip');
+      return (await breaker.complete(token, 'trip')).applied;
+    };
+    // Changed after the factory ran, as a load or a save does.
+    threshold = 2;
+    await fail();
+    await fail();
+    expect((await breaker.before('prov-trip')).decision).toBe('skip');
   });
 
   it('an observation made on the breaker reaches the shared store exactly once (coalesced)', () => {

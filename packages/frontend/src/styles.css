@@ -2846,6 +2846,38 @@ button:disabled[aria-busy='true'] {
 .rs-client-version-pins .rs-client-version-row:last-child {
   padding-block-end: 0;
 }
+.rs-breaker,
+.rs-breaker form {
+  display: grid;
+  gap: 8px;
+}
+.rs-breaker h2,
+.rs-breaker p {
+  margin: 0;
+}
+.rs-breaker .t-caption,
+.rs-breaker-effective {
+  color: var(--text3);
+}
+.rs-breaker-figure {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.rs-breaker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rs-breaker-row .input {
+  flex: 1 1 96px;
+  width: auto;
+  min-width: 0;
+}
+.rs-breaker .field-help,
+.rs-breaker .field-error {
+  margin-top: 0;
+}
 .rs-grid-3 {
   grid-template-columns: repeat(3, 1fr);
 }

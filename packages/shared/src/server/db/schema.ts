@@ -105,6 +105,9 @@ export const instanceSettings = pgTable(
       .$type<ClientVersionMode>()
       .default('pinned')
       .notNull(),
+    /** Saved circuit-breaker trip threshold (add-breaker-threshold-setting);
+     * null = `PROXY_BREAKER_THRESHOLD`, else the built-in default. */
+    breakerThreshold: integer('breaker_threshold'),
     /** Bootstrap single-winner marker (user-administration): the first-signup
      * race is decided by ONE atomic claim on this column — losers are refused
      * at admission; a stale claim (crashed winner, still zero users) is
@@ -121,6 +124,7 @@ export const instanceSettings = pgTable(
       'instance_settings_client_version_mode',
       sql`${t.clientVersionMode} IN ('pinned', 'latest')`,
     ),
+    check('instance_settings_breaker_threshold', sql`${t.breakerThreshold} BETWEEN 1 AND 100`),
   ],
 );
 

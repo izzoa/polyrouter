@@ -167,3 +167,30 @@ describe('PROXY_DRAIN_RETRY_AFTER_S (prepare-bridge-seams)', () => {
     },
   );
 });
+
+describe('PROXY_BREAKER_THRESHOLD (add-breaker-threshold-setting)', () => {
+  const load = (value?: string): unknown => {
+    const registry = new ConfigRegistry();
+    registry.register('proxy', proxyConfigSchema);
+    return registry.load(value === undefined ? {} : { PROXY_BREAKER_THRESHOLD: value })[
+      'PROXY_BREAKER_THRESHOLD'
+    ];
+  };
+
+  it('is unset by default', () => {
+    expect(load()).toBeUndefined();
+  });
+
+  it.each([
+    ['1', 1],
+    ['4', 4],
+    ['100', 100],
+  ])('accepts %s', (value, parsed) => {
+    expect(load(value)).toBe(parsed);
+  });
+
+  it.each(['0', '101', '2.5', 'abc', '-1', ''])('fails boot on "%s", naming it', (value) => {
+    expect(() => load(value)).toThrow(ConfigValidationError);
+    expect(() => load(value)).toThrow('PROXY_BREAKER_THRESHOLD');
+  });
+});

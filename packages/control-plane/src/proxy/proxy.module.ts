@@ -18,6 +18,8 @@ import { SubscriptionOauthModule } from '../subscription-oauth/subscription-oaut
 import { ObservabilityModule } from '../observability/observability.module';
 import { ProducersModule } from '../producers/producers.module';
 import { BodyCaptureModule } from '../body-capture/body-capture.module';
+import { BreakerThresholdModule } from './breaker-threshold.module';
+import { BreakerThresholdService } from './breaker-threshold.service';
 import { BridgeModule } from '../bridge/bridge.module';
 import { RecordingModule } from '../recording/recording.module';
 import { SemanticModule } from '../semantic/semantic.module';
@@ -56,15 +58,24 @@ import { CascadeRouter } from './cascade/cascade-router';
  */
 export const PROXY_BREAKER_PROVIDER: Provider = {
   provide: PROXY_BREAKER,
-  inject: [REDIS_CLIENT, ProxyMetrics, PLAN_COOLDOWN_STORE, PLAN_USAGE_RECORDER],
+  inject: [
+    REDIS_CLIENT,
+    ProxyMetrics,
+    PLAN_COOLDOWN_STORE,
+    PLAN_USAGE_RECORDER,
+    BreakerThresholdService,
+  ],
   useFactory: (
     redis: Redis,
     metrics: ProxyMetrics,
     planCooldowns: PlanCooldownStore,
     planUsage: PlanUsageRecorder,
+    threshold: BreakerThresholdService,
   ): CircuitBreaker =>
     new CircuitBreaker(new RedisBreakerStore(boundedBreakerRedis(redis)), {
       fallback: new InMemoryBreakerStore(),
+      // The operator's trip threshold (add-breaker-threshold-setting): an in-memory read.
+      threshold: () => threshold.current(),
       // The shared plan-cooldown store (classify-plan-quota-errors): the SAME instance
       // the provider view and the lift read; it owns its own degradation (design D6a).
       planCooldowns,
@@ -96,6 +107,7 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     ProducersModule,
     BudgetsModule,
     ObservabilityModule,
+    BreakerThresholdModule,
     // Layer 2 (add-semantic-routing): supplies SemanticRouter +
     // SemanticClassifierService to ProxyService.
     SemanticModule,

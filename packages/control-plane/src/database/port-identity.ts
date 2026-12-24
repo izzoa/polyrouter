@@ -366,6 +366,30 @@ export function buildIdentityPort(root: NodePgDatabase): IdentityPort {
           });
       },
 
+      async getBreakerThreshold(): Promise<number | null> {
+        const [row] = await root
+          .select({ threshold: instanceSettings.breakerThreshold })
+          .from(instanceSettings)
+          .where(eq(instanceSettings.id, INSTANCE_SETTINGS_ID));
+        return row?.threshold ?? null;
+      },
+
+      async setBreakerThreshold(threshold: number | null): Promise<void> {
+        const updatedAt = new Date();
+        await root
+          .insert(instanceSettings)
+          .values({
+            id: INSTANCE_SETTINGS_ID,
+            registrationMode: 'invite_only',
+            breakerThreshold: threshold,
+            updatedAt,
+          })
+          .onConflictDoUpdate({
+            target: instanceSettings.id,
+            set: { breakerThreshold: threshold, updatedAt },
+          });
+      },
+
       async anyUserExists(): Promise<boolean> {
         const rows = await root.select({ id: users.id }).from(users).limit(1);
         return rows.length > 0;

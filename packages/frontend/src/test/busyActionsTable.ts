@@ -553,6 +553,29 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
 
   // Settings
   {
+    key: 'components/BreakerCard.tsx app.loadBreaker#1',
+    cls: 'not-a-button',
+    why: 'the card mount load',
+  },
+  {
+    key: 'components/BreakerCard.tsx app.loadBreaker#2',
+    cls: 'busy',
+    busyLabel: 'Retrying…',
+    why: 'the load failure remains visible while retrying',
+  },
+  {
+    key: 'components/BreakerCard.tsx submit',
+    cls: 'busy',
+    busyLabel: 'Saving…',
+    why: 'saving the breaker threshold',
+  },
+  {
+    key: 'components/BreakerCard.tsx reset',
+    cls: 'busy',
+    busyLabel: 'Resetting…',
+    why: 'clearing the saved breaker threshold',
+  },
+  {
     key: 'components/ClientVersionsCard.tsx app.loadClientVersions#1',
     cls: 'not-a-button',
     why: 'the card mount load',

@@ -1,0 +1,2 @@
+ALTER TABLE "instance_settings" ADD COLUMN "breaker_threshold" integer;--> statement-breakpoint
+ALTER TABLE "instance_settings" ADD CONSTRAINT "instance_settings_breaker_threshold" CHECK ("instance_settings"."breaker_threshold" BETWEEN 1 AND 100);

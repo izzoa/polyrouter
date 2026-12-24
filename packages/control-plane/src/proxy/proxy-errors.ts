@@ -8,6 +8,7 @@ import type { Response } from 'express';
 import {
   ProviderCircuitOpenError,
   ProviderError,
+  assertNever,
   formatSseData,
   formatSseEvent,
   type ProviderErrorKind,
@@ -16,7 +17,7 @@ import {
 } from '@polyrouter/data-plane';
 import type { BudgetHit } from '../budgets/budget-service';
 
-export type ClientProtocol = 'openai' | 'anthropic';
+export type ClientProtocol = 'openai' | 'anthropic' | 'openai_responses';
 
 /**
  * A `/v1` route whose PATH cannot name its caller's protocol stamps it here, so
@@ -627,6 +628,10 @@ export const budgetEnforcementUnavailable = (): ProxyError =>
     'api_error',
     'budget_enforcement_unavailable',
   );
+/** A construct the endpoint refuses (add-responses-endpoint). `message` MUST be a fixed one
+ * naming only a field (`UnsupportedRequestError`'s closed table), never a client value. */
+export const unsupportedParameter = (message: string): ProxyError =>
+  new ProxyError(400, message, 'invalid_request_error', 'unsupported_parameter');
 export const internalError = (): ProxyError =>
   new ProxyError(500, 'internal proxy error', 'api_error', null);
 /** The `/v1` request body exceeded `PROXY_MAX_BODY_BYTES` (E1.1). Raised by the
@@ -649,16 +654,21 @@ export function renderProxyError(
   err: ProxyError,
   protocol: ClientProtocol,
 ): { status: number; body: unknown } {
-  if (protocol === 'anthropic') {
-    return {
-      status: err.status,
-      body: { type: 'error', error: { type: err.errorType, message: err.publicMessage } },
-    };
+  switch (protocol) {
+    case 'openai':
+    case 'openai_responses':
+      return {
+        status: err.status,
+        body: { error: { message: err.publicMessage, type: err.errorType, code: err.code } },
+      };
+    case 'anthropic':
+      return {
+        status: err.status,
+        body: { type: 'error', error: { type: err.errorType, message: err.publicMessage } },
+      };
+    default:
+      return assertNever(protocol);
   }
-  return {
-    status: err.status,
-    body: { error: { message: err.publicMessage, type: err.errorType, code: err.code } },
-  };
 }
 
 /** The ONE place a ProxyError becomes an HTTP response (prepare-bridge-seams): the `/v1`
@@ -705,12 +715,29 @@ export function asProxyError(exception: unknown): ProxyError {
  * stream on an `error` event. */
 export function proxyErrorFrame(protocol: ClientProtocol, err: ProxyError): string {
   const { body } = renderProxyError(err, protocol);
-  if (protocol === 'anthropic') return formatSseEvent('error', body);
-  return formatSseData(body) + 'data: [DONE]\n\n';
+  switch (protocol) {
+    case 'openai':
+      return formatSseData(body) + 'data: [DONE]\n\n';
+    case 'anthropic':
+      return formatSseEvent('error', body);
+    // add-responses-endpoint: the Responses `error` event is flat, and there is no `[DONE]`.
+    case 'openai_responses':
+      return formatSseEvent('error', {
+        type: 'error',
+        code: err.code,
+        message: err.publicMessage,
+        param: null,
+      });
+    default:
+      return assertNever(protocol);
+  }
 }
 
-/** Client protocol from the request path (`/v1/messages` is Anthropic;
- * tolerate a trailing slash from Express's non-strict routing). */
+/** Client protocol from the request path (`/v1/messages` is Anthropic; `/v1/responses`
+ * and everything under it is Responses, so its 404s use the same envelope). Tolerates a
+ * trailing slash from Express's non-strict routing, and a path already stripped of `/v1`. */
 export function protocolForPath(path: string): ClientProtocol {
-  return /\/messages\/?$/i.test(path) ? 'anthropic' : 'openai';
+  if (/\/messages\/?$/i.test(path)) return 'anthropic';
+  if (/^(\/v1)?\/responses(\/|$)/i.test(path)) return 'openai_responses';
+  return 'openai';
 }

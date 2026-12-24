@@ -6,8 +6,13 @@ import {
   type BeforeApplicationShutdown,
 } from '@nestjs/common';
 import { trace } from '@opentelemetry/api';
-import { type RouteEntry, type RouteTier } from '@polyrouter/data-plane';
-import { isBatchJobTerminal, turnOf, type BatchJobStatus } from '@polyrouter/shared';
+import { assertNever, type RouteEntry, type RouteTier } from '@polyrouter/data-plane';
+import {
+  isBatchJobTerminal,
+  turnOf,
+  type BatchEndpoint,
+  type BatchJobStatus,
+} from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   batchReservedEntries,
@@ -47,7 +52,6 @@ import {
   internalError,
   isFixedBridgeError,
   routeError,
-  type ClientProtocol,
 } from '../proxy/proxy-errors';
 import { StreamDrainRegistry } from '../proxy/stream-drain.registry';
 import {
@@ -79,6 +83,7 @@ import type {
   BridgeHook,
   BridgeLookupInput,
   BridgeLookupResult,
+  BridgeProtocol,
   BridgeRequestContext,
   BridgeRequestHeaders,
   HoldControl,
@@ -104,6 +109,18 @@ interface BridgeCall {
 interface HoldTrace {
   mode: HoldKind;
   outcome: BridgeOutcome | undefined;
+}
+
+/** The batch endpoint a held request's client protocol submits to. */
+function endpointFor(protocol: BridgeProtocol): BatchEndpoint {
+  switch (protocol) {
+    case 'openai':
+      return '/v1/chat/completions';
+    case 'anthropic':
+      return '/v1/messages';
+    default:
+      return assertNever(protocol);
+  }
 }
 
 /** This attempt's own `stream_options.include_usage` (an OpenAI client's opt-in to the terminal
@@ -1101,11 +1118,11 @@ export class BridgeService implements BeforeApplicationShutdown {
    * entry, its item id derived from the new job's own. */
   private itemFor(
     held: HeldRequest,
-    protocol: ClientProtocol,
+    protocol: BridgeProtocol,
     entryPosition: number,
   ): BridgedItemInput {
     return {
-      endpoint: protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions',
+      endpoint: endpointFor(protocol),
       modelField: held.tierKey,
       request: held.request,
       chars: held.chars,

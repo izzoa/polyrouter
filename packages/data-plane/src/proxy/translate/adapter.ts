@@ -4,7 +4,13 @@
  * no config, no clock. Genuine provider deviations from the nominal protocol
  * are absorbed via `quirks`; the core stays protocol-agnostic.
  */
-import type { NormalizedRequest, NormalizedResponse, NormalizedStreamEvent } from './ir';
+import type {
+  NormalizedRequest,
+  NormalizedResponse,
+  NormalizedStreamEvent,
+  Protocol,
+  ResponseEcho,
+} from './ir';
 
 /**
  * Genuine deviations from the nominal protocol (NOT nominal behavior such as
@@ -37,6 +43,9 @@ export interface SerializationContext {
    * serializer omits the trailing `choices:[]` usage chunk — matching OpenAI, which
    * only sends it on opt-in. Anthropic ignores this (it always includes usage). */
   readonly includeUsage?: boolean;
+  /** `NormalizedRequest.responseEcho`, for the Responses response object. The other
+   * serializers ignore it. */
+  readonly responseEcho?: ResponseEcho;
 }
 
 /** Raised for preconditions on OUR outbound serialization (e.g. a missing
@@ -51,12 +60,38 @@ export class SerializationError extends Error {
   }
 }
 
+const UNSUPPORTED_REQUEST_MESSAGES = {
+  previous_response_id: 'previous_response_id is not supported: this endpoint is stateless',
+  conversation: 'conversation is not supported: this endpoint is stateless',
+  prompt: 'prompt is not supported: this endpoint is stateless and stores no templates',
+  background: 'background: true is not supported: this endpoint is stateless',
+  store: 'store: true is not supported: this endpoint is stateless',
+  item_reference: 'input item_reference is not supported: this endpoint is stateless',
+  tools: 'tools: only function tools are supported',
+  tool_choice: 'tool_choice: only auto, none, required or a function is supported',
+  input: 'input holds an item or content part type that is not supported',
+  input_file: 'input_file is not supported',
+  input_audio: 'input_audio is not supported',
+  file_id: 'input_image with a file_id is not supported: this endpoint stores no files',
+  'text.format': 'text.format: only the text format is supported',
+} as const;
+
+export type UnsupportedRequestField = keyof typeof UNSUPPORTED_REQUEST_MESSAGES;
+
+/** A client request that needs server-stored state or a construct the IR cannot carry.
+ * Unlike its base class the message IS safe to relay: it comes from the closed table
+ * above, keyed by a field label, and never holds a client value. */
+export class UnsupportedRequestError extends SerializationError {
+  constructor(field: UnsupportedRequestField) {
+    super(UNSUPPORTED_REQUEST_MESSAGES[field]);
+    this.name = 'UnsupportedRequestError';
+  }
+}
+
 /**
  * The UPSTREAM-ONLY half of protocol translation (add-chatgpt-responses): what the
  * provider HTTP adapter consumes — serialize the IR out, parse responses/streams in.
- * A protocol that exists only upstream (the OpenAI Responses wire — no client ever
- * speaks it to /v1) implements exactly this; the client-facing `ProtocolAdapter`
- * extends it, so the existing OpenAI/Anthropic modules satisfy it unchanged.
+ * The client-facing `ProtocolAdapter` extends it, so every protocol module satisfies it.
  */
 export interface UpstreamProtocolAdapter {
   /** IR → wire request. */
@@ -68,7 +103,7 @@ export interface UpstreamProtocolAdapter {
 }
 
 export interface ProtocolAdapter extends UpstreamProtocolAdapter {
-  readonly protocol: 'openai' | 'anthropic';
+  readonly protocol: Protocol;
 
   /** Wire request → IR. */
   requestIn(wire: unknown): NormalizedRequest;

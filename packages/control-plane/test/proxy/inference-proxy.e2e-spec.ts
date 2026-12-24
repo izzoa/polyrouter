@@ -29,6 +29,7 @@ import { ChatCompletionsController } from '../../src/proxy/chat-completions.cont
 import { MessagesController } from '../../src/proxy/messages.controller';
 import { ModelsController } from '../../src/proxy/models.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import {
   PROXY_ADAPTER_FACTORY,
   PROXY_BREAKER,
@@ -362,7 +363,12 @@ describe('inference proxy e2e', () => {
 
     const moduleRef = await Test.createTestingModule({
       imports: [SemanticModule, DatabaseModule, ObservabilityModule],
-      controllers: [ChatCompletionsController, MessagesController, ModelsController],
+      controllers: [
+        ChatCompletionsController,
+        MessagesController,
+        ResponsesController,
+        ModelsController,
+      ],
       providers: [
         AgentApiKeyGuard,
         ProxyService,

@@ -1,0 +1,67 @@
+{
+  "request": {
+    "model": "gpt-5.4-mini",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Compare these."
+          },
+          {
+            "type": "input_image",
+            "image_url": "https://example.com/cat.png",
+            "detail": "low"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    ],
+    "tool_choice": {
+      "type": "function",
+      "name": "describe"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "describe",
+        "parameters": {
+          "type": "object"
+        }
+      }
+    ]
+  },
+  "response": {
+    "id": "resp_img1",
+    "object": "response",
+    "created_at": 1700000000,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": {
+      "reason": "max_output_tokens"
+    },
+    "model": "gpt-5.4-mini",
+    "output": [
+      {
+        "id": "msg_img1_0",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Two images.",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      }
+    ],
+    "store": false
+  }
+}

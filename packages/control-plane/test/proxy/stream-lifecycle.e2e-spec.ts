@@ -42,6 +42,7 @@ import { ChatCompletionsController } from '../../src/proxy/chat-completions.cont
 import { MessagesController } from '../../src/proxy/messages.controller';
 import { ModelsController } from '../../src/proxy/models.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import {
   PROXY_ADAPTER_FACTORY,
   PROXY_BREAKER,
@@ -136,7 +137,12 @@ async function bootApp(
   const onRequestFailed = jest.fn(() => Promise.resolve());
   const moduleRef = await Test.createTestingModule({
     imports: [SemanticModule, DatabaseModule, ObservabilityModule],
-    controllers: [ChatCompletionsController, MessagesController, ModelsController],
+    controllers: [
+      ChatCompletionsController,
+      MessagesController,
+      ResponsesController,
+      ModelsController,
+    ],
     providers: [
       AgentApiKeyGuard,
       ProxyService,
@@ -238,15 +244,22 @@ function openStream(
   port: number,
   key: string,
   model: string,
-  protocol: 'openai' | 'anthropic' = 'openai',
+  protocol: 'openai' | 'anthropic' | 'responses' = 'openai',
 ): Promise<StreamClient> {
   const agent = new http.Agent({ keepAlive: false });
   const payload = JSON.stringify({
     model,
     stream: true,
     ...(protocol === 'anthropic' ? { max_tokens: 64 } : {}),
-    messages: [{ role: 'user', content: 'hi' }],
+    ...(protocol === 'responses'
+      ? { input: 'hi' }
+      : { messages: [{ role: 'user', content: 'hi' }] }),
   });
+  const path = {
+    openai: '/v1/chat/completions',
+    anthropic: '/v1/messages',
+    responses: '/v1/responses',
+  }[protocol];
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -254,7 +267,7 @@ function openStream(
         host: '127.0.0.1',
         port,
         method: 'POST',
-        path: protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions',
+        path,
         headers: {
           authorization: `Bearer ${key}`,
           'content-type': 'application/json',
@@ -481,7 +494,7 @@ describe('stream lifecycle e2e (drain / disconnect / backpressure)', () => {
     p: number,
     k: string,
     model: string,
-    protocol: 'openai' | 'anthropic' = 'openai',
+    protocol: 'openai' | 'anthropic' | 'responses' = 'openai',
   ): Promise<StreamClient> {
     return openStream(p, k, model, protocol).then((c) => {
       openClients.push(c);
@@ -662,6 +675,61 @@ describe('stream lifecycle e2e (drain / disconnect / backpressure)', () => {
     }
   }, 30_000);
 
+  // ---- add-responses-endpoint (task 5.3): the same lifecycle for a Responses stream ----
+  describe('a /v1/responses stream', () => {
+    let r: BootedApp;
+    beforeAll(async () => {
+      r = await bootApp(500);
+    });
+    afterAll(async () => {
+      await r.app.close();
+    });
+
+    it('stalls upstream consumption for a slow client and loses nothing', async () => {
+      const before = stub.framesSent();
+      const c = await openStreamTracked(r.port, key, 'oai-bigframes', 'responses');
+      await withTimeout(c.firstFrame, 30_000, 'first frame');
+      c.res.pause();
+      const stalled = await settle(() => stub.framesSent(), 200, 10_000);
+      await sleep(300);
+      expect(stub.framesSent()).toBe(stalled);
+      expect(stalled - before).toBeLessThan(BIG_FRAME_COUNT);
+      c.res.resume();
+      const body = await withTimeout(c.done, 90_000, 'stream completion after resume');
+      const deltas = body
+        .split('\n\n')
+        .filter((b) => b.startsWith('event: response.output_text.delta\n'));
+      const indices = deltas.map((d) => Number(/"delta":"(\d+):/.exec(d)?.[1]));
+      expect(indices).toEqual([...Array(BIG_FRAME_COUNT).keys()]);
+      expect(body).toContain('event: response.completed\n');
+    }, 150_000);
+
+    it('cancels the upstream on a client disconnect and records cancelled', async () => {
+      const before = stub.requests.length;
+      const recordedBefore = r.recorded.mock.calls.length;
+      const client = await openStreamTracked(r.port, key, 'oai-slowtail', 'responses');
+      await withTimeout(client.firstFrame, 30_000, 'first frame');
+      client.destroy();
+      await withTimeout(stub.requests[before]!.closed, 10_000, 'upstream teardown');
+      const deadline = Date.now() + 10_000;
+      while (r.recorded.mock.calls.length <= recordedBefore && Date.now() < deadline) {
+        await sleep(25);
+      }
+      expect(r.recorded.mock.calls[recordedBefore]![1].status).toBe('cancelled');
+      expect(r.onRequestFailed).not.toHaveBeenCalled();
+    }, 60_000);
+
+    it('is aborted at the drain deadline, with no fabricated terminator', async () => {
+      const before = stub.requests.length;
+      const client = await openStreamTracked(r.port, key, 'oai-neverend', 'responses');
+      await withTimeout(client.firstFrame, 30_000, 'first frame');
+      await withTimeout(r.registry.beforeApplicationShutdown(), 10_000, 'deadline drain');
+      await withTimeout(stub.requests[before]!.closed, 10_000, 'upstream teardown');
+      await withTimeout(client.done, 10_000, 'client stream end');
+      expect(client.text()).not.toContain('response.completed');
+    }, 60_000);
+  });
+
   // ---- add-stream-keepalive (task 6.1): keepalives + the delayed early commit ----
   describe('keepalive + early response commit (add-stream-keepalive)', () => {
     const KA = { heartbeatMs: 200, earlyCommitMs: 250 };
@@ -683,6 +751,25 @@ describe('stream lifecycle e2e (drain / disconnect / backpressure)', () => {
       expect(body.endsWith('data: [DONE]\n\n')).toBe(true); // nothing after the terminator
       expect(body).not.toContain('reasoning_content'); // dropped, as before
     }, 30_000);
+
+    it('bridges a committed Responses stream with comments and no event of its own', async () => {
+      k.recorded.mockClear();
+      const c = await openStreamTracked(k.port, key, 'oai-thinkgap', 'responses');
+      const body = await withTimeout(c.done, 30_000, 'responses thinkgap stream');
+      const committed = body.slice(body.indexOf('event: response.created'));
+      expect(count(committed, ': keep-alive\n\n')).toBeGreaterThanOrEqual(2);
+      // Every block is either a comment alone or a `response.*` event: no ping of any kind.
+      for (const block of body.split('\n\n').filter((b) => b !== '')) {
+        expect(block).toMatch(/^(: keep-alive$|event: response\.)/);
+      }
+      expect(body).toContain('done'); // the content resumed after the gap
+      const terminal = body.indexOf('event: response.completed');
+      expect(terminal).toBeGreaterThan(-1);
+      expect(body.slice(terminal)).not.toContain('keep-alive');
+      const deadline = Date.now() + 10_000;
+      while (k.recorded.mock.calls.length === 0 && Date.now() < deadline) await sleep(25);
+      expect(JSON.stringify(k.recorded.mock.calls)).not.toContain('keep-alive');
+    }, 60_000);
 
     it('uses Anthropic pings after message_start, and nothing before it', async () => {
       const c = await openStreamTracked(k.port, key, 'oai-thinkgap', 'anthropic');

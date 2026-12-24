@@ -73,6 +73,9 @@ export interface AntCacheCreation {
   ephemeral_1h_input_tokens?: number;
 }
 
+export interface AntOutputTokensDetails {
+  thinking_tokens?: number;
+}
 export interface AntUsage {
   input_tokens: number;
   output_tokens: number;
@@ -81,6 +84,7 @@ export interface AntUsage {
   /** The write total's TTL split (add-batch-cache-pricing). Also arrives on
    * `message_start`, whose usage type is `Partial<AntUsage>`. */
   cache_creation?: AntCacheCreation;
+  output_tokens_details?: AntOutputTokensDetails;
 }
 
 export interface AntResponse {
@@ -123,7 +127,7 @@ export interface AntStreamContentBlockStop {
 export interface AntStreamMessageDelta {
   type: 'message_delta';
   delta: { stop_reason?: string | null; stop_sequence?: string | null };
-  usage?: { output_tokens?: number };
+  usage?: { output_tokens?: number; output_tokens_details?: AntOutputTokensDetails };
 }
 export interface AntStreamMessageStop {
   type: 'message_stop';

@@ -35,6 +35,7 @@ import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import {
   PROXY_ADAPTER_FACTORY,
   PROXY_BREAKER,
@@ -92,7 +93,7 @@ const PROMPT_MARKER = 'TRACE_PROMPT_MARKER_zzz';
 async function buildApp(): Promise<{ app: INestApplication; server: App }> {
   const moduleRef = await Test.createTestingModule({
     imports: [SemanticModule, DatabaseModule, PricingModule, RecordingModule, ObservabilityModule],
-    controllers: [ChatCompletionsController],
+    controllers: [ChatCompletionsController, ResponsesController],
     providers: [
       AgentApiKeyGuard,
       ProxyService,
@@ -268,6 +269,25 @@ describe('tracing e2e', () => {
     expect(upstream.attributes['polyrouter.provider']).toBe('solid');
     expect(upstream.attributes['polyrouter.model']).toBe('gpt-4o');
     expect(upstream.attributes['polyrouter.outcome']).toBe('success');
+  });
+
+  // add-responses-endpoint: the same span chain, under its own client protocol.
+  it('a /v1/responses request produces the full chain with protocol openai_responses', async () => {
+    const res = await request(server)
+      .post('/v1/responses')
+      .set('Authorization', `Bearer ${key}`)
+      .send({ model: 'gpt-4o', input: PROMPT_MARKER });
+    expect(res.status).toBe(200);
+
+    const root = byName('proxy.request')[0]!;
+    expect(root.attributes['polyrouter.protocol']).toBe('openai_responses');
+    expect(root.attributes['url.path']).toBe('/v1/responses');
+    for (const name of ['auth', 'routing', 'upstream', 'recording.enqueue']) {
+      const s = byName(name)[0]!;
+      expect(s.spanContext().traceId).toBe(root.spanContext().traceId);
+      expect(parentIdOf(s)).toBe(root.spanContext().spanId);
+    }
+    for (const s of spans()) expect(JSON.stringify(s.attributes)).not.toContain(PROMPT_MARKER);
   });
 
   it('a failed member is attributed; the serving member follows in the same trace', async () => {

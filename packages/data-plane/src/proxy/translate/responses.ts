@@ -1,8 +1,9 @@
 /**
- * OpenAI Responses upstream protocol (add-chatgpt-responses, §6.3 invariant 2).
- * UPSTREAM-ONLY: no client ever speaks this wire to /v1, so only requestOut /
- * responseIn / streamParse exist. Pure — no I/O, no clock; provider quirks stay in
- * the provider adapter.
+ * OpenAI Responses protocol (add-chatgpt-responses, §6.3 invariant 2). This file holds the
+ * upstream halves (requestOut / responseIn / streamParse) and composes the full adapter; the
+ * client-facing halves for `/v1/responses` are in `responses-client.ts`
+ * (add-responses-endpoint). Pure — no I/O, no clock; provider quirks stay in the provider
+ * adapter.
  *
  * Contract highlights (golden-pinned; wire names verify-at-implementation):
  *  - `store: false` UNCONDITIONALLY — polyrouter never asks the backend to retain
@@ -29,9 +30,16 @@ import type {
   Role,
   ToolUseBlock,
 } from './ir';
-import type { AdapterQuirks, UpstreamProtocolAdapter } from './adapter';
+import type { AdapterQuirks, ProtocolAdapter } from './adapter';
 import { SerializationError } from './adapter';
 import { sseFrames } from './stream';
+import { parseToolArguments } from './tool-arguments';
+import {
+  responsesRequestIn,
+  responsesResponseOut,
+  responsesStreamSerialize,
+} from './responses-client';
+import { reasoningPart } from './usage';
 
 // ---------- request out ----------
 
@@ -193,19 +201,6 @@ function requestOut(ir: NormalizedRequest): unknown {
 
 // ---------- response in ----------
 
-function parseToolArguments(callId: string, name: string, raw: unknown): ToolUseBlock {
-  const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {});
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return { type: 'tool_use', id: callId, name, input: parsed as Rec };
-    }
-  } catch {
-    /* fall through to raw representation */
-  }
-  return { type: 'tool_use', id: callId, name, inputRaw: text, inputParseError: true };
-}
-
 function usageIn(raw: unknown): NormalizedUsage | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined;
   const u = raw as Rec;
@@ -221,6 +216,7 @@ function usageIn(raw: unknown): NormalizedUsage | undefined {
     inputTokens: cacheRead !== undefined ? Math.max(0, input - cacheRead) : input,
     outputTokens: output,
     ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+    ...reasoningPart(u['output_tokens_details'], 'reasoning_tokens'),
   };
 }
 
@@ -519,11 +515,15 @@ async function* streamParse(chunks: AsyncIterable<string>): AsyncGenerator<Norma
   }
 }
 
-/** Construct the upstream-only Responses adapter (quirks reserved for parity). */
-export function createResponsesAdapter(_quirks: AdapterQuirks = {}): UpstreamProtocolAdapter {
+/** Construct the Responses adapter (quirks reserved for parity). */
+export function createResponsesAdapter(_quirks: AdapterQuirks = {}): ProtocolAdapter {
   return {
+    protocol: 'openai_responses',
+    requestIn: responsesRequestIn,
     requestOut,
     responseIn,
+    responseOut: responsesResponseOut,
     streamParse: (chunks) => streamParse(chunks),
+    streamSerialize: responsesStreamSerialize,
   };
 }

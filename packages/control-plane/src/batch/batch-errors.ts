@@ -6,7 +6,10 @@
  * Budget-exceeded (402) and enforcement-unavailable (503) reuse the proxy's own
  * constructors; a failed submit reuses the provider-error taxonomy.
  */
-import { BATCH_UNBOUNDED_MESSAGE, ProxyError, type ClientProtocol } from '../proxy/proxy-errors';
+import { assertNever } from '@polyrouter/data-plane';
+import { BATCH_ENDPOINTS, type BatchEndpoint } from '@polyrouter/shared';
+import { BATCH_UNBOUNDED_MESSAGE, ProxyError } from '../proxy/proxy-errors';
+import type { BridgeProtocol } from '../bridge/bridge.types';
 import type { BudgetHit } from '../budgets/budget-service';
 
 export type BatchErrorKind =
@@ -131,6 +134,16 @@ export function batchBudgetBlocked(hit: BudgetHit, ceilingMicros: number): Proxy
 
 /** The client protocol a batch's `endpoint` implies — the envelope for every
  * failure raised AFTER the endpoint is known (D22). */
-export function protocolForEndpoint(endpoint: string): ClientProtocol {
-  return endpoint === '/v1/messages' ? 'anthropic' : 'openai';
+export function protocolForEndpoint(endpoint: string): BridgeProtocol {
+  // A stored row types this as text; a value that is no batch endpoint keeps the OpenAI envelope.
+  const known: BatchEndpoint | undefined = BATCH_ENDPOINTS.find((e) => e === endpoint);
+  if (known === undefined) return 'openai';
+  switch (known) {
+    case '/v1/chat/completions':
+      return 'openai';
+    case '/v1/messages':
+      return 'anthropic';
+    default:
+      return assertNever(known);
+  }
 }

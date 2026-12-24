@@ -10,7 +10,9 @@ import {
   mergePartialUsage,
   partialToNormalized,
   partialUsageFromAnthropicStart,
+  usageToResponses,
 } from './usage';
+import { createResponsesAdapter } from './responses';
 
 describe('usage conversion — uncached components (invariant 4, §7.7)', () => {
   it('Anthropic components map 1:1 (input already excludes cache)', () => {
@@ -582,5 +584,104 @@ describe('OpenAI cache writes are subtracted from fresh input and carried as a c
       usageToOpenai({ inputTokens: 5, outputTokens: 1, cacheWriteTokens: 3, cacheWrite1hTokens: 2 })
         .prompt_tokens_details,
     ).toEqual({ cache_write_tokens: 3 });
+  });
+});
+
+describe('reasoning tokens and the Responses usage (add-responses-endpoint)', () => {
+  const responses = createResponsesAdapter();
+
+  it('maps cache read only, write only, mixed and none, never a zero', () => {
+    const base = { inputTokens: 10, outputTokens: 4 };
+    expect(usageToResponses(base)).toEqual({
+      input_tokens: 10,
+      output_tokens: 4,
+      total_tokens: 14,
+    });
+    expect(usageToResponses({ ...base, cacheReadTokens: 6 })).toMatchObject({
+      input_tokens: 16,
+      input_tokens_details: { cached_tokens: 6 },
+    });
+    expect(usageToResponses({ ...base, cacheWriteTokens: 3 })).toMatchObject({
+      input_tokens: 13,
+      input_tokens_details: { cache_write_tokens: 3 },
+    });
+    expect(
+      usageToResponses({ ...base, cacheReadTokens: 6, cacheWriteTokens: 3, reasoningTokens: 0 }),
+    ).toEqual({
+      input_tokens: 19,
+      output_tokens: 4,
+      total_tokens: 23,
+      input_tokens_details: { cached_tokens: 6, cache_write_tokens: 3 },
+      output_tokens_details: { reasoning_tokens: 0 },
+    });
+  });
+
+  const oai = {
+    prompt_tokens: 9,
+    completion_tokens: 7,
+    completion_tokens_details: { reasoning_tokens: 5 },
+  };
+  const ant = {
+    input_tokens: 9,
+    output_tokens: 7,
+    output_tokens_details: { thinking_tokens: 5 },
+  };
+  const rsp = {
+    input_tokens: 9,
+    output_tokens: 7,
+    output_tokens_details: { reasoning_tokens: 5 },
+  };
+  const expected = { inputTokens: 9, outputTokens: 7, reasoningTokens: 5 };
+
+  it('is read from all three buffered upstream wires', () => {
+    expect(
+      openaiAdapter.responseIn({ id: 'i', model: 'm', choices: [], usage: oai }).usage,
+    ).toEqual(expected);
+    expect(
+      anthropicAdapter.responseIn({ id: 'i', model: 'm', content: [], usage: ant }).usage,
+    ).toEqual(expected);
+    expect(responses.responseIn({ status: 'completed', usage: rsp }).usage).toEqual(expected);
+  });
+
+  it('is read from all three streamed upstream wires', async () => {
+    const data = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+    const runs: [{ streamParse: typeof openaiAdapter.streamParse }, string[]][] = [
+      [openaiAdapter, [data({ id: 'i', model: 'm', choices: [], usage: oai })]],
+      [
+        anthropicAdapter,
+        [
+          data({
+            type: 'message_start',
+            message: { id: 'i', model: 'm', usage: { input_tokens: 9, output_tokens: 1 } },
+          }),
+          data({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 7, output_tokens_details: { thinking_tokens: 5 } },
+          }),
+        ],
+      ],
+      [responses, [data({ type: 'response.completed', response: { usage: rsp } })]],
+    ];
+    for (const [upstream, chunks] of runs) {
+      const events = await collect(upstream.streamParse(fromChunks(chunks)));
+      const usage = mergePartialUsage(
+        ...events.map((e) =>
+          e.type === 'message_start' || e.type === 'message_delta' ? e.usage : undefined,
+        ),
+      );
+      expect(partialToNormalized(usage)).toEqual(expected);
+    }
+  });
+
+  it('is absent when an upstream reports none', () => {
+    const usage = openaiAdapter.responseIn({
+      id: 'i',
+      model: 'm',
+      choices: [],
+      usage: { prompt_tokens: 1, completion_tokens: 1, completion_tokens_details: {} },
+    }).usage;
+    expect(usage).toEqual({ inputTokens: 1, outputTokens: 1 });
+    expect(usageToResponses(usage!)).not.toHaveProperty('output_tokens_details');
   });
 });

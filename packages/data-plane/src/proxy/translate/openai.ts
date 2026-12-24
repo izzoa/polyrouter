@@ -132,6 +132,20 @@ function toolResultText(blocks: readonly ContentBlock[]): string {
     .join('');
 }
 
+/** A Chat `tool` message holds text only, so a tool result's images follow in a `user`
+ * message, labelled with the call they came from. Empty when the result has no image. */
+function toolResultImageParts(
+  toolUseId: string,
+  blocks: readonly ContentBlock[],
+): OaiContentPart[] {
+  const parts = blocks
+    .filter((b) => b.type === 'image')
+    .map(blockToPart)
+    .filter((p): p is OaiContentPart => p !== null);
+  if (parts.length === 0) return [];
+  return [{ type: 'text', text: `Image output of tool call ${toolUseId}:` }, ...parts];
+}
+
 /** Response assistant content is text-only in OpenAI (`string | null`). */
 function blocksToText(blocks: readonly ContentBlock[]): string | null {
   const texts = blocks.filter((b): b is TextBlock => b.type === 'text');
@@ -262,7 +276,16 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
     // stays a string. `?? ''` keeps a genuinely-empty system as an empty string.
     messages.push({ role: 'system', content: blocksToContent(ir.system) ?? '' });
   }
+  // Held until the run of `tool` messages ends: Chat requires every result of a turn to
+  // follow its assistant message with nothing in between.
+  let toolImages: OaiContentPart[] = [];
+  const flushToolImages = (): void => {
+    if (toolImages.length === 0) return;
+    messages.push({ role: 'user', content: toolImages });
+    toolImages = [];
+  };
   for (const msg of ir.messages) {
+    if (msg.role !== 'tool') flushToolImages();
     if (msg.role === 'tool') {
       const result = msg.content.find((b) => b.type === 'tool_result');
       const toolUseId =
@@ -270,6 +293,9 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
       const content =
         result !== undefined && result.type === 'tool_result' ? toolResultText(result.content) : '';
       messages.push({ role: 'tool', tool_call_id: toolUseId, content });
+      if (ir.forwardToolResultImages === true && result?.type === 'tool_result') {
+        toolImages.push(...toolResultImageParts(toolUseId, result.content));
+      }
       continue;
     }
     if (msg.role === 'assistant') {
@@ -303,6 +329,7 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
     }
     messages.push({ role: 'user', content: blocksToContent(msg.content) });
   }
+  flushToolImages();
 
   const tools = ir.tools?.map((t) => ({
     type: 'function' as const,

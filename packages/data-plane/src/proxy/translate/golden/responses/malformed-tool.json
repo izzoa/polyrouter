@@ -1,0 +1,64 @@
+{
+  "request": {
+    "model": "gpt-5.4-mini",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Weather?"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_bad",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"SF\""
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_bad",
+        "output": "bad arguments"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": ["city"]
+        }
+      }
+    ]
+  },
+  "response": {
+    "id": "resp_bad1",
+    "object": "response",
+    "created_at": 1700000000,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "model": "gpt-5.4-mini",
+    "output": [
+      {
+        "id": "fc_bad1_0",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_bad",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"SF\""
+      }
+    ],
+    "store": false
+  }
+}

@@ -1,0 +1,767 @@
+{
+  "request": {
+    "model": "gpt-5.4-mini",
+    "instructions": "Use tools.",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Weather in SF?"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Checking."
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_sf",
+        "output": "62F"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": ["city"]
+        }
+      }
+    ],
+    "tool_choice": "required",
+    "max_output_tokens": 128,
+    "temperature": 0.3,
+    "top_p": 0.9,
+    "reasoning": {
+      "effort": "high"
+    },
+    "stream": true
+  },
+  "openaiUpstream": {
+    "model": "gpt-5.4-mini",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Use tools."
+      },
+      {
+        "role": "user",
+        "content": "Weather in SF?"
+      },
+      {
+        "role": "assistant",
+        "content": "Checking.",
+        "tool_calls": [
+          {
+            "id": "call_sf",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"SF\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_sf",
+        "content": "62F"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": ["city"]
+          }
+        }
+      }
+    ],
+    "tool_choice": "required",
+    "max_completion_tokens": 128,
+    "temperature": 0.3,
+    "top_p": 0.9,
+    "reasoning_effort": "high",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    }
+  },
+  "anthropicUpstream": {
+    "model": "gpt-5.4-mini",
+    "system": "Use tools.",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Weather in SF?"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checking."
+          },
+          {
+            "type": "tool_use",
+            "id": "call_sf",
+            "name": "get_weather",
+            "input": {
+              "city": "SF"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_sf",
+            "content": "62F"
+          }
+        ]
+      }
+    ],
+    "max_tokens": 128,
+    "tools": [
+      {
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": ["city"]
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "any"
+    },
+    "temperature": 0.3,
+    "top_p": 0.9,
+    "stream": true
+  },
+  "openaiStream": [
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant"
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "Hi"
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "call_sf",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": ""
+                }
+              }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "arguments": "{\"city\":\"SF\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {},
+          "finish_reason": "tool_calls"
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-x",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "gpt-4o",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 25,
+        "completion_tokens": 7,
+        "prompt_tokens_details": {
+          "cached_tokens": 5
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 3
+        }
+      }
+    }
+  ],
+  "anthropicStream": [
+    {
+      "type": "message_start",
+      "message": {
+        "id": "msg_x",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "usage": {
+          "input_tokens": 20,
+          "output_tokens": 1,
+          "cache_read_input_tokens": 5,
+          "cache_creation_input_tokens": 2
+        }
+      }
+    },
+    {
+      "type": "content_block_start",
+      "index": 0,
+      "content_block": {
+        "type": "text",
+        "text": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "text_delta",
+        "text": "Hi"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 0
+    },
+    {
+      "type": "content_block_start",
+      "index": 1,
+      "content_block": {
+        "type": "tool_use",
+        "id": "toolu_sf",
+        "name": "get_weather",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"city\":\"SF\"}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 1
+    },
+    {
+      "type": "message_delta",
+      "delta": {
+        "stop_reason": "max_tokens"
+      },
+      "usage": {
+        "output_tokens": 9,
+        "output_tokens_details": {
+          "thinking_tokens": 4
+        }
+      }
+    },
+    {
+      "type": "message_stop"
+    }
+  ],
+  "openaiClientFrames": [
+    {
+      "type": "response.created",
+      "response": {
+        "id": "resp_chatcmpl-x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "in_progress",
+        "error": null,
+        "incomplete_details": null,
+        "model": "gpt-4o",
+        "output": [],
+        "store": false
+      },
+      "sequence_number": 0
+    },
+    {
+      "type": "response.in_progress",
+      "response": {
+        "id": "resp_chatcmpl-x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "in_progress",
+        "error": null,
+        "incomplete_details": null,
+        "model": "gpt-4o",
+        "output": [],
+        "store": false
+      },
+      "sequence_number": 1
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 0,
+      "item": {
+        "id": "msg_chatcmpl-x_0",
+        "type": "message",
+        "status": "in_progress",
+        "role": "assistant",
+        "content": []
+      },
+      "sequence_number": 2
+    },
+    {
+      "type": "response.content_part.added",
+      "item_id": "msg_chatcmpl-x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "part": {
+        "type": "output_text",
+        "text": "",
+        "annotations": [],
+        "logprobs": []
+      },
+      "sequence_number": 3
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_chatcmpl-x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "Hi",
+      "logprobs": [],
+      "sequence_number": 4
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 1,
+      "item": {
+        "id": "fc_chatcmpl-x_1",
+        "type": "function_call",
+        "status": "in_progress",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": ""
+      },
+      "sequence_number": 5
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_chatcmpl-x_1",
+      "output_index": 1,
+      "delta": "{\"city\":\"SF\"}",
+      "sequence_number": 6
+    },
+    {
+      "type": "response.output_text.done",
+      "item_id": "msg_chatcmpl-x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "text": "Hi",
+      "logprobs": [],
+      "sequence_number": 7
+    },
+    {
+      "type": "response.content_part.done",
+      "item_id": "msg_chatcmpl-x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "part": {
+        "type": "output_text",
+        "text": "Hi",
+        "annotations": [],
+        "logprobs": []
+      },
+      "sequence_number": 8
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 0,
+      "item": {
+        "id": "msg_chatcmpl-x_0",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Hi",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      },
+      "sequence_number": 9
+    },
+    {
+      "type": "response.function_call_arguments.done",
+      "item_id": "fc_chatcmpl-x_1",
+      "output_index": 1,
+      "name": "get_weather",
+      "arguments": "{\"city\":\"SF\"}",
+      "sequence_number": 10
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 1,
+      "item": {
+        "id": "fc_chatcmpl-x_1",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      },
+      "sequence_number": 11
+    },
+    {
+      "type": "response.completed",
+      "response": {
+        "id": "resp_chatcmpl-x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "completed",
+        "error": null,
+        "incomplete_details": null,
+        "model": "gpt-4o",
+        "output": [
+          {
+            "id": "msg_chatcmpl-x_0",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Hi",
+                "annotations": [],
+                "logprobs": []
+              }
+            ]
+          },
+          {
+            "id": "fc_chatcmpl-x_1",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_sf",
+            "name": "get_weather",
+            "arguments": "{\"city\":\"SF\"}"
+          }
+        ],
+        "usage": {
+          "input_tokens": 25,
+          "output_tokens": 7,
+          "total_tokens": 32,
+          "input_tokens_details": {
+            "cached_tokens": 5
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 3
+          }
+        },
+        "store": false
+      },
+      "sequence_number": 12
+    }
+  ],
+  "anthropicClientFrames": [
+    {
+      "type": "response.created",
+      "response": {
+        "id": "resp_msg_x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "in_progress",
+        "error": null,
+        "incomplete_details": null,
+        "model": "claude-sonnet-4-5",
+        "output": [],
+        "store": false
+      },
+      "sequence_number": 0
+    },
+    {
+      "type": "response.in_progress",
+      "response": {
+        "id": "resp_msg_x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "in_progress",
+        "error": null,
+        "incomplete_details": null,
+        "model": "claude-sonnet-4-5",
+        "output": [],
+        "store": false
+      },
+      "sequence_number": 1
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 0,
+      "item": {
+        "id": "msg_msg_x_0",
+        "type": "message",
+        "status": "in_progress",
+        "role": "assistant",
+        "content": []
+      },
+      "sequence_number": 2
+    },
+    {
+      "type": "response.content_part.added",
+      "item_id": "msg_msg_x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "part": {
+        "type": "output_text",
+        "text": "",
+        "annotations": [],
+        "logprobs": []
+      },
+      "sequence_number": 3
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_msg_x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "Hi",
+      "logprobs": [],
+      "sequence_number": 4
+    },
+    {
+      "type": "response.output_text.done",
+      "item_id": "msg_msg_x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "text": "Hi",
+      "logprobs": [],
+      "sequence_number": 5
+    },
+    {
+      "type": "response.content_part.done",
+      "item_id": "msg_msg_x_0",
+      "output_index": 0,
+      "content_index": 0,
+      "part": {
+        "type": "output_text",
+        "text": "Hi",
+        "annotations": [],
+        "logprobs": []
+      },
+      "sequence_number": 6
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 0,
+      "item": {
+        "id": "msg_msg_x_0",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Hi",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      },
+      "sequence_number": 7
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 1,
+      "item": {
+        "id": "fc_msg_x_1",
+        "type": "function_call",
+        "status": "in_progress",
+        "call_id": "toolu_sf",
+        "name": "get_weather",
+        "arguments": ""
+      },
+      "sequence_number": 8
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_msg_x_1",
+      "output_index": 1,
+      "delta": "{\"city\":\"SF\"}",
+      "sequence_number": 9
+    },
+    {
+      "type": "response.function_call_arguments.done",
+      "item_id": "fc_msg_x_1",
+      "output_index": 1,
+      "name": "get_weather",
+      "arguments": "{\"city\":\"SF\"}",
+      "sequence_number": 10
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 1,
+      "item": {
+        "id": "fc_msg_x_1",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "toolu_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      },
+      "sequence_number": 11
+    },
+    {
+      "type": "response.incomplete",
+      "response": {
+        "id": "resp_msg_x",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "incomplete",
+        "error": null,
+        "incomplete_details": {
+          "reason": "max_output_tokens"
+        },
+        "model": "claude-sonnet-4-5",
+        "output": [
+          {
+            "id": "msg_msg_x_0",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Hi",
+                "annotations": [],
+                "logprobs": []
+              }
+            ]
+          },
+          {
+            "id": "fc_msg_x_1",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "toolu_sf",
+            "name": "get_weather",
+            "arguments": "{\"city\":\"SF\"}"
+          }
+        ],
+        "usage": {
+          "input_tokens": 27,
+          "output_tokens": 9,
+          "total_tokens": 36,
+          "input_tokens_details": {
+            "cached_tokens": 5,
+            "cache_write_tokens": 2
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 4
+          }
+        },
+        "store": false
+      },
+      "sequence_number": 12
+    }
+  ]
+}

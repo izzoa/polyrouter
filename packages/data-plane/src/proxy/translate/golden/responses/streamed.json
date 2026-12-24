@@ -1,0 +1,238 @@
+{
+  "finalized": [
+    {
+      "type": "response.created",
+      "response": {
+        "id": "resp_s1",
+        "model": "gpt-5.4-mini",
+        "status": "in_progress",
+        "output": []
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 0,
+      "item": {
+        "id": "msg_a",
+        "type": "message",
+        "role": "assistant",
+        "content": []
+      }
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_a",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "Check"
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_a",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "ing."
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 0,
+      "item": {
+        "id": "msg_a",
+        "type": "message"
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 1,
+      "item": {
+        "id": "fc_a",
+        "type": "function_call",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": ""
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 2,
+      "item": {
+        "id": "fc_b",
+        "type": "function_call",
+        "call_id": "call_nyc",
+        "name": "get_weather",
+        "arguments": ""
+      }
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_a",
+      "output_index": 1,
+      "delta": "{\"city\":"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_b",
+      "output_index": 2,
+      "delta": "{\"city\":"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_a",
+      "output_index": 1,
+      "delta": "\"SF\"}"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_b",
+      "output_index": 2,
+      "delta": "\"NYC\"}"
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 1,
+      "item": {
+        "id": "fc_a",
+        "type": "function_call",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      }
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 2,
+      "item": {
+        "id": "fc_b",
+        "type": "function_call",
+        "call_id": "call_nyc",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"NYC\"}"
+      }
+    },
+    {
+      "type": "response.completed",
+      "response": {
+        "id": "resp_s1",
+        "model": "gpt-5.4-mini",
+        "status": "completed",
+        "usage": {
+          "input_tokens": 30,
+          "output_tokens": 18,
+          "input_tokens_details": {
+            "cached_tokens": 10
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 6
+          }
+        }
+      }
+    }
+  ],
+  "deferred": [
+    {
+      "type": "response.created",
+      "response": {
+        "id": "resp_s1",
+        "model": "gpt-5.4-mini",
+        "status": "in_progress",
+        "output": []
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 0,
+      "item": {
+        "id": "msg_a",
+        "type": "message",
+        "role": "assistant",
+        "content": []
+      }
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_a",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "Check"
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_a",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "ing."
+    },
+    {
+      "type": "response.output_item.done",
+      "output_index": 0,
+      "item": {
+        "id": "msg_a",
+        "type": "message"
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 1,
+      "item": {
+        "id": "fc_a",
+        "type": "function_call",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": ""
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "output_index": 2,
+      "item": {
+        "id": "fc_b",
+        "type": "function_call",
+        "call_id": "call_nyc",
+        "name": "get_weather",
+        "arguments": ""
+      }
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_a",
+      "output_index": 1,
+      "delta": "{\"city\":"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_b",
+      "output_index": 2,
+      "delta": "{\"city\":"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_a",
+      "output_index": 1,
+      "delta": "\"SF\"}"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_b",
+      "output_index": 2,
+      "delta": "\"NYC\"}"
+    },
+    {
+      "type": "response.completed",
+      "response": {
+        "id": "resp_s1",
+        "model": "gpt-5.4-mini",
+        "status": "completed",
+        "usage": {
+          "input_tokens": 30,
+          "output_tokens": 18,
+          "input_tokens_details": {
+            "cached_tokens": 10
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 6
+          }
+        }
+      }
+    }
+  ]
+}

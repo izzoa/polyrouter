@@ -1850,9 +1850,7 @@ export class BatchService {
     if (provider === null) throw batchError('batch_results_expired', 'the provider was removed');
     const batch = await this.batchFor(principal, provider);
     const upstreamId = job.upstreamBatchId;
-    const client = getAdapter(
-      protocolForEndpoint(job.endpoint) === 'anthropic' ? 'anthropic' : 'openai',
-    );
+    const client = getAdapter(protocolForEndpoint(job.endpoint));
     async function* lines(): AsyncGenerator<string> {
       for await (const outcome of batch.results(
         upstreamId,

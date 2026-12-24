@@ -13,6 +13,14 @@ Precedence order, first match wins:
    same class scope). See [Workload routing](#workload-routing).
 5. **`default` tier** — the guaranteed catch-all.
 
+The same order applies on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`: tier ids,
+model ids, `auto` and the `x-polyrouter-tier` header work alike on all three. `/v1/responses` is
+stateless and serves function tools only. It refuses `previous_response_id`, `conversation`,
+`prompt`, `store: true`, `background: true`, `item_reference` and other unsupported input items,
+non-function tools and `tool_choice`, `input_file`, `input_audio`, an image by `file_id`, and a
+non-text `text.format` (see [Responses clients](./connect-an-agent.md#responses-clients)). The
+batch bridge does not serve it.
+
 Whatever layer decides, the tier's fallback chain applies on provider failure, budgets are
 enforced, and the decision (`decision_layer` + `routing_reason`) is recorded for the
 inspector. If a smart layer is unavailable, `auto` silently degrades to the default tier.
@@ -103,8 +111,8 @@ model, a classifier fault, or a saturated embedder leaves the request on the ord
 ## Reasoning effort
 
 A client states how hard a model should think with OpenAI Chat's `reasoning_effort` (or an
-OpenRouter-style `reasoning: { effort }`; `reasoning_effort` wins when both are sent) or
-Anthropic's `output_config.effort`. polyrouter carries it to whichever provider serves each
+OpenRouter-style `reasoning: { effort }`; `reasoning_effort` wins when both are sent), the
+Responses API's `reasoning.effort`, or Anthropic's `output_config.effort`. polyrouter carries it to whichever provider serves each
 attempt, so a fallback chain that crosses vendors maps every leg on its own.
 
 The neutral scale is `none < minimal < low < medium < high < xhigh < max`.

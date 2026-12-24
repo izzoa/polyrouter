@@ -1,0 +1,129 @@
+{
+  "request": {
+    "model": "gpt-5.4-mini",
+    "instructions": "Use tools when helpful.",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Weather in SF and NYC?"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Checking both."
+          }
+        ]
+      },
+      {
+        "id": "fc_1",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      },
+      {
+        "id": "fc_2",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_nyc",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"NYC\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_sf",
+        "output": "62F sunny"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_nyc",
+        "output": [
+          {
+            "type": "input_text",
+            "text": "48F rain"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Thanks, summarize."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": ["city"]
+        },
+        "strict": true
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true
+  },
+  "response": {
+    "id": "resp_tools1",
+    "object": "response",
+    "created_at": 1700000000,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "model": "gpt-5.4-mini",
+    "output": [
+      {
+        "id": "msg_tools1_0",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Checking.",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      },
+      {
+        "id": "fc_tools1_1",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_sf",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"SF\"}"
+      },
+      {
+        "id": "fc_tools1_2",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_nyc",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"NYC\"}"
+      }
+    ],
+    "usage": {
+      "input_tokens": 40,
+      "output_tokens": 12,
+      "total_tokens": 52
+    },
+    "store": false
+  }
+}

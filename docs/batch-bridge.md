@@ -232,8 +232,8 @@ x-polyrouter-bridge-hold: 50
 
 ### Codex
 
-Codex cannot use the bridge. It needs a `/v1/responses` endpoint, which polyrouter does not serve
-yet.
+Codex cannot use the bridge. polyrouter serves `/v1/responses`, but not through the bridge: a tier
+reserved for batch answers `400 batch_reserved_tier` there.
 
 ## How a retry is treated
 

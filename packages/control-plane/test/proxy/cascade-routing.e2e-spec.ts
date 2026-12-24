@@ -33,6 +33,7 @@ import { configureApp } from '../../src/app.setup';
 import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import {
   InflightRegistry,
@@ -149,7 +150,7 @@ async function buildApp(): Promise<{ app: INestApplication; server: App }> {
       RedisModule,
       ObservabilityModule,
     ],
-    controllers: [ChatCompletionsController],
+    controllers: [ChatCompletionsController, ResponsesController],
     providers: [
       AgentApiKeyGuard,
       ProxyService,
@@ -454,6 +455,37 @@ describe('cascade routing e2e', () => {
     await writer.flush();
     return res;
   }
+
+  // add-responses-endpoint (5.5): the cascade decides a Responses request as it does a chat one.
+  it('resolves a cascade request on /v1/responses exactly as on chat', async () => {
+    await setBand('auto_low', 'cheap-good');
+    expect((await send('sysRespChat')).status).toBe(200);
+    const chat = await log();
+    await pool.query('DELETE FROM request_log WHERE owner_user_id = $1', [userId]);
+
+    const res = await request(server)
+      .post('/v1/responses')
+      .set('Authorization', `Bearer ${key}`)
+      .send({
+        model: 'auto',
+        instructions: 'sysRespResponses',
+        input: 'Z'.repeat(8_000),
+        tools: [
+          {
+            type: 'function',
+            name: 'f',
+            parameters: { type: 'object', properties: { q: { type: 'string' } } },
+          },
+        ],
+      });
+    await writer.flush();
+    expect(res.status).toBe(200);
+    const row = await log();
+    const route = (r: Row) => [r.decisionLayer, r.tierAssigned, r.modelId, r.escalated];
+    expect(route(row)).toEqual(route(chat));
+    expect(row.decisionLayer).toBe('cascade');
+    await setBand('auto_low', 'cheap-bad');
+  });
 
   it('demanded-JSON prose escalates buffered; the same request without the demand serves cheap (harden-cascade-quality-gate)', async () => {
     await setBand('auto_low', 'cheap-good'); // stub prose 'Hello from stub' — valid answer, invalid JSON

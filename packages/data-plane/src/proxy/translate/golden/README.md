@@ -22,6 +22,13 @@ with `ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`, whose sum is
 `usage.prompt_tokens_details.cache_write_tokens`), both accessed 2026-11-25. The
 figures are invented, not captured from a live response.
 
+The client-facing Responses wire (`add-responses-endpoint`) is written against the OpenAI
+API reference for `POST /v1/responses` and its streaming events
+(https://developers.openai.com/api/reference/resources/responses/methods/create and
+https://developers.openai.com/api/reference/resources/responses/streaming-events), and the
+`openai-python` 3.74.1 types (`src/openai/types/responses`), all accessed 2026-12-23 through
+Context7. No live call was made.
+
 Refreshing these from **sanitized live captures** (when keys exist) is a
 maintenance follow-up — the round-trip and cross-translation contracts hold
 regardless of the fixture's source, because they compare a payload against its
@@ -285,6 +292,66 @@ or tool-only entry (the skip), an unknown role (the refusal) and every cross-pro
 output (`request-fidelity.spec.ts` and the `system-role-message-marker-upgraded` case of
 `cache-policy.json`, whose OpenAI serialization carries the entry as a `system`
 message). The fixture is hand-authored to the documented wire, not a live capture.
+
+## The client-facing Responses wire (add-responses-endpoint)
+
+`golden/responses/*` covers `POST /v1/responses` (`responses-client.ts`). The fixtures are
+hand-authored to the reference named under Provenance. The two upstream requests and two
+client frame lists in `cross.json` were generated from the module once, then reviewed by
+hand. The suites are `responses-golden.spec.ts` and `responses-client.spec.ts`.
+
+- `plain`, `tools-multiturn` (parallel calls), `multimodal` (URL and base64 images, an
+  `incomplete` answer) and `malformed-tool` — `{ request, response }`, canonical round-trip.
+- `reasoning-drop` — `{ request, normalized }`: a `reasoning` input item and every accepted
+  extra, none of which reaches the IR.
+- `system-hoist` — `{ request, normalized }`: see the asymmetry below.
+- `streamed` — an upstream Responses lifecycle with a text item and two interleaved calls,
+  once with each call finalized (`finalized`) and once with no `.done` item (`deferred`).
+- `cross` — a Responses request with its Chat and Anthropic upstream forms, and a Chat and an
+  Anthropic upstream stream with the client frames expected for each, asserted per event.
+
+**Accepted and dropped** (none reaches an upstream): `metadata` (kept for the echo only),
+`include`, `user`, `safety_identifier`, `prompt_cache_key`, `service_tier`, `truncation`,
+`max_tool_calls`, `top_logprobs`, `stream_options`, `text.verbosity`, `reasoning.summary`,
+`store: false`, a tool's `strict`, an item's `id` and `status`, an image `detail` other than
+`auto`, `low` or `high`, `reasoning` input items, and any unknown top-level field. `null` for
+a refused field is absent.
+
+**Refused** with a fixed message naming the field (`UnsupportedRequestError`):
+`previous_response_id`, `conversation`, `prompt`, `background: true`, `store: true`,
+non-function `tools` and `tool_choice`, `item_reference`, any other unknown input item or
+content part type, `input_file`, `input_audio`, `input_image` by `file_id`, and a
+`text.format` other than `text`. A body that is not the wire's shape (no `input`, an unknown
+role, a call or call output without its `call_id`) is the proxy's generic `400`.
+
+**System and developer hoist.** `instructions` and every `system` or `developer` message join
+the top-level system prompt in that order, as for Chat Completions, so a later message's
+position is **not** preserved. `canon` folds only the leading ones, so the fixture compares
+against its `normalized` form.
+
+**Assistant text after a call** joins the assistant message that holds the call, so the
+call stays next to its result on a Chat upstream.
+
+**Echo.** The response object (and `response.created`, `response.in_progress`, the terminal
+event) repeats `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`,
+`top_p`, `max_output_tokens`, `metadata`, `reasoning` and `text` as the client sent them.
+An absent field stays absent. It is never logged or stored.
+Because it is re-serialized, an echoed field nested 256 levels or deeper is refused as a
+malformed request before anything is sent upstream.
+
+**Tool output images.** `input_image` parts in a `function_call_output` reach every upstream.
+A Chat tool message is text only, so for a Responses request they follow the turn's tool
+messages in a `user` message labelled with the call id. A `/v1/messages` request crossing to
+an OpenAI upstream still drops them, as the cache-policy golden records.
+
+**Reasoning tokens.** Read from all three upstream wires into `NormalizedUsage.reasoningTokens`
+(a subset of output tokens) and written only as the Responses
+`output_tokens_details.reasoning_tokens`, absent when not reported. Chat and Anthropic client
+output does not carry it. It is neither priced nor stored.
+
+**Stream.** `output_text` parts carry empty `annotations` and `logprobs`. A stream with no stop
+reason ends with one `event: error` frame and no `response.completed`; no `data: [DONE]` is
+written. The proxy core's own terminal error frame has no `sequence_number`.
 
 ## Error matrix
 

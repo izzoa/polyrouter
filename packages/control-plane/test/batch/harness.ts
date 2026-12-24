@@ -83,6 +83,7 @@ import { BRIDGE_WAKE_BUS, InProcessBridgeWakeBus } from '../../src/batch/bridge-
 import { InflightRegistry } from '../../src/inflight/inflight-registry';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
 import { MessagesController } from '../../src/proxy/messages.controller';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import {
   PROXY_ADAPTER_FACTORY,
@@ -552,7 +553,7 @@ export async function createBatchHarness(
       BatchController,
       BatchAdminController,
       ChatCompletionsController,
-      ...(opts.withBridge === true ? [MessagesController] : []),
+      ...(opts.withBridge === true ? [MessagesController, ResponsesController] : []),
       ...(opts.withAnalytics === true ? [AnalyticsController] : []),
     ],
     providers: [

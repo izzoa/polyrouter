@@ -121,7 +121,14 @@ export function responseToStreamEvents(response: NormalizedResponse): Normalized
     stopReason: response.stopReason,
     ...(response.rawStopReason !== undefined ? { rawStopReason: response.rawStopReason } : {}),
     ...(response.stopSequence !== undefined ? { stopSequence: response.stopSequence } : {}),
-    ...(u !== undefined ? { usage: { outputTokens: u.outputTokens } } : {}),
+    ...(u !== undefined
+      ? {
+          usage: {
+            outputTokens: u.outputTokens,
+            ...(u.reasoningTokens !== undefined ? { reasoningTokens: u.reasoningTokens } : {}),
+          },
+        }
+      : {}),
   });
   events.push({ type: 'message_stop' });
   return events;

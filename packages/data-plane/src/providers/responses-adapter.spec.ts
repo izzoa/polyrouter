@@ -317,3 +317,31 @@ describe('Responses provider adapter — the reasoning effort', () => {
     expect(calls).toHaveLength(1);
   });
 });
+
+// add-responses-endpoint: chat() folds the stream, so the fold has to carry the subset.
+describe('Responses provider adapter — reasoning tokens through the buffered fold', () => {
+  it('keeps the reported reasoning tokens', async () => {
+    const stream = respSse([
+      { type: 'response.created', response: { id: 'resp_r', model: 'm' } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'hi' },
+      {
+        type: 'response.completed',
+        response: {
+          id: 'resp_r',
+          model: 'm',
+          status: 'completed',
+          usage: {
+            input_tokens: 3,
+            output_tokens: 9,
+            output_tokens_details: { reasoning_tokens: 7 },
+          },
+        },
+      },
+    ]);
+    const { client } = recordingClient(() => sseResponse(stream));
+    const response = await createResponsesProviderAdapter(config, { httpClient: client }).chat(
+      request,
+    );
+    expect(response.usage).toMatchObject({ outputTokens: 9, reasoningTokens: 7 });
+  });
+});

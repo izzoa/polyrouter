@@ -158,7 +158,17 @@ export interface NormalizedRequest {
    * upstream for cost accuracy, but only relays the terminal usage chunk to the
    * client when it asked (A-7); Anthropic always includes usage regardless. */
   readonly includeUsage?: boolean;
+  /** The request fields a Responses response object repeats back, exactly as the client
+   * sent them (add-responses-endpoint). Set only by the Responses `requestIn`, carried to
+   * `SerializationContext.responseEcho`, read by no `requestOut`, never logged or stored. */
+  readonly responseEcho?: ResponseEcho;
+  /** Send tool-result images to a Chat upstream in a `user` message after the `tool`
+   * messages. Set only by the Responses `requestIn`; `/v1/messages` and Chat clients keep
+   * the recorded drop (add-responses-endpoint). */
+  readonly forwardToolResultImages?: boolean;
 }
+
+export type ResponseEcho = Readonly<Record<string, unknown>>;
 
 export type NormalizedStopReason =
   'stop' | 'length' | 'tool_use' | 'content_filter' | 'pause' | 'error' | 'other';
@@ -185,6 +195,10 @@ export interface NormalizedUsage {
    * means every write is a default-TTL write. OpenAI reports no TTL split, so only
    * the Anthropic adapter sets it, and a serializer to OpenAI drops it. */
   readonly cacheWrite1hTokens?: number;
+  /** The part of `outputTokens` the model spent reasoning, when the upstream reports it
+   * (add-responses-endpoint). A SUBSET of `outputTokens`: never added to it, never priced
+   * and never stored. Only the Responses client serializer emits it. */
+  readonly reasoningTokens?: number;
 }
 
 /** Every component optional — for streaming, where usage arrives piecemeal. */
@@ -286,4 +300,4 @@ export type NormalizedStreamEvent =
  * boundary, with no cast anywhere. */
 export type SanitizedMessage = string & { readonly __sanitized: unique symbol };
 
-export type Protocol = 'openai' | 'anthropic';
+export type Protocol = 'openai' | 'anthropic' | 'openai_responses';

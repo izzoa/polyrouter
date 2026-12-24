@@ -17,6 +17,8 @@ import {
   type NormalizedResponse,
   type NormalizedStreamEvent,
   type PartialUsage,
+  type ResponseEcho,
+  type SerializationContext,
 } from './translate';
 import {
   CallCancelledError,
@@ -54,6 +56,8 @@ export interface ProxyStreamOptions {
   readonly created: number;
   /** Client opted into the terminal usage chunk (OpenAI `stream_options.include_usage`, A-7). */
   readonly includeUsage?: boolean;
+  /** `NormalizedRequest.responseEcho`, handed to the client serializer (Responses only). */
+  readonly responseEcho?: ResponseEcho;
   /** Fire-and-forget hook when a provider's shared breaker opens (#15b provider_down). */
   readonly onOpen?: BreakerOpenListener;
   /** Bounded response assembly (add-body-capture) — present only when the
@@ -142,6 +146,14 @@ function fromErrorEvent(ev: Extract<NormalizedStreamEvent, { type: 'error' }>): 
   );
 }
 
+/** The serialization context of a buffered answer: the echo travels on the request. */
+function bufferedContext(created: number, request: NormalizedRequest): SerializationContext {
+  return {
+    created,
+    ...(request.responseEcho !== undefined ? { responseEcho: request.responseEcho } : {}),
+  };
+}
+
 /** Non-streaming: returns the client wire body AND the IR response (for #11 usage). */
 export async function runBuffered(
   provider: ProviderAdapter,
@@ -150,7 +162,7 @@ export async function runBuffered(
   ctx: { created: number },
 ): Promise<BufferedResult> {
   const response = await provider.chat(request);
-  return { wire: client.responseOut(response, { created: ctx.created }), response };
+  return { wire: client.responseOut(response, bufferedContext(ctx.created, request)), response };
 }
 
 interface Accumulator {
@@ -209,7 +221,7 @@ export async function openStream(
 export async function replayBufferedStream(
   client: ProtocolAdapter,
   response: NormalizedResponse,
-  ctx: { created: number; includeUsage?: boolean },
+  ctx: { created: number; includeUsage?: boolean; responseEcho?: ResponseEcho },
 ): Promise<{ kind: 'failed' } | CommittedStream> {
   let materialized: string[];
   try {
@@ -217,6 +229,7 @@ export async function replayBufferedStream(
     for await (const frame of client.streamSerialize(arrayGen(responseToStreamEvents(response)), {
       created: ctx.created,
       ...(ctx.includeUsage !== undefined ? { includeUsage: ctx.includeUsage } : {}),
+      ...(ctx.responseEcho !== undefined ? { responseEcho: ctx.responseEcho } : {}),
     })) {
       materialized.push(frame);
     }
@@ -470,6 +483,7 @@ async function* buildFrames(
       {
         created: opts.created,
         ...(opts.includeUsage !== undefined ? { includeUsage: opts.includeUsage } : {}),
+        ...(opts.responseEcho !== undefined ? { responseEcho: opts.responseEcho } : {}),
       },
     )) {
       yield frame;
@@ -485,8 +499,9 @@ async function* buildFrames(
     // outcome carries the classified failure so the recorder can persist its detail
     // (add-request-error-detail) — omitted on a caller abort (no provider fault).
     callerAborted = opts.isCallerAbort?.() === true;
-    settle('error', callerAborted, callerAborted ? undefined : toProviderError(err));
-    yield terminalErrorFrame(client.protocol, MID_STREAM_MESSAGE);
+    const failure = toProviderError(err);
+    settle('error', callerAborted, callerAborted ? undefined : failure);
+    yield terminalErrorFrame(client.protocol, MID_STREAM_MESSAGE, failure.kind);
   } finally {
     // On the clean path this settles success; on the error path the catch already
     // settled (resolve-once guard makes this a no-op) — so the causal value wins.
@@ -939,7 +954,7 @@ export async function runBufferedChain(
       );
       return {
         ok: true,
-        wire: client.responseOut(response, { created: ctx.created }),
+        wire: client.responseOut(response, bufferedContext(ctx.created, request)),
         response,
         servedIndex: i,
         failures,

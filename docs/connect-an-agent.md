@@ -7,7 +7,7 @@ your client at your instance:
 
 - **Base URL:** an **OpenAI** SDK/client uses `https://<your-instance>/v1`; an **Anthropic** SDK uses
   `https://<your-instance>` (it appends `/v1/messages` itself). The raw endpoints are
-  `/v1/chat/completions`, `/v1/messages`, and `/v1/models`
+  `/v1/chat/completions`, `/v1/messages`, [`/v1/responses`](#responses-clients), and `/v1/models`
 - **API key:** the `poly_…` key from the dashboard (sent as `Authorization: Bearer poly_…`)
 - **Model:** an explicit model id (e.g. `gpt-4o`), `auto` (let the router pick), or a tier
   via the `x-polyrouter-tier` header — a tier you've created under Routing (only `default`
@@ -107,6 +107,57 @@ higher effort uses more tokens, and on a ChatGPT subscription more of the plan's
 ChatGPT model, a value it does not accept becomes the closest one it does, so `none` or
 `minimal` can turn into `low`. See [Reasoning effort](./routing.md#reasoning-effort) for the
 rules across vendors.
+
+### Responses clients
+
+For a client that speaks OpenAI's **Responses** wire, polyrouter serves `POST /v1/responses`. Use
+the same base URL and key as for any OpenAI client (`https://<your-instance>/v1` and `poly_…`).
+
+```bash
+curl https://<your-instance>/v1/responses \
+  -H "Authorization: Bearer poly_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","input":"hi","store":false}'
+```
+
+**What works:** text and image input (an image URL or a base64 data URL), `instructions`, function
+tools with `tool_choice` and `parallel_tool_calls`, streaming and non-streaming answers,
+`max_output_tokens`, `temperature`, `top_p`, and a [reasoning effort](#reasoning-effort)
+(`reasoning: { effort }`). Models, tiers, `auto`, `x-polyrouter-tier`, fallbacks and budgets work
+as they do for Chat Completions, whichever kind of provider serves the request.
+
+**The endpoint is stateless.** polyrouter keeps no response or conversation (request records hold
+metadata only unless you opt in to body capture), and every answer says `store: false`. So:
+
+- Send the whole conversation in `input` on each turn, and set `store: false` or leave it out.
+- There is no route to retrieve, delete, cancel or list the input items of a response; each is a `404`.
+- **Reasoning continuity is lost.** No reasoning items, summaries or `encrypted_content` are
+  returned, and `reasoning` items you send back are dropped, so a model does not see its earlier
+  reasoning on a later turn.
+
+**What is refused.** Each of these is a `400` `unsupported_parameter` naming the field, before any
+provider is called:
+
+| Refused                                                         | Why                                        |
+| --------------------------------------------------------------- | ------------------------------------------ |
+| `previous_response_id`, `conversation`, `prompt`, `store: true` | They need content stored on the server     |
+| `background: true`                                              | It needs a stored response to fetch later  |
+| `item_reference` input items                                    | They point at a stored item                |
+| `tools` or `tool_choice` other than `function`                  | Hosted and built-in tools are not provided |
+| Any other input item type, such as a built-in tool's call       | polyrouter cannot pass it on               |
+| `input_file`, `input_audio`, `input_image` by `file_id`         | Not supported, and there is no Files API   |
+| `text.format` other than `text`                                 | Structured output is not translated        |
+
+**Function tools only.** Configure your client to send only tools of type `function`: turn off web
+search, file search, code interpreter, computer use, MCP, shell, patch and custom tools. One such
+tool in the request refuses the whole request. polyrouter has not checked any particular client's
+settings for this.
+
+Other fields, such as `include`, `metadata`, `truncation`, `service_tier` or `reasoning.summary`,
+are accepted and not sent to the provider. A tier reserved for batch answers
+`400 batch_reserved_tier`, bridged or not.
+
+This endpoint has been checked with the official OpenAI Node SDK against a local stub, not yet with a live Responses client.
 
 ### Unattended agents on the batch bridge
 

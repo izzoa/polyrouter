@@ -8,15 +8,19 @@ import type { Protocol } from './ir';
 import type { ProtocolAdapter } from './adapter';
 import { openaiAdapter, createOpenaiAdapter } from './openai';
 import { anthropicAdapter, createAnthropicAdapter } from './anthropic';
+import { createResponsesAdapter } from './responses';
+import { assertNever } from './assert-never';
 
 export * from './ir';
+export { assertNever } from './assert-never';
 export type {
   ProtocolAdapter,
   UpstreamProtocolAdapter,
   AdapterQuirks,
   SerializationContext,
 } from './adapter';
-export { SerializationError } from './adapter';
+export { SerializationError, UnsupportedRequestError } from './adapter';
+export type { UnsupportedRequestField } from './adapter';
 export { createOpenaiAdapter, openaiAdapter } from './openai';
 export { createAnthropicAdapter, anthropicAdapter } from './anthropic';
 export { createResponsesAdapter } from './responses';
@@ -40,9 +44,20 @@ export { mergePartialUsage } from './usage';
 export { retagReasoningEffort, EFFORT_SCALE } from './effort';
 export type { EffortFamily, EffortLevel, EffortOutcome, EffortRetag } from './effort';
 
+const responsesAdapter = createResponsesAdapter();
+
 /** The default (nominal, no-quirk) adapter for a protocol. */
 export function getAdapter(protocol: Protocol): ProtocolAdapter {
-  return protocol === 'openai' ? openaiAdapter : anthropicAdapter;
+  switch (protocol) {
+    case 'openai':
+      return openaiAdapter;
+    case 'anthropic':
+      return anthropicAdapter;
+    case 'openai_responses':
+      return responsesAdapter;
+    default:
+      return assertNever(protocol);
+  }
 }
 
 /** Construct an adapter with provider-specific quirks/options. */
@@ -50,7 +65,14 @@ export function createAdapter(
   protocol: Protocol,
   ...args: Parameters<typeof createOpenaiAdapter> | Parameters<typeof createAnthropicAdapter>
 ): ProtocolAdapter {
-  return protocol === 'openai'
-    ? createOpenaiAdapter(...(args as Parameters<typeof createOpenaiAdapter>))
-    : createAnthropicAdapter(...(args as Parameters<typeof createAnthropicAdapter>));
+  switch (protocol) {
+    case 'openai':
+      return createOpenaiAdapter(...(args as Parameters<typeof createOpenaiAdapter>));
+    case 'anthropic':
+      return createAnthropicAdapter(...(args as Parameters<typeof createAnthropicAdapter>));
+    case 'openai_responses':
+      return createResponsesAdapter(...(args as Parameters<typeof createResponsesAdapter>));
+    default:
+      return assertNever(protocol);
+  }
 }

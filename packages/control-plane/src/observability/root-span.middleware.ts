@@ -1,13 +1,15 @@
 import { SpanKind, SpanStatusCode, context, trace } from '@opentelemetry/api';
 import type { NextFunction, Request, Response } from 'express';
+import type { ClientProtocol } from '../proxy/proxy-errors';
 import { TRACER_NAME } from './tracing';
 
 /** Client protocol from the request path (metadata for the root span only).
  * Case-insensitive (E9.2) — Express routes `/V1/...` to the same handler. */
-function protocolOf(originalUrl: string): string {
+function protocolOf(originalUrl: string): ClientProtocol | 'other' {
   const u = originalUrl.toLowerCase();
   if (u.startsWith('/v1/messages')) return 'anthropic';
   if (u.startsWith('/v1/chat/completions')) return 'openai';
+  if (u.startsWith('/v1/responses')) return 'openai_responses';
   return 'other';
 }
 

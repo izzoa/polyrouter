@@ -6,7 +6,12 @@
 // is a `BridgeHandoff`. `proxy-http` catches it and gives the bridge the attempt, with a
 // `HoldControl` for the two things only the HTTP layer can do: cancel the pending early commit
 // and set the response header that names the caller's job.
-import type { NormalizedRequest, RouteEntry, RouteTier } from '@polyrouter/data-plane';
+import {
+  assertNever,
+  type NormalizedRequest,
+  type RouteEntry,
+  type RouteTier,
+} from '@polyrouter/data-plane';
 import type { BatchJobRow, Principal } from '@polyrouter/shared/server';
 import type { ClientProtocol } from '../proxy/proxy-errors';
 import type { StreamKeepaliveConfig } from '../proxy/proxy.config';
@@ -16,6 +21,23 @@ import type { MatchDecision } from './retry-rule';
  * attempt is bound to a committed job row (design D13, D16). Its value is a server-generated
  * job id: readable only through that agent's own `GET /v1/batches/:id`. */
 export const BRIDGE_BATCH_ID_HEADER = 'x-polyrouter-batch-id';
+
+/** The client wires the bridge serves. Responses is not one (add-responses-endpoint), so the
+ * bridge cannot be handed it. */
+export type BridgeProtocol = Exclude<ClientProtocol, 'openai_responses'>;
+
+/** The request's protocol as the bridge knows it, or null when the bridge does not serve it. */
+export function bridgeProtocolOf(protocol: ClientProtocol): BridgeProtocol | null {
+  switch (protocol) {
+    case 'openai':
+    case 'anthropic':
+      return protocol;
+    case 'openai_responses':
+      return null;
+    default:
+      return assertNever(protocol);
+  }
+}
 
 /** A request's headers as Node parses them. */
 export type BridgeRequestHeaders = NodeJS.Dict<string | string[]>;
@@ -30,7 +52,7 @@ export interface BridgeLookupInput {
   readonly agentId: string;
   /** The tier key the request's `model` field named. */
   readonly tierKey: string;
-  readonly protocol: ClientProtocol;
+  readonly protocol: BridgeProtocol;
   /** The parsed client body, exactly as the client sent it: the fingerprint's input. */
   readonly wireBody: unknown;
   readonly headers: BridgeRequestHeaders;
@@ -76,7 +98,7 @@ export type BridgeHandoff =
       readonly tier: RouteTier;
       /** The tier's STORED chain, the one eligibility was decided from. */
       readonly entries: readonly RouteEntry[];
-      readonly protocol: ClientProtocol;
+      readonly protocol: BridgeProtocol;
       readonly wireBody: unknown;
       /** The client's request in the `Normalized*` IR, which the proxy already parsed. */
       readonly request: NormalizedRequest;
@@ -117,7 +139,7 @@ export interface BridgeRequestContext {
   readonly agentId: string;
   /** The owner's attestation for the agent's client, from the guard's record (D2). */
   readonly bridgeReady: boolean;
-  readonly protocol: ClientProtocol;
+  readonly protocol: BridgeProtocol;
   readonly headers: BridgeRequestHeaders;
   readonly wireBody: unknown;
   /** Aborts when the client disconnects or a shutdown drain aborts the stream. */

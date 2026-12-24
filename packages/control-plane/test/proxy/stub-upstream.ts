@@ -161,13 +161,29 @@ function openaiJson(res: ServerResponse, model: string): void {
   // `*lenstop*` → a token-cap truncation (finish_reason 'length') — the 0.5
   // quality grade (harden-cascade-quality-gate).
   const finish = model.includes('lenstop') ? 'length' : 'stop';
+  // `*toolcall*` (add-responses-endpoint) → one function call instead of text.
+  const message = model.includes('toolcall')
+    ? {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_stub_2',
+            type: 'function',
+            function: { name: 'lookup', arguments: '{"q":"b"}' },
+          },
+        ],
+      }
+    : { role: 'assistant', content };
   res.end(
     JSON.stringify({
       id: 'chatcmpl-stub',
       object: 'chat.completion',
       created: 1,
       model,
-      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: finish }],
+      choices: [
+        { index: 0, message, finish_reason: model.includes('toolcall') ? 'tool_calls' : finish },
+      ],
       usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
     }),
   );
@@ -194,8 +210,11 @@ function anthropicJson(res: ServerResponse, model: string): void {
       type: 'message',
       role: 'assistant',
       model,
-      content: [{ type: 'text', text: 'Hello from stub' }],
-      stop_reason: 'end_turn',
+      // `*toolcall*` (add-responses-endpoint) → one tool_use block instead of text.
+      content: model.includes('toolcall')
+        ? [{ type: 'tool_use', id: 'toolu_stub_2', name: 'lookup', input: { q: 'b' } }]
+        : [{ type: 'text', text: 'Hello from stub' }],
+      stop_reason: model.includes('toolcall') ? 'tool_use' : 'end_turn',
       usage: { input_tokens: 3, output_tokens: 2, ...anthropicCacheUsage(model) },
     }),
   );
@@ -306,6 +325,12 @@ function openaiStream(res: ServerResponse, model: string): void {
     return;
   }
   chunk([{ index: 0, delta: {}, finish_reason: model.includes('lenstop') ? 'length' : 'stop' }]);
+  // `*withusage*` (add-responses-endpoint) → the trailing usage-only chunk.
+  if (model.includes('withusage')) {
+    res.write(
+      `data: ${JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', created: 1, model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } })}\n\n`,
+    );
+  }
   res.write('data: [DONE]\n\n');
   res.end();
 }

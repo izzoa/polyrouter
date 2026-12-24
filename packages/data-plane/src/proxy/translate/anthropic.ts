@@ -37,6 +37,7 @@ import {
   cacheCreationToAnthropic,
   mergePartialUsage,
   partialUsageFromAnthropicStart,
+  reasoningPart,
   usageFromAnthropic,
   usageToAnthropic,
 } from './usage';
@@ -548,13 +549,17 @@ async function* streamParse(chunks: AsyncIterable<string>): AsyncGenerator<Norma
         const stopRaw = ev.delta.stop_reason;
         const outputTokens = ev.usage?.output_tokens;
         if (stopRaw != null) sawStopReason = true;
+        const usage: PartialUsage = {
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...reasoningPart(ev.usage?.output_tokens_details, 'thinking_tokens'),
+        };
         yield {
           type: 'message_delta',
           ...(stopRaw != null
             ? { stopReason: stopReasonFromAnthropic(stopRaw), rawStopReason: stopRaw }
             : {}),
           ...(ev.delta.stop_sequence != null ? { stopSequence: ev.delta.stop_sequence } : {}),
-          ...(outputTokens !== undefined ? { usage: { outputTokens } } : {}),
+          ...(Object.keys(usage).length > 0 ? { usage } : {}),
         };
         break;
       }

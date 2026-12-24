@@ -30,6 +30,7 @@ import { ChatCompletionsController } from './chat-completions.controller';
 import { MessagesController } from './messages.controller';
 import { ModelsController } from './models.controller';
 import { ProxyExceptionFilter } from './proxy-exception.filter';
+import { ResponsesController } from './responses.controller';
 import { PROXY_ADAPTER_FACTORY, PROXY_BREAKER } from './proxy.config';
 import { ROUTING_CONFIG, loadRoutingConfig } from './routing.config';
 import {
@@ -108,7 +109,12 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     // imports this module.
     BridgeModule,
   ],
-  controllers: [ChatCompletionsController, MessagesController, ModelsController],
+  controllers: [
+    ChatCompletionsController,
+    MessagesController,
+    ResponsesController,
+    ModelsController,
+  ],
   providers: [
     ProxyService,
     StructuralRouter,

@@ -29,6 +29,7 @@ import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import {
   PROXY_ADAPTER_FACTORY,
   PROXY_BREAKER,
@@ -123,7 +124,7 @@ const HMAC = 'a'.repeat(64);
 async function buildApp(): Promise<{ app: INestApplication; server: App }> {
   const moduleRef = await Test.createTestingModule({
     imports: [SemanticModule, DatabaseModule, PricingModule, RecordingModule, ObservabilityModule],
-    controllers: [ChatCompletionsController],
+    controllers: [ChatCompletionsController, ResponsesController],
     providers: [
       AgentApiKeyGuard,
       ProxyService,
@@ -326,6 +327,27 @@ describe('/metrics e2e', () => {
 
     // No tenant/agent identifiers in any label.
     expect(text).not.toContain(userId);
+  });
+
+  // add-responses-endpoint (observability "A Responses request appears under its own
+  // protocol label").
+  it('labels a /v1/responses request protocol="openai_responses", adding no label', async () => {
+    const res = await request(server)
+      .post('/v1/responses')
+      .set('Authorization', `Bearer ${key}`)
+      .send({ model: 'gpt-4o', input: 'hi', stream: true });
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('event: response.completed');
+    await new Promise((r) => setTimeout(r, 40)); // stream settle microtask
+    await writer.flush();
+
+    const text = (await request(server).get('/metrics')).text;
+    expect(text).toMatch(
+      /polyrouter_requests_total\{protocol="openai_responses",decision_layer="explicit",status="success"\} 1/,
+    );
+    expect(text).toContain(
+      'polyrouter_stream_commit_seconds_count{protocol="openai_responses",decision_layer="explicit"} 1',
+    );
   });
 
   // record-commit-time (observability "A commit-time histogram shows how long streamed

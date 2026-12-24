@@ -18,8 +18,8 @@ import {
   bridgeError,
   bridgedItemError,
   internalError,
-  type ClientProtocol,
 } from '../proxy/proxy-errors';
+import type { BridgeProtocol } from './bridge.types';
 import { isDeadlineCut } from './deadline-rule';
 
 // Delivery of a bridged job's outcome (add-batch-bridge, design D13, D16, tasks 9.1 and 9.2).
@@ -114,7 +114,7 @@ export interface DeliveryInput {
   /** The terminal row that answers: the head of the attempt's turn, its final attempt. */
   readonly job: BatchJobTurnRow;
   /** THIS attempt's client protocol: a retry's rendering follows its own request. */
-  readonly protocol: ClientProtocol;
+  readonly protocol: BridgeProtocol;
   /** The attempt streams: the result is built as frames, in full, before the first is written. */
   readonly stream: boolean;
   /** This attempt's own `stream_options.include_usage`. */

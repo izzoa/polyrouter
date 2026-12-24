@@ -1,0 +1,100 @@
+{
+  "request": {
+    "model": "gpt-5.4-mini",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Think."
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": "opaque-blob"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Done."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Again."
+      }
+    ],
+    "reasoning": {
+      "effort": "high",
+      "summary": "auto"
+    },
+    "metadata": {
+      "trace": "t-1"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "user": "u-1",
+    "safety_identifier": "s-1",
+    "prompt_cache_key": "k-1",
+    "service_tier": "auto",
+    "truncation": "auto",
+    "max_tool_calls": 3,
+    "top_logprobs": 2,
+    "stream_options": {
+      "include_obfuscation": true
+    },
+    "text": {
+      "format": {
+        "type": "text"
+      },
+      "verbosity": "low"
+    },
+    "store": false
+  },
+  "normalized": {
+    "model": "gpt-5.4-mini",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Think."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Done."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Again."
+          }
+        ]
+      }
+    ],
+    "reasoning": {
+      "effort": "high"
+    }
+  }
+}

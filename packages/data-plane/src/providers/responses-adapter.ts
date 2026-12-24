@@ -215,6 +215,9 @@ async function collectStream(
             ...(ev.usage.cacheWriteTokens !== undefined
               ? { cacheWriteTokens: ev.usage.cacheWriteTokens }
               : {}),
+            ...(ev.usage.reasoningTokens !== undefined
+              ? { reasoningTokens: ev.usage.reasoningTokens }
+              : {}),
           };
         }
         break;

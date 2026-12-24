@@ -1,5 +1,5 @@
 import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
-import { BRIDGE_BATCH_ID_HEADER, type HoldControl } from '../bridge/bridge.types';
+import { BRIDGE_BATCH_ID_HEADER, bridgeProtocolOf, type HoldControl } from '../bridge/bridge.types';
 import type { BridgeService } from '../bridge/bridge.service';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
@@ -63,7 +63,9 @@ export async function handleInference(
     const onClose = (): void => abort.abort();
     res.on('close', onClose);
     try {
-      const bridge = deps.bridge;
+      // A wire the bridge does not serve gets no hook at all.
+      const bridged = bridgeProtocolOf(protocol);
+      const bridge = bridged === null ? undefined : deps.bridge;
       const served = deps.svc.completion(
         principal,
         protocol,
@@ -78,7 +80,7 @@ export async function handleInference(
       // the waiter's binding still decides `x-polyrouter-batch-id` through the same control
       // (add-batch-bridge D3, U6 Q3), and any error the `/v1` filter renders afterwards carries
       // it beside the error's own headers.
-      const wire = await (bridge !== undefined && agentId !== null
+      const wire = await (bridge !== undefined && bridged !== null && agentId !== null
         ? served.catch((e: unknown) =>
             bridge.serve(
               e,
@@ -86,7 +88,7 @@ export async function handleInference(
                 principal,
                 agentId,
                 bridgeReady: (req as { bridgeReady?: boolean }).bridgeReady === true,
-                protocol,
+                protocol: bridged,
                 headers: req.headers,
                 wireBody: body,
                 signal: abort.signal,
@@ -169,7 +171,8 @@ async function pumpSse(
     // fallback/cascade continue — and (b) the abort signal, so a client close or a
     // shutdown-drain abort ends the response at once instead of waiting on an
     // upstream that may ignore cancellation (invariant 12).
-    const bridge = deps.bridge;
+    const bridged = bridgeProtocolOf(protocol);
+    const bridge = bridged === null ? undefined : deps.bridge;
     const served = deps.svc.stream(
       principal,
       protocol,
@@ -201,7 +204,7 @@ async function pumpSse(
       },
     };
     const streamP =
-      bridge !== undefined && agentId !== null
+      bridge !== undefined && bridged !== null && agentId !== null
         ? served.catch((e: unknown) =>
             bridge.serveStream(
               e,
@@ -209,7 +212,7 @@ async function pumpSse(
                 principal,
                 agentId,
                 bridgeReady: (req as { bridgeReady?: boolean }).bridgeReady === true,
-                protocol,
+                protocol: bridged,
                 headers: req.headers,
                 wireBody: body,
                 signal: abort.signal,

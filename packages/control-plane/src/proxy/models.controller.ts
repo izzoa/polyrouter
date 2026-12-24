@@ -1,5 +1,6 @@
 import { Controller, Get, Param, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
+import { assertNever } from '@polyrouter/data-plane';
 import type { Principal } from '@polyrouter/shared/server';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
 import { CurrentPrincipal } from '../auth/principal.decorator';
@@ -11,6 +12,9 @@ import {
 } from './models-catalog';
 import { stampClientProtocol, type ClientProtocol } from './proxy-errors';
 import { ProxyService } from './proxy.service';
+
+/** The listing has two wire shapes; no other client protocol is served here. */
+type ModelsProtocol = Extract<ClientProtocol, 'openai' | 'anthropic'>;
 
 /**
  * `GET /v1/models` and `GET /v1/models/{id}` — the caller's routable model ids,
@@ -31,8 +35,8 @@ import { ProxyService } from './proxy.service';
 export class ModelsController {
   constructor(private readonly svc: ProxyService) {}
 
-  private protocolFor(req: Request): ClientProtocol {
-    const protocol: ClientProtocol =
+  private protocolFor(req: Request): ModelsProtocol {
+    const protocol: ModelsProtocol =
       req.headers['anthropic-version'] !== undefined ? 'anthropic' : 'openai';
     stampClientProtocol(req, protocol);
     return protocol;
@@ -42,7 +46,14 @@ export class ModelsController {
   async list(@CurrentPrincipal() principal: Principal, @Req() req: Request): Promise<unknown> {
     const protocol = this.protocolFor(req);
     const entries = await this.svc.listModels(principal);
-    return protocol === 'anthropic' ? renderAnthropicList(entries) : renderOpenAiList(entries);
+    switch (protocol) {
+      case 'openai':
+        return renderOpenAiList(entries);
+      case 'anthropic':
+        return renderAnthropicList(entries);
+      default:
+        return assertNever(protocol);
+    }
   }
 
   /**
@@ -60,6 +71,13 @@ export class ModelsController {
     const protocol = this.protocolFor(req);
     const id = Array.isArray(path) ? path.join('/') : path;
     const entry = await this.svc.retrieveModel(principal, id);
-    return protocol === 'anthropic' ? renderAnthropicEntry(entry) : renderOpenAiEntry(entry);
+    switch (protocol) {
+      case 'openai':
+        return renderOpenAiEntry(entry);
+      case 'anthropic':
+        return renderAnthropicEntry(entry);
+      default:
+        return assertNever(protocol);
+    }
   }
 }

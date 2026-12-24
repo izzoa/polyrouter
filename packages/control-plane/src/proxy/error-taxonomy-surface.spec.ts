@@ -7,7 +7,12 @@
  * `FIXED_MESSAGE` is a `Record<string, …>` with a `?? 'provider error'` fallback and
  * is NOT — that silent-degradation path is closed here by test instead.
  */
-import { PROVIDER_ERROR_KINDS, ProviderError, ROUTE_ERROR_KINDS } from '@polyrouter/data-plane';
+import {
+  PROVIDER_ERROR_KINDS,
+  ProviderError,
+  ROUTE_ERROR_KINDS,
+  terminalErrorFrame,
+} from '@polyrouter/data-plane';
 
 import { toSafeProviderMessage } from '../providers/providers.service';
 import {
@@ -46,6 +51,7 @@ import {
   serviceUnavailable,
   toProxyError,
   unauthorized,
+  unsupportedParameter,
   type BridgeErrorKind,
   type BridgeFixedKind,
   type ClientProtocol,
@@ -1124,5 +1130,33 @@ describe('batch_cancel_refused (fix-openrouter-batch-visibility-lag)', () => {
     const permission = providerErrorToProxy(new ProviderError('permission', 'x'));
     expect(permission.code).toBe('upstream_permission');
     expect(permission.publicMessage).toBe('upstream denied permission for this model or region');
+  });
+});
+
+// add-responses-endpoint: the one mapped kind the Responses refusals add.
+describe('unsupported_parameter', () => {
+  const err = unsupportedParameter('store: true is not supported: this endpoint is stateless');
+
+  it('is a 400 invalid_request_error carrying its fixed message', () => {
+    expect([err.status, err.errorType, err.code]).toEqual([
+      400,
+      'invalid_request_error',
+      'unsupported_parameter',
+    ]);
+    expect(asProxyError(err)).toBe(err);
+  });
+
+  it('is rendered in the Responses envelope with its code', () => {
+    expect(renderProxyError(err, 'openai_responses').body).toEqual({
+      error: { message: err.publicMessage, type: err.errorType, code: 'unsupported_parameter' },
+    });
+  });
+});
+
+describe('a committed Responses failure carries the mapped code', () => {
+  it.each(PROVIDER_ERROR_KINDS)('%s', (kind) => {
+    const frame = terminalErrorFrame('openai_responses', 'm', kind);
+    const data = JSON.parse(frame.split('data: ')[1]!) as { code: string };
+    expect(data.code).toBe(providerErrorToProxy(new ProviderError(kind, 'x')).code);
   });
 });

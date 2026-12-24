@@ -16,6 +16,14 @@ import type { NormalizedUsage, PartialUsage } from './ir';
 import type { AntCacheCreation, AntUsage } from './wire/anthropic';
 import type { OaiUsage } from './wire/openai';
 
+/** The reasoning part of an output count, as every upstream wire nests it: a number under
+ * one member of a details object. Anything else is "not reported", never zero. */
+export function reasoningPart(details: unknown, key: string): { reasoningTokens?: number } {
+  if (typeof details !== 'object' || details === null) return {};
+  const n = (details as Record<string, unknown>)[key];
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? { reasoningTokens: n } : {};
+}
+
 /** The 1-hour part of an Anthropic write total: `cache_creation.ephemeral_1h_input_tokens`
  * clamped into `[0, cache_creation_input_tokens]` (the total stays the authority).
  * Undefined when the write total is absent or the split reports no 1-hour value, so a
@@ -56,6 +64,7 @@ export function usageFromAnthropic(u: AntUsage | undefined): NormalizedUsage | u
       ? { cacheWriteTokens: u.cache_creation_input_tokens }
       : {}),
     ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
+    ...reasoningPart(u.output_tokens_details, 'thinking_tokens'),
   };
 }
 
@@ -88,6 +97,7 @@ export function usageFromOpenai(u: OaiUsage | undefined): NormalizedUsage | unde
     outputTokens: u.completion_tokens,
     ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
     ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+    ...reasoningPart(u.completion_tokens_details, 'reasoning_tokens'),
   };
 }
 
@@ -115,6 +125,25 @@ export function usageToOpenai(u: NormalizedUsage): OaiUsage {
   };
 }
 
+/** The Responses client `usage`. Same uncached-components identity as
+ * {@link usageToOpenai}; the reasoning count appears only when the IR has one. */
+export function usageToResponses(u: NormalizedUsage): Record<string, unknown> {
+  const inputTokens = u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+  const details = {
+    ...(u.cacheReadTokens !== undefined ? { cached_tokens: u.cacheReadTokens } : {}),
+    ...(u.cacheWriteTokens !== undefined ? { cache_write_tokens: u.cacheWriteTokens } : {}),
+  };
+  return {
+    input_tokens: inputTokens,
+    output_tokens: u.outputTokens,
+    total_tokens: inputTokens + u.outputTokens,
+    ...(Object.keys(details).length > 0 ? { input_tokens_details: details } : {}),
+    ...(u.reasoningTokens !== undefined
+      ? { output_tokens_details: { reasoning_tokens: u.reasoningTokens } }
+      : {}),
+  };
+}
+
 // --- Streaming: partial usage arrives across events, merged per component ---
 
 const USAGE_KEYS = [
@@ -123,6 +152,7 @@ const USAGE_KEYS = [
   'cacheReadTokens',
   'cacheWriteTokens',
   'cacheWrite1hTokens',
+  'reasoningTokens',
 ] as const;
 
 /** Component-wise merge; a later defined value wins over an earlier one. */
@@ -156,6 +186,7 @@ export function partialToNormalized(p: PartialUsage): NormalizedUsage | undefine
     ...(p.cacheReadTokens !== undefined ? { cacheReadTokens: p.cacheReadTokens } : {}),
     ...(p.cacheWriteTokens !== undefined ? { cacheWriteTokens: p.cacheWriteTokens } : {}),
     ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
+    ...(p.reasoningTokens !== undefined ? { reasoningTokens: p.reasoningTokens } : {}),
   };
 }
 
@@ -175,6 +206,7 @@ export function partialUsageFromAnthropicStart(
       ? { cacheWriteTokens: u.cache_creation_input_tokens }
       : {}),
     ...(oneHour !== undefined ? { cacheWrite1hTokens: oneHour } : {}),
+    ...reasoningPart(u.output_tokens_details, 'thinking_tokens'),
   };
 }
 

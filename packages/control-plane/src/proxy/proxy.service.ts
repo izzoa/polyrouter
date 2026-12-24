@@ -63,13 +63,19 @@ import {
   type WalkEnd,
   type WalkStopper,
   type WorkloadVerdict,
+  UnsupportedRequestError,
 } from '@polyrouter/data-plane';
 import {
   AdapterBuildError,
   ProviderAdapterBuilder,
   type BuiltAdapterConfig,
 } from '../providers/adapter-builder';
-import type { BridgeHandoff, BridgeHook } from '../bridge/bridge.types';
+import {
+  bridgeProtocolOf,
+  type BridgeHandoff,
+  type BridgeHook,
+  type BridgeProtocol,
+} from '../bridge/bridge.types';
 import { attemptHealthHook, type AttemptHealthState } from './attempt-health';
 import { keyPresetForRow } from '../subscription-presets/key-presets';
 import { planUsageHook } from '../plan-usage/plan-usage-hook';
@@ -84,6 +90,7 @@ import type { ClientProtocol } from './proxy-errors';
 import {
   BridgeRequired,
   badRequest,
+  unsupportedParameter,
   budgetBlocked,
   budgetEnforcementUnavailable,
   providerErrorToProxy,
@@ -438,7 +445,8 @@ export class ProxyService {
     headers: NodeJS.Dict<string | string[]>,
     agentId: string | null,
   ): (() => Promise<void>) | undefined {
-    if (bridge === undefined || agentId === null) return undefined;
+    const bridged = bridgeProtocolOf(protocol);
+    if (bridge === undefined || agentId === null || bridged === null) return undefined;
     return async () => {
       const field = (wireBody as { model?: unknown } | null)?.model;
       if (typeof field !== 'string') return;
@@ -453,7 +461,7 @@ export class ProxyService {
           principal,
           agentId,
           tierKey: tier.key,
-          protocol,
+          protocol: bridged,
           wireBody,
           headers,
         });
@@ -630,6 +638,7 @@ export class ProxyService {
       firstEventTimeoutMs: this.rt.firstEventTimeoutMs,
       created: p.created,
       ...(p.routed.includeUsage !== undefined ? { includeUsage: p.routed.includeUsage } : {}),
+      ...(p.routed.responseEcho !== undefined ? { responseEcho: p.routed.responseEcho } : {}),
       onOpen: this.onOpenFor(p.principal, p.meta),
       onBreakerState: this.onBreakerStateFor(p.meta),
       isCallerAbort: () => signal.aborted,
@@ -1033,6 +1042,7 @@ export class ProxyService {
         const replay = await replayBufferedStream(p.client, cheap.response, {
           created: p.created,
           ...(p.routed.includeUsage !== undefined ? { includeUsage: p.routed.includeUsage } : {}),
+          ...(p.routed.responseEcho !== undefined ? { responseEcho: p.routed.responseEcho } : {}),
         });
         if (replay.kind === 'stream') {
           if (p.capture !== undefined) p.capture.buffered = cheap.response.content;
@@ -1196,6 +1206,7 @@ export class ProxyService {
       firstEventTimeoutMs: this.rt.firstEventTimeoutMs,
       created: p.created,
       ...(p.routed.includeUsage !== undefined ? { includeUsage: p.routed.includeUsage } : {}),
+      ...(p.routed.responseEcho !== undefined ? { responseEcho: p.routed.responseEcho } : {}),
       onOpen: this.onOpenFor(p.principal, c.escalation.meta),
       onBreakerState: this.onBreakerStateFor(c.escalation.meta),
       isCallerAbort: () => signal.aborted,
@@ -1491,7 +1502,7 @@ export class ProxyService {
     bridge: BridgeHook,
     principal: Principal,
     agentId: string,
-    protocol: ClientProtocol,
+    protocol: BridgeProtocol,
     wireBody: unknown,
     headers: NodeJS.Dict<string | string[]>,
     ir: NormalizedRequest,
@@ -1563,7 +1574,9 @@ export class ProxyService {
     let ir: NormalizedRequest;
     try {
       ir = client.requestIn(wireBody);
-    } catch {
+    } catch (err) {
+      // A refused construct names its field, from the module's closed table (no client value).
+      if (err instanceof UnsupportedRequestError) throw unsupportedParameter(err.message);
       throw badRequest('invalid request body');
     }
     const requestChars = safeChars(wireBody);
@@ -1572,12 +1585,13 @@ export class ProxyService {
     // The batch bridge's branch point (add-batch-bridge D3): ahead of the sync-or-bridge
     // decision, and ONLY for a caller with an agent and a model field that reaches a
     // bridge-active tier. Every other request pays nothing here.
-    if (bridge !== undefined && agentId !== null) {
+    const bridged = bridgeProtocolOf(protocol);
+    if (bridge !== undefined && agentId !== null && bridged !== null) {
       await this.bridgeBranch(
         bridge,
         principal,
         agentId,
-        protocol,
+        bridged,
         wireBody,
         headers,
         ir,

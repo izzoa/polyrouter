@@ -26,6 +26,7 @@ import {
 } from '../plan-usage/plan-usage.module';
 import { PROXY_BREAKER } from './proxy.config';
 import { PROXY_BREAKER_PROVIDER, ProxyModule } from './proxy.module';
+import { ResponsesController } from './responses.controller';
 import { StreamDrainModule } from './stream-drain.module';
 
 @Injectable()
@@ -159,6 +160,15 @@ describe('ProxyModule and the batch bridge (module graph)', () => {
     expect(meta('exports', BridgeModule)).toContain(BridgeService);
     // The proxy module itself provides none of it.
     expect(meta('providers', ProxyModule).map(tokenOf)).not.toContain(BridgeService);
+  });
+
+  it('serves POST /v1/responses, on a controller that is not given the bridge', () => {
+    expect(meta('controllers', ProxyModule)).toContain(ResponsesController);
+    const handler = Object.getOwnPropertyDescriptor(ResponsesController.prototype, 'responses')!
+      .value as object;
+    expect(Reflect.getMetadata('path', ResponsesController)).toBe('v1');
+    expect(Reflect.getMetadata('path', handler)).toBe('responses');
+    expect(meta('design:paramtypes', ResponsesController)).not.toContain(BridgeService);
   });
 
   it('declares no controller of its own: the proxy’s controllers hand the bridge its attempts', () => {

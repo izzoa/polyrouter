@@ -1,4 +1,4 @@
-import type { HarnessType } from '@polyrouter/shared';
+import type { HarnessType, ModelListing } from '@polyrouter/shared';
 import type {
   ApiBillingMode,
   BudgetAction,
@@ -124,6 +124,9 @@ export interface Agent {
   /** The owner's attestation that the agent's client is set up for the batch bridge's long
    * waits (add-batch-bridge). */
   bridgeReady: boolean;
+  /** What `GET /v1/models` shows this agent's key: every routable model, or only `auto` and
+   * the tier keys (add-model-listing-scope). Visibility, never authorization. */
+  modelListing: ModelListing;
 }
 
 /** Dashboard session identity, from `GET /api/me`. */

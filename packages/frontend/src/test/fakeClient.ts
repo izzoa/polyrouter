@@ -1,5 +1,6 @@
 import { ApiError } from '../data/api';
 import {
+  type ModelListing,
   batchReservedEntries,
   MODEL_STACK_MAX_LIMIT,
   BRIDGE_WAIT_MIN_SAMPLES,
@@ -1434,6 +1435,7 @@ export class FakeApiClient implements ApiClient {
       lastUsedAt: null,
       createdAt: NOW,
       bridgeReady: false,
+      modelListing: 'all',
     };
     this.agents = [agent, ...this.agents];
     return Promise.resolve({ ...agent, key, snippet: snippetFor(agent.harness, key) });
@@ -1442,12 +1444,15 @@ export class FakeApiClient implements ApiClient {
   /** When set, `patchAgent` rejects with this error and changes nothing (a failed write). */
   patchAgentFailure: ApiError | null = null;
 
-  patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto> {
+  patchAgent(
+    id: string,
+    patch: { bridgeReady?: boolean; modelListing?: ModelListing },
+  ): Promise<AgentDto> {
     this.record('patchAgent', id, patch);
     if (this.patchAgentFailure) return Promise.reject(this.patchAgentFailure);
     const existing = this.agents.find((a) => a.id === id);
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
-    const updated: AgentDto = { ...existing, bridgeReady: patch.bridgeReady };
+    const updated: AgentDto = { ...existing, ...patch };
     this.agents = this.agents.map((a) => (a.id === id ? updated : a));
     return Promise.resolve(updated);
   }

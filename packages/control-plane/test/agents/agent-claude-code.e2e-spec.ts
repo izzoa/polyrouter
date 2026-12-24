@@ -192,7 +192,7 @@ describe('a Claude Code agent end to end (add-bridge-dashboard)', () => {
     const earlier = await created(user, 'anthropic_sdk');
     expect(earlier.snippet).toContain('anthropic.Anthropic(');
 
-    // PATCH still admits exactly the readiness flag: the harness cannot be changed.
+    // PATCH admits only `bridgeReady` and `modelListing`: the harness cannot be changed.
     const patched = await request(server)
       .patch(`/api/agents/${earlier.id}`)
       .set('x-test-user', user)

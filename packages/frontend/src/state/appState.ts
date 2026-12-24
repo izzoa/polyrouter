@@ -9,6 +9,7 @@ import {
   type WorkloadClass,
   isNonRoutableVariant,
   type TierBridgeCacheTtl,
+  type ModelListing,
   type TierInteractiveMode,
 } from '@polyrouter/shared';
 import {
@@ -397,6 +398,9 @@ export interface AppState {
    * row says the change was not saved, and no toast repeats it. */
   agentBridgeSaving: Record<string, boolean>;
   agentBridgeFailed: Record<string, boolean>;
+  /** The same two for the per-agent Model list write (add-model-listing-scope). */
+  agentListingSaving: Record<string, boolean>;
+  agentListingFailed: Record<string, boolean>;
   /** Per-agent recent (24h) request count + spend, keyed by agent id — the `agent`
    * analytics breakdown, loaded on the Agents page. `agentStatsLoaded` distinguishes a
    * genuine zero (loaded, no activity) from figures not loaded yet; once set it stays set
@@ -829,6 +833,7 @@ function toAgent(a: AgentDto): Agent {
     lastUsedAt: a.lastUsedAt,
     createdAt: a.createdAt,
     bridgeReady: a.bridgeReady,
+    modelListing: a.modelListing,
   };
 }
 
@@ -1233,6 +1238,8 @@ function initialState(): AppState {
     agentsError: null,
     agentBridgeSaving: {},
     agentBridgeFailed: {},
+    agentListingSaving: {},
+    agentListingFailed: {},
     agentStats: {},
     agentStatsLoaded: false,
     agentStatsLoading: false,
@@ -1599,6 +1606,9 @@ export interface AppStore {
    * switch shows the requested state while the PATCH runs, then the server's answer; a write
    * the server did not accept returns it to the state it had and flags the row. */
   setAgentBridgeReady: (agent: Agent, ready: boolean) => Promise<void>;
+  /** Set what `GET /v1/models` shows an agent (add-model-listing-scope): optimistic, the
+   * server's value wins, a failed write restores the old one. One write per agent at a time. */
+  setAgentModelListing: (agent: Agent, listing: ModelListing) => Promise<void>;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
   loadProviders: () => Promise<void>;
@@ -2319,6 +2329,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.agentsError = null;
         s.agentBridgeSaving = {};
         s.agentBridgeFailed = {};
+        s.agentListingSaving = {};
+        s.agentListingFailed = {};
         // The per-agent figures are one account's data: the ONLY place `agentStatsLoaded` is
         // cleared (adopt-figure-states D5). `loadAgentStats` checks `identityGen`, so a read
         // begun as the previous account cannot commit under the next.
@@ -4709,6 +4721,38 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         );
       } finally {
         if (gen === identityGen) setState('agentBridgeSaving', id, false);
+      }
+    },
+    setAgentModelListing: async (agent, listing) => {
+      const id = agent.id;
+      // One write at a time per agent, and choosing the value it already has writes nothing.
+      if (state.agentListingSaving[id] || agent.modelListing === listing) return;
+      const gen = identityGen;
+      // Read BEFORE the optimistic write, as in `setAgentBridgeReady`.
+      const previous = agent.modelListing;
+      setState(
+        produce((s) => {
+          s.agentListingSaving[id] = true;
+          s.agentListingFailed[id] = false;
+          const row = s.agents.find((a) => a.id === id);
+          if (row) row.modelListing = listing;
+        }),
+      );
+      try {
+        const updated = await client.patchAgent(id, { modelListing: listing });
+        if (gen !== identityGen) return;
+        setState('agents', (a) => a.id === id, 'modelListing', updated.modelListing);
+      } catch {
+        if (gen !== identityGen) return;
+        setState(
+          produce((s) => {
+            const row = s.agents.find((a) => a.id === id);
+            if (row) row.modelListing = previous;
+            s.agentListingFailed[id] = true;
+          }),
+        );
+      } finally {
+        if (gen === identityGen) setState('agentListingSaving', id, false);
       }
     },
     deleteAgent: async (agent, call) => {

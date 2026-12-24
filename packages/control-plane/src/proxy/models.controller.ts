@@ -1,5 +1,6 @@
 import { Controller, Get, Param, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
+import type { ModelListing } from '@polyrouter/shared';
 import { assertNever } from '@polyrouter/data-plane';
 import type { Principal } from '@polyrouter/shared/server';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
@@ -16,6 +17,16 @@ import { tierPinOf } from './tier-path.middleware';
 
 /** The listing has two wire shapes; no other client protocol is served here. */
 type ModelsProtocol = Extract<ClientProtocol, 'openai' | 'anthropic'>;
+
+/**
+ * The listing's effective scope (add-model-listing-scope): `tiers` when the agent is set to it or
+ * the request says exactly `scope=tiers`. Narrow-only, so no value widens. Read off `req.query`,
+ * never a DTO: the global pipe would turn every other parameter a client sends into a 400.
+ */
+function listingScopeOf(req: Request): ModelListing {
+  const agent = (req as Request & { modelListing?: ModelListing }).modelListing;
+  return agent === 'tiers' || req.query['scope'] === 'tiers' ? 'tiers' : 'all';
+}
 
 /**
  * `GET /v1/models` and `GET /v1/models/{id}` — the caller's routable model ids,
@@ -46,7 +57,7 @@ export class ModelsController {
   @Get('models')
   async list(@CurrentPrincipal() principal: Principal, @Req() req: Request): Promise<unknown> {
     const protocol = this.protocolFor(req);
-    const entries = await this.svc.listModels(principal, tierPinOf(req));
+    const entries = await this.svc.listModels(principal, tierPinOf(req), listingScopeOf(req));
     switch (protocol) {
       case 'openai':
         return renderOpenAiList(entries);

@@ -15,6 +15,11 @@ export const HARNESS_TYPES = [
 
 export type HarnessType = (typeof HARNESS_TYPES)[number];
 
+/** What `GET /v1/models` shows an agent's key (add-model-listing-scope): every routable id, or
+ * only `auto` and the tier keys. Visibility, never authorization. */
+export const MODEL_LISTING_MODES = ['all', 'tiers'] as const;
+export type ModelListing = (typeof MODEL_LISTING_MODES)[number];
+
 export function isHarnessType(value: string): value is HarnessType {
   return (HARNESS_TYPES as readonly string[]).includes(value);
 }

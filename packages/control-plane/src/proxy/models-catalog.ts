@@ -6,6 +6,7 @@
  * ambiguity rule are what keep the listing and the resolver's phase-1 matrix in
  * agreement, and computing them per envelope would let the two drift.
  */
+import type { ModelListing } from '@polyrouter/shared';
 import { AUTO_ALIAS, isNonRoutableVariant } from '@polyrouter/shared/server';
 import type { EffectiveCapabilities } from '../pricing/model-price-context';
 
@@ -80,11 +81,14 @@ export interface CatalogEntry {
    * (the aggregator native-family row, or the provider's own captured claim). */
   capabilitiesEstimated?: boolean;
   price?: CatalogPrice;
+  /** Which virtual id this is; absent on a real model. Internal: the renderers pick their
+   * fields, so it never reaches the wire. */
+  virtual?: 'auto' | 'tier';
 }
 
 /** A tier key or `auto`: an id that resolves, and describes nothing. */
-function virtualEntry(id: string): CatalogEntry {
-  return { id, displayName: id };
+function virtualEntry(id: string, virtual: 'auto' | 'tier'): CatalogEntry {
+  return { id, displayName: id, virtual };
 }
 
 function modelEntry(id: string, m: CatalogModel): CatalogEntry {
@@ -123,12 +127,26 @@ export function buildCatalog(
   for (const m of routable) {
     bareCount.set(m.externalModelId, (bareCount.get(m.externalModelId) ?? 0) + 1);
   }
-  const entries: CatalogEntry[] = [virtualEntry(AUTO_ALIAS), ...tierKeys.map(virtualEntry)];
+  const entries: CatalogEntry[] = [
+    virtualEntry(AUTO_ALIAS, 'auto'),
+    ...tierKeys.map((key) => virtualEntry(key, 'tier')),
+  ];
   for (const m of routable) {
     entries.push(modelEntry(`${m.providerId}:${m.externalModelId}`, m));
     if (bareCount.get(m.externalModelId) === 1) entries.push(modelEntry(m.externalModelId, m));
   }
   return entries;
+}
+
+/** Narrow an assembled catalog to a listing scope (add-model-listing-scope). `tiers` keeps
+ * `auto` and the tier keys, in order; it only ever removes entries. This is what a listing
+ * shows, never what resolves or routes. */
+export function narrowCatalog(
+  entries: readonly CatalogEntry[],
+  scope: ModelListing,
+): readonly CatalogEntry[] {
+  if (scope === 'all') return entries;
+  return entries.filter((e) => e.virtual === 'auto' || e.virtual === 'tier');
 }
 
 /** The additive descriptive fields, in either envelope's snake_case. Prices are

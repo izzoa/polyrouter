@@ -1,0 +1,2 @@
+ALTER TABLE "agent" ADD COLUMN "model_listing" text DEFAULT 'all' NOT NULL;--> statement-breakpoint
+ALTER TABLE "agent" ADD CONSTRAINT "agent_model_listing_valid" CHECK ("agent"."model_listing" IN ('all', 'tiers'));

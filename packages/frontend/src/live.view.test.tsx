@@ -57,6 +57,7 @@ function mount(store: AppStore): { host: HTMLElement; dispose: () => void } {
 
 const agent = (id: string, name: string): AgentDto => ({
   bridgeReady: false,
+  modelListing: 'all',
   id,
   name,
   harness: 'claude_code',

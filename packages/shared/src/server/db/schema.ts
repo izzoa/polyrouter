@@ -35,6 +35,7 @@ import {
   TIER_INTERACTIVE_MODES,
 } from '../../routing-constants';
 import { CACHE_WRITE_1H_BASES } from '../../pricing-rules';
+import { MODEL_LISTING_MODES } from '../../harness';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -239,6 +240,9 @@ export const agents = pgTable(
      * batch-bridged request needs (add-batch-bridge). Default false: an agent that predates the
      * column, or was never marked, is refused a bridged request until the owner ticks it. */
     bridgeReady: boolean('bridge_ready').default(false).notNull(),
+    /** What `GET /v1/models` shows this key (add-model-listing-scope): `all`, or `tiers` for
+     * `auto` and the tier keys only. It hides ids; it never stops one from routing. */
+    modelListing: text('model_listing').default('all').notNull(),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },
@@ -250,6 +254,10 @@ export const agents = pgTable(
     // would be a pair with half an anchor, which effectiveThresholds inerts
     // silently; rejecting it at the database is how the tenant scope avoids
     // storing one at all.
+    check(
+      'agent_model_listing_valid',
+      sql`${t.modelListing} IN (${sql.raw(MODEL_LISTING_MODES.map((m) => `'${m}'`).join(', '))})`,
+    ),
     check(
       'agent_calibration_quad',
       sql`(${t.calibratedHigh} IS NULL) = (${t.calibratedLow} IS NULL) AND (${t.calibratedHigh} IS NULL) = (${t.calibratedAnchorHigh} IS NULL) AND (${t.calibratedHigh} IS NULL) = (${t.calibratedAnchorLow} IS NULL)`,

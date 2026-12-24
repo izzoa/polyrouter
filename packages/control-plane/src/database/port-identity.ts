@@ -151,6 +151,7 @@ export function buildIdentityPort(root: NodePgDatabase): IdentityPort {
             calibrationEpoch: agents.calibrationEpoch,
             // add-batch-bridge: one more column on the same projection (D2). No extra query.
             bridgeReady: agents.bridgeReady,
+            modelListing: agents.modelListing,
           })
           .from(agents)
           .innerJoin(users, eq(users.id, agents.ownerUserId))

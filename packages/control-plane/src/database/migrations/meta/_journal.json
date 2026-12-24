@@ -414,6 +414,13 @@
       "when": 1798125196504,
       "tag": "0058_medical_guardsmen",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1798132435164,
+      "tag": "0059_wealthy_power_pack",
+      "breakpoints": true
     }
   ]
 }

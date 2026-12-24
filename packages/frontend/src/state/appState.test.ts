@@ -204,6 +204,7 @@ describe('auth bootstrap & gate', () => {
   it('me 200 → ready and loads the realized slices', async () => {
     const agent: AgentDto = {
       bridgeReady: false,
+      modelListing: 'all',
       id: 'a1',
       name: 'openclaw',
       harness: 'openclaw',
@@ -339,6 +340,50 @@ describe('agents (real CRUD)', () => {
     await s.deleteAgent(agent);
     expect(s.state.agents).toHaveLength(before - 1);
     expect(s.state.agents.find((a) => a.id === agent.id)).toBeUndefined();
+  });
+});
+
+describe('an agent’s model list (add-model-listing-scope)', () => {
+  const seed: AgentDto = {
+    id: 'a1',
+    name: 'ci-bot',
+    harness: 'curl',
+    prefix: 'poly_abcd',
+    lastUsedAt: null,
+    createdAt: '2026-07-15T00:00:00.000Z',
+    bridgeReady: true,
+    modelListing: 'all',
+  };
+  const load = async () => {
+    const fake = new FakeApiClient({ session: DEFAULT_SESSION, agents: [seed] });
+    const s = createAppStore(fake);
+    await s.bootstrap();
+    return { fake, s, row: () => s.state.agents[0]! };
+  };
+
+  it('writes only modelListing and keeps the other setting', async () => {
+    const { fake, s, row } = await load();
+    await s.setAgentModelListing(row(), 'tiers');
+    expect(fake.lastArgs('patchAgent')).toEqual(['a1', { modelListing: 'tiers' }]);
+    expect(row()).toMatchObject({ modelListing: 'tiers', bridgeReady: true });
+  });
+
+  it('reverts and flags a failed write', async () => {
+    const { fake, s, row } = await load();
+    fake.patchAgentFailure = new ApiError(500, 'Internal', 'boom');
+    await s.setAgentModelListing(row(), 'tiers');
+    expect(row().modelListing).toBe('all');
+    expect(s.state.agentListingFailed['a1']).toBe(true);
+    expect(s.state.agentListingSaving['a1']).toBe(false);
+  });
+
+  it('refuses a second change while the first is in flight', async () => {
+    const { fake, s, row } = await load();
+    const first = s.setAgentModelListing(row(), 'tiers');
+    await s.setAgentModelListing(row(), 'all');
+    await first;
+    expect(fake.countOf('patchAgent')).toBe(1);
+    expect(row().modelListing).toBe('tiers');
   });
 });
 
@@ -2801,6 +2846,7 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
 
   const D_AGENT: AgentDto = {
     bridgeReady: false,
+    modelListing: 'all',
     id: 'a1',
     name: 'ci-bot',
     harness: 'curl',

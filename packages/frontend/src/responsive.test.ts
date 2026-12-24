@@ -326,6 +326,8 @@ describe('rows, gutters and fixed widths', () => {
       'components/BridgeFigureState.tsx',
       // add-model-stack-chart: its key must wrap a 60-character model name at 320px.
       'components/ModelStackChart.tsx',
+      // add-model-listing-scope: the Model list control sits on the agent's bridge line.
+      'pages/Agents.tsx',
     ]) {
       const src = read(f);
       const offenders = (src.match(/(?<!max-)(?:min-)?width:\s*(\d{3,})px/g) ?? []).filter((m) => {

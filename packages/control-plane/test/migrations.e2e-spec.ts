@@ -101,6 +101,9 @@ const withoutLaterLedger = (row: Record<string, unknown>): Record<string, unknow
     Object.entries(row).filter(([column]) => !LATER_LEDGER_COLUMNS.includes(column)),
   );
 
+/** `agent` columns added after the older migrations judged below (add-model-listing-scope). */
+const LATER_AGENT_COLUMNS: readonly string[] = ['model_listing'];
+
 describe('migrations on boot (database-schema)', () => {
   const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
 
@@ -2212,6 +2215,7 @@ describe('batch bridge columns migration (database-schema, add-batch-bridge)', (
     if (table === 'tier') {
       return [...BRIDGE_FALLBACK_COLUMNS.tier, ...CACHE_POLICY_COLUMNS.tier];
     }
+    if (table === 'agent') return LATER_AGENT_COLUMNS;
     return table === 'request_log' || table === 'request_attempt'
       ? CACHE_POLICY_COLUMNS[table]
       : [];
@@ -2588,6 +2592,7 @@ describe('bridge fallback columns migration (database-schema, add-bridge-fallbac
    * add-bridge-dashboard on `batch_job`). */
   const laterColumns = (table: string): readonly string[] => {
     if (table === 'batch_job') return [...CACHE_POLICY_COLUMNS.batch_job, ...SYNC_PRICE_COLUMNS];
+    if (table === 'agent') return LATER_AGENT_COLUMNS;
     return table === 'tier' || table === 'request_log' || table === 'request_attempt'
       ? CACHE_POLICY_COLUMNS[table]
       : [];
@@ -3092,8 +3097,10 @@ describe('bridge cache policy columns migration (database-schema, add-bridge-cac
     (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`))
       .rows[0]!.n;
   /** Columns a LATER migration adds to these tables (add-bridge-dashboard). */
-  const laterColumns = (table: string): readonly string[] =>
-    table === 'batch_job' ? SYNC_PRICE_COLUMNS : [];
+  const laterColumns = (table: string): readonly string[] => {
+    if (table === 'agent') return LATER_AGENT_COLUMNS;
+    return table === 'batch_job' ? SYNC_PRICE_COLUMNS : [];
+  };
   const legacyView = (table: string, row: Record<string, unknown>): Record<string, unknown> =>
     Object.fromEntries(
       Object.entries(row).filter(
@@ -3272,8 +3279,15 @@ describe('bridge cache policy columns migration (database-schema, add-bridge-cac
       expect(after.map((row) => legacyView(table, row))).toEqual(rowsBefore[table]);
     }
     for (const table of UNTOUCHED) {
-      expect(await columnsOf(table)).toEqual(colsBefore[table]);
-      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+      expect((await columnsOf(table)).filter((c) => !laterColumns(table).includes(c))).toEqual(
+        colsBefore[table],
+      );
+      const later = laterColumns(table);
+      expect(
+        (await rowsOf(table)).map((row) =>
+          Object.fromEntries(Object.entries(row).filter(([c]) => !later.includes(c))),
+        ),
+      ).toEqual(rowsBefore[table]);
     }
     // Every tier reads `keep`; no backfill reconstructs a lifetime or a basis for an old row.
     await expectDefaults();
@@ -3585,8 +3599,13 @@ describe('batch_job synchronous-price columns migration (database-schema, add-br
       [...colsBefore['batch_job']!, ...Object.keys(TYPES)].sort(),
     );
     for (const table of UNTOUCHED) {
-      expect(await columnsOf(table)).toEqual(colsBefore[table]);
-      expect(await rowsOf(table)).toEqual(rowsBefore[table]);
+      const later = table === 'agent' ? LATER_AGENT_COLUMNS : [];
+      expect((await columnsOf(table)).filter((c) => !later.includes(c))).toEqual(colsBefore[table]);
+      expect(
+        (await rowsOf(table)).map((row) =>
+          Object.fromEntries(Object.entries(row).filter(([c]) => !later.includes(c))),
+        ),
+      ).toEqual(rowsBefore[table]);
     }
     // Every old job reads NULL in each (no backfill), and no other value moved.
     const after = await rowsOf('batch_job');
@@ -3899,4 +3918,100 @@ describe('model.owner_reasoning_efforts migration (database-schema, add-reasonin
     expect(await modelColumns()).toEqual(cols);
     expect(await modelRows()).toEqual(rowsBefore);
   }, 120_000);
+});
+
+describe('agent.model_listing migration (database-schema, add-model-listing-scope)', () => {
+  const OWNER = 'u-mig-ml';
+  const MARKER = 'ADD COLUMN "model_listing"';
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_ml_${process.pid}_${Date.now()}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('model_listing migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-ml-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const agentRows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM agent ORDER BY id`)).rows;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('is additive: existing agents read `all` and no other value changes', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-ml@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-ml', $1, 'a', 'h', 'poly_ml', 'curl')`,
+      [OWNER],
+    );
+    const before = await agentRows();
+    expect(before[0]).not.toHaveProperty('model_listing'); // the "before" world
+
+    await runMigrations(drizzle(pool));
+
+    const col = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+       WHERE table_name = 'agent' AND column_name = 'model_listing'`,
+    );
+    expect(col.rows).toEqual([
+      { data_type: 'text', is_nullable: 'NO', column_default: "'all'::text" },
+    ]);
+    const after = await agentRows();
+    expect(after.map((r) => r['model_listing'])).toEqual(['all']);
+    expect(after.map(({ model_listing: _m, ...rest }) => rest)).toEqual(before);
+  }, 120_000);
+
+  it("rejects a mode other than 'all' or 'tiers' and keeps the stored value", async () => {
+    await expect(
+      pool.query(`UPDATE agent SET model_listing = 'models' WHERE id = 'A-ml'`),
+    ).rejects.toThrow(/agent_model_listing_valid/);
+    await expect(
+      pool.query(
+        `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type, model_listing)
+         VALUES ('A-ml2', $1, 'b', 'h', 'poly_ml2', 'curl', 'models')`,
+        [OWNER],
+      ),
+    ).rejects.toThrow(/agent_model_listing_valid/);
+    expect((await agentRows()).map((r) => r['model_listing'])).toEqual(['all']);
+  }, 60_000);
 });

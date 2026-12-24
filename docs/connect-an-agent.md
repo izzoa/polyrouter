@@ -79,6 +79,32 @@ curl https://<your-instance>/tier/<key>/v1/messages \
 - Nothing else is served under the prefix: batches, and any other path there, answer `404`. A tier
   reserved for batch answers `400 batch_reserved_tier`; the path never uses the batch bridge.
 
+### Keep the model list short
+
+`GET /v1/models` normally lists every model the router can use, which can be hundreds of ids. Some
+agent platforms build their model picker from that list and cannot cope with so many. Each agent key
+has a **model list** setting that shrinks it to `auto` and your tier keys:
+
+- **In the dashboard:** on the **Agents** page, set the agent's **Model list** to **Tiers only**.
+- **With the API:** `PATCH /api/agents/<agent-id>` with `{ "modelListing": "tiers" }`, or
+  `{ "modelListing": "all" }` to list everything again. This is the dashboard's API: it needs your
+  dashboard session, not an agent key.
+
+A client that cannot change the key's setting, but can add a query string to its model URL, can ask
+for the short list itself:
+
+```bash
+curl "https://<your-instance>/v1/models?scope=tiers" \
+  -H "Authorization: Bearer poly_your_key"
+```
+
+`?scope=` can only narrow. `scope=tiers` shortens the list for that one request; no value widens the
+list of a key set to **Tiers only**, and any other value is ignored.
+
+This changes only what is listed, not what is allowed. A model that the list leaves out still works
+when you name it in `model`, and `GET /v1/models/<id>` still returns it. The same applies under
+`/tier/<key>/v1/models`.
+
 ### Terminal agents (Claude Code, OpenClaw, Hermes)
 
 Terminal-native agents are configured with a **config file** rather than SDK code.

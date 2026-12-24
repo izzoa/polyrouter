@@ -20,6 +20,10 @@ export function Segmented<T extends string>(props: {
    * is `role="group"` with this `aria-label`, so a caller need not wrap it in a group of its own;
    * when absent it renders exactly as before and the caller names it (or not) itself. */
   group?: string;
+  /** The id of the text that describes the group (add-model-listing-scope). */
+  describedBy?: string;
+  /** A write is running: the options say they are inert. The caller still refuses the press. */
+  locked?: boolean;
 }) {
   return (
     <div
@@ -27,6 +31,7 @@ export function Segmented<T extends string>(props: {
       style="background:var(--panel)"
       role={props.group === undefined ? undefined : 'group'}
       aria-label={props.group}
+      aria-describedby={props.describedBy}
     >
       <For each={props.options}>
         {(o) => (
@@ -35,6 +40,7 @@ export function Segmented<T extends string>(props: {
             class="rs-seg"
             data-label={o.label}
             aria-pressed={props.value === o.id}
+            aria-disabled={props.locked === true ? true : undefined}
             onClick={() => {
               props.onChange(o.id);
             }}

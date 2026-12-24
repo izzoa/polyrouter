@@ -354,6 +354,25 @@ describe('tier path prefix e2e', () => {
       }
     });
 
+    // add-model-listing-scope: narrowing applies under a pin exactly as on /v1.
+    it.each([false, true])('a pinned listing narrows too (anthropic %s)', async (anthropic) => {
+      const full = (await get('/v1/models', anthropic)).body;
+      const short = (await get('/v1/models?scope=tiers', anthropic)).body;
+      expect(short.data.length).toBeLessThan(full.data.length);
+      expect((await get('/tier/heavy/v1/models?scope=tiers', anthropic)).body).toEqual(short);
+      try {
+        await h.port.agents.update(A.principal, A.agentId, { modelListing: 'tiers' });
+        for (const path of ['/tier/heavy/v1/models', '/tier/heavy/v1/models?scope=all']) {
+          expect((await get(path, anthropic)).body).toEqual(short);
+        }
+        expect((await get('/tier/nope/v1/models', anthropic)).status).toBe(404);
+        const id = `${A.providers!.plain}:gpt-plain`;
+        expect((await get(`/tier/heavy/v1/models/${id}`, anthropic)).status).toBe(200);
+      } finally {
+        await h.port.agents.update(A.principal, A.agentId, { modelListing: 'all' });
+      }
+    });
+
     it('an unpinned listing reads no routing rules', async () => {
       const list = jest.spyOn(h.port.routingRules, 'list');
       expect((await get('/v1/models')).status).toBe(200);

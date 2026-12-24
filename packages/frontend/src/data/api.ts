@@ -8,6 +8,7 @@ import type {
   ClientVersionMode,
   ClientVersionSettings,
   HarnessType,
+  ModelListing,
   ModelStackMetric,
   ModelStackView,
   RouteLeg,
@@ -110,6 +111,9 @@ export interface AgentDto {
    * waits (add-batch-bridge). It describes the client's settings, not its credential, and a
    * new agent starts off. */
   bridgeReady: boolean;
+  /** What `GET /v1/models` shows this agent's key (add-model-listing-scope); a new agent
+   * starts at `all`. */
+  modelListing: ModelListing;
 }
 
 /** Create/rotate carry the raw key + snippet ONCE — held transiently, never stored. */
@@ -1468,10 +1472,13 @@ export interface ApiClient {
   signInSocial(provider: string, callbackURL: string): Promise<{ url: string }>;
   listAgents(): Promise<AgentDto[]>;
   createAgent(input: { name: string; harness: HarnessType }): Promise<AgentReveal>;
-  /** Mark an agent's client as set up (or not) for the batch bridge (`PATCH /agents/:id`,
-   * add-batch-bridge). It changes that flag and nothing else, and answers the agent view
-   * without a key. */
-  patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto>;
+  /** Change an agent's owner-editable settings (`PATCH /agents/:id`): the batch-bridge
+   * readiness flag (add-batch-bridge) and the model list (add-model-listing-scope). It changes
+   * only the fields sent, needs at least one, and answers the agent view without a key. */
+  patchAgent(
+    id: string,
+    patch: { bridgeReady?: boolean; modelListing?: ModelListing },
+  ): Promise<AgentDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
   listProviders(): Promise<ProviderDto[]>;

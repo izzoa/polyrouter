@@ -1327,6 +1327,205 @@ describe('inference proxy e2e', () => {
   };
   const idsOf = (body: { data: { id: string }[] }): string[] => body.data.map((m) => m.id);
 
+  // add-model-listing-scope: an `all` key's body is compared BYTE for byte with a literal
+  // captured before the narrowing existed. One model and one tier, because the port orders
+  // both by random ids.
+  describe('byte-identity of an unnarrowed listing', () => {
+    let userId: string;
+    let key: string;
+    let providerId: string;
+
+    beforeAll(async () => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      userId = (
+        await pool.query<{ id: string }>(
+          `INSERT INTO "user" (id, name, email, email_verified) VALUES (gen_random_uuid(), 'bytes', $1, true) RETURNING id`,
+          [`bytes-${Date.now()}@proxy.test`],
+        )
+      ).rows[0]!.id;
+      const principal = userPrincipal(userId);
+      const provider = await port.providers.insert(principal, {
+        name: 'bytes-stub',
+        kind: 'local',
+        protocol: 'openai_compatible',
+        baseUrl: stub.url,
+      });
+      providerId = provider.id;
+      await port.models.createForProvider(principal, providerId, {
+        externalModelId: 'bytes-model',
+        inputPricePer1m: 1.5,
+        outputPricePer1m: 3,
+      });
+      await port.ensureDefaultTier(principal);
+      const minted = mintAgentKey(HMAC);
+      key = minted.key;
+      await port.agents.insert(principal, {
+        name: 'bytes',
+        harnessType: 'curl',
+        apiKeyHash: minted.hash,
+        apiKeyPrefix: minted.prefix,
+      });
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM "user" WHERE id = $1', [userId]);
+    });
+
+    const PRICING =
+      '"pricing":{"input_per_1m":1.5,"output_per_1m":3,"is_free":false,"source":"model","estimated":false}';
+    const oaiEntry = (id: string, extra = ''): string =>
+      `{"id":"${id}","object":"model","created":0,"owned_by":"polyrouter"${extra}}`;
+    const antEntry = (id: string, extra = ''): string =>
+      `{"type":"model","id":"${id}","display_name":"${id}","created_at":"1970-01-01T00:00:00.000Z"${extra}}`;
+
+    it('is byte-identical to the pre-change body in both envelopes', async () => {
+      const oai = await list(key);
+      expect(oai.text.split(providerId).join('PID')).toBe(
+        `{"object":"list","data":[${[
+          oaiEntry('auto'),
+          oaiEntry('default'),
+          oaiEntry('PID:bytes-model', `,${PRICING}`),
+          oaiEntry('bytes-model', `,${PRICING}`),
+        ].join(',')}]}`,
+      );
+      const ant = await list(key, true);
+      expect(ant.text.split(providerId).join('PID')).toBe(
+        `{"data":[${[
+          antEntry('auto'),
+          antEntry('default'),
+          antEntry('PID:bytes-model', `,${PRICING}`),
+          antEntry('bytes-model', `,${PRICING}`),
+        ].join(',')}],"has_more":false,"first_id":"auto","last_id":"bytes-model"}`,
+      );
+    });
+  });
+
+  // add-model-listing-scope: the narrowed listing, its `scope` parameter and what it never does.
+  describe('a narrowed listing', () => {
+    let tiersKey: string;
+    let allKey: string;
+
+    beforeAll(async () => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      const addAgent = async (modelListing: 'all' | 'tiers'): Promise<string> => {
+        const minted = mintAgentKey(HMAC);
+        const agent = await port.agents.insert(A.principal, {
+          name: `listing-${modelListing}`,
+          harnessType: 'curl',
+          apiKeyHash: minted.hash,
+          apiKeyPrefix: minted.prefix,
+        });
+        await port.agents.update(A.principal, agent.id, { modelListing });
+        return minted.key;
+      };
+      tiersKey = await addAgent('tiers');
+      allKey = await addAgent('all');
+    });
+
+    const query = (key: string, qs: string, anthropic = false) => {
+      const r = request(server).get(`/v1/models${qs}`).set('Authorization', `Bearer ${key}`);
+      return anthropic ? r.set('anthropic-version', AV) : r;
+    };
+    /** `auto` then every one of A's tier keys, as the full listing orders them. */
+    const shortList = async (): Promise<string[]> => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      return ['auto', ...(await port.tiers.list(A.principal)).map((t) => t.key)];
+    };
+
+    it('lists auto and the tier keys for a tiers-only key, in both envelopes', async () => {
+      const short = await shortList();
+      expect(short.length).toBeGreaterThan(2);
+      expect(idsOf((await list(tiersKey)).body)).toEqual(short);
+      const ant = (await list(tiersKey, true)).body;
+      expect(idsOf(ant)).toEqual(short);
+      expect(ant).toMatchObject({
+        has_more: false,
+        first_id: 'auto',
+        last_id: short[short.length - 1],
+      });
+    });
+
+    it('only ever removes entries', async () => {
+      for (const anthropic of [false, true]) {
+        const full = (await list(allKey, anthropic)).body.data as { id: string }[];
+        const narrowed = (await query(allKey, '?scope=tiers', anthropic)).body.data;
+        const kept = new Set(idsOf({ data: narrowed }));
+        expect(narrowed).toEqual(full.filter((e) => kept.has(e.id)));
+      }
+    });
+
+    it('narrows an all key for one call with scope=tiers, storing nothing', async () => {
+      const full = idsOf((await list(allKey)).body);
+      expect(full).toContain('gpt-4o');
+      expect(idsOf((await query(allKey, '?scope=tiers')).body)).toEqual(await shortList());
+      expect(idsOf((await list(allKey)).body)).toEqual(full);
+    });
+
+    it('never widens, and ignores any other scope value', async () => {
+      const full = idsOf((await list(allKey)).body);
+      const short = await shortList();
+      for (const qs of ['?scope=all', '?scope=', '?scope=models', '?scope=TIERS']) {
+        expect(idsOf((await query(tiersKey, qs)).body)).toEqual(short);
+        expect(idsOf((await query(allKey, qs)).body)).toEqual(full);
+      }
+      // A repeated parameter is not the exact value either.
+      expect(idsOf((await query(tiersKey, '?scope=tiers&scope=all')).body)).toEqual(short);
+      expect(idsOf((await query(allKey, '?scope=tiers&scope=all')).body)).toEqual(full);
+    });
+
+    it('answers 200 to unknown query parameters, with and without scope', async () => {
+      const extra = 'limit=5&after_id=x&_=1730000000&unknown=1';
+      for (const anthropic of [false, true]) {
+        const plain = await query(allKey, `?${extra}`, anthropic);
+        expect(plain.status).toBe(200);
+        expect(plain.body).toEqual((await list(allKey, anthropic)).body);
+        const narrowed = await query(allKey, `?scope=tiers&${extra}`, anthropic);
+        expect(narrowed.status).toBe(200);
+        expect(narrowed.body).toEqual((await query(allKey, '?scope=tiers', anthropic)).body);
+      }
+    });
+
+    it('still routes and retrieves an id the listing hides', async () => {
+      const full = idsOf((await list(allKey)).body);
+      const qualified = full.find((id) => id.endsWith(':gpt-4o'))!;
+      expect(idsOf((await list(tiersKey)).body)).not.toContain(qualified);
+
+      const routed = await chat(tiersKey, { model: qualified, messages: [] });
+      expect(routed.status).toBe(200);
+      expect(routed.body.model).toBe(
+        (await chat(allKey, { model: qualified, messages: [] })).body.model,
+      );
+
+      const wanted = (await retrieve(allKey, qualified)).body;
+      for (const id of [qualified, `${qualified}?scope=tiers`]) {
+        const res = await retrieve(tiersKey, id);
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual(wanted);
+      }
+      expect((await retrieve(tiersKey, 'auto')).status).toBe(200);
+      expect((await retrieve(tiersKey, 'fast')).status).toBe(200);
+    });
+
+    it('is one key’s setting over its own tenant’s catalog only', async () => {
+      expect(idsOf((await list(allKey)).body)).toContain('gpt-4o');
+      expect(idsOf((await list(tiersKey)).body)).not.toContain('gpt-4o');
+      const theirs = `proxyB-secret`;
+      for (const key of [tiersKey, allKey]) {
+        for (const qs of ['', '?scope=tiers', '?scope=all']) {
+          expect(idsOf((await query(key, qs)).body)).not.toContain(theirs);
+        }
+      }
+      // A third tenant sees none of A's ids under any scope.
+      for (const qs of ['', '?scope=tiers', '?scope=all']) {
+        const ids = idsOf((await query(B.key, qs)).body);
+        // Provider-qualified ids only: the two tenants share bare model names.
+        const owned = idsOf((await list(allKey)).body).filter((id) => /^[0-9a-f-]{36}:/.test(id));
+        expect(ids.filter((id) => owned.includes(id))).toEqual([]);
+        expect(ids).not.toContain('proxyA-secret');
+      }
+    });
+  });
+
   it('chooses the envelope from anthropic-version, never the credential header', async () => {
     // The guard accepts EITHER credential header for either SDK, so the protocol
     // choice must not ride on it — otherwise drop-in and protocol contradict.

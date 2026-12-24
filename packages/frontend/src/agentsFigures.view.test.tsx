@@ -21,6 +21,7 @@ const flush = async (): Promise<void> => {
 
 const agent = (id: string, name: string): AgentDto => ({
   bridgeReady: false,
+  modelListing: 'all',
   id,
   name,
   harness: 'claude-code',

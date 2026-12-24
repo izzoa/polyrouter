@@ -12,6 +12,7 @@ const SECRET = 'd'.repeat(64);
 interface Attached {
   agentId?: string;
   bridgeReady?: boolean;
+  modelListing?: string;
   headers: Record<string, string>;
 }
 
@@ -28,6 +29,7 @@ function record(over: Partial<AgentAuthRecord> = {}, key = mintAgentKey(SECRET))
     calibratedAnchorLow: null,
     calibrationEpoch: 0,
     bridgeReady: false,
+    modelListing: 'all',
     ...over,
   };
   return { rec, key };
@@ -86,6 +88,19 @@ describe('AgentApiKeyGuard bridge readiness (add-batch-bridge D2)', () => {
     const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
     await run(req);
     expect(req.bridgeReady).toBe(false);
+  });
+
+  it.each([
+    ['tiers', 'tiers'],
+    ['all', 'all'],
+    ['models', 'all'],
+  ])('attaches a stored model listing of %s as %s, with ONE port read', async (stored, seen) => {
+    const { rec, key } = record({ modelListing: stored });
+    const { run, findByPrefix } = harness(rec);
+    const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
+    await run(req);
+    expect(req.modelListing).toBe(seen);
+    expect(findByPrefix).toHaveBeenCalledTimes(1);
   });
 
   it('attaches nothing for a key that fails verification', async () => {

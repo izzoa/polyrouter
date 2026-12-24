@@ -3,6 +3,7 @@
 import {
   CATALOG_CREATED,
   buildCatalog,
+  narrowCatalog,
   renderAnthropicEntry,
   renderAnthropicList,
   renderOpenAiEntry,
@@ -164,9 +165,12 @@ describe('buildCatalog', () => {
   // --- task 1.4: virtual ids describe nothing ---
 
   it('gives auto and tier keys no descriptive metadata at all', () => {
-    for (const id of ['auto', 'default']) {
+    for (const [id, virtual] of [
+      ['auto', 'auto'],
+      ['default', 'tier'],
+    ] as const) {
       const e = byId(buildCatalog([model()], ['default']), id);
-      expect(e).toEqual({ id, displayName: id });
+      expect(e).toEqual({ id, displayName: id, virtual });
     }
   });
 
@@ -576,5 +580,45 @@ describe('plan and billing-mode prices on the wire (stop-pricing-subscriptions)'
         expect(JSON.stringify(body)).not.toMatch(/cache/);
       }
     }
+  });
+});
+
+describe('narrowCatalog', () => {
+  const full = buildCatalog(
+    [model(), model({ providerId: 'azure', externalModelId: 'o3' })],
+    ['default', 'cheap'],
+  );
+
+  it('keeps exactly auto then the tier keys, as the very same entries, under tiers', () => {
+    const narrowed = narrowCatalog(full, 'tiers');
+    expect(narrowed.map((e) => e.id)).toEqual(['auto', 'default', 'cheap']);
+    narrowed.forEach((e, i) => expect(e).toBe(full[i]));
+  });
+
+  it('returns the same array under all', () => {
+    expect(narrowCatalog(full, 'all')).toBe(full);
+  });
+
+  it('never renders the kind marker', () => {
+    for (const list of [renderOpenAiList(full), renderAnthropicList(full)]) {
+      expect(JSON.stringify(list)).not.toContain('virtual');
+    }
+  });
+});
+
+// add-model-listing-scope: captured from the builder before the narrowing marker existed.
+describe('byte-identity of an unnarrowed catalog', () => {
+  const entries = (): ReturnType<typeof buildCatalog> => buildCatalog([model()], ['default']);
+
+  it('renders the OpenAI list as before', () => {
+    expect(JSON.stringify(renderOpenAiList(entries()))).toBe(
+      '{"object":"list","data":[{"id":"auto","object":"model","created":0,"owned_by":"polyrouter"},{"id":"default","object":"model","created":0,"owned_by":"polyrouter"},{"id":"openai:gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}},{"id":"gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}}]}',
+    );
+  });
+
+  it('renders the Anthropic list as before', () => {
+    expect(JSON.stringify(renderAnthropicList(entries()))).toBe(
+      '{"data":[{"type":"model","id":"auto","display_name":"auto","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"default","display_name":"default","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"openai:gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}},{"type":"model","id":"gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}}],"has_more":false,"first_id":"auto","last_id":"gpt-4o"}',
+    );
   });
 });

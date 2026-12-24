@@ -169,6 +169,7 @@ describe('agent bridge readiness e2e', () => {
       { bridgeReady: false, harness: 'openclaw' },
       { bridgeReady: false, apiKeyHash: 'x'.repeat(64) },
       { name: 'renamed' },
+      { modelListing: 'tiers', harness: 'openclaw' },
     ];
     for (const body of bodies) {
       const res = await request(server)

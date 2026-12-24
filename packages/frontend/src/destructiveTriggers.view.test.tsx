@@ -48,6 +48,7 @@ const NOW = '2026-09-24T12:00:00.000Z';
 
 const AGENT: AgentDto = {
   bridgeReady: false,
+  modelListing: 'all',
   id: 'a1',
   name: 'openclaw',
   harness: 'other',

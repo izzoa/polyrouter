@@ -27,6 +27,7 @@ const agent = (id: string, name: string, harness: string, bridgeReady = false): 
   lastUsedAt: null,
   createdAt: '2026-11-01T00:00:00.000Z',
   bridgeReady,
+  modelListing: 'all',
 });
 
 interface Harness {
@@ -128,7 +129,7 @@ describe('the bridge-ready switch', () => {
   it('shows the state the server returned, not the one that was asked for', async () => {
     // A write that raced another and was stored as off: the page must say what is stored.
     class StoredOffFake extends FakeApiClient {
-      override patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto> {
+      override patchAgent(id: string, patch: { bridgeReady?: boolean }): Promise<AgentDto> {
         return super.patchAgent(id, { ...patch, bridgeReady: false });
       }
     }
@@ -202,7 +203,7 @@ describe('the bridge-ready switch', () => {
     // is held until released.
     let sent = 0;
     class SlowFake extends FakeApiClient {
-      override patchAgent(id: string, patch: { bridgeReady: boolean }): Promise<AgentDto> {
+      override patchAgent(id: string, patch: { bridgeReady?: boolean }): Promise<AgentDto> {
         sent += 1;
         return new Promise<AgentDto>((resolve, reject) => {
           release = () => {

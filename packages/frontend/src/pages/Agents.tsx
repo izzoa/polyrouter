@@ -1,3 +1,4 @@
+import { MODEL_LISTING_MODES, type ModelListing } from '@polyrouter/shared';
 import { For, Show, createSignal, onMount, type JSX } from 'solid-js';
 import { BASE_URL } from '../data/catalog';
 import { createFigureLoad } from '../data/figureLoad';
@@ -13,6 +14,7 @@ import { FigureSkeleton } from '../components/FigureSkeleton';
 import { Notice } from '../components/Notice';
 import { BridgeRecipes } from '../components/BridgeRecipes';
 import { Toggle } from '../components/Toggle';
+import { Segmented } from '../components/Segmented';
 
 /** One column definition, consumed by the head and by each stacked record's field
  * labels — the two used to be independent literals with nothing keeping them aligned. */
@@ -34,6 +36,14 @@ const COLUMNS = [
 const BRIDGE_HELP_ID = 'agents-bridge-help';
 const BRIDGE_HELP =
   'Turn on bridge-ready to say this agent’s client is set up to wait minutes to hours for a batch answer, as the client recipes describe. An agent left off is refused at once when it starts a bridged request. Turning it off never withholds a job the agent already started.';
+
+/** The Model list control's two options, and the one description each control points at
+ * (add-model-listing-scope): what the narrow list holds, and that it hides without refusing. */
+const LISTING_LABELS: Record<ModelListing, string> = { all: 'All models', tiers: 'Tiers only' };
+const LISTING_OPTIONS = MODEL_LISTING_MODES.map((id) => ({ id, label: LISTING_LABELS[id] }));
+const LISTING_HELP_ID = 'agents-listing-help';
+const LISTING_HELP =
+  'Model list sets what an agent sees when its client asks for models. Tiers only lists auto and your tier keys. It hides model ids from that agent’s list without stopping it from using them.';
 
 export function Agents() {
   const app = useApp();
@@ -234,6 +244,25 @@ export function Agents() {
                       again.
                     </span>
                   </Show>
+                  <span class="rs-agent-listing">
+                    <span class="t-label" style="color:var(--text2)" aria-hidden="true">
+                      Model list
+                    </span>
+                    <Segmented
+                      options={LISTING_OPTIONS}
+                      value={a.modelListing}
+                      group={`Model list for ${a.name}`}
+                      describedBy={LISTING_HELP_ID}
+                      locked={state.agentListingSaving[a.id] ?? false}
+                      onChange={(v) => void app.setAgentModelListing(a, v)}
+                    />
+                  </span>
+                  <Show when={state.agentListingFailed[a.id]}>
+                    <span role="alert" class="t-caption" style="color:var(--red-text)">
+                      Change not saved. Model list is still {LISTING_LABELS[a.modelListing]}. Try
+                      again.
+                    </span>
+                  </Show>
                   <button
                     type="button"
                     class="btn-ghost rs-agent-bridge-action"
@@ -259,6 +288,9 @@ export function Agents() {
       </div>
       <div id={BRIDGE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
         {BRIDGE_HELP}
+      </div>
+      <div id={LISTING_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
+        {LISTING_HELP}
       </div>
       <div class="t-caption" style="color:var(--text3);padding:0 4px">
         Per-agent request and spend figures cover the last 24 hours.

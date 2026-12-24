@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -10,7 +11,7 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { connectionSnippet, type HarnessType } from '@polyrouter/shared';
+import { connectionSnippet, type HarnessType, type ModelListing } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   type AgentRow,
@@ -32,6 +33,8 @@ interface SafeAgent {
   /** The owner's attestation that this agent's client is set up for the batch bridge's long
    * waits (add-batch-bridge). Describes the client's settings, not its credential. */
   bridgeReady: boolean;
+  /** What `/v1/models` shows this key (add-model-listing-scope). */
+  modelListing: ModelListing;
 }
 
 function toSafe(a: AgentRow): SafeAgent {
@@ -43,6 +46,7 @@ function toSafe(a: AgentRow): SafeAgent {
     lastUsedAt: a.lastUsedAt,
     createdAt: a.createdAt,
     bridgeReady: a.bridgeReady,
+    modelListing: a.modelListing === 'tiers' ? 'tiers' : 'all',
   };
 }
 
@@ -85,9 +89,9 @@ export class AgentsController {
     };
   }
 
-  /** Mark an agent's client as set up (or not) for the batch bridge. Owner-scoped through the
-   * port: another tenant's id is a 404 that changes nothing. It touches no other column, so
-   * it can never rotate or expose a key. */
+  /** Change an agent's settings: bridge readiness and/or its model listing. Owner-scoped through
+   * the port: another tenant's id is a 404 that changes nothing. Only the fields sent are
+   * written, so it can never rotate or expose a key. */
   @Patch(':id')
   @Header('Cache-Control', 'no-store')
   async update(
@@ -95,7 +99,14 @@ export class AgentsController {
     @Param('id') id: string,
     @Body() dto: PatchAgentDto,
   ): Promise<SafeAgent> {
-    const agent = await this.db.agents.update(principal, id, { bridgeReady: dto.bridgeReady });
+    const patch = {
+      ...(dto.bridgeReady !== undefined ? { bridgeReady: dto.bridgeReady } : {}),
+      ...(dto.modelListing !== undefined ? { modelListing: dto.modelListing } : {}),
+    };
+    if (Object.keys(patch).length === 0) {
+      throw new BadRequestException('provide bridgeReady or modelListing');
+    }
+    const agent = await this.db.agents.update(principal, id, patch);
     if (!agent) throw new NotFoundException();
     return toSafe(agent);
   }

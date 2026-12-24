@@ -3078,6 +3078,15 @@ button:disabled[aria-busy='true'] {
   visibility: hidden;
   font-weight: 500;
 }
+/* A locked option (its write is running) is inert: no pointer and no hover answer, as the
+   other locked controls. The selected one keeps its Selected look. */
+.rs-seg[aria-disabled='true'] {
+  cursor: default;
+}
+.rs-seg[aria-disabled='true']:not([aria-pressed='true']):hover,
+.rs-seg[aria-disabled='true']:not([aria-pressed='true']):active {
+  background: transparent;
+}
 /* An option that shares its track's width with its siblings (Login, the budget modal). */
 .rs-seg--fill {
   flex: 1;
@@ -4079,6 +4088,15 @@ button:disabled[aria-busy='true'] {
 }
 .rs-agent-bridge-action {
   margin-left: auto;
+}
+/* The Model list control on the same line (add-model-listing-scope): its label and the shared
+   segmented control, wrapping together so a narrow row never pushes past its pane. */
+.rs-agent-listing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
 }
 /* The recipes panel, opened in place under the agent it describes: a nested block (outer
    10px panel, 6px here, no second shadow), one disclosure per client. */

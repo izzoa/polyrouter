@@ -201,6 +201,11 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     cls: 'switch',
     why: 'the bridge-ready switch, per agent (locked while its PATCH runs; add-batch-bridge)',
   },
+  {
+    key: 'pages/Agents.tsx app.setAgentModelListing',
+    cls: 'switch',
+    why: 'the Model list choice, per agent (locked while its PATCH runs; add-model-listing-scope)',
+  },
 
   // Batches
   {

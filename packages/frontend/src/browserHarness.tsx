@@ -202,6 +202,7 @@ const LONG_EMAIL = 'alexandra.hartmann@enterprise-customer.example.com';
 const AGENTS: AgentDto[] = [
   {
     bridgeReady: false,
+    modelListing: 'all',
     id: 'a1',
     name: 'claude-code-production-worker',
     harness: 'claude-code',
@@ -211,6 +212,7 @@ const AGENTS: AgentDto[] = [
   },
   {
     bridgeReady: false,
+    modelListing: 'all',
     id: 'a2',
     name: 'nightly-batch',
     harness: 'custom',
@@ -2030,6 +2032,7 @@ if (params.get('live') === 'crowd') {
     lastUsedAt: null,
     createdAt: '2026-08-01T09:00:00.000Z',
     bridgeReady: false,
+    modelListing: 'all' as const,
   }));
   client.agents = [...client.agents, ...live];
   const providers = ['openrouter', 'anthropic', 'openai', 'a-very-long-provider-label'];

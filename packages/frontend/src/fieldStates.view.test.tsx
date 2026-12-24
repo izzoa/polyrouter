@@ -92,6 +92,7 @@ const MODEL: ModelDto = {
 };
 const AGENT: AgentDto = {
   bridgeReady: false,
+  modelListing: 'all',
   id: 'a1',
   name: 'claude-code',
   harness: 'claude_code',

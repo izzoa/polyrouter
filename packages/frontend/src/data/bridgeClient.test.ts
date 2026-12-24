@@ -33,6 +33,17 @@ describe('the batch-bridge client calls (add-batch-bridge)', () => {
     expect(out.bridgeReady).toBe(true);
   });
 
+  it('PATCHes an agent’s model list alone (add-model-listing-scope)', async () => {
+    const fetcher = stubFetch({ id: 'a1', name: 'n', modelListing: 'tiers' });
+    const out = await realClient.patchAgent('a1', { modelListing: 'tiers' });
+    expect(sent(fetcher)).toMatchObject({
+      url: '/api/agents/a1',
+      method: 'PATCH',
+      body: JSON.stringify({ modelListing: 'tiers' }),
+    });
+    expect(out.modelListing).toBe('tiers');
+  });
+
   it('sends a tier its interactive mode and reads the open bridged-job count back', async () => {
     const fetcher = stubFetch({
       id: 't1',

@@ -31,6 +31,9 @@ export interface AgentAuthRecord {
    * `/v1` hot path gains no query: a new bridged claim from an agent without it is refused,
    * while re-attaching to a job it already holds never reads it. Not a credential. */
   bridgeReady: boolean;
+  /** The stored model-listing mode (add-model-listing-scope), on the same projection. Raw text:
+   * the guard reads anything but `tiers` as `all`. */
+  modelListing: string;
 }
 
 export interface AgentAuthAccessor {

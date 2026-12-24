@@ -70,12 +70,13 @@ export type { AppConfig, BaseConfig } from './config/base';
 export {
   HARNESS_TYPES,
   HARNESS_LABELS,
+  MODEL_LISTING_MODES,
   CLAUDE_CODE_PROJECT_SETTINGS_FILE,
   CLAUDE_CODE_SETTINGS_FILE,
   connectionSnippet,
   isHarnessType,
 } from './harness';
-export type { HarnessType } from './harness';
+export type { HarnessType, ModelListing } from './harness';
 export {
   BRIDGE_CANCEL_LIMITED_HOSTS,
   BRIDGE_CANCEL_LIMITED_PROVIDERS,

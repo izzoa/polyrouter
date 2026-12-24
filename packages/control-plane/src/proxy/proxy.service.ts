@@ -6,6 +6,7 @@ import {
   ATTEMPT_FAILURES_MAX,
   ROUTE_CAPABILITIES,
   type AttemptFailureEntry,
+  type ModelListing,
   type RouteCapability,
   type RouteClamp,
   type RouteDeferral,
@@ -86,7 +87,7 @@ import {
   toEffectiveCapabilities,
   toEffectivePrice,
 } from '../pricing/model-price-context';
-import { buildCatalog, type CatalogEntry } from './models-catalog';
+import { buildCatalog, narrowCatalog, type CatalogEntry } from './models-catalog';
 import type { ClientProtocol } from './proxy-errors';
 import {
   BridgeRequired,
@@ -711,7 +712,11 @@ export class ProxyService {
    * uses, so the two surfaces cannot report different figures for one model (one
    * providers read + one key-filtered catalog read; never a query per model).
    */
-  async listModels(principal: Principal, pinnedTier?: string): Promise<CatalogEntry[]> {
+  async listModels(
+    principal: Principal,
+    pinnedTier?: string,
+    scope: ModelListing = 'all',
+  ): Promise<readonly CatalogEntry[]> {
     const [rows, tiers, rules] = await Promise.all([
       this.db.models.listForPrincipal(principal),
       this.db.tiers.list(principal),
@@ -728,7 +733,7 @@ export class ProxyService {
     // key-filtered catalog batch the price already required, so describing a
     // model's capabilities costs no additional query (invariant 9).
     const prices = await loadPriceContext(this.db, principal, rows);
-    return buildCatalog(
+    const catalog = buildCatalog(
       rows.map((r) => ({
         ...r,
         effectivePrice: toEffectivePrice(
@@ -750,6 +755,7 @@ export class ProxyService {
       })),
       tiers.map((t) => t.key),
     );
+    return narrowCatalog(catalog, scope);
   }
 
   /**

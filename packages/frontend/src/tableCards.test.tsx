@@ -22,6 +22,7 @@ import { labelText } from './test/labelText';
 const AGENTS: AgentDto[] = [
   {
     bridgeReady: false,
+    modelListing: 'all',
     id: 'a1',
     name: 'claude-code-production',
     harness: 'claude-code',

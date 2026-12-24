@@ -162,10 +162,6 @@ export interface NormalizedRequest {
    * sent them (add-responses-endpoint). Set only by the Responses `requestIn`, carried to
    * `SerializationContext.responseEcho`, read by no `requestOut`, never logged or stored. */
   readonly responseEcho?: ResponseEcho;
-  /** Send tool-result images to a Chat upstream in a `user` message after the `tool`
-   * messages. Set only by the Responses `requestIn`; `/v1/messages` and Chat clients keep
-   * the recorded drop (add-responses-endpoint). */
-  readonly forwardToolResultImages?: boolean;
 }
 
 export type ResponseEcho = Readonly<Record<string, unknown>>;

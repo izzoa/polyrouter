@@ -1035,6 +1035,21 @@
           "role": "tool",
           "tool_call_id": "toolu_1",
           "content": "The login page."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Image output of tool call toolu_1:"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "data:image/png;base64,iVBORw0KGgo="
+              }
+            }
+          ]
         }
       ],
       "max_completion_tokens": 256

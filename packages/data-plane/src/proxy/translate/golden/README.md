@@ -340,9 +340,9 @@ Because it is re-serialized, an echoed field nested 256 levels or deeper is refu
 malformed request before anything is sent upstream.
 
 **Tool output images.** `input_image` parts in a `function_call_output` reach every upstream.
-A Chat tool message is text only, so for a Responses request they follow the turn's tool
-messages in a `user` message labelled with the call id. A `/v1/messages` request crossing to
-an OpenAI upstream still drops them, as the cache-policy golden records.
+A Chat tool message is text only, so toward an OpenAI-compatible upstream they follow the
+turn's tool messages in a `user` message labelled with the call id, whichever endpoint the
+request came in on.
 
 **Reasoning tokens.** Read from all three upstream wires into `NormalizedUsage.reasoningTokens`
 (a subset of output tokens) and written only as the Responses

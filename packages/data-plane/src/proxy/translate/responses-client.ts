@@ -275,15 +275,6 @@ export function responsesRequestIn(wire: unknown): NormalizedRequest {
       ? { reasoning: { protocol: 'openai' as const, effort } }
       : {}),
     ...(present(stream) ? { stream: stream as boolean } : {}),
-    ...(messages.some(
-      (m) =>
-        m.role === 'tool' &&
-        m.content.some(
-          (b) => b.type === 'tool_result' && b.content.some((c) => c.type === 'image'),
-        ),
-    )
-      ? { forwardToolResultImages: true }
-      : {}),
     ...(Object.keys(echo).length > 0 ? { responseEcho: echo } : {}),
   };
 }

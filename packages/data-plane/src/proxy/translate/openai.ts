@@ -293,7 +293,7 @@ function requestOut(ir: NormalizedRequest, quirks: AdapterQuirks): OaiRequest {
       const content =
         result !== undefined && result.type === 'tool_result' ? toolResultText(result.content) : '';
       messages.push({ role: 'tool', tool_call_id: toolUseId, content });
-      if (ir.forwardToolResultImages === true && result?.type === 'tool_result') {
+      if (result?.type === 'tool_result') {
         toolImages.push(...toolResultImageParts(toolUseId, result.content));
       }
       continue;

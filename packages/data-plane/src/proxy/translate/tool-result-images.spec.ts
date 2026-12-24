@@ -45,7 +45,7 @@ describe('tool-result images to an OpenAI-compatible upstream', () => {
     ]);
   });
 
-  it('leaves the /v1/messages crossing as it was', () => {
+  it('sends a /v1/messages tool_result image too', () => {
     const ir = anthropicAdapter.requestIn({
       model: 'm',
       max_tokens: 10,
@@ -63,6 +63,27 @@ describe('tool-result images to an OpenAI-compatible upstream', () => {
         },
       ],
     });
-    expect(messagesOf(ir).slice(1)).toEqual([{ role: 'tool', tool_call_id: 't', content: '' }]);
+    expect(messagesOf(ir).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 't', content: '' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Image output of tool call t:' },
+          { type: 'image_url', image_url: { url: URL_ } },
+        ],
+      },
+    ]);
+  });
+
+  it('adds no message for a tool result without an image', () => {
+    const ir = anthropicAdapter.requestIn({
+      model: 'm',
+      max_tokens: 10,
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'ls', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'a.ts' }] },
+      ],
+    });
+    expect(messagesOf(ir).slice(1)).toEqual([{ role: 'tool', tool_call_id: 't', content: 'a.ts' }]);
   });
 });

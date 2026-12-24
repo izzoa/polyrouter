@@ -851,6 +851,46 @@ describe('analytics API (#17)', () => {
     await pool.query('DELETE FROM "user" WHERE id = $1', [c]);
   });
 
+  // add-tier-path-prefix: `path` is a filterable Layer-0 value that no classification
+  // figure counts (a pinned request is never evaluated, so it is never banded).
+  it('requests: layer=path returns exactly the pinned rows, and auto figures ignore them', async () => {
+    const c = await mkUser();
+    const other = await mkUser();
+    await seedLog(c, {
+      layer: 'structural',
+      cost: 1,
+      at: DAY1,
+      structuralBand: 'high',
+      structuralScore: 0.7,
+      structuralBandSource: 'threshold',
+    });
+    await seedLog(c, { layer: 'header', cost: 1, at: DAY1 });
+    await seedLog(c, { layer: 'default', cost: 1, at: DAY1 });
+    const before = await q('auto', c, RANGE);
+    expect(before.status).toBe(200);
+
+    const ok = await seedLog(c, { layer: 'path', tier: 'heavy', cost: 1, at: DAY1 });
+    const failed = await seedLog(c, { layer: 'path', cost: 0, at: DAY1, status: 'error' });
+    await seedLog(other, { layer: 'path', cost: 1, at: DAY1 });
+
+    const ids = (res: request.Response): string[] =>
+      (res.body as { rows: { id: string }[] }).rows.map((r) => r.id).sort();
+    expect(ids(await q('requests', c, { ...RANGE, layer: 'path', limit: 50 }))).toEqual(
+      [ok, failed].sort(),
+    );
+    expect(
+      ids(await q('requests', c, { ...RANGE, layer: 'path', status: 'error', limit: 50 })),
+    ).toEqual([failed]);
+    const first = await q('requests', c, { ...RANGE, layer: 'path', limit: 1 });
+    const cursor = (first.body as { nextCursor: string }).nextCursor;
+    const second = await q('requests', c, { ...RANGE, layer: 'path', limit: 1, cursor });
+    expect([...ids(first), ...ids(second)].sort()).toEqual([ok, failed].sort());
+    expect((await q('requests', c, { ...RANGE, layer: 'bogus' })).status).toBe(400);
+
+    expect((await q('auto', c, RANGE)).body).toEqual(before.body);
+    await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[c, other]]);
+  });
+
   it('listRequests: a microsecond-precision batch pages exactly once (E3)', async () => {
     // Production LogWriter flushes a batch in one INSERT, so every row shares one
     // µs-precision now(). Reproduce with a fresh owner + a shared µs timestamp;

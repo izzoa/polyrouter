@@ -36,6 +36,7 @@ import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import { ResponsesController } from '../../src/proxy/responses.controller';
+import { MessagesController } from '../../src/proxy/messages.controller';
 import {
   PROXY_ADAPTER_FACTORY,
   PROXY_BREAKER,
@@ -93,7 +94,7 @@ const PROMPT_MARKER = 'TRACE_PROMPT_MARKER_zzz';
 async function buildApp(): Promise<{ app: INestApplication; server: App }> {
   const moduleRef = await Test.createTestingModule({
     imports: [SemanticModule, DatabaseModule, PricingModule, RecordingModule, ObservabilityModule],
-    controllers: [ChatCompletionsController, ResponsesController],
+    controllers: [ChatCompletionsController, MessagesController, ResponsesController],
     providers: [
       AgentApiKeyGuard,
       ProxyService,
@@ -214,6 +215,15 @@ describe('tracing e2e', () => {
     await port.routingEntries.replaceForTier(principal, def.id, [gpt.id]);
     const fb = await port.tiers.insert(principal, { key: 'fallback' });
     await port.routingEntries.replaceForTier(principal, fb.id, [srvfail.id, gpt.id]);
+    // add-tier-path-prefix: a segment that is no tier key, so a span could only hold it by
+    // taking it from the URL.
+    await port.routingRules.insert(principal, {
+      matchType: 'header',
+      headerName: 'x-polyrouter-tier',
+      headerValue: 'segmentmarker',
+      target: 'tier:default',
+      priority: 0,
+    });
 
     const minted = mintAgentKey(HMAC);
     await pool.query(
@@ -288,6 +298,43 @@ describe('tracing e2e', () => {
       expect(parentIdOf(s)).toBe(root.spanContext().spanId);
     }
     for (const s of spans()) expect(JSON.stringify(s.attributes)).not.toContain(PROMPT_MARKER);
+  });
+
+  // add-tier-path-prefix: the root names the logical `/v1` path, and no span holds the segment.
+  it.each([
+    ['chat/completions', 'openai', { model: 'auto', messages: [] }],
+    ['messages', 'anthropic', { model: 'auto', messages: [], max_tokens: 8 }],
+    ['responses', 'openai_responses', { model: 'auto', input: 'hi' }],
+  ])('a prefixed %s request is attributed to its protocol', async (endpoint, protocol, body) => {
+    const res = await request(server)
+      .post(`/tier/segmentmarker/v1/${endpoint}`)
+      .set('Authorization', `Bearer ${key}`)
+      .send(body);
+    expect(res.status).toBe(200);
+
+    expect(byName('proxy.request')).toHaveLength(1);
+    const root = byName('proxy.request')[0]!;
+    expect(root.attributes['url.path']).toBe(`/v1/${endpoint}`);
+    expect(root.attributes['polyrouter.protocol']).toBe(protocol);
+    for (const name of ['auth', 'routing', 'upstream', 'recording.enqueue']) {
+      expect(parentIdOf(byName(name)[0]!)).toBe(root.spanContext().spanId);
+    }
+    expect(byName('routing')[0]!.attributes['polyrouter.decision_layer']).toBe('path');
+    expect(byName('routing')[0]!.attributes['polyrouter.tier']).toBe('default');
+    for (const s of spans()) expect(JSON.stringify(s.attributes)).not.toContain('segmentmarker');
+  });
+
+  it('a refused pinned request ends at routing with a 404 root', async () => {
+    const res = await request(server)
+      .post('/tier/nosuchsegment/v1/chat/completions')
+      .set('Authorization', `Bearer ${key}`)
+      .send({ model: 'auto', messages: [] });
+    expect(res.status).toBe(404);
+    const root = byName('proxy.request')[0]!;
+    expect(root.attributes['http.response.status_code']).toBe(404);
+    expect(byName('routing')).toHaveLength(1);
+    expect(byName('upstream')).toHaveLength(0);
+    for (const s of spans()) expect(JSON.stringify(s.attributes)).not.toContain('nosuchsegment');
   });
 
   it('a failed member is attributed; the serving member follows in the same trace', async () => {

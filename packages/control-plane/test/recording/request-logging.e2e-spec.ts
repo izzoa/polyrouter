@@ -619,6 +619,102 @@ describe('request-logging e2e', () => {
     });
   });
 
+  describe('a tier path pin (add-tier-path-prefix)', () => {
+    const pinned = (pin: string, over: Record<string, unknown> = {}) =>
+      request(server)
+        .post(`/tier/${pin}/v1/chat/completions`)
+        .set('Authorization', `Bearer ${key}`)
+        .send({ model: 'auto', messages: [], ...over });
+    /** The one row the request just wrote. */
+    async function rowOfOne(send: () => Promise<unknown>) {
+      await writer.flush();
+      const before = new Set((await port.requestLogs.list(principal)).map((r) => r.id));
+      await send();
+      await writer.flush();
+      const added = (await port.requestLogs.list(principal)).filter((r) => !before.has(r.id));
+      expect(added).toHaveLength(1);
+      return added[0]!;
+    }
+    const nothingSmart = {
+      routingHeaderName: null,
+      routingHeaderValue: null,
+      structuralScore: null,
+      structuralBand: null,
+      semanticBand: null,
+      workloadClass: null,
+    };
+
+    it('a direct pin records the path layer and no header fields', async () => {
+      const row = await rowOfOne(() => pinned('fallback'));
+      expect(row).toMatchObject({
+        decisionLayer: 'path',
+        tierAssigned: 'fallback',
+        ...nothingSmart,
+      });
+      expect(row.routingReason.startsWith('tier path: fallback')).toBe(true);
+    });
+
+    it('a remap pin records the matched owned value and the served tier', async () => {
+      await port.routingRules.insert(principal, {
+        matchType: 'header',
+        headerName: 'x-polyrouter-tier',
+        headerValue: 'pinremap',
+        target: 'tier:default',
+        priority: 0,
+      });
+      const row = await rowOfOne(() => pinned('pinremap'));
+      expect(row).toMatchObject({
+        decisionLayer: 'path',
+        tierAssigned: 'default',
+        routingReason: 'tier path rule: pinremap',
+        ...nothingSmart,
+      });
+    });
+
+    it('a header ask still records the header layer', async () => {
+      const row = await rowOfOne(() =>
+        request(server)
+          .post('/v1/chat/completions')
+          .set('Authorization', `Bearer ${key}`)
+          .set('x-polyrouter-tier', 'fallback')
+          .send({ model: 'auto', messages: [] }),
+      );
+      expect(row).toMatchObject({
+        decisionLayer: 'header',
+        routingHeaderName: 'x-polyrouter-tier',
+        routingHeaderValue: 'fallback',
+      });
+    });
+
+    it('a refused pin writes no row and stores the segment nowhere', async () => {
+      await writer.flush();
+      const before = (await port.requestLogs.list(principal)).length;
+      expect((await pinned('unmatchedsegment')).status).toBe(404);
+      await writer.flush();
+      const rows = await port.requestLogs.list(principal);
+      expect(rows).toHaveLength(before);
+      expect(JSON.stringify(rows)).not.toContain('unmatchedsegment');
+    });
+
+    it('its in-flight entry carries the path layer', async () => {
+      const slow = (await port.models.listForPrincipal(principal)).find(
+        (m) => m.externalModelId === 'oai-slowtail',
+      )!;
+      const tier = await port.tiers.insert(principal, { key: 'slowpin' });
+      await port.routingEntries.replaceForTier(principal, tier.id, [slow.id]);
+      const reg = app.get(InflightRegistry);
+      const pending = pinned('slowpin', { stream: true }).then((r) => r);
+      const deadline = Date.now() + 4_000;
+      let live = (await reg.list(principal)).items[0];
+      while (live === undefined && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+        live = (await reg.list(principal)).items[0];
+      }
+      expect(live).toMatchObject({ decisionLayer: 'path', modelLabel: 'oai-slowtail' });
+      expect((await pending).status).toBe(200);
+    });
+  });
+
   describe('terminal error detail (add-request-error-detail)', () => {
     it('a whole-chain failure records kind/status and the provider-verbatim operational message', async () => {
       const res = await request(server)

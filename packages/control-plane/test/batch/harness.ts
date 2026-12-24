@@ -84,6 +84,7 @@ import { InflightRegistry } from '../../src/inflight/inflight-registry';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
 import { MessagesController } from '../../src/proxy/messages.controller';
 import { ResponsesController } from '../../src/proxy/responses.controller';
+import { ModelsController } from '../../src/proxy/models.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import {
   PROXY_ADAPTER_FACTORY,
@@ -498,6 +499,11 @@ export async function createBatchHarness(
      * so every existing suite keeps today's behaviour: no cap, no Redis round trip.
      */
     withAdmission?: boolean;
+    /** `GET /v1/models` beside the inference routes (add-tier-path-prefix). */
+    withModels?: boolean;
+    /** The `/v1` mount limit, for a suite that needs a body over the 100 kb `/api` default.
+     * Left out, `PROXY_LIMIT`. */
+    proxyLimit?: number;
   } = {},
 ): Promise<BatchHarness> {
   process.env['NODE_ENV'] = 'test';
@@ -506,7 +512,8 @@ export async function createBatchHarness(
   process.env['PROVIDER_CREDENTIAL_KEY'] = 'c'.repeat(64);
   process.env['API_KEY_HMAC_SECRET'] = HMAC;
   process.env['BUDGET_FAIL_OPEN'] = opts.failOpen === true ? 'true' : 'false';
-  process.env['PROXY_MAX_BODY_BYTES'] = String(PROXY_LIMIT);
+  const proxyLimit = opts.proxyLimit ?? PROXY_LIMIT;
+  process.env['PROXY_MAX_BODY_BYTES'] = String(proxyLimit);
   process.env['BATCH_MAX_BODY_BYTES'] = String(BATCH_LIMIT);
   process.env['BATCH_MAX_ITEMS'] = '2000';
   process.env['BATCH_BRIDGE_POLL_INTERVAL_MS'] = String(opts.bridgePollMs ?? 3_600_000);
@@ -555,6 +562,7 @@ export async function createBatchHarness(
       ChatCompletionsController,
       ...(opts.withBridge === true ? [MessagesController, ResponsesController] : []),
       ...(opts.withAnalytics === true ? [AnalyticsController] : []),
+      ...(opts.withModels === true ? [ModelsController] : []),
     ],
     providers: [
       AgentApiKeyGuard,
@@ -669,7 +677,7 @@ export async function createBatchHarness(
   configureApp(app as NestExpressApplication, { NODE_ENV: 'test' }, 'http://localhost:3000');
   // The production mount, at this suite's tiny `/v1` limit — the carve-out is
   // what lets a batch body exceed it (task 3.1).
-  mountBodyParsing((app as NestExpressApplication).getHttpAdapter().getInstance(), PROXY_LIMIT);
+  mountBodyParsing((app as NestExpressApplication).getHttpAdapter().getInstance(), proxyLimit);
   await app.init();
 
   // The price-family rule is host-derived and the stub's host maps to no family, so a model a

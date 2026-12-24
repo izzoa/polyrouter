@@ -129,7 +129,8 @@ export function agentToRequestParams(agentId: string | null): { agentId?: string
 export function filterToRequestParams(filter: RequestFilter): RequestFilterParams {
   switch (filter) {
     case 'explicit':
-      return { decisionLayers: ['explicit', 'header', 'default'] };
+      // `path` is a tier pinned by the base URL (add-tier-path-prefix): a Layer-0 choice.
+      return { decisionLayers: ['explicit', 'header', 'default', 'path'] };
     case 'auto':
       // L2-routed requests carry decision_layer='semantic' — include it or the
       // Auto filter silently drops them (clink change-4 Med-5). Workload-routed

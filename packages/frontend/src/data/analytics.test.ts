@@ -268,7 +268,7 @@ describe('filterToRequestParams', () => {
   it('maps every chip to server-side params', () => {
     expect(filterToRequestParams('all')).toEqual({});
     expect(filterToRequestParams('explicit')).toEqual({
-      decisionLayers: ['explicit', 'header', 'default'],
+      decisionLayers: ['explicit', 'header', 'default', 'path'],
     });
     expect(filterToRequestParams('auto')).toEqual({
       decisionLayers: ['structural', 'workload', 'semantic', 'cascade'],
@@ -1995,6 +1995,7 @@ describe('a cascade request is grouped under leg rows (add-route-trace-cascade-l
       'workload',
       'structural',
       'semantic',
+      'path',
     ])
       for (const attemptFailures of [null, recorded])
         // A settled batch item, and a row flagged escalated without a cascade layer or a

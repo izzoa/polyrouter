@@ -320,6 +320,20 @@ describe('production topology via `npm start` (app-bootstrap)', () => {
           anthropic: false,
         },
         {
+          // add-tier-path-prefix: only the real `main.ts` shows that the prefix is rewritten
+          // before body parsing. Parsed as `/tier/…`, this body meets the 100 kb `/api` limit
+          // and is a 413 instead of reaching the guard.
+          name: 'POST /tier/<key>/v1/chat/completions over 100 kb',
+          res: probePost(
+            `${server.baseUrl}/tier/any/v1/chat/completions`,
+            JSON.stringify({
+              model: 'auto',
+              messages: [{ role: 'user', content: 'x'.repeat(200_000) }],
+            }),
+          ),
+          anthropic: false,
+        },
+        {
           name: 'POST /v1/messages',
           res: probePost(
             `${server.baseUrl}/v1/messages`,

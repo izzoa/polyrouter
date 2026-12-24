@@ -724,6 +724,29 @@ describe("the inspector's Decision section (task 4.1)", () => {
     expect(decisionRow(batch, 'routing reason')?.textContent).toBe(ROWS.batch.routingReason);
     expect(texts(batch).slice(1, 2)).toEqual(['router · explicit']);
   });
+
+  it('draws a tier-path row neutrally: its layer, its verbatim reason and no header row', async () => {
+    const pinned: RequestRow = {
+      ...ROWS.success,
+      id: 'rt-path',
+      decisionLayer: 'path',
+      routingReason: 'tier path: heavy',
+      tierAssigned: 'heavy',
+    };
+    const unknown: RequestRow = { ...ROWS.success, id: 'rt-future', decisionLayer: 'l9_future' };
+    h = await mount([pinned, unknown]);
+    const drawer = await openRow(pinned.id);
+    expect(decisionRow(drawer, 'decision layer')?.textContent).toBe('path');
+    expect(decisionRow(drawer, 'routing reason')?.textContent).toBe('tier path: heavy');
+    expect(decisionRow(drawer, 'header')).toBeNull();
+    expect(texts(drawer)[1]).toBe('router · path');
+    const decidedBy = [...h.host.querySelectorAll<HTMLElement>('button.req-row .rs-cell')]
+      .filter((c) => c.querySelector('.rs-cell-label')?.textContent === 'Decided by')
+      .map((c) => c.querySelector('.chip')?.textContent?.trim());
+    expect(decidedBy).toContain('path');
+    // A layer this build does not know still renders.
+    expect(texts(await openRow(unknown.id))[1]).toBe('router · l9_future');
+  });
 });
 
 describe('the price receipt on screen (task 4.1)', () => {

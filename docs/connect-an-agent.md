@@ -7,7 +7,8 @@ your client at your instance:
 
 - **Base URL:** an **OpenAI** SDK/client uses `https://<your-instance>/v1`; an **Anthropic** SDK uses
   `https://<your-instance>` (it appends `/v1/messages` itself). The raw endpoints are
-  `/v1/chat/completions`, `/v1/messages`, [`/v1/responses`](#responses-clients), and `/v1/models`
+  `/v1/chat/completions`, `/v1/messages`, [`/v1/responses`](#responses-clients), and `/v1/models`.
+  To pin a tier for every request from one client, see [Pin a tier in the base URL](#pin-a-tier-in-the-base-url)
 - **API key:** the `poly_…` key from the dashboard (sent as `Authorization: Bearer poly_…`)
 - **Model:** an explicit model id (e.g. `gpt-4o`), `auto` (let the router pick), or a tier
   via the `x-polyrouter-tier` header — a tier you've created under Routing (only `default`
@@ -33,6 +34,50 @@ curl https://<your-instance>/v1/messages \
 The router applies your configured fallbacks, spend limits, and cost tracking on every
 call. Explicit routing (a named model) is the reliable core; `auto` and tier routing are
 opt-in and always degrade back to explicit/default.
+
+### Pin a tier in the base URL
+
+A client that lets you set a base URL and a key but no header, and that has to send a `model`,
+can carry the tier in the base URL. `<key>` is a tier you've created under Routing:
+
+| Client        | Base URL                                |
+| ------------- | --------------------------------------- |
+| OpenAI SDK    | `https://<your-instance>/tier/<key>/v1` |
+| Anthropic SDK | `https://<your-instance>/tier/<key>`    |
+
+```bash
+# OpenAI Chat Completions
+curl https://<your-instance>/tier/<key>/v1/chat/completions \
+  -H "Authorization: Bearer poly_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
+
+# OpenAI Responses
+curl https://<your-instance>/tier/<key>/v1/responses \
+  -H "Authorization: Bearer poly_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","input":"hi","store":false}'
+
+# Anthropic Messages
+curl https://<your-instance>/tier/<key>/v1/messages \
+  -H "Authorization: Bearer poly_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+`/tier/<key>/v1/models` and `/tier/<key>/v1/models/<id>` work too, and list the same models as
+`/v1/models`.
+
+- The path acts as the `x-polyrouter-tier: <key>` header does (a header remap rule for that value
+  applies first), and it wins over that header if a request carries both.
+- A named model or tier id in `model` still wins, and the path is then not read. Send `auto`, or
+  an empty model, to use the pinned tier.
+- **An unknown tier in the path is a `404` `tier_not_found`.** This differs from the header, where
+  an unknown value falls back to default routing: a typo in a base URL would otherwise send every
+  request to the `default` tier. The segment is matched exactly, including case, and is not
+  percent-decoded.
+- Nothing else is served under the prefix: batches, and any other path there, answer `404`. A tier
+  reserved for batch answers `400 batch_reserved_tier`; the path never uses the batch bridge.
 
 ### Terminal agents (Claude Code, OpenClaw, Hermes)
 

@@ -238,6 +238,24 @@ describe('every resolver kind has a client-facing mapping', () => {
     expect(proxied.publicMessage).not.toContain('internal-detail');
   });
 
+  // add-tier-path-prefix. (Status, message) uniqueness is asserted over every kind below.
+  it.each(['openai', 'anthropic', 'openai_responses'] as const)(
+    'unknown_tier is a fixed 404 that echoes no segment (%s)',
+    (protocol) => {
+      const r = renderProxyError(
+        routeError({ error: 'unknown_tier', detail: 'SEGMENT' }),
+        protocol,
+      );
+      expect(r.status).toBe(404);
+      const error = (r.body as { error: Record<string, unknown> }).error;
+      expect(error['message']).toBe('routing tier not found');
+      expect(error['type']).toBe('invalid_request_error');
+      if (protocol === 'anthropic') expect(error).not.toHaveProperty('code');
+      else expect(error['code']).toBe('tier_not_found');
+      expect(JSON.stringify(r.body)).not.toContain('SEGMENT');
+    },
+  );
+
   it('batch_reserved_tier is 400 / invalid_request_error / batch_reserved_tier with a fixed message', () => {
     const proxied = routeError({ error: 'batch_reserved_tier', detail: 'batchonly' });
     expect(proxied.status).toBe(400);

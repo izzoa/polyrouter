@@ -7,8 +7,9 @@ import type { ClientProtocol } from './proxy-errors';
 import { asProxyError, proxyErrorFrame } from './proxy-errors';
 import type { StreamKeepaliveConfig } from './proxy.config';
 import { IdleTimer, isTerminalFrame, keepaliveFrame } from './stream-keepalive';
-import type { ProxyService } from './proxy.service';
+import type { ProxyService, RouteAsks } from './proxy.service';
 import type { StreamDrainRegistry } from './stream-drain.registry';
+import { tierPinOf } from './tier-path.middleware';
 
 export interface ProxyHttpDeps {
   readonly svc: ProxyService;
@@ -57,6 +58,7 @@ export async function handleInference(
   const streaming = (body as { stream?: unknown } | null)?.stream === true;
   // Every hold bound is measured from here (add-batch-bridge D11).
   const arrivedAt = new Date();
+  const routeAsks = routeAsksOf(req);
   if (!streaming) {
     // Wire client disconnect to an abort so a buffered fallback walk stops.
     const abort = new AbortController();
@@ -75,6 +77,7 @@ export async function handleInference(
         abort.signal,
         agentCalibration,
         bridge?.hook,
+        routeAsks,
       );
       // A buffered attempt has no early commit, so `cancelEarlyCommit` has nothing to cancel;
       // the waiter's binding still decides `x-polyrouter-batch-id` through the same control
@@ -112,6 +115,12 @@ export async function handleInference(
     return;
   }
   await pumpSse(deps, protocol, principal, body, req, res, agentId, agentCalibration, arrivedAt);
+}
+
+/** What the connection itself asks of the router (add-tier-path-prefix). */
+function routeAsksOf(req: Request): RouteAsks | undefined {
+  const pinnedTier = tierPinOf(req);
+  return pinnedTier === undefined ? undefined : { pinnedTier };
 }
 
 async function pumpSse(
@@ -182,6 +191,7 @@ async function pumpSse(
       agentId,
       agentCalibration,
       bridge?.hook,
+      routeAsksOf(req),
     );
     // The batch bridge's two controls (add-batch-bridge D3): cancel the pending early commit
     // when the attempt is held pre-header, and put the caller's job id on the headers the early

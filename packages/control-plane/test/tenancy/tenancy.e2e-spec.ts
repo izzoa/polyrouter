@@ -16,7 +16,8 @@ import {
   PERSISTENCE_PORT,
   userPrincipal,
 } from '@polyrouter/shared/server';
-import type { PlanCooldownStore } from '@polyrouter/data-plane';
+import { resolveRoute, tierAskResolves, type PlanCooldownStore } from '@polyrouter/data-plane';
+import { loadRoutingSnapshot } from '../../src/proxy/routing-snapshot';
 import type {
   AgentInsertInput,
   BatchJobInsertInput,
@@ -180,6 +181,34 @@ describe('tenant isolation across owned resources', () => {
       expect(await c.findById(bob.principal, row.id)).not.toBeNull();
       expect(await c.remove(bob.principal, row.id)).toBe(true);
     }
+  });
+
+  // add-tier-path-prefix: a path pin is matched only against the caller's own snapshot.
+  it('another tenant’s tier key and remap value are unknown_tier to a path pin', async () => {
+    const key = `pin-${Math.random().toString(36).slice(2, 10)}`;
+    const value = `${key}-remap`;
+    const tier = await harness.port.tiers.insert(alice.principal, { key });
+    const rule = await harness.port.routingRules.insert(alice.principal, {
+      matchType: 'header',
+      headerName: 'x-polyrouter-tier',
+      headerValue: value,
+      target: `tier:${key}`,
+    });
+    const resolve = async (p: Principal, pinnedTier: string) =>
+      resolveRoute((await loadRoutingSnapshot(harness.port, p)).snapshot, {
+        modelField: 'auto',
+        headers: {},
+        pinnedTier,
+      });
+    for (const pin of [key, value]) {
+      // the control: the owner's own pin matches (the empty tier then has its own error)
+      expect(await resolve(alice.principal, pin)).toMatchObject({ error: 'empty_tier' });
+      expect(await resolve(bob.principal, pin)).toEqual({ error: 'unknown_tier' });
+      const bobs = (await loadRoutingSnapshot(harness.port, bob.principal)).snapshot;
+      expect(tierAskResolves(bobs, pin)).toBe(false);
+    }
+    expect(await harness.port.tiers.findById(alice.principal, tier.id)).not.toBeNull();
+    expect(await harness.port.routingRules.findById(alice.principal, rule.id)).toEqual(rule);
   });
 
   // allow-preset-client-identity: the identity-imitation switch is an owner-scoped write like

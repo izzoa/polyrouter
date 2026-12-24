@@ -39,6 +39,7 @@ import {
   planDeliverability,
   replayBufferedStream,
   resolveRoute,
+  tierAskResolves,
   runBufferedChain,
   probePatienceOf,
   serializeClientRequest,
@@ -358,6 +359,12 @@ function countOutputChars(content: readonly ContentBlock[]): number {
   return n;
 }
 
+/** What the connection asks of the router, beyond the request itself. */
+export interface RouteAsks {
+  /** The tier a `/tier/<key>/v1` base URL pinned (add-tier-path-prefix). */
+  readonly pinnedTier?: string;
+}
+
 /**
  * Proxy orchestration (#10 Layer 0, #13 structural, #14 cascade). Loads the
  * tenant's owned config, resolves the route, decrypts the provider credential
@@ -526,6 +533,7 @@ export class ProxyService {
      * constructor dependency, so the hand-wired harnesses that list this class's
      * dependencies are untouched. Absent = exactly today's behaviour. */
     bridge?: BridgeHook,
+    routeAsks?: RouteAsks,
   ): Promise<unknown> {
     await this.enforceBudgets(
       principal,
@@ -541,6 +549,7 @@ export class ProxyService {
       signal,
       agentCalibration,
       bridge,
+      routeAsks,
     );
     // Publish in-flight presence (add-inflight-requests): fire-and-forget after
     // routing, settled via `onSettle` when the parent row records. The catch is a
@@ -603,6 +612,7 @@ export class ProxyService {
     agentCalibration: AgentCalibrationAttachment | null = null,
     /** The batch bridge's per-call hook; see `completion`. */
     bridge?: BridgeHook,
+    routeAsks?: RouteAsks,
   ): Promise<AsyncGenerator<string>> {
     await this.enforceBudgets(
       principal,
@@ -618,6 +628,7 @@ export class ProxyService {
       signal,
       agentCalibration,
       bridge,
+      routeAsks,
     );
     const lease = this.beginInflight(p, true);
     try {
@@ -700,11 +711,18 @@ export class ProxyService {
    * uses, so the two surfaces cannot report different figures for one model (one
    * providers read + one key-filtered catalog read; never a query per model).
    */
-  async listModels(principal: Principal): Promise<CatalogEntry[]> {
-    const [rows, tiers] = await Promise.all([
+  async listModels(principal: Principal, pinnedTier?: string): Promise<CatalogEntry[]> {
+    const [rows, tiers, rules] = await Promise.all([
       this.db.models.listForPrincipal(principal),
       this.db.tiers.list(principal),
+      // Read only to check a path pin; an unpinned listing adds no query.
+      pinnedTier === undefined ? [] : this.db.routingRules.list(principal),
     ]);
+    // add-tier-path-prefix: this is what a platform probes when saving a base URL, so a
+    // typo must fail here and not on the first chat.
+    if (pinnedTier !== undefined && !tierAskResolves({ tiers, rules }, pinnedTier)) {
+      throw routeError({ error: 'unknown_tier' });
+    }
     // ONE shared context feeds BOTH the price and the capability ladder
     // (honest-model-capabilities): the same providers read and the same
     // key-filtered catalog batch the price already required, so describing a
@@ -742,8 +760,12 @@ export class ProxyService {
    * belongs to the ROUTING path, which explains why a request cannot be served; a
    * catalog read reports what is in this catalog.
    */
-  async retrieveModel(principal: Principal, id: string): Promise<CatalogEntry> {
-    const entry = (await this.listModels(principal)).find((e) => e.id === id);
+  async retrieveModel(
+    principal: Principal,
+    id: string,
+    pinnedTier?: string,
+  ): Promise<CatalogEntry> {
+    const entry = (await this.listModels(principal, pinnedTier)).find((e) => e.id === id);
     if (entry === undefined) throw routeError({ error: 'unknown_model' });
     return entry;
   }
@@ -1441,6 +1463,7 @@ export class ProxyService {
     signal: AbortSignal,
     agentCalibration: AgentCalibrationAttachment | null = null,
     bridge?: BridgeHook,
+    routeAsks?: RouteAsks,
   ): Promise<Prepared> {
     // #21 `routing` span: covers route resolution, the structural/cascade
     // evaluation, and chain building. A no-op when tracing is off.
@@ -1455,6 +1478,7 @@ export class ProxyService {
         signal,
         agentCalibration,
         bridge,
+        routeAsks,
       );
       span.setAttributes({
         'polyrouter.decision_layer': p.decision.decisionLayer,
@@ -1556,6 +1580,7 @@ export class ProxyService {
     signal: AbortSignal,
     agentCalibration: AgentCalibrationAttachment | null = null,
     bridge?: BridgeHook,
+    routeAsks?: RouteAsks,
   ): Promise<Prepared> {
     const startedAt = Date.now();
     // Pre-allocate the row id at admission so the in-flight registry entry and the
@@ -1602,6 +1627,7 @@ export class ProxyService {
     let decision = resolveRoute(snapshot, {
       modelField: ir.model,
       headers: normalizeHeaders(headers),
+      ...(routeAsks?.pinnedTier !== undefined ? { pinnedTier: routeAsks.pinnedTier } : {}),
     });
     if (isRouteError(decision)) throw routeError(decision);
 

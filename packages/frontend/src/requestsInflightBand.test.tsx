@@ -109,6 +109,7 @@ describe('projectInflightRows', () => {
     row('b', 'structural'),
     row('c', 'semantic'),
     row('d', 'workload'), // add-workload-routing: a claimed request is an auto request
+    row('e', 'path'), // add-tier-path-prefix: a pinned request is an explicit one
   ];
   const none = new Set<string>();
 
@@ -118,13 +119,14 @@ describe('projectInflightRows', () => {
       'b',
       'c',
       'd',
+      'e',
     ]);
   });
 
   it('honours a filter the running rows CAN answer — decision layer is known at admission', () => {
     expect(
       projectInflightRows(rows, none, filterToRequestParams('explicit')).map((r) => r.id),
-    ).toEqual(['a']);
+    ).toEqual(['a', 'e']);
     // `auto` covers structural/semantic/cascade — including semantic, which an earlier
     // bug in the paginated query dropped. Deriving from the shared mapping is what keeps
     // the band and the list agreeing about that.
@@ -144,13 +146,17 @@ describe('projectInflightRows', () => {
   it('drops a row whose durable counterpart is already visible', () => {
     expect(
       projectInflightRows(rows, new Set(['b']), filterToRequestParams('all')).map((r) => r.id),
-    ).toEqual(['a', 'c', 'd']);
+    ).toEqual(['a', 'c', 'd', 'e']);
   });
 
   it('does not mutate its input — the shared set must survive one surface hiding a row', () => {
     const input = [...rows];
-    projectInflightRows(input, new Set(['a', 'b', 'c', 'd']), filterToRequestParams('escalated'));
-    expect(input.map((r) => r.id)).toEqual(['a', 'b', 'c', 'd']);
+    projectInflightRows(
+      input,
+      new Set(['a', 'b', 'c', 'd', 'e']),
+      filterToRequestParams('escalated'),
+    );
+    expect(input.map((r) => r.id)).toEqual(['a', 'b', 'c', 'd', 'e']);
   });
 });
 

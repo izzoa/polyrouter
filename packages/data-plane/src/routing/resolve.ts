@@ -112,10 +112,14 @@ export interface ParsedRoute {
    * first reserved entry, which is all `/v1/batches` ever asks for. A position that is no
    * longer a reserved entry is `unresolved_target`. A synchronous resolution ignores it. */
   readonly batchEntryPosition?: number;
+  /** The tier ask a `/tier/<key>/v1` base URL carried (add-tier-path-prefix). It replaces
+   * `x-polyrouter-tier` as the ask and is HARD: a value naming no remap rule and no owned
+   * tier is `unknown_tier`, never a fall-through. Never read from a header. */
+  readonly pinnedTier?: string;
 }
 
 export type DecisionLayer =
-  'explicit' | 'header' | 'default' | 'structural' | 'cascade' | 'semantic' | 'workload';
+  'explicit' | 'header' | 'default' | 'structural' | 'cascade' | 'semantic' | 'workload' | 'path';
 
 /** The complete decision-layer value list (add-semantic-routing): the one
  * source the analytics `layer` filter validates against per-element. */
@@ -127,6 +131,7 @@ export const DECISION_LAYERS: readonly DecisionLayer[] = [
   'cascade',
   'semantic',
   'workload',
+  'path',
 ];
 
 /** One member of a fallback chain (#12). */
@@ -187,6 +192,7 @@ export const ROUTE_ERROR_KINDS = [
   'no_default',
   'batch_only_model',
   'batch_reserved_tier',
+  'unknown_tier',
 ] as const;
 
 export type RouteErrorKind = (typeof ROUTE_ERROR_KINDS)[number];
@@ -550,6 +556,101 @@ export function explicitTierOf(
   return tier === undefined ? null : { kind: 'tier', tier };
 }
 
+/** What a tier ask names: the owned remap rule or the owned tier key it matched. */
+type TierAskMatch =
+  | { readonly kind: 'remap'; readonly rule: RouteRule; readonly value: string }
+  | { readonly kind: 'tier'; readonly tier: RouteTier };
+
+/** The one lookup order for a tier ask, header and path pin alike: value remaps first
+ * (tier-header rules matching the value, in rule order), so a remap stays effective even
+ * when its value collides with a literal tier key; then the owned tier key. Both matches
+ * are exact and case-sensitive. */
+function matchTierAsk<T extends Pick<RouteTier, 'key'>>(
+  tiers: readonly T[],
+  rules: readonly RouteRule[],
+  ask: string,
+): Exclude<TierAskMatch, { kind: 'tier' }> | { readonly kind: 'tier'; readonly tier: T } | null {
+  for (const rule of [...rules].sort(ruleOrder)) {
+    if (rule.matchType !== 'header' || rule.headerValue === null) continue;
+    if (rule.headerName.toLowerCase() !== TIER_HEADER_NAME) continue;
+    if (ask === rule.headerValue) return { kind: 'remap', rule, value: rule.headerValue };
+  }
+  const tier = tiers.find((t) => t.key === ask);
+  return tier === undefined ? null : { kind: 'tier', tier };
+}
+
+/** Whether a tier ask MATCHES anything the owner configured (add-tier-path-prefix), for the
+ * models surface. It does not judge whether the match can serve: an empty tier or a remap
+ * with a deleted target still matches, and fails on chat with its own error. */
+export function tierAskResolves(
+  snap: {
+    readonly tiers: readonly Pick<RouteTier, 'key'>[];
+    readonly rules: readonly RouteRule[];
+  },
+  ask: string,
+): boolean {
+  return matchTierAsk(snap.tiers, snap.rules, ask) !== null;
+}
+
+/** How one kind of tier ask is recorded. */
+interface TierAskRecording {
+  readonly layer: DecisionLayer;
+  readonly remapReason: (rule: RouteRule, value: string) => string;
+  readonly tierReason: (key: string) => string;
+  /** Absent = no header chose the route (a path pin), so `matchedHeader` stays null. */
+  readonly matchedHeader?: (name: string, value: string) => MatchedHeader;
+}
+
+const HEADER_ASK: TierAskRecording = {
+  layer: 'header',
+  remapReason: (rule) => `header rule ${rule.headerName}`,
+  tierReason: (key) => `${TIER_HEADER_NAME}: ${key}`,
+  matchedHeader: (name, value) => ({ name, value }),
+};
+
+const PATH_ASK: TierAskRecording = {
+  layer: 'path',
+  remapReason: (_rule, value) => `tier path rule: ${value}`,
+  tierReason: (key) => `tier path: ${key}`,
+};
+
+/** Resolve a tier ask; null = it matched nothing (the caller decides what a miss means).
+ * Everything recorded comes from the OWNED config that matched, never the client's string:
+ * a remap records its rule's value (the tier-ask category, e.g. `shopping`), a direct
+ * lookup the tier's key. A match that cannot serve surfaces its own error. */
+function lookupTierAsk(
+  snap: RoutingSnapshot,
+  ask: string,
+  mode: ResolutionMode,
+  batchEntryPosition: number | undefined,
+  recording: TierAskRecording,
+): RouteDecision | RouteError | null {
+  const match = matchTierAsk(snap.tiers, snap.rules, ask);
+  if (match === null) return null;
+  const d =
+    match.kind === 'remap'
+      ? resolveTarget(
+          snap,
+          match.rule.target,
+          recording.layer,
+          recording.remapReason(match.rule, match.value),
+        )
+      : resolveTier(
+          snap,
+          match.tier,
+          recording.layer,
+          recording.tierReason(match.tier.key),
+          mode,
+          batchEntryPosition,
+        );
+  if (isRouteError(d) || recording.matchedHeader === undefined) return d;
+  const matchedHeader =
+    match.kind === 'remap'
+      ? recording.matchedHeader(match.rule.headerName, match.value)
+      : recording.matchedHeader(TIER_HEADER_NAME, match.tier.key);
+  return { ...d, matchedHeader };
+}
+
 export function resolveRoute(
   snap: RoutingSnapshot,
   parsed: ParsedRoute,
@@ -600,47 +701,35 @@ export function resolveRoute(
   // Phase 1 made no selection (empty or `auto`): fall through to header/default.
   const rules = [...snap.rules].sort(ruleOrder);
 
-  // Phase 2 — the tier-header phase (add-tier-header-precedence): a request
-  // carrying a non-empty `x-polyrouter-tier` that RESOLVES here wins
-  // structurally — no rule on another header, of any priority, can shadow the
-  // per-request tier ask. The decision carries the matched OWNED config value
-  // (never raw client bytes): `x-polyrouter-tier` is a routing-CATEGORY header,
-  // so its tier-ask value is recorded (record-tier-header-value). Rules on any
-  // OTHER header still emit the name only — a value there can be a credential.
-  const builtin = parsed.headers[TIER_HEADER_NAME];
-  if (builtin !== undefined && builtin.length > 0) {
-    // 2a — value remaps: tier-header rules matching the sent value (the
-    // dashboard's Header rules). A remap beats the direct lookup so it stays
-    // effective even when its value collides with a literal tier key.
-    for (const r of rules) {
-      if (r.matchType !== 'header' || r.headerValue === null) continue;
-      if (r.headerName.toLowerCase() !== TIER_HEADER_NAME) continue;
-      if (builtin === r.headerValue) {
-        const d = resolveTarget(snap, r.target, 'header', `header rule ${r.headerName}`);
-        if (isRouteError(d)) return d;
-        // Record the matched OWNED rule value (the tier-ask category, e.g.
-        // `shopping`) — the same config-side provenance the direct lookup uses for
-        // its tier.key, though the string differs (a remap's value ≠ its target
-        // tier). Never the raw client string.
-        return { ...d, matchedHeader: { name: r.headerName, value: r.headerValue } };
-      }
-    }
-    // 2b — the sent value naming an owned tier directly.
-    const tier = snap.tiers.find((t) => t.key === builtin);
-    if (tier) {
-      const d = resolveTier(
+  // Phase 2 — the tier ask. A path pin (add-tier-path-prefix) is the ask when present, the
+  // header is then not consulted, and a miss is an error: a typo in a base URL must not
+  // bill the default tier for as long as the client runs.
+  if (parsed.pinnedTier !== undefined) {
+    return (
+      lookupTierAsk(
         snap,
-        tier,
-        'header',
-        `${TIER_HEADER_NAME}: ${builtin}`,
+        parsed.pinnedTier,
         resolutionMode,
         parsed.batchEntryPosition,
-      );
-      if (isRouteError(d)) return d;
-      // tier.key, not the client string — the value is the OWNED tier key that
-      // matched (identical bytes, config-side provenance).
-      return { ...d, matchedHeader: { name: TIER_HEADER_NAME, value: tier.key } };
-    }
+        PATH_ASK,
+      ) ?? { error: 'unknown_tier' }
+    );
+  }
+  // The tier header (add-tier-header-precedence): a request carrying a non-empty
+  // `x-polyrouter-tier` that RESOLVES here wins structurally — no rule on another header, of
+  // any priority, can shadow the per-request tier ask. `x-polyrouter-tier` is a
+  // routing-CATEGORY header, so its matched value is recorded (record-tier-header-value);
+  // rules on any OTHER header still emit the name only — a value there can be a credential.
+  const builtin = parsed.headers[TIER_HEADER_NAME];
+  if (builtin !== undefined && builtin.length > 0) {
+    const asked = lookupTierAsk(
+      snap,
+      builtin,
+      resolutionMode,
+      parsed.batchEntryPosition,
+      HEADER_ASK,
+    );
+    if (asked !== null) return asked;
     // a value matching no remap and no tier is advisory — fall through.
   }
 

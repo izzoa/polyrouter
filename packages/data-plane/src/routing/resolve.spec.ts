@@ -6,6 +6,8 @@ import {
   resolveWorkloadTarget,
   isRouteError,
   ROUTE_ERROR_KINDS,
+  DECISION_LAYERS,
+  tierAskResolves,
   type EntryMode,
   type RouteDecision,
   type RouteModel,
@@ -1226,6 +1228,7 @@ describe('entry mode — the two exclusions and the single batch candidate', () 
       'no_default',
       'batch_only_model',
       'batch_reserved_tier',
+      'unknown_tier',
     ]);
   });
 });
@@ -1347,5 +1350,144 @@ describe('explicitTierOf — the phase-1 precedence the batch bridge shares (add
     );
     expect(sel).toEqual({ kind: 'tier', tier: t });
     expect(sel !== null && sel.kind === 'tier' ? sel.tier.bridgeDrainUntil : null).toBe(until);
+  });
+});
+
+describe('DECISION_LAYERS', () => {
+  it('pins the full layer vocabulary, path included', () => {
+    expect([...DECISION_LAYERS]).toEqual([
+      'explicit',
+      'header',
+      'default',
+      'structural',
+      'cascade',
+      'semantic',
+      'workload',
+      'path',
+    ]);
+  });
+});
+
+describe('resolveRoute — tier path pin (add-tier-path-prefix)', () => {
+  const rules: RouteRule[] = [
+    // the remap value collides with the literal tier key `fast`
+    rule({ id: 'remap', headerValue: 'fast', target: 'tier:heavy' }),
+    rule({ id: 'shop', headerValue: 'shopping', target: 'tier:fast' }),
+    rule({ id: 'toModel', headerValue: 'one', target: 'model:m_heavy' }),
+    rule({ id: 'gone', headerValue: 'gone', target: 'model:nope' }),
+    rule({ id: 'other', headerName: 'x-team', headerValue: 'a', target: 'tier:fast' }),
+    rule({ id: 'dflt', matchType: 'default', target: 'tier:fast' }),
+  ];
+  const s = snap({
+    tiers: [
+      routeTier('t_default', 'default'),
+      routeTier('t_fast', 'fast'),
+      routeTier('t_heavy', 'heavy'),
+      routeTier('t_code', 'code'),
+      routeTier('t_empty', 'empty'),
+      routeTier('t_night', 'night'),
+    ],
+    entriesByTierId: new Map<string, RouteEntry[]>([
+      ['t_default', [entry('m_def', 0)]],
+      ['t_fast', [entry('m_fast', 0)]],
+      ['t_heavy', [entry('m_heavy', 0)]],
+      ['t_code', [entry('m_fast', 0)]],
+      ['t_night', [entry('m_def', 0, 'batch')]],
+    ]),
+    models: [
+      model('m_def', 'p1', 'gpt-4o-mini'),
+      model('m_fast', 'p1', 'gpt-4o'),
+      model('m_heavy', 'p1', 'big'),
+    ],
+    rules,
+  });
+  const pinned = (pinnedTier: string, modelField = 'auto', headers: Record<string, string> = {}) =>
+    resolveRoute(s, { modelField, headers, pinnedTier });
+
+  it.each(['auto', ''])('a tier key pin records the path layer (model %j)', (modelField) => {
+    expect(pinned('code', modelField)).toMatchObject({
+      modelId: 'm_fast',
+      tierKey: 'code',
+      decisionLayer: 'path',
+      routingReason: 'tier path: code',
+      matchedHeader: null,
+    });
+  });
+
+  it('a remap value pin beats a colliding tier key and names the owned value', () => {
+    expect(pinned('fast')).toMatchObject({
+      tierKey: 'heavy',
+      decisionLayer: 'path',
+      routingReason: 'tier path rule: fast',
+      matchedHeader: null,
+    });
+    expect(pinned('one')).toMatchObject({
+      modelId: 'm_heavy',
+      tierKey: null,
+      decisionLayer: 'path',
+      routingReason: 'tier path rule: one',
+      matchedHeader: null,
+    });
+  });
+
+  it('the pin alone is the ask when a tier header is also sent', () => {
+    expect(pinned('code', 'auto', { 'x-polyrouter-tier': 'heavy' })).toMatchObject({
+      tierKey: 'code',
+      decisionLayer: 'path',
+    });
+  });
+
+  it('an explicit model wins, and a stale pin raises nothing for it', () => {
+    for (const pin of ['code', 'cod']) {
+      expect(pinned(pin, 'big')).toMatchObject({ modelId: 'm_heavy', decisionLayer: 'explicit' });
+      expect(pinned(pin, 'heavy')).toMatchObject({ tierKey: 'heavy', decisionLayer: 'explicit' });
+    }
+  });
+
+  it.each(['cod', 'Code', 'co%64e', ''])(
+    'a pin matching nothing (%j) is unknown_tier despite other-header and default rules',
+    (pin) => {
+      expect(pinned(pin, 'auto', { 'x-team': 'a', 'x-polyrouter-tier': 'code' })).toStrictEqual({
+        error: 'unknown_tier',
+      });
+    },
+  );
+
+  it('a matched pin that cannot serve gets the error the header gets', () => {
+    expect(pinned('empty')).toEqual({ error: 'empty_tier', detail: 'empty' });
+    expect(pinned('night')).toEqual({ error: 'batch_reserved_tier', detail: 'night' });
+    expect(pinned('gone')).toEqual({ error: 'unresolved_target', detail: 'model:nope' });
+    for (const ask of ['empty', 'night', 'gone']) {
+      expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': ask }))).toEqual(pinned(ask));
+    }
+  });
+
+  it('leaves pin-less decisions as they were', () => {
+    expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'code' }))).toMatchObject({
+      decisionLayer: 'header',
+      routingReason: 'x-polyrouter-tier: code',
+      matchedHeader: { name: 'x-polyrouter-tier', value: 'code' },
+    });
+    expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'shopping' }))).toMatchObject({
+      decisionLayer: 'header',
+      routingReason: 'header rule x-polyrouter-tier',
+      matchedHeader: { name: 'x-polyrouter-tier', value: 'shopping' },
+    });
+    expect(resolveRoute(s, parse('auto', { 'x-team': 'a' }))).toMatchObject({
+      decisionLayer: 'header',
+      matchedHeader: { name: 'x-team', value: null },
+    });
+    expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'cod' }))).toMatchObject({
+      decisionLayer: 'default',
+      routingReason: 'default rule',
+      matchedHeader: null,
+    });
+  });
+
+  it('tierAskResolves reports a match, not whether it can serve', () => {
+    for (const ask of ['code', 'shopping', 'empty', 'night', 'gone']) {
+      expect(tierAskResolves(s, ask)).toBe(true);
+    }
+    for (const ask of ['cod', 'Code', 'a']) expect(tierAskResolves(s, ask)).toBe(false);
   });
 });

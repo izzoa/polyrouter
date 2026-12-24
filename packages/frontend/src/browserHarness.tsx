@@ -738,6 +738,24 @@ client.requestRows = client.requestRows.map((r) => ({
   providerLabel: LONG_PROVIDER,
 }));
 
+// Tier-path fixture (add-tier-path-prefix), opt-in via `?path=1`: the newest row is a tier
+// pinned by the base URL, so it records the `path` layer and no matched header.
+if (params.get('path') === '1') {
+  client.requestRows = client.requestRows.map((r, i) =>
+    i === 0
+      ? {
+          ...r,
+          decisionLayer: 'path',
+          routingReason: 'tier path: default',
+          tierAssigned: 'default',
+          escalated: false,
+          routingHeaderName: null,
+          routingHeaderValue: null,
+        }
+      : r,
+  );
+}
+
 // Not-billed fixture (zero-cost-unbilled-errors), opt-in via `?unbilled=1` so the default
 // harness stays byte-identical for every other suite. `$0 · not billed` is wider than the
 // 0.6fr cost track, so a layout suite needs a row that actually carries it: every error

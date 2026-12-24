@@ -12,6 +12,7 @@ import {
 } from './models-catalog';
 import { stampClientProtocol, type ClientProtocol } from './proxy-errors';
 import { ProxyService } from './proxy.service';
+import { tierPinOf } from './tier-path.middleware';
 
 /** The listing has two wire shapes; no other client protocol is served here. */
 type ModelsProtocol = Extract<ClientProtocol, 'openai' | 'anthropic'>;
@@ -45,7 +46,7 @@ export class ModelsController {
   @Get('models')
   async list(@CurrentPrincipal() principal: Principal, @Req() req: Request): Promise<unknown> {
     const protocol = this.protocolFor(req);
-    const entries = await this.svc.listModels(principal);
+    const entries = await this.svc.listModels(principal, tierPinOf(req));
     switch (protocol) {
       case 'openai':
         return renderOpenAiList(entries);
@@ -70,7 +71,7 @@ export class ModelsController {
   ): Promise<unknown> {
     const protocol = this.protocolFor(req);
     const id = Array.isArray(path) ? path.join('/') : path;
-    const entry = await this.svc.retrieveModel(principal, id);
+    const entry = await this.svc.retrieveModel(principal, id, tierPinOf(req));
     switch (protocol) {
       case 'openai':
         return renderOpenAiEntry(entry);

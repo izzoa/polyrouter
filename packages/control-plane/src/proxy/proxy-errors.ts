@@ -130,6 +130,14 @@ const ROUTE_MAP: Record<RouteErrorKind, Mapped> = {
   //    which renders no `code`: it must stay unique among every 400 (`empty_tier`,
   //    `unresolved_target`, `batch_only_model`, provider `bad_request`, `content_policy`).
   //    `error-taxonomy-surface.spec.ts` enforces that over the whole taxonomy.
+  // add-tier-path-prefix: a `/tier/<key>/v1` base URL naming no tier. 404 (the addressed
+  // resource is not there) with a fixed message that never echoes the path segment.
+  unknown_tier: {
+    status: 404,
+    message: 'routing tier not found',
+    type: 'invalid_request_error',
+    code: 'tier_not_found',
+  },
   batch_reserved_tier: {
     status: 400,
     message:

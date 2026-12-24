@@ -3,7 +3,8 @@
 Precedence order, first match wins:
 
 1. **Explicit model** in the request body — always honored.
-2. **`x-polyrouter-tier` header** → that tier's chain.
+2. **Tier path pin** (a `/tier/<key>/v1` base URL), else the **`x-polyrouter-tier` header** → that
+   tier's chain. See [Tier path pin](#tier-path-pin).
 3. **Dashboard header rules** on other headers → their target tier or model.
 4. **`model: "auto"`** → the enabled smart layers, which engage only once nothing above
    matched, in this order: a **Workload target** for the request's detected class (if one
@@ -51,6 +52,25 @@ mark bridge-ready on the Agents page can start a bridged request. See
 [Batch bridge](./batch-bridge.md) for the terms, the client settings and the errors, and its
 [Cache lifetime](./batch-bridge.md#cache-lifetime) section for keeping a bridged tier's Anthropic
 prompt cache for an hour.
+
+## Tier path pin
+
+A request to `/tier/<key>/v1/...` asks for tier `<key>` as `x-polyrouter-tier: <key>` would:
+a header remap rule for that value first, then the tier with that key. It serves
+`/chat/completions`, `/messages`, `/responses` and `/models`; see
+[Pin a tier in the base URL](./connect-an-agent.md#pin-a-tier-in-the-base-url) for the URLs.
+
+- An explicit `model` still wins, and the pin is then not read. Otherwise the pin wins over an
+  `x-polyrouter-tier` header on the same request.
+- A pin that matches no tier and no remap value is a `404` `tier_not_found`. It never falls back
+  to another rule or to `default`.
+- A pin never bridges: a batch-only tier answers `400 batch_reserved_tier`, bridge on or not.
+- Batches are not addressable under the prefix; use `/v1/batches`.
+
+In Requests, a pinned request reads **`decision_layer = path`** with the reason `tier path: <key>`,
+or `tier path rule: <value>` when a remap rule matched. It has no matched header, because none was
+sent. It is listed under the **Explicit** filter; the API's `layer=path` returns only pinned
+requests.
 
 ## Workload routing
 

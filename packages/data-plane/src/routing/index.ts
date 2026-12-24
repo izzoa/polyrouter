@@ -4,6 +4,7 @@
  */
 export {
   resolveRoute,
+  tierAskResolves,
   explicitTierOf,
   isRouteError,
   resolveTarget,

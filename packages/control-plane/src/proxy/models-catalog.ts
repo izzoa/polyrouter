@@ -7,6 +7,13 @@
  * agreement, and computing them per envelope would let the two drift.
  */
 import type { ModelListing } from '@polyrouter/shared';
+import {
+  autoReachTargets,
+  explicitTierOf,
+  isRouteError,
+  resolveTarget,
+  type RoutingSnapshot,
+} from '@polyrouter/data-plane';
 import { AUTO_ALIAS, isNonRoutableVariant } from '@polyrouter/shared/server';
 import type { EffectiveCapabilities } from '../pricing/model-price-context';
 
@@ -53,23 +60,25 @@ export interface CatalogModel {
    * read from the model row — the row never carried capability truth, and the
    * columns that looked as though they did had no writer at all. */
   capabilities: EffectiveCapabilities;
+  /** The output cap of the model's EXACT catalog key only: an aggregator channel may cap
+   * lower than the native model, and an overstated cap silently truncates a response. */
+  maxOutputTokens?: number;
 }
 
 /**
  * One advertised id, protocol-neutral.
  *
- * Every optional field is ABSENT rather than null when unknown. A virtual id
- * (`auto`, a tier key) names a SET of models, so no single context window,
- * capability flag, or price describes it: a minimum understates and makes
- * clients over-truncate, a maximum overstates and fails upstream, and a
- * representative member's value changes silently when a tier is reordered. An
- * absent key lets a client fall back to its own default; a wrong one makes it
- * size and cost its requests against a figure that was never true.
+ * Every optional field is ABSENT rather than null when unknown. A virtual id (`auto`, a
+ * tier key) names a SET of models, so it carries only the FLOOR over that set
+ * (`tierFloor`), which a client can safely size against, and never a price. An absent key
+ * lets a client fall back to its own default; a wrong one makes it size its requests
+ * against a figure that was never true.
  */
 export interface CatalogEntry {
   id: string;
   displayName: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
   /** Tri-state: `true`, `false`, or ABSENT = unknown. A rendered `false` asserts
    * the model is known to lack the capability, which is a different and stronger
    * claim than having no information — and a client reading it will route around
@@ -86,9 +95,104 @@ export interface CatalogEntry {
   virtual?: 'auto' | 'tier';
 }
 
-/** A tier key or `auto`: an id that resolves, and describes nothing. */
-function virtualEntry(id: string, virtual: 'auto' | 'tier'): CatalogEntry {
-  return { id, displayName: id, virtual };
+/** One member's stated limits, as the floor reads them. */
+export type ModelLimits = EffectiveCapabilities & { readonly maxOutputTokens?: number };
+
+/** The fields a tier or `auto` entry can carry. */
+export type ChainFloor = Pick<
+  CatalogEntry,
+  | 'contextWindow'
+  | 'maxOutputTokens'
+  | 'supportsTools'
+  | 'supportsVision'
+  | 'supportsReasoning'
+  | 'capabilitiesEstimated'
+>;
+
+export interface CatalogFloors {
+  readonly auto: ChainFloor;
+  readonly tiers: ReadonlyMap<string, ChainFloor>;
+}
+
+/**
+ * The floor over a set of models (add-tier-limits-to-models-listing). A limit is the
+ * minimum, present only when EVERY member states one; a flag is `true` or `false` only when
+ * every member says so. One unknown member withholds that field alone: nothing is built
+ * from silence, and a price is never among the fields.
+ */
+export function tierFloor(
+  chainModelIds: readonly string[],
+  limitsByModelId: ReadonlyMap<string, ModelLimits>,
+): ChainFloor {
+  const members = [...new Set(chainModelIds)].map((id) => limitsByModelId.get(id));
+  if (members.length === 0) return {}; // `every` over nothing would assert every flag
+  const minimum = (read: (m: ModelLimits) => number | undefined): number | undefined => {
+    const values = members.map((m) => (m === undefined ? undefined : read(m)));
+    return values.every((v) => v !== undefined) ? Math.min(...values) : undefined;
+  };
+  const unanimous = (read: (m: ModelLimits) => boolean | undefined): boolean | undefined => {
+    const values = members.map((m) => (m === undefined ? undefined : read(m)));
+    if (values.every((v) => v === true)) return true;
+    return values.every((v) => v === false) ? false : undefined;
+  };
+  const contextWindow = minimum((m) => m.contextWindow);
+  const maxOutputTokens = minimum((m) => m.maxOutputTokens);
+  const tools = unanimous((m) => m.supportsTools);
+  const vision = unanimous((m) => m.supportsVision);
+  const reasoning = unanimous((m) => m.supportsReasoning);
+  // The output cap is exact-key only, so it alone never carries the estimate marker.
+  const fromLadder = [contextWindow, tools, vision, reasoning].some((v) => v !== undefined);
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(tools !== undefined ? { supportsTools: tools } : {}),
+    ...(vision !== undefined ? { supportsVision: vision } : {}),
+    ...(reasoning !== undefined ? { supportsReasoning: reasoning } : {}),
+    ...(fromLadder && members.some((m) => m?.estimated === true)
+      ? { capabilitiesEstimated: true }
+      : {}),
+  };
+}
+
+/**
+ * The floors of every tier and of `auto`, over the chains the DATA PLANE's resolver builds
+ * for a synchronous request, so the listing and routing cannot disagree about which members
+ * count. A tier the resolver refuses is bare. `auto` is bare when its baseline does not
+ * resolve; any other target that does not resolve adds nothing.
+ */
+export function listingFloors(
+  snap: RoutingSnapshot,
+  tierKeys: readonly string[],
+  limitsByModelId: ReadonlyMap<string, ModelLimits>,
+): CatalogFloors {
+  const chainOf = (target: string): string[] | null => {
+    const decision = resolveTarget(snap, target, 'default', 'models listing');
+    return isRouteError(decision) ? null : decision.chain.map((c) => c.modelId);
+  };
+  // A tier key that is also an owned model id is read as the model by the `model` field, so its
+  // entry describes that model — or nothing when the id is refused (ambiguous, batch-only).
+  const reachedByKey = (key: string): string[] => {
+    const selection = explicitTierOf(snap, key);
+    if (selection?.kind !== 'model') return chainOf(`tier:${key}`) ?? [];
+    const [model, second] = selection.models;
+    if (model === undefined || second !== undefined) return [];
+    return chainOf(`model:${model.id}`) ?? [];
+  };
+  const tiers = new Map(
+    tierKeys.map((key) => [key, tierFloor(reachedByKey(key), limitsByModelId)]),
+  );
+  const reach = autoReachTargets(snap);
+  const baseline = reach.baseline === null ? null : chainOf(reach.baseline);
+  const auto =
+    baseline === null
+      ? {}
+      : tierFloor([...baseline, ...reach.others.flatMap((t) => chainOf(t) ?? [])], limitsByModelId);
+  return { auto, tiers };
+}
+
+/** A tier key or `auto`: an id that resolves, described only by its floor. */
+function virtualEntry(id: string, virtual: 'auto' | 'tier', floor: ChainFloor = {}): CatalogEntry {
+  return { id, displayName: id, virtual, ...floor };
 }
 
 function modelEntry(id: string, m: CatalogModel): CatalogEntry {
@@ -99,6 +203,7 @@ function modelEntry(id: string, m: CatalogModel): CatalogEntry {
     // Absent, never null — and for the capability flags, absent rather than
     // `false`: the resolver already omits what no tier of the ladder stated.
     ...(c.contextWindow !== undefined ? { contextWindow: c.contextWindow } : {}),
+    ...(m.maxOutputTokens !== undefined ? { maxOutputTokens: m.maxOutputTokens } : {}),
     ...(c.supportsTools !== undefined ? { supportsTools: c.supportsTools } : {}),
     ...(c.supportsVision !== undefined ? { supportsVision: c.supportsVision } : {}),
     ...(c.supportsReasoning !== undefined ? { supportsReasoning: c.supportsReasoning } : {}),
@@ -121,6 +226,7 @@ function modelEntry(id: string, m: CatalogModel): CatalogEntry {
 export function buildCatalog(
   models: readonly CatalogModel[],
   tierKeys: readonly string[],
+  floors?: CatalogFloors,
 ): CatalogEntry[] {
   const routable = models.filter((m) => !isNonRoutableVariant(m.variant));
   const bareCount = new Map<string, number>();
@@ -128,8 +234,8 @@ export function buildCatalog(
     bareCount.set(m.externalModelId, (bareCount.get(m.externalModelId) ?? 0) + 1);
   }
   const entries: CatalogEntry[] = [
-    virtualEntry(AUTO_ALIAS, 'auto'),
-    ...tierKeys.map((key) => virtualEntry(key, 'tier')),
+    virtualEntry(AUTO_ALIAS, 'auto', floors?.auto),
+    ...tierKeys.map((key) => virtualEntry(key, 'tier', floors?.tiers.get(key))),
   ];
   for (const m of routable) {
     entries.push(modelEntry(`${m.providerId}:${m.externalModelId}`, m));
@@ -177,6 +283,47 @@ function metadata(e: CatalogEntry): Record<string, unknown> {
   };
 }
 
+/** `["text","image"]` or `["text"]` from a STATED vision fact; absent when unknown. */
+export function inputModalities(e: CatalogEntry): string[] | undefined {
+  if (e.supportsVision === undefined) return undefined;
+  return e.supportsVision ? ['text', 'image'] : ['text'];
+}
+
+/** Tokens for the capabilities known `true`, never an empty list. `reasoning` describes the
+ * model (every counted member of a tier or `auto`), not what reaches the upstream wire. */
+export function supportedParameters(e: CatalogEntry): string[] | undefined {
+  const tokens = [
+    ...(e.supportsTools === true ? ['tools', 'tool_choice'] : []),
+    ...(e.supportsReasoning === true ? ['reasoning', 'include_reasoning'] : []),
+  ];
+  return tokens.length > 0 ? tokens : undefined;
+}
+
+/** OpenRouter's and LiteLLM's spellings, OpenAI envelope only. Every window key and every
+ * output key is rendered from ONE value: a client takes the first one it finds. */
+function openAiLimits(e: CatalogEntry): Record<string, unknown> {
+  const window = e.contextWindow;
+  const output = e.maxOutputTokens;
+  const modalities = inputModalities(e);
+  const parameters = supportedParameters(e);
+  return {
+    ...(window !== undefined ? { context_length: window, max_input_tokens: window } : {}),
+    ...(output !== undefined
+      ? { top_provider: { max_completion_tokens: output }, max_output_tokens: output }
+      : {}),
+    ...(modalities !== undefined ? { architecture: { input_modalities: modalities } } : {}),
+    ...(parameters !== undefined ? { supported_parameters: parameters } : {}),
+  };
+}
+
+/** Anthropic's own `ModelInfo` names; never a hybrid with the OpenAI-only keys. */
+function anthropicLimits(e: CatalogEntry): Record<string, unknown> {
+  return {
+    ...(e.contextWindow !== undefined ? { max_input_tokens: e.contextWindow } : {}),
+    ...(e.maxOutputTokens !== undefined ? { max_tokens: e.maxOutputTokens } : {}),
+  };
+}
+
 export function renderOpenAiEntry(e: CatalogEntry): Record<string, unknown> {
   return {
     id: e.id,
@@ -184,6 +331,7 @@ export function renderOpenAiEntry(e: CatalogEntry): Record<string, unknown> {
     created: CATALOG_CREATED,
     owned_by: OWNED_BY,
     ...metadata(e),
+    ...openAiLimits(e),
   };
 }
 
@@ -194,6 +342,7 @@ export function renderAnthropicEntry(e: CatalogEntry): Record<string, unknown> {
     display_name: e.displayName,
     created_at: CATALOG_CREATED_AT,
     ...metadata(e),
+    ...anthropicLimits(e),
   };
 }
 

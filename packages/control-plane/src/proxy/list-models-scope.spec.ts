@@ -22,6 +22,8 @@ const db = {
       ]),
   },
   tiers: { list: () => Promise.resolve([{ id: 't1', key: 'default' }]) },
+  routingRules: { list: () => Promise.resolve([]) },
+  routingEntries: { listForTier: () => Promise.resolve([]) },
   providers: { list: () => Promise.resolve([]) },
   pricing: { priceAtMany: () => Promise.resolve([]) },
 } as unknown as PersistencePort;

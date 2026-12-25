@@ -1,6 +1,6 @@
 import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   ATTEMPT_FAILURES_MAX,
@@ -85,11 +85,19 @@ import { keyPresetForRow } from '../subscription-presets/key-presets';
 import { planUsageHook } from '../plan-usage/plan-usage-hook';
 import { planUsageSourcesFor } from '../plan-usage/plan-usage-sources';
 import {
+  listedCapabilityClaim,
   loadPriceContext,
   toEffectiveCapabilities,
   toEffectivePrice,
 } from '../pricing/model-price-context';
-import { buildCatalog, narrowCatalog, type CatalogEntry } from './models-catalog';
+import {
+  buildCatalog,
+  listingFloors,
+  narrowCatalog,
+  type CatalogEntry,
+  type CatalogFloors,
+  type ModelLimits,
+} from './models-catalog';
 import type { ClientProtocol } from './proxy-errors';
 import {
   BridgeRequired,
@@ -729,45 +737,93 @@ export class ProxyService {
     pinnedTier?: string,
     scope: ModelListing = 'all',
   ): Promise<readonly CatalogEntry[]> {
-    const [rows, tiers, rules] = await Promise.all([
+    const [rows, tiers, snapshot] = await Promise.all([
       this.db.models.listForPrincipal(principal),
       this.db.tiers.list(principal),
-      // Read only to check a path pin; an unpinned listing adds no query.
-      pinnedTier === undefined ? [] : this.db.routingRules.list(principal),
+      this.listingSnapshot(principal),
     ]);
     // add-tier-path-prefix: this is what a platform probes when saving a base URL, so a
     // typo must fail here and not on the first chat.
-    if (pinnedTier !== undefined && !tierAskResolves({ tiers, rules }, pinnedTier)) {
-      throw routeError({ error: 'unknown_tier' });
+    if (pinnedTier !== undefined) {
+      const rules = snapshot?.rules ?? (await this.db.routingRules.list(principal));
+      if (!tierAskResolves({ tiers, rules }, pinnedTier)) {
+        throw routeError({ error: 'unknown_tier' });
+      }
     }
     // ONE shared context feeds BOTH the price and the capability ladder
     // (honest-model-capabilities): the same providers read and the same
     // key-filtered catalog batch the price already required, so describing a
     // model's capabilities costs no additional query (invariant 9).
     const prices = await loadPriceContext(this.db, principal, rows);
-    const catalog = buildCatalog(
-      rows.map((r) => ({
+    const limits = new Map<string, ModelLimits>();
+    const models = rows.map((r) => {
+      const exact = prices.catalogRowOf(r);
+      // Capability and context window resolve down exact key, native family, then the
+      // provider's own listed claim; never from the row's `supports_*` columns, which no
+      // sync writes.
+      const capabilities = toEffectiveCapabilities(
+        exact,
+        prices.nativeRowOf(r),
+        listedCapabilityClaim(r),
+      );
+      // The output cap admits the EXACT key only, the rule the output-cap planner follows.
+      const cap = exact?.maxOutputTokens;
+      const output =
+        cap !== null && cap !== undefined && Number.isInteger(cap) && cap > 0
+          ? { maxOutputTokens: cap }
+          : {};
+      limits.set(r.id, { ...capabilities, ...output });
+      return {
         ...r,
         effectivePrice: toEffectivePrice(
           r,
           prices.kindOf(r),
-          prices.catalogRowOf(r),
+          exact,
           prices.nativeRowOf(r),
           null,
           prices.billingModeOf(r),
         ),
-        // Capability and context window come from the CATALOG, never the model
-        // row. The row's `supports_*`/`context_window` columns had no writer in
-        // any sync, CRUD, or migration path, so reading them returned the column
-        // default — which is how this surface came to advertise every model as
-        // incapable of everything.
-        // The provider-listed claim joins as the ladder's last tier once sync
-        // captures it (task 6.5); until then the ladder ends at native-family.
-        capabilities: toEffectiveCapabilities(prices.catalogRowOf(r), prices.nativeRowOf(r)),
-      })),
-      tiers.map((t) => t.key),
-    );
+        capabilities,
+        ...output,
+      };
+    });
+    const tierKeys = tiers.map((t) => t.key);
+    const catalog = buildCatalog(models, tierKeys, this.floorsFor(snapshot, tierKeys, limits));
     return narrowCatalog(catalog, scope);
+  }
+
+  /** The routing view the tier and `auto` floors are read from, or null when it cannot be
+   * read: the listing is then served with those entries bare (add-tier-limits-to-models-listing). */
+  private async listingSnapshot(principal: Principal): Promise<RoutingSnapshot | null> {
+    try {
+      return (await this.loadSnapshot(principal)).snapshot;
+    } catch (error) {
+      this.warnBareFloors(error);
+      return null;
+    }
+  }
+
+  private floorsFor(
+    snapshot: RoutingSnapshot | null,
+    tierKeys: readonly string[],
+    limits: ReadonlyMap<string, ModelLimits>,
+  ): CatalogFloors | undefined {
+    if (snapshot === null) return undefined;
+    try {
+      return listingFloors(snapshot, tierKeys, limits);
+    } catch (error) {
+      this.warnBareFloors(error);
+      return undefined;
+    }
+  }
+
+  private warnBareFloors(error: unknown): void {
+    // The error's class only: a driver message can quote the query's parameters.
+    new Logger(ProxyService.name).warn(
+      `models listing: tier and auto limits unavailable (${
+        error instanceof Error ? error.name : 'unknown error'
+      })`,
+    );
   }
 
   /**

@@ -1120,6 +1120,23 @@ describe('request-logging e2e', () => {
     expect(again!.inputPriceSnapshot).toBe(recordedSnapshot);
   });
 
+  it('a listing is read-only and a changed listed window moves no recorded cost (add-tier-limits-to-models-listing)', async () => {
+    const before = await port.requestLogs.list(principal);
+    const prices = await pool.query('SELECT count(*) FROM model_price');
+    await pool.query('UPDATE model SET listed_context_window = 1234 WHERE id = $1', [gpt4oModelId]);
+    try {
+      await app.get(ProxyService).listModels(principal);
+      await writer.flush();
+      expect(await port.requestLogs.list(principal)).toEqual(before);
+      expect((await pool.query('SELECT count(*) FROM model_price')).rows).toEqual(prices.rows);
+    } finally {
+      await pool.query('UPDATE model SET listed_context_window = NULL WHERE id = $1', [
+        gpt4oModelId,
+      ]);
+    }
+    expect(before.some((r) => r.cost !== null)).toBe(true);
+  });
+
   it('native-family fallback prices an aggregator request — flagged, immutable, race-correct (add-native-price-fallback)', async () => {
     // The catalog is GLOBAL (not owner-scoped): the exact-key override this test
     // appends later would survive into a rerun and hijack `first`'s resolution

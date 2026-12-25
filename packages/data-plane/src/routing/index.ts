@@ -12,11 +12,13 @@ export {
   resolveBandTarget,
   resolveWorkloadTarget,
   bandRuleIsScoped,
+  autoReachTargets,
   DECISION_LAYERS,
   ROUTE_ERROR_KINDS,
 } from './resolve';
 export * from './structural';
 export type {
+  AutoReachTargets,
   ExplicitSelection,
   RoutingSnapshot,
   ParsedRoute,

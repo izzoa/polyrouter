@@ -147,6 +147,53 @@ This changes only what is listed, not what is allowed. A model that the list lea
 when you name it in `model`, and `GET /v1/models/<id>` still returns it. The same applies under
 `/tier/<key>/v1/models`.
 
+### Limits in the model list
+
+Many agent clients size their requests from `/v1/models`. Entries there state what polyrouter
+knows, and a field is left out when the fact is unknown.
+
+| What it says             | OpenAI envelope                                                                   | Anthropic envelope (`anthropic-version` header) |
+| ------------------------ | --------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Context window           | `context_window`, `context_length`, `max_input_tokens` (one value)                | `context_window`, `max_input_tokens`            |
+| Maximum output tokens    | `top_provider.max_completion_tokens`, `max_output_tokens` (one value)             | `max_tokens`                                    |
+| Tools, vision, reasoning | `supports_tools`, `supports_vision`, `supports_reasoning`                         | the same                                        |
+| Input kinds              | `architecture.input_modalities` (`text`, `image`)                                 | not listed                                      |
+| Parameters               | `supported_parameters` (`tools`, `tool_choice`, `reasoning`, `include_reasoning`) | not listed                                      |
+
+`capabilities_estimated: true` marks a window or flag that came from an adjacent catalog row or
+from the provider's own model listing, not from the model's exact catalog entry. An output limit
+only ever comes from the exact entry.
+
+Listing `reasoning` / `include_reasoning` says that the model (or every counted member of a tier
+or `auto`) is known to be able to reason. It does **not** say that a reasoning control your client
+sends reaches the upstream: across vendor families `reasoning_effort` is dropped unless the target
+model's levels are known, and `thinking` is not translated. See
+[Reasoning effort](#reasoning-effort).
+
+**A tier's limits are a floor over its chain:** the smallest window and output limit of the models
+a request naming that tier can use (batch-only and batch-reserved entries are left out). A request
+that fits the floor fits every member. A flag is `true` or `false` only when every member agrees.
+If one member's value is unknown, that field is absent; set it in the client. A tier never carries
+a price.
+
+A tier named the same as one of your model ids is reached by that name as the **model**, so its
+entry states that model's limits (none if the id is ambiguous or batch-only).
+
+**`auto`'s limits are the same floor over everything `auto` can reach without a header:**
+
+- the highest-priority `default` rule's target, or the `default` tier if there is no such rule
+  (also where a cascade falls back to);
+- the `auto_workload` target of each workload class;
+- the `auto_high` and `auto_low` targets, including class-scoped ones (also the two cascade legs).
+
+The numbers move when those rules or those tiers' chains change, whether or not the automatic
+layer that uses a rule is switched on. A request that sends `x-polyrouter-tier`, matches a rule on
+another header, or uses a `/tier/<key>` base URL is routed by that instead, and can land on a model
+smaller than `auto`'s floor. One unknown member among the counted ones withholds the number, and
+`auto` is bare when its default target cannot serve. `auto` never carries a price.
+
+The limits are advice to the client: polyrouter does not check a request's size against them.
+
 ### Terminal agents (Claude Code, OpenClaw, Hermes)
 
 Terminal-native agents are configured with a **config file** rather than SDK code.

@@ -167,6 +167,18 @@ export interface ListedCapabilityClaim {
   contextWindow?: number | null;
 }
 
+/** The `listed_*` capability claim read back off a model row, in the shape the ladder
+ * consumes as its last tier. Shared so `/api/models` and `/v1/models` cannot derive one
+ * model's claim two ways. */
+export function listedCapabilityClaim(m: ModelRow): ListedCapabilityClaim {
+  return {
+    supportsTools: m.listedSupportsTools,
+    supportsVision: m.listedSupportsVision,
+    supportsReasoning: m.listedSupportsReasoning,
+    contextWindow: m.listedContextWindow,
+  };
+}
+
 /** Resolve ONE field down the ladder. Null and undefined are both "this tier did
  * not say"; only an explicit value stops the descent, so an exact-key row that
  * states tools but is silent on vision still lets the native row answer vision. */

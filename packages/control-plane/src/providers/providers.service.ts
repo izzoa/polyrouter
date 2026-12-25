@@ -43,7 +43,7 @@ import {
   toEffectivePrice,
   type EffectiveCapabilities,
   type EffectivePrice,
-  type ListedCapabilityClaim,
+  listedCapabilityClaim,
 } from '../pricing/model-price-context';
 import {
   displayedProviderHealth,
@@ -602,17 +602,6 @@ function listedCapabilityColumnsFrom(
     listedSupportsReasoning: capabilities.supportsReasoning ?? null,
     listedContextWindow: capabilities.contextWindow ?? null,
     listedCapabilitiesCapturedAt: now,
-  };
-}
-
-/** The `listed_*` capability claim read back off a model row, in the shape the
- * shared ladder consumes as its last tier (honest-model-capabilities). */
-function listedCapabilityClaim(m: ModelRow): ListedCapabilityClaim {
-  return {
-    supportsTools: m.listedSupportsTools,
-    supportsVision: m.listedSupportsVision,
-    supportsReasoning: m.listedSupportsReasoning,
-    contextWindow: m.listedContextWindow,
   };
 }
 

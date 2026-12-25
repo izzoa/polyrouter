@@ -8,6 +8,7 @@ import {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
+  WORKLOAD_CLASSES,
   CLIENT_TAG_HEADER,
   type TierBridgeCacheTtl,
   type TierInteractiveMode,
@@ -507,6 +508,52 @@ export function resolveWorkloadTarget(
   if (rule === undefined) return null;
   const decision = resolveTarget(snap, rule.target, 'workload', reason);
   return isRouteError(decision) ? null : decision;
+}
+
+/** The stored targets `auto` can reach when a request sends no routing header. */
+export interface AutoReachTargets {
+  /** The Layer-0 baseline (also the cascade's rescue leg): the first `default` rule's
+   * target, else the `default` tier; null when the tenant has neither. */
+  readonly baseline: string | null;
+  /** What the automatic layers can select instead of the baseline. */
+  readonly others: readonly string[];
+}
+
+/**
+ * The one definition of the set `auto` counts (add-tier-limits-to-models-listing): the
+ * baseline, the selected `auto_workload` rule of each class, and per band the selected
+ * generic rule and the selected rule of each class scope. A static function of the owner's
+ * rules: no environment, layer flag, semantic state or tier interactive mode, and nothing a
+ * request header or a tier path pin selects, since those requests never enter `auto`.
+ *
+ * `pinnedTierKey` is the CALLING AGENT's pinned tier (the seam `add-agent-default-tier`
+ * wires), not a path pin: a key naming a snapshot tier is then the whole set, any other
+ * value is ignored.
+ */
+export function autoReachTargets(
+  snap: RoutingSnapshot,
+  pinnedTierKey?: string | null,
+): AutoReachTargets {
+  if (pinnedTierKey && snap.tiers.some((t) => t.key === pinnedTierKey)) {
+    return { baseline: `tier:${pinnedTierKey}`, others: [] };
+  }
+  const rules = [...snap.rules].sort(ruleOrder);
+  const fallback = snap.tiers.some((t) => t.key === DEFAULT_TIER_KEY)
+    ? `tier:${DEFAULT_TIER_KEY}`
+    : null;
+  const baseline = rules.find((r) => r.matchType === 'default')?.target ?? fallback;
+  const others: string[] = [];
+  const select = (matchType: string, workloadClass: string | null): void => {
+    const rule = rules.find(
+      (r) => r.matchType === matchType && (r.workloadClass ?? null) === workloadClass,
+    );
+    if (rule !== undefined) others.push(rule.target);
+  };
+  for (const cls of WORKLOAD_CLASSES) select('auto_workload', cls);
+  for (const band of ['auto_high', 'auto_low']) {
+    for (const scope of [null, ...WORKLOAD_CLASSES]) select(band, scope);
+  }
+  return { baseline, others };
 }
 
 /** What a non-empty, non-`auto` `model` field SELECTS in phase 1 (add-batch-bridge D3):

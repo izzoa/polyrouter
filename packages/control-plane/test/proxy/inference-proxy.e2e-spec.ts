@@ -1563,6 +1563,306 @@ describe('inference proxy e2e', () => {
     });
   });
 
+  // add-tier-limits-to-models-listing: tier and `auto` floors. Two tenants of their own, so the
+  // rules here touch no other case. A's catalogued models sit on the real OpenAI host (they
+  // derive catalog keys) and are only ever LISTED, never dispatched to; B's `default` member
+  // sits on the stub and has a listed window, for the dispatch case.
+  describe('tier and auto floors', () => {
+    interface Floored {
+      principal: Principal;
+      userId: string;
+      key: string;
+      agentId: string;
+    }
+    let one: Floored;
+    let two: Floored;
+    // [context window, output cap, vision]; every row asserts tools and reasoning.
+    const ROWS: Record<string, [number, number, boolean]> = {
+      'floor-a': [200_000, 16_000, true],
+      'floor-b': [128_000, 8000, false],
+      'floor-c': [1_000_000, 32_000, true],
+      'floor-d': [64_000, 4000, true],
+      'floor-e': [96_000, 12_000, true],
+      'floor-tiny': [4000, 100, true],
+      'floor-x': [32_000, 2000, true],
+    };
+    const FLOOR_KEYS = Object.keys(ROWS).map((ext) => `openai:${ext}`);
+
+    const tenant = async (port: PersistencePort, label: string): Promise<Floored> => {
+      const userId = (
+        await pool.query<{ id: string }>(
+          `INSERT INTO "user" (id, name, email, email_verified) VALUES (gen_random_uuid(), $1, $2, true) RETURNING id`,
+          [label, `${label}-${Date.now()}@proxy.test`],
+        )
+      ).rows[0]!.id;
+      const principal = userPrincipal(userId);
+      const minted = mintAgentKey(HMAC);
+      const agent = await port.agents.insert(principal, {
+        name: label,
+        harnessType: 'curl',
+        apiKeyHash: minted.hash,
+        apiKeyPrefix: minted.prefix,
+      });
+      await port.ensureDefaultTier(principal);
+      return { principal, userId, key: minted.key, agentId: agent.id };
+    };
+
+    const provider = async (
+      port: PersistencePort,
+      t: Floored,
+      kind: string,
+      baseUrl: string,
+    ): Promise<string> =>
+      (
+        await port.providers.insert(t.principal, {
+          name: `floors-${kind}`,
+          kind,
+          protocol: 'openai_compatible',
+          baseUrl,
+        })
+      ).id;
+
+    const tier = async (
+      port: PersistencePort,
+      t: Floored,
+      key: string,
+      modelIds: string[],
+    ): Promise<void> => {
+      const existing = (await port.tiers.list(t.principal)).find((x) => x.key === key);
+      const row = existing ?? (await port.tiers.insert(t.principal, { key }));
+      await port.routingEntries.replaceForTier(t.principal, row.id, modelIds);
+    };
+
+    const rule = (
+      port: PersistencePort,
+      t: Floored,
+      matchType: string,
+      target: string,
+      over: { headerName?: string; headerValue?: string; workloadClass?: string } = {},
+    ): Promise<unknown> =>
+      port.routingRules.insert(t.principal, {
+        matchType,
+        headerName: 'x-polyrouter-tier',
+        headerValue: null,
+        target,
+        priority: 0,
+        ...over,
+      });
+
+    beforeAll(async () => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      await pool.query('DELETE FROM model_price WHERE model_key = ANY($1)', [FLOOR_KEYS]);
+      for (const [ext, [contextWindow, maxOutputTokens, supportsVision]] of Object.entries(ROWS)) {
+        await port.pricing.insertVersion({
+          modelKey: `openai:${ext}`,
+          inputPricePer1m: 1,
+          outputPricePer1m: 2,
+          contextWindow,
+          maxOutputTokens,
+          supportsTools: true,
+          supportsVision,
+          supportsReasoning: true,
+          source: 'manual',
+          validFrom: new Date('2020-01-01T00:00:00.000Z'),
+        });
+      }
+      one = await tenant(port, 'floors-one');
+      two = await tenant(port, 'floors-two');
+      const seed = async (t: Floored, names: string[]): Promise<Record<string, string>> => {
+        const host = await provider(port, t, 'api_key', 'https://api.openai.com/v1');
+        const ids: Record<string, string> = {};
+        for (const ext of names) {
+          const m = await port.models.createForProvider(t.principal, host, {
+            externalModelId: ext,
+          });
+          ids[ext] = m!.id;
+        }
+        return ids;
+      };
+
+      const a = await seed(
+        one,
+        Object.keys(ROWS).filter((n) => n !== 'floor-x'),
+      );
+      const local = await provider(port, one, 'local', stub.url);
+      const unknown = await port.models.createForProvider(one.principal, local, {
+        externalModelId: 'floor-unknown',
+      });
+      await tier(port, one, 'default', [a['floor-a']!, a['floor-b']!]);
+      await tier(port, one, 'high', [a['floor-c']!]);
+      await tier(port, one, 'low', [a['floor-d']!]);
+      await tier(port, one, 'tiny', [a['floor-tiny']!]);
+      await tier(port, one, 'partly', [a['floor-a']!, unknown!.id]);
+      await rule(port, one, 'auto_high', 'tier:high');
+      await rule(port, one, 'auto_low', 'tier:low');
+      await rule(port, one, 'auto_workload', `model:${a['floor-e']!}`, { workloadClass: 'code' });
+      // `tiny` is reachable only through a header: a tier remap and another header's rule.
+      await rule(port, one, 'header', 'tier:tiny', { headerValue: 'shopping' });
+      await rule(port, one, 'header', 'tier:tiny', { headerName: 'x-env', headerValue: 'ci' });
+
+      const b = await seed(two, ['floor-x']);
+      const stubbed = await provider(port, two, 'local', stub.url);
+      const small = await port.models.createForProvider(two.principal, stubbed, {
+        externalModelId: 'gpt-floor-stub',
+        listedContextWindow: 100,
+      });
+      await tier(port, two, 'default', [small!.id]);
+      await tier(port, two, 'heavy', [b['floor-x']!]);
+      await tier(port, one, 'heavy', [a['floor-c']!]);
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[one.userId, two.userId]]);
+      await pool.query('DELETE FROM model_price WHERE model_key = ANY($1)', [FLOOR_KEYS]);
+    });
+
+    const entryOf = (
+      body: { data: Record<string, unknown>[] },
+      id: string,
+    ): Record<string, unknown> => body.data.find((m) => m['id'] === id)!;
+
+    const flat = (window: number): Record<string, unknown> => ({
+      context_window: window,
+      supports_tools: true,
+      supports_reasoning: true,
+    });
+    const openAiFloor = (window: number, output: number): Record<string, unknown> => ({
+      ...flat(window),
+      context_length: window,
+      max_input_tokens: window,
+      top_provider: { max_completion_tokens: output },
+      max_output_tokens: output,
+      supported_parameters: ['tools', 'tool_choice', 'reasoning', 'include_reasoning'],
+    });
+    const anthropicFloor = (window: number, output: number): Record<string, unknown> => ({
+      ...flat(window),
+      max_input_tokens: window,
+      max_tokens: output,
+    });
+    const openAiHead = (id: string): Record<string, unknown> => ({
+      id,
+      object: 'model',
+      created: 0,
+      owned_by: 'polyrouter',
+    });
+    const anthropicHead = (id: string): Record<string, unknown> => ({
+      type: 'model',
+      id,
+      display_name: id,
+      created_at: '1970-01-01T00:00:00.000Z',
+    });
+
+    it('serves each tier and auto its floor in both envelopes, and retrieves the same', async () => {
+      const openai = (await list(one.key)).body;
+      const anthropic = (await list(one.key, true)).body;
+      // `default` mixes vision (absent, never false); `auto` is the minimum over default, high,
+      // low and the workload model. `tiny` is header-only, so it is not counted.
+      const expected: [string, number, number, boolean?][] = [
+        ['default', 128_000, 8000],
+        ['auto', 64_000, 4000],
+        ['high', 1_000_000, 32_000, true],
+        ['tiny', 4000, 100, true],
+      ];
+      for (const [id, window, output, vision] of expected) {
+        const seen =
+          vision === undefined
+            ? { openai: {}, anthropic: {} }
+            : {
+                openai: {
+                  supports_vision: vision,
+                  architecture: { input_modalities: ['text', 'image'] },
+                },
+                anthropic: { supports_vision: vision },
+              };
+        expect(entryOf(openai, id)).toEqual({
+          ...openAiHead(id),
+          ...openAiFloor(window, output),
+          ...seen.openai,
+        });
+        expect(entryOf(anthropic, id)).toEqual({
+          ...anthropicHead(id),
+          ...anthropicFloor(window, output),
+          ...seen.anthropic,
+        });
+        expect((await retrieve(one.key, id)).body).toEqual(entryOf(openai, id));
+        expect((await retrieve(one.key, id, true)).body).toEqual(entryOf(anthropic, id));
+      }
+      // One member nothing is known about withholds every figure.
+      expect(entryOf(openai, 'partly')).toEqual(openAiHead('partly'));
+      expect(entryOf(anthropic, 'partly')).toEqual(anthropicHead('partly'));
+    });
+
+    it('keeps the floors on the narrowed list, and a path pin changes none of them', async () => {
+      const port = app.get<PersistencePort>(PERSISTENCE_PORT);
+      const full = (await list(one.key)).body;
+      const get = (path: string) =>
+        request(server).get(path).set('Authorization', `Bearer ${one.key}`);
+      const short = (await get('/v1/models?scope=tiers')).body;
+      expect(short.data.length).toBeLessThan(full.data.length);
+      for (const e of short.data as { id: string }[]) expect(e).toEqual(entryOf(full, e.id));
+      // `auto` is not the pinned tier's figure: a path pin is client-chosen and not counted.
+      expect((await get('/tier/tiny/v1/models')).body).toEqual(full);
+      expect((await get('/tier/tiny/v1/models/auto')).body).toEqual(entryOf(full, 'auto'));
+      expect((await get('/tier/tiny/v1/models?scope=tiers')).body).toEqual(short);
+      try {
+        await port.agents.update(one.principal, one.agentId, { modelListing: 'tiers' });
+        expect((await get('/v1/models')).body).toEqual(short);
+        expect((await get('/tier/high/v1/models')).body).toEqual(short);
+      } finally {
+        await port.agents.update(one.principal, one.agentId, { modelListing: 'all' });
+      }
+    });
+
+    it("gives each tenant's same-keyed tier and auto only that tenant's floors", async () => {
+      const mine = (await list(one.key)).body;
+      const theirs = (await list(two.key)).body;
+      expect(entryOf(mine, 'heavy')).toMatchObject({
+        context_window: 1_000_000,
+        max_output_tokens: 32_000,
+      });
+      expect(entryOf(theirs, 'heavy')).toMatchObject({
+        context_window: 32_000,
+        max_output_tokens: 2000,
+      });
+      // B's default is its stub model: a listed window, no cap, and no rule of A's.
+      expect(entryOf(theirs, 'auto')).toEqual({
+        ...openAiHead('auto'),
+        context_window: 100,
+        capabilities_estimated: true,
+        context_length: 100,
+        max_input_tokens: 100,
+      });
+      expect(entryOf(mine, 'auto')).toMatchObject({ context_window: 64_000 });
+    });
+
+    // Display only: the advertised window gates nothing.
+    it('dispatches a prompt larger than the advertised floor exactly as a small one', async () => {
+      for (const model of ['default', 'auto']) {
+        const run = async (
+          content: string,
+        ): Promise<{ status: number; upstream: number; ctx: RecordingContext }> => {
+          const calls = stub.requests.length;
+          const rows = recorded.length;
+          const res = await chat(two.key, { model, messages: [{ role: 'user', content }] });
+          await new Promise((r) => setTimeout(r, 50));
+          return {
+            status: res.status,
+            upstream: stub.requests.length - calls,
+            ctx: recorded[rows]!.ctx,
+          };
+        };
+        const short = await run('hi');
+        const long = await run('x'.repeat(20_000));
+        expect([short.status, short.upstream]).toEqual([200, 1]);
+        expect([long.status, long.upstream]).toEqual([200, 1]);
+        expect(Object.keys(long.ctx).sort()).toEqual(Object.keys(short.ctx).sort());
+        for (const k of ['modelId', 'tierAssigned', 'decisionLayer', 'routingReason'] as const) {
+          expect(long.ctx[k]).toBe(short.ctx[k]);
+        }
+      }
+    });
+  });
+
   it('chooses the envelope from anthropic-version, never the credential header', async () => {
     // The guard accepts EITHER credential header for either SDK, so the protocol
     // choice must not ride on it — otherwise drop-in and protocol contradict.
@@ -1622,7 +1922,7 @@ describe('inference proxy e2e', () => {
     // Never stored for these fixtures → absent, not null.
     expect(entry).not.toHaveProperty('context_window');
 
-    // A virtual id describes nothing at all.
+    // `auto` is bare here: its default tier's one member states no limit at all.
     expect(data.find((m) => m.id === 'auto')).toEqual({
       id: 'auto',
       object: 'model',
@@ -1860,7 +2160,20 @@ describe('inference proxy e2e', () => {
               created_at: '1970-01-01T00:00:00.000Z',
             })
           : (id: string) => ({ id, object: 'model', created: 0, owned_by: 'polyrouter' });
-        const described = { context_window: 400_000, supports_tools: true, supports_vision: false };
+        // add-tier-limits-to-models-listing: each envelope's own names beside the flat fields.
+        const described = {
+          context_window: 400_000,
+          supports_tools: true,
+          supports_vision: false,
+          max_input_tokens: 400_000,
+          ...(anthropic
+            ? {}
+            : {
+                context_length: 400_000,
+                architecture: { input_modalities: ['text'] },
+                supported_parameters: ['tools', 'tool_choice'],
+              }),
+        };
         expect(entry(q('control-direct', 'gpt-5-described'))).toEqual({
           ...envelope(q('control-direct', 'gpt-5-described')),
           ...described,
@@ -1948,7 +2261,7 @@ describe('inference proxy e2e', () => {
         expect(a[k]).toEqual(o[k]); // same value, or absent in both
       }
     }
-    // A virtual id still describes nothing in either envelope.
+    // `auto` is bare in either envelope: nothing states its default member's limits.
     for (const body of [openaiBody, anthropicBody]) {
       const auto = body.find((m) => m.id === 'auto')!;
       expect(auto).not.toHaveProperty('supports_tools');
@@ -1956,7 +2269,7 @@ describe('inference proxy e2e', () => {
     }
   });
 
-  it('retrieves a virtual id with no descriptive metadata', async () => {
+  it('retrieves a virtual id whose members state nothing with no descriptive metadata', async () => {
     for (const id of ['auto', 'default', 'fast']) {
       const res = await retrieve(A.key, id);
       expect(res.status).toBe(200);

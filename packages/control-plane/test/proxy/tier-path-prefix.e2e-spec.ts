@@ -373,12 +373,14 @@ describe('tier path prefix e2e', () => {
       }
     });
 
-    it('an unpinned listing reads no routing rules', async () => {
+    // add-tier-limits-to-models-listing: every listing reads one routing snapshot for the
+    // tier and `auto` floors, and the pin check reuses its rules.
+    it('a listing reads the routing rules once, pinned or not', async () => {
       const list = jest.spyOn(h.port.routingRules, 'list');
       expect((await get('/v1/models')).status).toBe(200);
-      expect(list).not.toHaveBeenCalled();
-      expect((await get('/tier/heavy/v1/models')).status).toBe(200);
       expect(list).toHaveBeenCalledTimes(1);
+      expect((await get('/tier/heavy/v1/models')).status).toBe(200);
+      expect(list).toHaveBeenCalledTimes(2);
     });
   });
 });

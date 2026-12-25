@@ -8,7 +8,11 @@ import {
   renderAnthropicList,
   renderOpenAiEntry,
   renderOpenAiList,
+  tierFloor,
+  type CatalogEntry,
   type CatalogModel,
+  type ChainFloor,
+  type ModelLimits,
 } from './models-catalog';
 import {
   toEffectiveCapabilities,
@@ -162,9 +166,9 @@ describe('buildCatalog', () => {
     expect(byId(entries, 'openai:gpt-4o')?.displayName).toBe('openai:gpt-4o');
   });
 
-  // --- task 1.4: virtual ids describe nothing ---
+  // --- add-tier-limits-to-models-listing: virtual ids carry a floor, never a price ---
 
-  it('gives auto and tier keys no descriptive metadata at all', () => {
+  it('leaves auto and tier keys bare when no floor is established, and never prices them', () => {
     for (const [id, virtual] of [
       ['auto', 'auto'],
       ['default', 'tier'],
@@ -174,13 +178,274 @@ describe('buildCatalog', () => {
     }
   });
 
-  it('does not change a tier entry when its membership changes', () => {
-    const before = byId(buildCatalog([model()], ['default']), 'default');
-    const after = byId(
-      buildCatalog([model(), model({ providerId: 'azure', externalModelId: 'o3' })], ['default']),
-      'default',
+  it('puts the floor on auto and the tier entry, and nothing else', () => {
+    const floor = tierFloor(
+      ['a', 'b'],
+      new Map([
+        ['a', limits({ contextWindow: 200_000, maxOutputTokens: 16_384 })],
+        ['b', limits({ contextWindow: 128_000, maxOutputTokens: 8192 })],
+      ]),
     );
-    expect(after).toEqual(before);
+    const entries = buildCatalog([model()], ['default'], {
+      auto: floor,
+      tiers: new Map([['default', floor]]),
+    });
+    for (const [id, virtual] of [
+      ['auto', 'auto'],
+      ['default', 'tier'],
+    ] as const) {
+      expect(byId(entries, id)).toEqual({ id, displayName: id, virtual, ...floor });
+      expect(byId(entries, id)).toHaveProperty('contextWindow', 128_000);
+      expect(byId(entries, id)).not.toHaveProperty('price');
+    }
+  });
+});
+
+const limits = (over: Partial<ModelLimits> = {}): ModelLimits => ({ estimated: false, ...over });
+const floorOf = (...members: (Partial<ModelLimits> | null)[]): ChainFloor =>
+  tierFloor(
+    members.map((_, i) => `m${String(i)}`),
+    new Map(members.flatMap((m, i) => (m === null ? [] : [[`m${String(i)}`, limits(m)]]))),
+  );
+
+describe('tierFloor', () => {
+  const three = [
+    { contextWindow: 200_000, maxOutputTokens: 16_384, supportsTools: true, supportsVision: true },
+    { contextWindow: 128_000, maxOutputTokens: 8192, supportsTools: true, supportsVision: false },
+    {
+      contextWindow: 1_000_000,
+      maxOutputTokens: 32_768,
+      supportsTools: true,
+      supportsVision: true,
+    },
+  ];
+
+  it('takes the minimum, keeps unanimous flags and omits mixed or unstated ones', () => {
+    expect(floorOf(...three)).toEqual({
+      contextWindow: 128_000,
+      maxOutputTokens: 8192,
+      supportsTools: true,
+    });
+  });
+
+  it('renders false only when every member denies', () => {
+    expect(floorOf({ supportsVision: false }, { supportsVision: false })).toEqual({
+      supportsVision: false,
+    });
+    expect(floorOf({ supportsVision: false }, {})).toEqual({});
+  });
+
+  it('ignores order and repeats, and drops to a smaller added member', () => {
+    const map = new Map(three.map((m, i) => [`m${String(i)}`, limits(m)]));
+    expect(tierFloor(['m2', 'm0', 'm1', 'm0'], map)).toEqual(tierFloor(['m0', 'm1', 'm2'], map));
+    expect(floorOf(...three, { contextWindow: 4000 }).contextWindow).toBe(4000);
+  });
+
+  it('withholds only the field a member does not state', () => {
+    expect(floorOf({ maxOutputTokens: 100 }, { contextWindow: 10, maxOutputTokens: 200 })).toEqual({
+      maxOutputTokens: 100,
+    });
+    // A member nothing is known about withholds everything.
+    expect(floorOf(three[0]!, null)).toEqual({});
+  });
+
+  it('describes a single member, and nothing for an empty chain', () => {
+    expect(floorOf({ contextWindow: 8000, supportsTools: false })).toEqual({
+      contextWindow: 8000,
+      supportsTools: false,
+    });
+    expect(floorOf()).toEqual({});
+  });
+
+  it('marks an estimated member only beside a ladder-derived field', () => {
+    expect(floorOf({ contextWindow: 10 }, { contextWindow: 20, estimated: true })).toHaveProperty(
+      'capabilitiesEstimated',
+      true,
+    );
+    expect(floorOf({ contextWindow: 10 }, { contextWindow: 20 })).not.toHaveProperty(
+      'capabilitiesEstimated',
+    );
+    // The output cap is exact-key only; a marker beside it alone would say nothing.
+    expect(
+      floorOf({ maxOutputTokens: 5 }, { maxOutputTokens: 6, contextWindow: 1, estimated: true }),
+    ).toEqual({ maxOutputTokens: 5 });
+    // An estimated member beside an unknown one: every ladder field is withheld.
+    expect(
+      floorOf(
+        { contextWindow: 10, supportsTools: true, maxOutputTokens: 5, estimated: true },
+        { maxOutputTokens: 6 },
+      ),
+    ).toEqual({ maxOutputTokens: 5 });
+  });
+});
+
+describe('limit fields on the wire', () => {
+  const OPENAI_ONLY = [
+    'context_length',
+    'top_provider',
+    'max_output_tokens',
+    'architecture',
+    'supported_parameters',
+  ];
+  const entryWith = (caps: Partial<ModelLimits>): CatalogEntry => {
+    const { maxOutputTokens, ...capabilities } = limits(caps);
+    return byId(
+      buildCatalog(
+        [model({ capabilities, ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) })],
+        [],
+      ),
+      'gpt-4o',
+    )!;
+  };
+  const full = {
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsTools: true,
+    supportsVision: true,
+  };
+
+  it('renders every OpenAI-envelope field for a fully known model', () => {
+    expect(renderOpenAiEntry(entryWith(full))).toMatchObject({
+      context_window: 128_000,
+      context_length: 128_000,
+      max_input_tokens: 128_000,
+      top_provider: { max_completion_tokens: 16_384 },
+      max_output_tokens: 16_384,
+      architecture: { input_modalities: ['text', 'image'] },
+      supported_parameters: ['tools', 'tool_choice'],
+    });
+  });
+
+  it('renders only Anthropic names on the Anthropic envelope', () => {
+    const body = renderAnthropicEntry(entryWith({ ...full, supportsReasoning: true }));
+    expect(body).toMatchObject({ max_input_tokens: 128_000, max_tokens: 16_384 });
+    for (const key of OPENAI_ONLY) expect(body).not.toHaveProperty(key);
+  });
+
+  it('adds no key and no null when nothing is stated', () => {
+    const e = entryWith({});
+    expect(Object.keys(renderOpenAiEntry(e))).toEqual([
+      'id',
+      'object',
+      'created',
+      'owned_by',
+      'pricing',
+    ]);
+    expect(Object.keys(renderAnthropicEntry(e))).toEqual([
+      'type',
+      'id',
+      'display_name',
+      'created_at',
+      'pricing',
+    ]);
+  });
+
+  it.each([
+    [{ supportsVision: true }, ['text', 'image']],
+    [{ supportsVision: false }, ['text']],
+  ])('derives input modalities from the vision fact %p', (caps, modalities) => {
+    expect(renderOpenAiEntry(entryWith(caps))['architecture']).toEqual({
+      input_modalities: modalities,
+    });
+  });
+
+  it('has no architecture key when vision is unstated', () => {
+    expect(renderOpenAiEntry(entryWith({ supportsTools: true }))).not.toHaveProperty(
+      'architecture',
+    );
+  });
+
+  const ALL = ['tools', 'tool_choice', 'reasoning', 'include_reasoning'];
+  it.each([
+    [{ supportsTools: true }, ['tools', 'tool_choice']],
+    [{ supportsReasoning: true }, ['reasoning', 'include_reasoning']],
+    [{ supportsTools: true, supportsReasoning: true }, ALL],
+    [{ supportsTools: false, supportsReasoning: false }, undefined],
+    [{}, undefined],
+    [{ supportsReasoning: true, estimated: true }, ['reasoning', 'include_reasoning']],
+  ])('lists parameters from the facts %p', (caps, tokens) => {
+    const body = renderOpenAiEntry(entryWith(caps));
+    expect(body['supported_parameters']).toEqual(tokens);
+    if (tokens === undefined) expect(body).not.toHaveProperty('supported_parameters');
+    expect(body['capabilities_estimated']).toBe('estimated' in caps ? true : undefined);
+  });
+
+  it("lists a tier's tokens only when every member states the flag true", () => {
+    const tierBody = (...members: Partial<ModelLimits>[]): Record<string, unknown> =>
+      renderOpenAiEntry({ id: 't', displayName: 't', virtual: 'tier', ...floorOf(...members) });
+    const on = { supportsTools: true, supportsReasoning: true, supportsVision: true };
+    expect(tierBody(on, on)).toMatchObject({
+      supported_parameters: ALL,
+      architecture: { input_modalities: ['text', 'image'] },
+    });
+    for (const other of [
+      { supportsTools: true },
+      { supportsTools: true, supportsReasoning: false },
+    ]) {
+      expect(tierBody(on, other)['supported_parameters']).toEqual(['tools', 'tool_choice']);
+    }
+    expect(tierBody(on, { supportsReasoning: true })['supported_parameters']).toEqual([
+      'reasoning',
+      'include_reasoning',
+    ]);
+    const off = { supportsReasoning: false };
+    expect(tierBody(off, off)).not.toHaveProperty('supported_parameters');
+  });
+
+  // A client takes the FIRST window key it finds in object order, so every spelling must
+  // carry one value and they must be withheld together.
+  it('carries one window and one output value under every spelling', () => {
+    const floor = floorOf(
+      { contextWindow: 200_000, maxOutputTokens: 16_384 },
+      { contextWindow: 128_000, maxOutputTokens: 8192 },
+    );
+    const entries = [
+      entryWith({ contextWindow: 128_000, maxOutputTokens: 8192 }),
+      ...buildCatalog([], ['default'], { auto: floor, tiers: new Map([['default', floor]]) }),
+    ];
+    const windowKeys = ['context_window', 'context_length', 'max_input_tokens'];
+    for (const e of entries) {
+      const body = renderOpenAiEntry(e);
+      expect(
+        Object.entries(body)
+          .filter(([k]) => windowKeys.includes(k))
+          .map(([, v]) => v),
+      ).toEqual([128_000, 128_000, 128_000]);
+      expect(body['top_provider']).toEqual({ max_completion_tokens: 8192 });
+      expect(body['max_output_tokens']).toBe(8192);
+    }
+    const unknown = renderOpenAiEntry(entryWith({ maxOutputTokens: 8192 }));
+    for (const key of windowKeys) expect(unknown).not.toHaveProperty(key);
+  });
+
+  // The enriched listing must stay well inside a client's 1 MiB read cap.
+  it('keeps a fully known 528-model listing under 700,000 bytes', () => {
+    const known = {
+      contextWindow: 1_000_000,
+      supportsTools: true,
+      supportsVision: true,
+      supportsReasoning: true,
+    };
+    const tierKeys = ['default', 'heavy', 'code', 'cheap', 'fast'];
+    const floor: ChainFloor = { ...known, maxOutputTokens: 128_000, capabilitiesEstimated: true };
+    const entries = buildCatalog(
+      Array.from({ length: 528 }, (_, i) => {
+        const externalModelId = `vendor-name/model-name-instruct-${String(i).padStart(4, '0')}`;
+        return model({
+          providerId: '00000000-0000-4000-8000-000000000000',
+          externalModelId,
+          displayName: externalModelId,
+          capabilities: { ...known, estimated: true },
+          maxOutputTokens: 128_000,
+        });
+      }),
+      tierKeys,
+      { auto: floor, tiers: new Map(tierKeys.map((k) => [k, floor])) },
+    );
+    expect(entries).toHaveLength(1062);
+    const bytes = Buffer.byteLength(JSON.stringify(renderOpenAiList(entries)));
+    process.stdout.write(`enriched listing: ${String(bytes)} bytes\n`);
+    expect(bytes).toBeLessThan(700_000);
   });
 });
 
@@ -242,7 +507,7 @@ describe('catalog envelopes', () => {
     expect(body.last_id).toBeNull();
   });
 
-  it('renders metadata in snake_case per-1M fields, and omits it for virtual ids', () => {
+  it('renders metadata in snake_case per-1M fields, and omits it for a bare virtual id', () => {
     const real = renderOpenAiEntry(byId(entries, 'gpt-4o')!);
     expect(real).toMatchObject({
       context_window: 128_000,
@@ -606,19 +871,20 @@ describe('narrowCatalog', () => {
   });
 });
 
-// add-model-listing-scope: captured from the builder before the narrowing marker existed.
+// add-model-listing-scope: captured from the builder before the narrowing marker existed;
+// add-tier-limits-to-models-listing appended only its own additive fields.
 describe('byte-identity of an unnarrowed catalog', () => {
   const entries = (): ReturnType<typeof buildCatalog> => buildCatalog([model()], ['default']);
 
   it('renders the OpenAI list as before', () => {
     expect(JSON.stringify(renderOpenAiList(entries()))).toBe(
-      '{"object":"list","data":[{"id":"auto","object":"model","created":0,"owned_by":"polyrouter"},{"id":"default","object":"model","created":0,"owned_by":"polyrouter"},{"id":"openai:gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}},{"id":"gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}}]}',
+      '{"object":"list","data":[{"id":"auto","object":"model","created":0,"owned_by":"polyrouter"},{"id":"default","object":"model","created":0,"owned_by":"polyrouter"},{"id":"openai:gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false},"context_length":128000,"max_input_tokens":128000,"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","tool_choice"]},{"id":"gpt-4o","object":"model","created":0,"owned_by":"polyrouter","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false},"context_length":128000,"max_input_tokens":128000,"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","tool_choice"]}]}',
     );
   });
 
   it('renders the Anthropic list as before', () => {
     expect(JSON.stringify(renderAnthropicList(entries()))).toBe(
-      '{"data":[{"type":"model","id":"auto","display_name":"auto","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"default","display_name":"default","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"openai:gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}},{"type":"model","id":"gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false}}],"has_more":false,"first_id":"auto","last_id":"gpt-4o"}',
+      '{"data":[{"type":"model","id":"auto","display_name":"auto","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"default","display_name":"default","created_at":"1970-01-01T00:00:00.000Z"},{"type":"model","id":"openai:gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false},"max_input_tokens":128000},{"type":"model","id":"gpt-4o","display_name":"GPT-4o","created_at":"1970-01-01T00:00:00.000Z","context_window":128000,"supports_tools":true,"supports_vision":true,"supports_reasoning":false,"pricing":{"input_per_1m":2.5,"output_per_1m":10,"is_free":false,"source":"bundled","estimated":false},"max_input_tokens":128000}],"has_more":false,"first_id":"auto","last_id":"gpt-4o"}',
     );
   });
 });

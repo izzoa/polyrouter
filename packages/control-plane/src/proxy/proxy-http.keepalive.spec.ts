@@ -13,7 +13,7 @@ import { handleInference, type ProxyHttpDeps } from './proxy-http';
 import type { ProxyService } from './proxy.service';
 import type { StreamDrainRegistry } from './stream-drain.registry';
 import type { StreamKeepaliveConfig } from './proxy.config';
-import type { ClientProtocol } from './proxy-errors';
+import { ProxyError, type ClientProtocol } from './proxy-errors';
 
 const COMMENT = ': keep-alive\n\n';
 const PING = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -349,6 +349,43 @@ describe('before commit: the delayed early response commit', () => {
       expect(h.res.writes.at(-1)).toBe(errs[0]); // no keepalive after the error frame
       expect(jest.getTimerCount()).toBe(0);
       expect(h.active.size).toBe(0);
+    },
+  );
+
+  // add-retry-after-on-throttle: the header rides only the HTTP error, never the frame.
+  const throttled = (headers: Record<string, string>): ProxyError =>
+    new ProxyError(429, 'upstream rate limited', 'rate_limit_error', 'rate_limited', headers);
+
+  it.each(['openai', 'anthropic', 'openai_responses'] as const)(
+    'after the early commit a %s throttle answer is the same frame, with no header',
+    async (protocol) => {
+      const frameFor = async (headers: Record<string, string>): Promise<FakeRes> => {
+        const h = harness({ protocol });
+        await jest.advanceTimersByTimeAsync(3_500);
+        h.first.reject(throttled(headers));
+        expect(await h.run).toEqual({ ok: true });
+        return h.res;
+      };
+      const bare = await frameFor({});
+      const hinted = await frameFor({ 'retry-after': '5' });
+      expect(hinted.content()).toHaveLength(1);
+      expect(hinted.content()).toEqual(bare.content());
+      expect(Object.keys(hinted.headers)).toEqual(Object.keys(bare.headers));
+      expect(hinted.headers['retry-after']).toBeUndefined();
+    },
+  );
+
+  it.each([3_000, 0])(
+    'before the early commit (delay %s ms) the throttle answer reaches the HTTP filter with its header',
+    async (earlyCommitMs) => {
+      const h = harness({ keepalive: { heartbeatMs: 1_000, earlyCommitMs } });
+      if (earlyCommitMs === 0) await jest.advanceTimersByTimeAsync(10_000);
+      h.first.reject(throttled({ 'retry-after': '5' }));
+      expect(await h.run).toMatchObject({
+        ok: false,
+        error: { headers: { 'retry-after': '5' } },
+      });
+      expect(h.res.headersSent).toBe(false);
     },
   );
 

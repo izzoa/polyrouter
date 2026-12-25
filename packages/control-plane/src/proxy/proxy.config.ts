@@ -60,6 +60,10 @@ export const proxyConfigSchema = z.object({
   // 60 s, and Claude Code gives up at once on a larger value. At least 1, because 0 would
   // invite an immediate retry into the process that is dying.
   PROXY_DRAIN_RETRY_AFTER_S: z.coerce.number().int().min(1).max(60).default(60),
+  // add-retry-after-on-throttle: the `Retry-After` (whole seconds) a member that answered a
+  // transient failure contributes when polyrouter holds no remaining time for it. 0 turns
+  // every throttle `Retry-After` off, the breaker- and pause-derived ones included.
+  PROXY_THROTTLE_RETRY_AFTER_S: z.coerce.number().int().min(0).max(60).default(5),
   // add-breaker-threshold-setting: consecutive tripping failures that open a closed breaker.
   // Unset by default; a threshold saved on the Settings page wins over it.
   PROXY_BREAKER_THRESHOLD: z.coerce.number().int().min(1).max(100).optional(),
@@ -75,6 +79,7 @@ export type ProxyRawConfig = {
   PROXY_STREAM_HEARTBEAT_MS: number;
   PROXY_STREAM_EARLY_COMMIT_MS: number;
   PROXY_DRAIN_RETRY_AFTER_S: number;
+  PROXY_THROTTLE_RETRY_AFTER_S: number;
   PROXY_BREAKER_THRESHOLD?: number | undefined;
 };
 
@@ -128,6 +133,9 @@ export interface ProxyRuntime {
   /** Whole seconds the draining refusal's `Retry-After` carries (1-60,
    * prepare-bridge-seams). */
   readonly drainRetryAfterS: number;
+  /** The default throttle `Retry-After` in whole seconds (0-60, 0 = no throttle header,
+   * add-retry-after-on-throttle). */
+  readonly throttleRetryAfterS: number;
   /** `/v1` stream keepalive + early response commit (add-stream-keepalive). */
   readonly streamKeepalive: StreamKeepaliveConfig;
 }
@@ -162,6 +170,7 @@ export function loadProxyRuntime(): ProxyRuntime {
     ...bounds,
     streamDrainDeadlineMs: 15_000,
     drainRetryAfterS: raw.PROXY_DRAIN_RETRY_AFTER_S,
+    throttleRetryAfterS: raw.PROXY_THROTTLE_RETRY_AFTER_S,
     streamKeepalive: resolveStreamKeepalive(raw),
   };
 }

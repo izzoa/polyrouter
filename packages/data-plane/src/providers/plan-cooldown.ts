@@ -37,6 +37,13 @@ export interface PlanCooldown {
   readonly source: PlanCooldownSource;
 }
 
+/** A pause's remaining milliseconds against the READER's clock, or undefined once it has
+ * ended (add-retry-after-on-throttle). Advisory: it changes no record. */
+export function planCooldownRemainingMs(pause: PlanCooldown, now: number): number | undefined {
+  const left = pause.until - now;
+  return left > 0 ? left : undefined;
+}
+
 export interface PlanCooldownConfig {
   /** A past or zero reset must not become a hot loop: the end is at least this far ahead. */
   readonly minMs: number;

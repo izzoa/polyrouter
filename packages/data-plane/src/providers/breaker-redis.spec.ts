@@ -75,6 +75,47 @@ suite('RedisBreakerStore against real Redis', () => {
     }
   });
 
+  it('parity (reported time): open and half-open skips report the remainder and change no field', async () => {
+    const long: BreakerConfig = { ...cfg, cooldownMs: 30_000, probeLeaseMs: 10_000 };
+    const serverNow = async (): Promise<number> => {
+      const [s, us] = await redis.time();
+      return Number(s) * 1000 + Math.floor(Number(us) / 1000);
+    };
+    const red = new RedisBreakerStore(redis, prefix);
+    const mem = new InMemoryBreakerStore();
+    const pid = 'retry-after';
+    const key = `${prefix}${pid}`;
+    // InMemory on the injected clock: opened at 0, asked 12 s later.
+    for (let i = 0; i < long.threshold; i += 1) {
+      const a = await mem.decide(pid, 0, long);
+      await mem.complete(pid, a.generation, 'trip', 0, long);
+    }
+    expect((await mem.decide(pid, 12_000, long)).retryAfterMs).toBe(18_000);
+
+    // Redis on the server clock: the same ages, set on the record itself.
+    await redis.hset(key, {
+      state: 'open',
+      failures: 0,
+      openedAt: (await serverNow()) - 12_000,
+      generation: 7,
+      probeExpiresAt: 0,
+    });
+    const before = await redis.hgetall(key);
+    const open = await red.decide(pid, 0, long);
+    expect(open.decision).toBe('skip');
+    expect(open.retryAfterMs).toBeGreaterThan(17_000);
+    expect(open.retryAfterMs).toBeLessThanOrEqual(18_000);
+    expect(await redis.hgetall(key)).toEqual(before);
+
+    await redis.hset(key, { state: 'half_open', probeExpiresAt: (await serverNow()) + 7_000 });
+    const probing = await red.decide(pid, 0, long);
+    expect(probing.decision).toBe('skip');
+    expect(probing.retryAfterMs).toBeGreaterThan(6_000);
+    expect(probing.retryAfterMs).toBeLessThanOrEqual(7_000);
+
+    expect((await red.decide('retry-after-closed', 0, long)).retryAfterMs).toBeUndefined();
+  });
+
   it('parity (generation guard): a stale-generation completion is ignored, matching InMemory', async () => {
     for (const store of [
       new InMemoryBreakerStore(),

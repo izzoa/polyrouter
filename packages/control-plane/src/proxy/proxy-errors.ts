@@ -8,6 +8,7 @@ import type { Response } from 'express';
 import {
   ProviderCircuitOpenError,
   ProviderError,
+  THROTTLE_KINDS,
   assertNever,
   formatSseData,
   formatSseEvent,
@@ -493,6 +494,30 @@ const bridgeOf = (
 ): ProxyError => {
   const m = BRIDGE_MAP[kind];
   return new ProxyError(m.status, m.message, m.type, m.code, headers ?? m.headers);
+};
+
+/**
+ * The error a synchronous chain walk that served nothing ends on
+ * (add-retry-after-on-throttle): the provider mapping, plus `Retry-After` when the answer is a
+ * throttle kind and the walk reported when a member could answer. The value is polyrouter's
+ * own (breaker, plan pause or the configured default), never upstream text; no
+ * `x-should-retry`. `throttleDefaultS` is `PROXY_THROTTLE_RETRY_AFTER_S`: 0 turns the header
+ * off. `earlierMs` is the delay of a leg walked before this one (a cascade's failed cheap
+ * leg): the header takes the smaller, the kind still comes from `result`.
+ */
+export const walkError = (
+  result: { readonly error: ProviderError; readonly retryAfterMs?: number },
+  throttleDefaultS: number,
+  earlierMs?: number,
+): ProxyError => {
+  const m = PROVIDER_MAP[result.error.kind];
+  const delayMs = Math.min(result.retryAfterMs ?? Infinity, earlierMs ?? Infinity);
+  if (throttleDefaultS === 0 || delayMs === Infinity || !THROTTLE_KINDS.has(result.error.kind)) {
+    return of(m);
+  }
+  return new ProxyError(m.status, m.message, m.type, m.code, {
+    'retry-after': retryAfterValue(delayMs / 1000),
+  });
 };
 
 /** A bridged request's hold ended before its job finished: retry after the delay. */

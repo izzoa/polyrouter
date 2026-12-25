@@ -566,8 +566,8 @@ describe('plan cooldown e2e (classify-plan-quota-errors)', () => {
       message: 'upstream plan usage limit reached',
       code: 'plan_quota_exhausted',
     });
-    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
-    expect(openai.headers['retry-after']).toBeUndefined();
+    // add-retry-after-on-throttle: the pause's remainder (15 min here), clamped to 60.
+    expect(openai.headers['retry-after']).toBe('60');
     expect(openai.headers['x-should-retry']).toBeUndefined();
     expect(zaiBuilds()).toBe(0);
     expect(dispatched).toEqual([]);
@@ -602,9 +602,33 @@ describe('plan cooldown e2e (classify-plan-quota-errors)', () => {
       type: 'error',
       error: { type: 'rate_limit_error', message: 'upstream plan usage limit reached' },
     });
-    // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
-    expect(anthropic.headers['retry-after']).toBeUndefined();
+    // add-retry-after-on-throttle: the pause's remainder (15 min here), clamped to 60.
+    expect(anthropic.headers['retry-after']).toBe('60');
     expect(anthropic.headers['x-should-retry']).toBeUndefined();
+  });
+
+  it('a chain [paused, open circuit] reports the smaller figure (add-retry-after-on-throttle)', async () => {
+    await chat({ model: 'zai-only', ...msg }); // pauses the plan member for 15 minutes
+    expect(await realStore().check(zaiId)).not.toBeNull();
+    // The pay member's breaker opened 18 s ago under the 30 s cooldown: 12 s left.
+    await redis.hset(`cb:${payId}`, {
+      state: 'open',
+      failures: 0,
+      openedAt: (await redisNow()) - 18_000,
+      generation: 1,
+      probeExpiresAt: 0,
+    });
+    try {
+      dispatched.length = 0;
+      const res = await chat({ model: 'zai-first', ...msg });
+      expect(res.status).toBe(503);
+      expect(res.body.error.message).toBe('upstream unavailable');
+      expect(['11', '12']).toContain(res.headers['retry-after']);
+      expect(dispatched).toEqual([]);
+      expect((await lastLog()).routing_reason).toContain('paused@glm-5');
+    } finally {
+      await redis.del(`cb:${payId}`);
+    }
   });
 
   it('a cascade whose cheap leg is all paused escalates to the strong leg', async () => {

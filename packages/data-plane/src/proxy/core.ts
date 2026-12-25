@@ -25,6 +25,7 @@ import {
   ProviderCircuitOpenError,
   ProviderError,
   classifyStreamError,
+  planCooldownRemainingMs,
   shouldFallback,
   withBreaker,
   withBreakerStream,
@@ -33,6 +34,7 @@ import {
   type BreakerSettleListener,
   type BreakerStateListener,
   type CircuitBreaker,
+  type PlanCooldown,
   type PlanUsageObservation,
   type ProviderAdapter,
   type ProviderErrorKind,
@@ -69,6 +71,8 @@ export interface ProxyStreamOptions {
   /** True when the CLIENT went away — a caller-abort teardown is breaker-neutral
    * even in converted provider-error shape; system timeouts keep tripping. */
   readonly isCallerAbort?: () => boolean;
+  /** See `runBufferedChain`'s `throttleRetryMs`. */
+  readonly throttleRetryMs?: number;
 }
 
 /** Captured usage for #11, resolved exactly once when the stream finishes. */
@@ -657,6 +661,38 @@ export interface AttemptFailure {
    * the cascade cheap leg's walk carries a deadline of its own. The error stays the
    * mapped `unavailable`; this records why the member stopped. */
   readonly stop?: 'deadline';
+  /** How long until this member could answer (add-retry-after-on-throttle): an open
+   * breaker's or a plan pause's remainder. Set only for a kind waiting can clear; never
+   * from upstream text or an upstream header. */
+  readonly retryAfterMs?: number;
+}
+
+/** The provider kinds that waiting can clear (add-retry-after-on-throttle): only these
+ * contribute a delay to a walk, and only an answer of one carries `Retry-After`. */
+export const THROTTLE_KINDS: ReadonlySet<ProviderErrorKind> = new Set<ProviderErrorKind>([
+  'rate_limit',
+  'quota_exhausted',
+  'risk_control',
+  'unavailable',
+]);
+
+/** The earliest moment any failed member could answer: the minimum over the throttle-kind
+ * failures of each one's own remainder, else — for a dispatched transient `rate_limit` or
+ * `unavailable` — the walk's default. Absent when none contributes. */
+function walkRetryAfter(
+  failures: readonly AttemptFailure[],
+  throttleRetryMs: number | undefined,
+): { retryAfterMs?: number } {
+  let min: number | undefined;
+  for (const f of failures) {
+    const kind = f.error.kind;
+    if (!THROTTLE_KINDS.has(kind)) continue;
+    const transient = kind === 'rate_limit' || kind === 'unavailable';
+    const own =
+      f.retryAfterMs ?? (transient && f.dispatched !== false ? throttleRetryMs : undefined);
+    if (own !== undefined && (min === undefined || own < min)) min = own;
+  }
+  return min === undefined ? {} : { retryAfterMs: min };
 }
 
 /** The billing evidence of ONE chain error result: every pushed failure's class,
@@ -679,12 +715,36 @@ function attemptRequest(request: NormalizedRequest, attempt: ChainAttempt): Norm
   return { ...base, params: { ...base.params, maxOutputTokens: attempt.maxOutputTokens } };
 }
 
+/** A failure's own delay, kept only for a kind waiting can clear. */
+function retryHint(kind: ProviderErrorKind, ms: number | undefined): { retryAfterMs?: number } {
+  return ms !== undefined && THROTTLE_KINDS.has(kind) ? { retryAfterMs: ms } : {};
+}
+
+/** The delay one caught failure reports: the breaker's remainder for a circuit skip, else
+ * the pause the walk just recorded. */
+function failureDelay(
+  rawErr: unknown,
+  mapped: ProviderError,
+  recorded: PlanCooldown | null,
+  now: number,
+): { retryAfterMs?: number } {
+  const ms =
+    rawErr instanceof ProviderCircuitOpenError
+      ? rawErr.retryAfterMs
+      : recorded !== null
+        ? planCooldownRemainingMs(recorded, now)
+        : undefined;
+  return retryHint(mapped.kind, ms);
+}
+
 /** The failure a plan-cooldown skip pushes (design D8): never thrown, never
  * admitted by the breaker, no status/message/markers (so `recordPlanCooldown`
  * can never mistake it for an upstream answer), billed `not_sent`. */
-function planPauseFailure(index: number, kind: ProviderErrorKind): AttemptFailure {
+function planPauseFailure(index: number, pause: PlanCooldown, now: number): AttemptFailure {
+  const { kind } = pause;
   return {
     index,
+    ...retryHint(kind, planCooldownRemainingMs(pause, now)),
     error: new ProviderError(kind, 'provider paused by a plan cooldown'),
     dispatched: false,
     billing: 'not_sent',
@@ -744,6 +804,9 @@ export type BufferedChainResult =
       readonly terminalBilling?: AttemptBilling;
       /** How the walk ended (record-route-legs design D3). */
       readonly ended: WalkEnd;
+      /** When a retry could succeed (add-retry-after-on-throttle): the minimum of the
+       * failures' delays; absent when none has one. */
+      readonly retryAfterMs?: number;
       /** The member being attempted when the walk ended `stopped`, `deadline` or
        * `cancelled`; absent when it ended between members, and on `exhausted`. */
       readonly stopped?: WalkStopper;
@@ -760,6 +823,8 @@ export type StreamChainResult =
       readonly terminalBilling?: AttemptBilling;
       /** See `BufferedChainResult.ended`. */
       readonly ended: WalkEnd;
+      /** See `BufferedChainResult.retryAfterMs`. */
+      readonly retryAfterMs?: number;
       /** See `BufferedChainResult.stopped`. */
       readonly stopped?: WalkStopper;
     }
@@ -878,6 +943,9 @@ export async function runBufferedChain(
     onOpen?: BreakerOpenListener;
     onBreakerState?: BreakerStateListener;
     isCallerAbort?: () => boolean;
+    /** The delay a transient failure with no remainder of its own contributes
+     * (add-retry-after-on-throttle). Absent = it contributes nothing. */
+    throttleRetryMs?: number;
   },
   signal: AbortSignal,
 ): Promise<BufferedChainResult> {
@@ -899,6 +967,7 @@ export async function runBufferedChain(
         // for this stop (zero-cost-unbilled-errors), and no member to name.
         terminalBilling: 'not_sent',
         ended: loopStartEnd(caller),
+        ...walkRetryAfter(failures, ctx.throttleRetryMs),
       };
     }
     const attempt = attempts[i]!;
@@ -909,7 +978,7 @@ export async function runBufferedChain(
     if (attempt.planCooldown) {
       const pause = await breaker.planCooldownFor(attempt.providerId);
       if (pause) {
-        const skipped = planPauseFailure(i, pause.kind);
+        const skipped = planPauseFailure(i, pause, breaker.nowMs());
         failures.push(skipped);
         lastError = skipped.error;
         continue;
@@ -969,7 +1038,9 @@ export async function runBufferedChain(
       // (zero-cost-unbilled-errors): a non-retryable stop never enters `failures`, so
       // it rides the result as `terminalBilling`.
       const billing = attemptBilling(err, mapped);
-      if (attempt.planCooldown) await breaker.recordPlanCooldown(attempt.providerId, mapped);
+      const recorded = attempt.planCooldown
+        ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
+        : null;
       const eligible = fallbackEligible(err);
       // record-route-legs (design D3): a member the walk's deadline or the client's
       // cancel cut off in flight — before response headers (a cancellation) or after
@@ -980,13 +1051,21 @@ export async function runBufferedChain(
         // keep-cheap-leg-attempt-trail (design D3/D8): the walk's OWN deadline cut it.
         // It enters the trail as the attempt it was, so its billing class rides the
         // entry and the result carries no `terminalBilling`.
-        failures.push({ index: i, error: mapped, dispatched: true, billing, stop: 'deadline' });
+        failures.push({
+          index: i,
+          error: mapped,
+          dispatched: true,
+          billing,
+          stop: 'deadline',
+          ...failureDelay(err, mapped, recorded, breaker.nowMs()),
+        });
         return {
           ok: false,
           error: mapped,
           failures,
           callerAborted: false,
           ended: 'deadline',
+          ...walkRetryAfter(failures, ctx.throttleRetryMs),
           stopped: { index: i, sent: true },
         };
       }
@@ -1000,6 +1079,7 @@ export async function runBufferedChain(
           callerAborted: true,
           terminalBilling: billing,
           ended: 'cancelled',
+          ...walkRetryAfter(failures, ctx.throttleRetryMs),
           stopped: { index: i, sent: true },
         };
       }
@@ -1016,6 +1096,7 @@ export async function runBufferedChain(
           failures,
           callerAborted: caller === true,
           terminalBilling: billing,
+          ...walkRetryAfter(failures, ctx.throttleRetryMs),
           ended: nonRetryableEnd(err, snap, caller),
           stopped: { index: i, sent: snap.sent },
         };
@@ -1028,6 +1109,7 @@ export async function runBufferedChain(
         error: mapped,
         dispatched: !(err instanceof ProviderCircuitOpenError),
         billing,
+        ...failureDelay(err, mapped, recorded, breaker.nowMs()),
       });
       lastError = mapped;
     }
@@ -1041,6 +1123,7 @@ export async function runBufferedChain(
     // attempt in `failures` already.
     ...(attempts.length === 0 ? { terminalBilling: 'not_sent' as const } : {}),
     ended: 'exhausted',
+    ...walkRetryAfter(failures, ctx.throttleRetryMs),
   };
 }
 
@@ -1070,6 +1153,7 @@ export async function openStreamChain(
         // Before the next member was dispatched (zero-cost-unbilled-errors).
         terminalBilling: 'not_sent',
         ended: loopStartEnd(caller),
+        ...walkRetryAfter(failures, opts.throttleRetryMs),
       };
     }
     const attempt = attempts[i]!;
@@ -1078,7 +1162,7 @@ export async function openStreamChain(
     if (attempt.planCooldown) {
       const pause = await breaker.planCooldownFor(attempt.providerId);
       if (pause) {
-        const skipped = planPauseFailure(i, pause.kind);
+        const skipped = planPauseFailure(i, pause, breaker.nowMs());
         failures.push(skipped);
         lastError = skipped.error;
         continue;
@@ -1144,20 +1228,30 @@ export async function openStreamChain(
     // Billing evidence from the RAW error, before it is flattened (zero-cost-
     // unbilled-errors) — see the buffered walker.
     const billing = attemptBilling(result.error, mapped);
-    if (attempt.planCooldown) await breaker.recordPlanCooldown(attempt.providerId, mapped);
+    const recorded = attempt.planCooldown
+      ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
+      : null;
     const eligible = fallbackEligible(result.error);
     // record-route-legs (design D3): the buffered walker's in-flight cut rules — a
     // deadline cut is pushed with its marker and ends the walk; an in-flight cancel is
     // not a failure and ends it too; both before the first event, so pre-commit.
     const cut = inFlightCut(snap, billing, result.error, eligible);
     if (cut === 'deadline') {
-      failures.push({ index: i, error: mapped, dispatched: true, billing, stop: 'deadline' });
+      failures.push({
+        index: i,
+        error: mapped,
+        dispatched: true,
+        billing,
+        stop: 'deadline',
+        ...failureDelay(result.error, mapped, recorded, breaker.nowMs()),
+      });
       return {
         kind: 'error',
         error: mapped,
         failures,
         callerAborted: false,
         ended: 'deadline',
+        ...walkRetryAfter(failures, opts.throttleRetryMs),
         stopped: { index: i, sent: true },
       };
     }
@@ -1169,6 +1263,7 @@ export async function openStreamChain(
         callerAborted: true,
         terminalBilling: billing,
         ended: 'cancelled',
+        ...walkRetryAfter(failures, opts.throttleRetryMs),
         stopped: { index: i, sent: true },
       };
     }
@@ -1183,6 +1278,7 @@ export async function openStreamChain(
         failures,
         callerAborted: caller === true,
         terminalBilling: billing,
+        ...walkRetryAfter(failures, opts.throttleRetryMs),
         ended: nonRetryableEnd(result.error, snap, caller),
         stopped: { index: i, sent: snap.sent },
       };
@@ -1192,6 +1288,7 @@ export async function openStreamChain(
       error: mapped,
       dispatched: !(result.error instanceof ProviderCircuitOpenError),
       billing,
+      ...failureDelay(result.error, mapped, recorded, breaker.nowMs()),
     });
     lastError = mapped;
   }
@@ -1202,6 +1299,7 @@ export async function openStreamChain(
     callerAborted: opts.isCallerAbort?.() === true,
     ...(attempts.length === 0 ? { terminalBilling: 'not_sent' as const } : {}),
     ended: 'exhausted',
+    ...walkRetryAfter(failures, opts.throttleRetryMs),
   };
 }
 

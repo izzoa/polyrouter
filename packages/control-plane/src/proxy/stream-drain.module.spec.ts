@@ -208,6 +208,7 @@ describe('two consumers of StreamDrainModule share one registry and one deadline
     ({
       streamDrainDeadlineMs: DEADLINE_MS,
       drainRetryAfterS: 60,
+      throttleRetryAfterS: 5,
     }) as ProxyRuntime;
 
   @Injectable()

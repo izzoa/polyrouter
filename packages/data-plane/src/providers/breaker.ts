@@ -71,6 +71,9 @@ export interface DecideResult {
   readonly decision: BreakerDecision;
   readonly generation: number;
   readonly isProbe: boolean;
+  /** Set only on a skip (add-retry-after-on-throttle): milliseconds until a call could be
+   * admitted, at least 1. Advisory; reading it changes no record. */
+  readonly retryAfterMs?: number;
 }
 
 /** Pure admission decision. Admitting a probe — including reclaiming an expired
@@ -96,7 +99,13 @@ export function decide(rec: BreakerRecord, now: number, cfg: BreakerConfig): Dec
         isProbe: true,
       };
     }
-    return { next: rec, decision: 'skip', generation: rec.generation, isProbe: false };
+    return {
+      next: rec,
+      decision: 'skip',
+      generation: rec.generation,
+      isProbe: false,
+      retryAfterMs: Math.max(1, cfg.cooldownMs - (now - rec.openedAt)),
+    };
   }
   // half_open
   if (now >= rec.probeExpiresAt) {
@@ -114,7 +123,13 @@ export function decide(rec: BreakerRecord, now: number, cfg: BreakerConfig): Dec
       isProbe: true,
     };
   }
-  return { next: rec, decision: 'skip', generation: rec.generation, isProbe: false };
+  return {
+    next: rec,
+    decision: 'skip',
+    generation: rec.generation,
+    isProbe: false,
+    retryAfterMs: Math.max(1, rec.probeExpiresAt - now),
+  };
 }
 
 /** Pure completion. No-op when the token's generation is stale. */
@@ -192,6 +207,8 @@ export interface Admission {
   readonly decision: BreakerDecision;
   readonly generation: number;
   readonly isProbe: boolean;
+  /** See {@link DecideResult.retryAfterMs}. Absent on an admission. */
+  readonly retryAfterMs?: number;
 }
 
 /** Result of a completion — `justOpened` is true iff this completion applied a
@@ -257,7 +274,12 @@ export class InMemoryBreakerStore implements BreakerStore {
     const rec = this.recordFor(providerId, now);
     const r = decide(rec, now, cfg);
     this.records.set(providerId, r.next);
-    return Promise.resolve({ decision: r.decision, generation: r.generation, isProbe: r.isProbe });
+    return Promise.resolve({
+      decision: r.decision,
+      generation: r.generation,
+      isProbe: r.isProbe,
+      ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}),
+    });
   }
 
   complete(
@@ -329,18 +351,18 @@ local cooldown=tonumber(ARGV[1]); local lease=tonumber(ARGV[2]); local ttl=tonum
 local h=redis.call('HMGET',KEYS[1],'state','failures','openedAt','generation','probeExpiresAt')
 local state=h[1] or 'closed'
 local failures=tonumber(h[2] or '0'); local openedAt=tonumber(h[3] or '0'); local generation=tonumber(h[4] or now); local probeExp=tonumber(h[5] or '0')
-local decision='allow'; local isProbe=0
+local decision='allow'; local isProbe=0; local retryAfter=0
 if state=='closed' then decision='allow'
 elseif state=='open' then
   if now-openedAt>=cooldown then generation=generation+1; state='half_open'; failures=0; probeExp=now+lease; decision='allow'; isProbe=1
-  else decision='skip' end
+  else decision='skip'; retryAfter=math.max(1,cooldown-(now-openedAt)) end
 else
   if now>=probeExp then generation=generation+1; state='half_open'; failures=0; probeExp=now+lease; decision='allow'; isProbe=1
-  else decision='skip' end
+  else decision='skip'; retryAfter=math.max(1,probeExp-now) end
 end
 redis.call('HMSET',KEYS[1],'state',state,'failures',failures,'openedAt',openedAt,'generation',generation,'probeExpiresAt',probeExp)
 redis.call('PEXPIRE',KEYS[1],ttl)
-return {decision,generation,isProbe}
+return {decision,generation,isProbe,retryAfter}
 `;
 
 const COMPLETE_LUA = `
@@ -419,11 +441,14 @@ export class RedisBreakerStore implements BreakerStore {
       cfg.cooldownMs,
       cfg.probeLeaseMs,
       cfg.stateTtlMs,
-    )) as [unknown, unknown, unknown];
+    )) as [unknown, unknown, unknown, unknown?];
+    // Element 4 is 0 on an admission, and absent from an older script's reply.
+    const retryAfterMs = Number(res[3]);
     return {
       decision: String(res[0]) === 'allow' ? 'allow' : 'skip',
       generation: Number(res[1]),
       isProbe: Number(res[2]) === 1,
+      ...(retryAfterMs > 0 ? { retryAfterMs } : {}),
     };
   }
 
@@ -587,14 +612,16 @@ export class CircuitBreaker {
    * Record a pause for a plan failure that an upstream actually ANSWERED. NEVER throws and
    * never touches a breaker record. A no-op unless the kind is one of the three pausing kinds
    * AND `err.status` is set: a skip's error never carries a status, so this is a second,
-   * structural barrier against a skip extending its own pause (design D8).
+   * structural barrier against a skip extending its own pause (design D8). Resolves to the
+   * effective pause, or null when nothing was recorded (add-retry-after-on-throttle).
    */
-  async recordPlanCooldown(providerId: string, err: ProviderError): Promise<void> {
-    if (!isPlanCooldownKind(err.kind) || err.status === undefined) return;
+  async recordPlanCooldown(providerId: string, err: ProviderError): Promise<PlanCooldown | null> {
+    if (!isPlanCooldownKind(err.kind) || err.status === undefined) return null;
     try {
-      await this.planCooldowns.record(providerId, this.planInputFor(err.kind, err));
+      return await this.planCooldowns.record(providerId, this.planInputFor(err.kind, err));
     } catch (e) {
       this.reportPlanStoreError(e);
+      return null;
     }
   }
 
@@ -637,7 +664,7 @@ export class CircuitBreaker {
   async before(
     providerId: string,
     minProbeLeaseMs?: number,
-  ): Promise<{ decision: BreakerDecision; token: BreakerToken }> {
+  ): Promise<{ decision: BreakerDecision; token: BreakerToken; retryAfterMs?: number }> {
     const now = this.now();
     const leaseMs = Math.max(this.cfg.probeLeaseMs, minProbeLeaseMs ?? 0);
     const cfg = this.cfgForLease(leaseMs);
@@ -645,6 +672,7 @@ export class CircuitBreaker {
       const a = await this.primary.decide(providerId, now, cfg);
       return {
         decision: a.decision,
+        ...(a.retryAfterMs !== undefined ? { retryAfterMs: a.retryAfterMs } : {}),
         token: {
           providerId,
           store: this.primary,
@@ -659,6 +687,7 @@ export class CircuitBreaker {
       const a = await this.fallback.decide(providerId, now, cfg);
       return {
         decision: a.decision,
+        ...(a.retryAfterMs !== undefined ? { retryAfterMs: a.retryAfterMs } : {}),
         token: {
           providerId,
           store: this.fallback,
@@ -914,9 +943,9 @@ export async function withBreaker<T>(
   minProbeLeaseMs?: number,
   onSettle?: BreakerSettleListener,
 ): Promise<T> {
-  const { decision, token } = await breaker.before(providerId, minProbeLeaseMs);
+  const { decision, token, retryAfterMs } = await breaker.before(providerId, minProbeLeaseMs);
   notifyState(onState, providerId, decision, token.isProbe);
-  if (decision === 'skip') throw new ProviderCircuitOpenError(providerId);
+  if (decision === 'skip') throw new ProviderCircuitOpenError(providerId, retryAfterMs);
   let settled = false;
   const admission: BreakerAdmission = {
     isProbe: token.isProbe,
@@ -952,9 +981,9 @@ export async function* withBreakerStream(
   minProbeLeaseMs?: number,
   onSettle?: BreakerSettleListener,
 ): AsyncGenerator<NormalizedStreamEvent> {
-  const { decision, token } = await breaker.before(providerId, minProbeLeaseMs);
+  const { decision, token, retryAfterMs } = await breaker.before(providerId, minProbeLeaseMs);
   notifyState(onState, providerId, decision, token.isProbe);
-  if (decision === 'skip') throw new ProviderCircuitOpenError(providerId);
+  if (decision === 'skip') throw new ProviderCircuitOpenError(providerId, retryAfterMs);
 
   let settled = false;
   const settle = async (

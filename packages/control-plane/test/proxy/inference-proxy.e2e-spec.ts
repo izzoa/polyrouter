@@ -944,8 +944,9 @@ describe('inference proxy e2e', () => {
       const second = await chat(A.key, { model: 'drybound', messages: [] });
       expect(second.status).toBeGreaterThanOrEqual(500);
       expect(stub.requests.length).toBe(mid); // zero upstream calls
-      // prepare-bridge-seams: only the draining refusal carries Retry-After / x-should-retry.
-      expect(second.headers['retry-after']).toBeUndefined();
+      // add-retry-after-on-throttle: the open breaker's remaining 30 s cooldown; still no
+      // x-should-retry.
+      expect(['29', '30']).toContain(second.headers['retry-after']);
       expect(second.headers['x-should-retry']).toBeUndefined();
     });
 

@@ -142,7 +142,12 @@ export class ProviderError extends Error {
 
 /** Thrown by `withBreaker*` when the breaker is open — the provider is skipped. */
 export class ProviderCircuitOpenError extends Error {
-  constructor(providerId: string) {
+  constructor(
+    providerId: string,
+    /** Milliseconds until the breaker could admit a call, as the admission reported it
+     * (add-retry-after-on-throttle). Absent when unknown. */
+    readonly retryAfterMs?: number,
+  ) {
     super(`circuit open for provider ${providerId}`);
     this.name = 'ProviderCircuitOpenError';
   }

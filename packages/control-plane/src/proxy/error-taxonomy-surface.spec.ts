@@ -52,6 +52,7 @@ import {
   toProxyError,
   unauthorized,
   unsupportedParameter,
+  walkError,
   type BridgeErrorKind,
   type BridgeFixedKind,
   type ClientProtocol,
@@ -1176,5 +1177,50 @@ describe('a committed Responses failure carries the mapped code', () => {
     const frame = terminalErrorFrame('openai_responses', 'm', kind);
     const data = JSON.parse(frame.split('data: ')[1]!) as { code: string };
     expect(data.code).toBe(providerErrorToProxy(new ProviderError(kind, 'x')).code);
+  });
+});
+
+// add-retry-after-on-throttle: which answers may carry `Retry-After`, over every kind.
+describe('walkError: only throttle kinds gain Retry-After', () => {
+  const THROTTLED: readonly string[] = [
+    'rate_limit',
+    'quota_exhausted',
+    'risk_control',
+    'unavailable',
+  ];
+  const protocols = ['openai', 'anthropic', 'openai_responses'] as const;
+
+  it.each([...PROVIDER_ERROR_KINDS])('%s', (kind) => {
+    const error = new ProviderError(kind, 'retry after 3600', {
+      status: 429,
+      markers: ['3600'],
+    });
+    const plain = providerErrorToProxy(error);
+    const out = walkError({ error, retryAfterMs: 12_300 }, 5);
+    expect(out.headers).toEqual(THROTTLED.includes(kind) ? { 'retry-after': '13' } : {});
+    expect([out.status, out.errorType, out.code, out.publicMessage]).toEqual([
+      plain.status,
+      plain.errorType,
+      plain.code,
+      plain.publicMessage,
+    ]);
+    for (const protocol of protocols) {
+      expect(renderProxyError(out, protocol)).toEqual(renderProxyError(plain, protocol));
+      expect(proxyErrorFrame(protocol, out)).toBe(proxyErrorFrame(protocol, plain));
+    }
+    // No reported value, or the knob at 0: no header at all.
+    expect(walkError({ error }, 5).headers).toEqual({});
+    expect(walkError({ error, retryAfterMs: 12_300 }, 0).headers).toEqual({});
+  });
+
+  it.each([
+    [1, '1'],
+    [0.5, '1'],
+    [18_000, '18'],
+    [18_001, '19'],
+    [240_000, '60'],
+  ])('%s ms is sent as %s whole seconds, clamped to 1..60', (retryAfterMs, header) => {
+    const error = new ProviderError('unavailable', 'x');
+    expect(walkError({ error, retryAfterMs }, 5).headers).toEqual({ 'retry-after': header });
   });
 });

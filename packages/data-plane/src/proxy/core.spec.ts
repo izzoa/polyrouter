@@ -3542,3 +3542,270 @@ describe('a refused reasoning effort does not open the breaker', () => {
     expect(calls).toBe(2);
   });
 });
+
+// add-retry-after-on-throttle: the walk reports when a retry could succeed.
+describe('a walk that serves nothing reports when a retry could succeed', () => {
+  const client = getAdapter('openai');
+  const req: NormalizedRequest = { model: 'x', messages: [], params: {} };
+  const DEFAULT_MS = 5_000;
+
+  const setup = () => {
+    const clock = { t: 1_000_000 };
+    const plans = new InMemoryPlanCooldownStore(() => clock.t);
+    const store = new InMemoryBreakerStore();
+    const breaker = new CircuitBreaker(store, {
+      config: { threshold: 1, cooldownMs: 30_000, probeLeaseMs: 10_000, stateTtlMs: 600_000 },
+      planCooldowns: plans,
+      now: () => clock.t,
+    });
+    return { clock, plans, store, breaker };
+  };
+
+  const member = (
+    providerId: string,
+    error: ProviderError | null,
+    extra: Partial<ChainAttempt> = {},
+  ): ChainAttempt => {
+    const provider = providerFrom(
+      async function* () {
+        if (error !== null) throw error;
+        yield START;
+        yield STOP;
+        yield END;
+      },
+      () =>
+        error !== null
+          ? Promise.reject(error)
+          : Promise.resolve({
+              id: 'm',
+              model: providerId,
+              role: 'assistant',
+              content: [],
+              stopReason: 'stop',
+            }),
+    );
+    return {
+      providerId,
+      externalModelId: providerId,
+      buildAdapter: () => Promise.resolve(provider),
+      ...extra,
+    };
+  };
+
+  interface Abort {
+    signal: AbortSignal;
+    isCallerAbort: () => boolean;
+  }
+
+  const walkers = {
+    buffered: async (
+      breaker: CircuitBreaker,
+      chain: ChainAttempt[],
+      throttle?: number,
+      abort?: Abort,
+    ) => {
+      const r = await runBufferedChain(
+        breaker,
+        chain,
+        client,
+        req,
+        {
+          created: 1,
+          ...(throttle !== undefined ? { throttleRetryMs: throttle } : {}),
+          ...(abort !== undefined ? { isCallerAbort: abort.isCallerAbort } : {}),
+        },
+        abort?.signal ?? new AbortController().signal,
+      );
+      if (r.ok) return { served: true as const };
+      return { served: false as const, ...r };
+    },
+    streamed: async (
+      breaker: CircuitBreaker,
+      chain: ChainAttempt[],
+      throttle?: number,
+      abort?: Abort,
+    ) => {
+      const r = await openStreamChain(breaker, chain, client, req, {
+        ...OPTS,
+        ...abort,
+        ...(throttle !== undefined ? { throttleRetryMs: throttle } : {}),
+      });
+      if (r.kind === 'stream') {
+        await collect(r.frames);
+        return { served: true as const };
+      }
+      return { served: false as const, ...r };
+    },
+  };
+
+  /** Trip `providerId` open, then age it so `leftMs` of the 30 s cooldown remain. */
+  const openBreaker = async (
+    s: ReturnType<typeof setup>,
+    providerId: string,
+    leftMs: number,
+  ): Promise<void> => {
+    await walkers.buffered(s.breaker, [
+      member(providerId, new ProviderError('unavailable', 'down')),
+    ]);
+    s.clock.t += 30_000 - leftMs;
+  };
+
+  const rate = (): ProviderError => new ProviderError('rate_limit', 'slow', { status: 429 });
+
+  describe.each(['buffered', 'streamed'] as const)('%s', (mode) => {
+    const walk = walkers[mode];
+
+    it('reports the earliest return over paused, open and transient members', async () => {
+      const run = async (ids: string[]) => {
+        const s = setup();
+        await openBreaker(s, 'b', 12_000);
+        await s.plans.record('a', { kind: 'quota_exhausted', default: 240_000 });
+        const chain = {
+          a: member('a', null, { planCooldown: true }),
+          b: member('b', null),
+          c: member('c', rate()),
+        };
+        return walk(
+          s.breaker,
+          ids.map((id) => chain[id as keyof typeof chain]),
+          DEFAULT_MS,
+        );
+      };
+      expect(await run(['a', 'b', 'c'])).toMatchObject({
+        ended: 'exhausted',
+        error: { kind: 'rate_limit' },
+        retryAfterMs: 5_000,
+        failures: [{ retryAfterMs: 240_000 }, { retryAfterMs: 12_000 }, { index: 2 }],
+      });
+      expect(await run(['a', 'b'])).toMatchObject({ retryAfterMs: 12_000 });
+      expect(await run(['a'])).toMatchObject({ retryAfterMs: 240_000 });
+    });
+
+    it('a dispatched plan failure reports the pause it recorded', async () => {
+      const s = setup();
+      const failing = member('p', new ProviderError('quota_exhausted', 'q', { status: 429 }), {
+        planCooldown: true,
+      });
+      const r = await walk(s.breaker, [failing], DEFAULT_MS);
+      expect(r).toMatchObject({ retryAfterMs: 15 * 60_000 });
+    });
+
+    it('a served walk, an empty chain and a walk with no default', async () => {
+      const s = setup();
+      const served = await walk(s.breaker, [member('a', rate()), member('b', null)], DEFAULT_MS);
+      expect(served).toEqual({ served: true });
+      expect(await walk(s.breaker, [], DEFAULT_MS)).not.toHaveProperty('retryAfterMs');
+      // No default: a transient failure contributes nothing, a skipped member still does.
+      const t = setup();
+      await openBreaker(t, 'open', 12_000);
+      expect(await walk(t.breaker, [member('c', rate())])).not.toHaveProperty('retryAfterMs');
+      expect(await walk(t.breaker, [member('d', rate()), member('open', null)])).toMatchObject({
+        retryAfterMs: 12_000,
+      });
+    });
+
+    it.each([
+      'permission',
+      'bad_request',
+      'auth',
+      'unknown_model',
+      'credential',
+      'plan_inactive',
+    ] as const)('a %s failure reports nothing', async (kind) => {
+      const s = setup();
+      const error = new ProviderError(kind, 'no', { status: 403 });
+      const r = await walk(s.breaker, [member('p', error, { planCooldown: true })], DEFAULT_MS);
+      expect(r).not.toHaveProperty('retryAfterMs');
+      expect(r).toMatchObject({ error: { kind }, ended: 'exhausted' });
+      if (!r.served) expect(r.failures[0]).not.toHaveProperty('retryAfterMs');
+    });
+
+    it('a plan_inactive pause skip reports nothing', async () => {
+      const s = setup();
+      await s.plans.record('p', { kind: 'plan_inactive', default: 60_000 });
+      const r = await walk(s.breaker, [member('p', null, { planCooldown: true })], DEFAULT_MS);
+      expect(r).not.toHaveProperty('retryAfterMs');
+    });
+
+    it('a walk cut short by a deadline, a cancel or a stop reports it too', async () => {
+      const run = async (
+        second: (fire: AbortController) => ChainAttempt[],
+        callerLeft: boolean,
+        throttle: number | undefined = DEFAULT_MS,
+      ) => {
+        const s = setup();
+        await openBreaker(s, 'open', 12_000);
+        const fire = new AbortController();
+        return walk(s.breaker, [member('open', null), ...second(fire)], throttle, {
+          signal: fire.signal,
+          isCallerAbort: () => callerLeft && fire.signal.aborted,
+        });
+      };
+      /** A member during whose call the walk's signal fires. */
+      const cut = (fire: AbortController): ChainAttempt[] => {
+        const hang = (): never => {
+          fire.abort();
+          throw new CallCancelledError();
+        };
+        return [
+          {
+            ...member('hang', null),
+            buildAdapter: () =>
+              Promise.resolve(
+                providerFrom(
+                  async function* () {
+                    hang();
+                  },
+                  () => Promise.resolve().then(hang),
+                ),
+              ),
+          },
+        ];
+      };
+
+      // The cut member is a transient `unavailable`, so the default applies to it.
+      expect(await run(cut, false)).toMatchObject({ ended: 'deadline', retryAfterMs: 5_000 });
+      expect(await run(cut, false, 20_000)).toMatchObject({
+        ended: 'deadline',
+        retryAfterMs: 12_000,
+      });
+      expect(await run(cut, true)).toMatchObject({ ended: 'cancelled', retryAfterMs: 12_000 });
+      // Loop start: the signal fires as the first call settles, before the next member.
+      expect(
+        await run(
+          (fire) => [
+            member('quick', rate(), { onSettle: () => fire.abort() }),
+            member('never', null),
+          ],
+          false,
+        ),
+      ).toMatchObject({ ended: 'deadline', retryAfterMs: 5_000 });
+      expect(
+        await run(
+          () => [member('law', new ProviderError('policy_block', 'legal', { status: 451 }))],
+          false,
+        ),
+      ).toMatchObject({ ended: 'stopped', retryAfterMs: 12_000 });
+    });
+
+    it('adds no store call', async () => {
+      const calls = async (throttle?: number): Promise<number[]> => {
+        const s = setup();
+        const spies = [
+          jest.spyOn(s.store, 'decide'),
+          jest.spyOn(s.store, 'complete'),
+          jest.spyOn(s.plans, 'check'),
+          jest.spyOn(s.plans, 'record'),
+        ];
+        await walk(
+          s.breaker,
+          [member('a', rate(), { planCooldown: true }), member('b', null, { planCooldown: true })],
+          throttle,
+        );
+        return spies.map((spy) => spy.mock.calls.length);
+      };
+      expect(await calls(DEFAULT_MS)).toEqual([2, 2, 2, 0]);
+      expect(await calls()).toEqual([2, 2, 2, 0]);
+    });
+  });
+});

@@ -94,13 +94,12 @@ import type { ClientProtocol } from './proxy-errors';
 import {
   BridgeRequired,
   badRequest,
+  walkError,
   unsupportedParameter,
   budgetBlocked,
   budgetEnforcementUnavailable,
-  providerErrorToProxy,
   routeError,
   serviceUnavailable,
-  toProxyError,
 } from './proxy-errors';
 import {
   PROXY_ADAPTER_FACTORY,
@@ -587,6 +586,7 @@ export class ProxyService {
         onOpen: this.onOpenFor(p.principal, p.meta),
         onBreakerState: this.onBreakerStateFor(p.meta),
         isCallerAbort: () => signal.aborted,
+        throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       },
       signal,
     );
@@ -607,7 +607,7 @@ export class ProxyService {
       unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
     });
     if (!result.callerAborted) this.notifyFailed(p.principal);
-    throw toProxyError(result.error);
+    throw walkError(result, this.rt.throttleRetryAfterS);
   }
 
   /** Streaming: walk the chain (or the cascade) to the first committed member;
@@ -665,6 +665,7 @@ export class ProxyService {
       onOpen: this.onOpenFor(p.principal, p.meta),
       onBreakerState: this.onBreakerStateFor(p.meta),
       isCallerAbort: () => signal.aborted,
+      throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       ...(p.capture !== undefined ? { contentCollector: p.capture.collector } : {}),
     });
     // record-route-legs D4: a streamed leg's instant is its commit or its give-up.
@@ -677,7 +678,7 @@ export class ProxyService {
         unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
       });
       if (!result.callerAborted) this.notifyFailed(p.principal);
-      throw providerErrorToProxy(result.error);
+      throw walkError(result, this.rt.throttleRetryAfterS);
     }
     // record-commit-time D2: set on the context built right after the walker returned —
     // before any frame is pulled — so a client that leaves as the first event arrives
@@ -808,6 +809,7 @@ export class ProxyService {
         // PURE client signal: a cheap-DEADLINE abort must still trip (a
         // chronically slow cheap provider keeps being routed around).
         isCallerAbort: () => signal.aborted,
+        throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       },
       AbortSignal.any([signal, AbortSignal.timeout(c.cheapTimeoutMs)]),
     );
@@ -859,6 +861,7 @@ export class ProxyService {
         chainBillingEvidence(cheap),
         // The gate judged the answer bad: `gate_failed`, recorded `quality_gate`.
         this.cheapLegFacts(p, c, cheap, cheapEndedMs, 'gate_failed'),
+        undefined, // the cheap walk served
       );
     }
     if (cheap.callerAborted) {
@@ -887,7 +890,7 @@ export class ProxyService {
         ),
         cheapCancelOutcome(cheap),
       );
-      throw toProxyError(cheap.error);
+      throw walkError(cheap, this.rt.throttleRetryAfterS);
     }
     if (!shouldFallback(cheap.error.kind)) {
       // A non-retryable cheap failure does not escalate (A-21), for one of two
@@ -928,7 +931,7 @@ export class ProxyService {
           unbilledWalk: walkUnbilled(chainBillingEvidence(cheap)),
         },
       );
-      throw toProxyError(cheap.error);
+      throw walkError(cheap, this.rt.throttleRetryAfterS);
     }
     // Cheap failed/timed out — provider fault, never quality evidence: the cheap
     // leg's own end (`exhausted`, `deadline` or `stopped`), recorded `cheap_error`.
@@ -942,6 +945,7 @@ export class ProxyService {
       cheap.failures,
       chainBillingEvidence(cheap),
       this.cheapLegFacts(p, c, cheap, cheapEndedMs),
+      cheap.retryAfterMs,
     );
   }
 
@@ -963,6 +967,9 @@ export class ProxyService {
     /** The executed cheap leg's route facts (record-route-legs): the record's first
      * leg, and — through `escalationSourceOf` — the row's `escalation_source`. */
     cheapLeg: RouteLegFacts,
+    /** A FAILED cheap walk's `retryAfterMs` (add-retry-after-on-throttle): a retry would
+     * try its members first, so it counts if the escalation fails too. */
+    cheapRetryAfterMs: number | undefined,
   ): Promise<unknown> {
     const source = escalationSourceOf(cheapLeg);
     // add-stream-keepalive: the live row now names the strong tier, before its walk.
@@ -977,6 +984,7 @@ export class ProxyService {
         onOpen: this.onOpenFor(p.principal, c.escalation.meta),
         onBreakerState: this.onBreakerStateFor(c.escalation.meta),
         isCallerAbort: () => signal.aborted,
+        throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       },
       signal,
     );
@@ -1019,7 +1027,7 @@ export class ProxyService {
       // even when every escalation member failed (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
       if (!result.callerAborted) this.notifyFailed(p.principal); // client hang-up ≠ provider fault (A-3)
-      throw toProxyError(result.error);
+      throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     if (p.capture !== undefined) p.capture.buffered = result.response.content;
     const requestId = this.recorder.record(
@@ -1070,6 +1078,7 @@ export class ProxyService {
         // PURE client signal: a cheap-DEADLINE abort must still trip (a
         // chronically slow cheap provider keeps being routed around).
         isCallerAbort: () => signal.aborted,
+        throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       },
       AbortSignal.any([signal, AbortSignal.timeout(c.cheapTimeoutMs)]),
     );
@@ -1141,6 +1150,7 @@ export class ProxyService {
         cheap.failures,
         chainBillingEvidence(cheap),
         this.cheapLegFacts(p, c, cheap, cheapEndedMs, escalate ? 'gate_failed' : 'replay_failed'),
+        undefined, // the cheap walk served
       );
     }
     if (cheap.callerAborted) {
@@ -1168,7 +1178,7 @@ export class ProxyService {
         ),
         cheapCancelOutcome(cheap),
       );
-      throw providerErrorToProxy(cheap.error);
+      throw walkError(cheap, this.rt.throttleRetryAfterS);
     }
     if (!shouldFallback(cheap.error.kind)) {
       // A non-retryable cheap failure is surfaced, not escalated (A-21): a
@@ -1206,7 +1216,7 @@ export class ProxyService {
           unbilledWalk: walkUnbilled(chainBillingEvidence(cheap)),
         },
       );
-      throw providerErrorToProxy(cheap.error);
+      throw walkError(cheap, this.rt.throttleRetryAfterS);
     }
     // retryable cheap failure — `cheap_error`, from the cheap leg's own end
     return this.escalateStream(
@@ -1219,6 +1229,7 @@ export class ProxyService {
       cheap.failures,
       chainBillingEvidence(cheap),
       this.cheapLegFacts(p, c, cheap, cheapEndedMs),
+      cheap.retryAfterMs,
     );
   }
 
@@ -1236,6 +1247,8 @@ export class ProxyService {
     cheapBilling: readonly AttemptBilling[],
     /** See `escalateBuffered`: the executed cheap leg's route facts. */
     cheapLeg: RouteLegFacts,
+    /** See `escalateBuffered`. */
+    cheapRetryAfterMs: number | undefined,
   ): Promise<AsyncGenerator<string>> {
     const source = escalationSourceOf(cheapLeg);
     // add-stream-keepalive: the live row now names the strong tier, before its walk.
@@ -1249,6 +1262,7 @@ export class ProxyService {
       onOpen: this.onOpenFor(p.principal, c.escalation.meta),
       onBreakerState: this.onBreakerStateFor(c.escalation.meta),
       isCallerAbort: () => signal.aborted,
+      throttleRetryMs: this.rt.throttleRetryAfterS * 1000,
       ...(p.capture !== undefined ? { contentCollector: p.capture.collector } : {}),
     });
     // A streamed leg's instant is its commit or its pre-commit give-up (design D4).
@@ -1291,7 +1305,7 @@ export class ProxyService {
       // escalation failure (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
       if (!result.callerAborted) this.notifyFailed(p.principal); // client hang-up ≠ provider fault (A-3)
-      throw providerErrorToProxy(result.error);
+      throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     const ctx: RecordingContext = {
       ...this.servedFrom(

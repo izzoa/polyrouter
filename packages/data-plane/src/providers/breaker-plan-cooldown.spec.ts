@@ -2,7 +2,7 @@ import { CircuitBreaker, InMemoryBreakerStore } from './breaker';
 import { ProviderError } from './errors';
 import type { ProviderErrorMeta } from './errors';
 import type { ProviderErrorKind } from './errors';
-import { InMemoryPlanCooldownStore } from './plan-cooldown';
+import { InMemoryPlanCooldownStore, planCooldownRemainingMs } from './plan-cooldown';
 import type { PlanCooldownInput, PlanCooldownStore } from './plan-cooldown';
 
 const MIN = 60_000;
@@ -61,6 +61,18 @@ describe('CircuitBreaker plan cooldown hosting', () => {
     expect(await breaker.planCooldownFor('p')).toBeNull();
   });
 
+  it('returns the recorded pause, whose remainder runs down to none', async () => {
+    const breaker = new CircuitBreaker(new InMemoryBreakerStore(), { now });
+    const recorded = await breaker.recordPlanCooldown('p', planError('quota_exhausted'));
+    expect(recorded).toEqual({ kind: 'quota_exhausted', until: t + 15 * MIN, source: 'default' });
+    expect(planCooldownRemainingMs(recorded!, t)).toBe(15 * MIN);
+    t += 5 * MIN;
+    const later = await breaker.planCooldownFor('p');
+    expect(planCooldownRemainingMs(later!, t)).toBe(10 * MIN);
+    expect(planCooldownRemainingMs(recorded!, recorded!.until)).toBeUndefined();
+    expect(await breaker.recordPlanCooldown('p', planError('rate_limit'))).toBeNull();
+  });
+
   it('chooses the input: a stated reset, then a relative Retry-After, then the kind default', async () => {
     const store = spyStore(now);
     const breaker = new CircuitBreaker(new InMemoryBreakerStore(), { planCooldowns: store, now });
@@ -98,9 +110,7 @@ describe('CircuitBreaker plan cooldown hosting', () => {
     });
     await expect(breaker.planCooldownFor('p')).resolves.toBeNull();
     expect(onError).toHaveBeenCalledTimes(1);
-    await expect(
-      breaker.recordPlanCooldown('p', planError('quota_exhausted')),
-    ).resolves.toBeUndefined();
+    await expect(breaker.recordPlanCooldown('p', planError('quota_exhausted'))).resolves.toBeNull();
     expect(onError).toHaveBeenCalledTimes(2);
   });
 
@@ -113,9 +123,7 @@ describe('CircuitBreaker plan cooldown hosting', () => {
       now,
     });
     await expect(breaker.planCooldownFor('p')).resolves.toBeNull();
-    await expect(
-      breaker.recordPlanCooldown('p', planError('quota_exhausted')),
-    ).resolves.toBeUndefined();
+    await expect(breaker.recordPlanCooldown('p', planError('quota_exhausted'))).resolves.toBeNull();
   });
 
   it('writes nothing for plan_entitlement, rate_limit or any non-pausing kind', async () => {

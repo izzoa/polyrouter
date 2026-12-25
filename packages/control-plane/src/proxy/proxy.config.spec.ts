@@ -4,6 +4,7 @@
 // `unavailable` timeout wins a pre-headers race (E1.3).
 import { ConfigRegistry, ConfigValidationError } from '@polyrouter/shared';
 import {
+  loadProxyRuntime,
   proxyConfigSchema,
   resolveProxyBounds,
   resolveStreamKeepalive,
@@ -18,6 +19,7 @@ const raw = (over: Partial<ProxyRawConfig> = {}): ProxyRawConfig => ({
   PROXY_STREAM_HEARTBEAT_MS: 15_000,
   PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
   PROXY_DRAIN_RETRY_AFTER_S: 60,
+  PROXY_THROTTLE_RETRY_AFTER_S: 5,
   ...over,
 });
 
@@ -31,6 +33,7 @@ describe('proxyConfigSchema', () => {
       PROXY_STREAM_HEARTBEAT_MS: 15_000,
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
       PROXY_DRAIN_RETRY_AFTER_S: 60,
+      PROXY_THROTTLE_RETRY_AFTER_S: 5,
     });
   });
 
@@ -49,6 +52,7 @@ describe('proxyConfigSchema', () => {
       PROXY_STREAM_HEARTBEAT_MS: 15_000,
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
       PROXY_DRAIN_RETRY_AFTER_S: 60,
+      PROXY_THROTTLE_RETRY_AFTER_S: 5,
     });
   });
 
@@ -192,5 +196,58 @@ describe('PROXY_BREAKER_THRESHOLD (add-breaker-threshold-setting)', () => {
   it.each(['0', '101', '2.5', 'abc', '-1', ''])('fails boot on "%s", naming it', (value) => {
     expect(() => load(value)).toThrow(ConfigValidationError);
     expect(() => load(value)).toThrow('PROXY_BREAKER_THRESHOLD');
+  });
+});
+
+// add-retry-after-on-throttle: the default throttle delay, 0-60 whole seconds, default 5;
+// 0 is the off switch (the one deviation from the 1-60 sibling knobs).
+describe('PROXY_THROTTLE_RETRY_AFTER_S (add-retry-after-on-throttle)', () => {
+  it('defaults to 5', () => {
+    expect(proxyConfigSchema.parse({}).PROXY_THROTTLE_RETRY_AFTER_S).toBe(5);
+  });
+
+  it.each(['0', '1', '60'])('accepts %s', (value) => {
+    expect(proxyConfigSchema.parse({ PROXY_THROTTLE_RETRY_AFTER_S: value })).toMatchObject({
+      PROXY_THROTTLE_RETRY_AFTER_S: Number(value),
+    });
+  });
+
+  it.each(['61', '-1', '2.5', 'abc'])(
+    'boot fails fast on %s, naming the variable and never the value',
+    (value) => {
+      const registry = new ConfigRegistry();
+      registry.register('proxy', proxyConfigSchema);
+      let message = '';
+      try {
+        registry.load({ PROXY_THROTTLE_RETRY_AFTER_S: value });
+      } catch (err) {
+        expect(err).toBeInstanceOf(ConfigValidationError);
+        message = (err as Error).message;
+      }
+      expect(message).toContain('PROXY_THROTTLE_RETRY_AFTER_S');
+      expect(message).not.toContain(value);
+    },
+  );
+});
+
+describe('loadProxyRuntime carries PROXY_THROTTLE_RETRY_AFTER_S', () => {
+  const saved = process.env;
+  afterEach(() => {
+    process.env = saved;
+  });
+
+  it.each([
+    ['0', 0],
+    ['17', 17],
+  ])('reads %s', (value, expected) => {
+    process.env = {
+      ...saved,
+      DATABASE_URL: 'postgres://localhost:5432/unused',
+      REDIS_URL: 'redis://localhost:6379',
+      BETTER_AUTH_SECRET: 'a1'.repeat(32),
+      API_KEY_HMAC_SECRET: 'b2'.repeat(32),
+      PROXY_THROTTLE_RETRY_AFTER_S: value,
+    };
+    expect(loadProxyRuntime().throttleRetryAfterS).toBe(expected);
   });
 });

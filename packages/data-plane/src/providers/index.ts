@@ -68,6 +68,7 @@ export {
   computeUntil,
   isPlanCooldownKind,
   planDefaultMs,
+  planCooldownRemainingMs,
 } from './plan-cooldown';
 export type {
   PlanCooldown,

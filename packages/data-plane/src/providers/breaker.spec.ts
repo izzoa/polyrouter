@@ -1,9 +1,12 @@
 import {
   CircuitBreaker,
+  INITIAL_RECORD,
   InMemoryBreakerStore,
+  decide,
   withBreaker,
   withBreakerStream,
   type BreakerConfig,
+  type BreakerRecord,
   type BreakerStore,
 } from './breaker';
 import { ProviderCircuitOpenError, ProviderError, CallCancelledError } from './errors';
@@ -356,5 +359,69 @@ describe('withBreakerStream — truncation and stream-error classification', () 
       await it.return(undefined); // abandon (as the commit gate does on an error event)
     }
     expect((await breaker.before(PID)).decision).toBe('skip'); // tripped, not neutral
+  });
+});
+
+// add-retry-after-on-throttle: a skip reports the time left, and changes nothing.
+describe('a breaker skip reports the time it has left', () => {
+  const long: BreakerConfig = { ...cfg, cooldownMs: 30_000, probeLeaseMs: 10_000 };
+  const openAt0: BreakerRecord = { ...INITIAL_RECORD, state: 'open', openedAt: 0, generation: 3 };
+
+  it('open: the cooldown less the age, the record unchanged', () => {
+    const r = decide(openAt0, 12_000, long);
+    expect(r.decision).toBe('skip');
+    expect(r.retryAfterMs).toBe(18_000);
+    expect(r.next).toBe(openAt0);
+  });
+
+  it('half-open with a live lease: the lease remainder, the record unchanged', () => {
+    const rec: BreakerRecord = { ...openAt0, state: 'half_open', probeExpiresAt: 20_000 };
+    const r = decide(rec, 13_000, long);
+    expect(r.decision).toBe('skip');
+    expect(r.retryAfterMs).toBe(7_000);
+    expect(r.next).toBe(rec);
+  });
+
+  it('an admission reports none: closed, and open past its cooldown', () => {
+    expect(decide(INITIAL_RECORD, 0, long).retryAfterMs).toBeUndefined();
+    const probe = decide(openAt0, 30_000, long);
+    expect(probe.decision).toBe('allow');
+    expect(probe.retryAfterMs).toBeUndefined();
+  });
+
+  const skipError = async (breaker: CircuitBreaker, stream: boolean): Promise<unknown> => {
+    if (!stream) {
+      return withBreaker(breaker, PID, () => Promise.resolve('ok')).catch((e: unknown) => e);
+    }
+    const it = withBreakerStream(breaker, PID, () => {
+      throw new Error('never built');
+    });
+    return it.next().catch((e: unknown) => e);
+  };
+
+  it.each([false, true])(
+    'ProviderCircuitOpenError carries it from the primary store (stream=%s)',
+    async (stream) => {
+      const clock = { t: 0 };
+      const breaker = clockedBreaker(new InMemoryBreakerStore(), clock);
+      await tripN(breaker, cfg.threshold);
+      clock.t = 400;
+      expect(await skipError(breaker, stream)).toMatchObject({
+        name: 'ProviderCircuitOpenError',
+        retryAfterMs: 600,
+      });
+    },
+  );
+
+  it('and from the per-instance fallback after a primary fault', async () => {
+    const boom = (): Promise<never> => Promise.reject(new Error('redis down'));
+    const clock = { t: 0 };
+    const breaker = clockedBreaker(
+      { decide: boom, complete: boom, renew: boom, reset: boom },
+      clock,
+    );
+    await tripN(breaker, cfg.threshold);
+    clock.t = 250;
+    expect(await skipError(breaker, false)).toMatchObject({ retryAfterMs: 750 });
   });
 });

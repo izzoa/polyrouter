@@ -19,6 +19,7 @@ const runtime = (streamDrainDeadlineMs: number, drainRetryAfterS = 60): ProxyRun
   maxBodyBytes: 10_485_760,
   streamDrainDeadlineMs,
   drainRetryAfterS,
+  throttleRetryAfterS: 5,
   streamKeepalive: { heartbeatMs: 0, earlyCommitMs: 0 },
 });
 

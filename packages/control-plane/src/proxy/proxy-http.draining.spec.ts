@@ -24,6 +24,7 @@ const runtime = (): ProxyRuntime => ({
   maxBodyBytes: 10_485_760,
   streamDrainDeadlineMs: 200,
   drainRetryAfterS: 45,
+  throttleRetryAfterS: 5,
   streamKeepalive: { heartbeatMs: 0, earlyCommitMs: 0 },
 });
 

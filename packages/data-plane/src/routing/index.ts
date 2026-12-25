@@ -6,6 +6,7 @@ export {
   resolveRoute,
   tierAskResolves,
   explicitTierOf,
+  listTierAliases,
   isRouteError,
   resolveTarget,
   ruleOrder,

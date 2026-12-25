@@ -51,3 +51,55 @@ describe('listModels scope', () => {
     });
   });
 });
+
+// add-tier-aliases: a remap value phase 1 reads as an alias is listed after the tier keys.
+describe('listModels tier aliases', () => {
+  const remap = (headerValue: string, target: string, priority = 0) => ({
+    id: `r-${headerValue}`,
+    matchType: 'header',
+    headerName: 'x-polyrouter-tier',
+    headerValue,
+    target,
+    priority,
+    createdAt: new Date(0),
+  });
+  const aliased = Object.assign(Object.create(ProxyService.prototype) as object, {
+    db: {
+      ...db,
+      routingRules: {
+        list: () =>
+          Promise.resolve([
+            remap('shopping', 'tier:default', 1),
+            remap('coding', 'model:m1'),
+            remap('default', 'model:m1'),
+            remap('gpt-4o', 'tier:default'),
+            remap('gone', 'tier:nope'),
+          ]),
+      },
+    },
+  }) as unknown as ProxyService;
+
+  it('lists the resolving aliases, bare, after the tier keys', async () => {
+    const entries = await aliased.listModels(principal);
+    expect(entries.map((e) => e.id)).toEqual([
+      'auto',
+      'default',
+      'shopping',
+      'coding',
+      'p1:gpt-4o',
+      'gpt-4o',
+    ]);
+    expect(entries[2]).toEqual({ id: 'shopping', displayName: 'shopping', virtual: 'alias' });
+  });
+
+  it('leaves them out of a tiers listing and still retrieves them', async () => {
+    const short = await aliased.listModels(principal, undefined, 'tiers');
+    expect(short.map((e) => e.id)).toEqual(['auto', 'default']);
+    await expect(aliased.retrieveModel(principal, 'coding')).resolves.toMatchObject({
+      virtual: 'alias',
+    });
+    for (const id of ['gone', 'nope']) {
+      await expect(aliased.retrieveModel(principal, id)).rejects.toBeDefined();
+    }
+  });
+});

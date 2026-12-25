@@ -1,5 +1,6 @@
 import {
   explicitTierOf,
+  listTierAliases,
   resolveRoute,
   resolveBandTarget,
   resolveTarget,
@@ -1500,5 +1501,245 @@ describe('resolveRoute — tier path pin (add-tier-path-prefix)', () => {
       expect(tierAskResolves(s, ask)).toBe(true);
     }
     for (const ask of ['cod', 'Code', 'a']) expect(tierAskResolves(s, ask)).toBe(false);
+  });
+});
+
+// add-tier-aliases: a tier-header remap value read from the `model` field.
+describe('tier aliases in the model field (add-tier-aliases)', () => {
+  const at = (day: number): Date => new Date(Date.UTC(2026, 0, day));
+  const remap = (headerValue: string, target: string, over: Partial<RouteRule> = {}): RouteRule =>
+    rule({ id: `r-${headerValue}-${target}`, headerValue, target, ...over });
+  const models = [
+    model('m_def', 'p1', 'gpt-4o-mini'),
+    model('m_fast', 'p1', 'gpt-4o'),
+    model('m_twin', 'p1', 'gpt-y:batch', 'batch'),
+    model('m_dup1', 'p1', 'dup'),
+    model('m_dup2', 'p2', 'dup'),
+  ];
+  const withRules = (rules: RouteRule[], over: Partial<RoutingSnapshot> = {}): RoutingSnapshot =>
+    snap({ models, rules, ...over });
+
+  it('selects a tier and serves it explicitly, with no matched header', () => {
+    const s = withRules([remap('shopping', 'tier:fast')]);
+    expect(explicitTierOf(s, 'shopping')).toMatchObject({
+      kind: 'tier',
+      tier: { key: 'fast' },
+      alias: 'shopping',
+    });
+    expect(resolveRoute(s, parse('shopping'))).toMatchObject({
+      modelId: 'm_fast',
+      tierKey: 'fast',
+      decisionLayer: 'explicit',
+      routingReason: 'explicit alias shopping',
+      matchedHeader: null,
+    });
+  });
+
+  it('selects the exact model row of a model target, with no tier and no chain beyond it', () => {
+    const s = withRules([remap('coding', 'model:m_dup2')]);
+    expect(explicitTierOf(s, 'coding')).toMatchObject({
+      kind: 'model',
+      qualified: true,
+      alias: 'coding',
+    });
+    const r = resolveRoute(s, parse('coding')) as RouteDecision;
+    expect(r).toMatchObject({
+      modelId: 'm_dup2',
+      tierKey: null,
+      decisionLayer: 'explicit',
+      routingReason: 'explicit alias coding',
+      matchedHeader: null,
+    });
+    expect(r.chain).toHaveLength(1);
+  });
+
+  it.each(['gpt-4o', 'p1:gpt-4o', 'gpt-y:batch', 'p1:gpt-y:batch', 'dup'])(
+    'a model id (%s) beats an alias of the same value',
+    (id) => {
+      const plain = withRules([]);
+      const aliased = withRules([remap(id, 'tier:default')]);
+      expect(explicitTierOf(aliased, id)).toEqual(explicitTierOf(plain, id));
+      expect(resolveRoute(aliased, parse(id))).toEqual(resolveRoute(plain, parse(id)));
+    },
+  );
+
+  it('a tier key beats an alias in model, while the header still takes the remap', () => {
+    const s = withRules([remap('fast', 'tier:default')]);
+    expect(resolveRoute(s, parse('fast'))).toMatchObject({
+      tierKey: 'fast',
+      routingReason: 'explicit tier fast',
+    });
+    expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'fast' }))).toMatchObject({
+      tierKey: 'default',
+      decisionLayer: 'header',
+    });
+  });
+
+  it('auto and the empty field never reach an alias', () => {
+    const s = withRules([remap('auto', 'tier:fast')]);
+    expect(explicitTierOf(s, 'auto')).toBeNull();
+    expect(explicitTierOf(s, '')).toBeNull();
+    expect(resolveRoute(s, parse('auto'))).toMatchObject({ tierKey: 'default' });
+  });
+
+  it('only tier-header remaps are aliases, and the match is exact', () => {
+    const s = withRules([
+      remap('prod', 'tier:fast', { headerName: 'x-env' }),
+      remap('by-default', 'tier:fast', { matchType: 'default' }),
+      remap('high', 'tier:fast', { matchType: 'auto_high' }),
+      remap('low', 'tier:fast', { matchType: 'auto_low' }),
+      remap('work', 'tier:fast', { matchType: 'auto_workload' }),
+      remap('shopping', 'tier:fast'),
+    ]);
+    for (const value of ['prod', 'by-default', 'high', 'low', 'work', 'Shopping']) {
+      expect(explicitTierOf(s, value)).toBeNull();
+      expect(resolveRoute(s, parse(value))).toEqual({ error: 'unknown_model', detail: value });
+    }
+    const upper = withRules([remap('shopping', 'tier:fast', { headerName: 'X-Polyrouter-Tier' })]);
+    expect(explicitTierOf(upper, 'shopping')).toMatchObject({ alias: 'shopping' });
+  });
+
+  it.each([
+    ['priority', { priority: 1, createdAt: at(2), id: 'z' }, { priority: 0, id: 'a' }],
+    ['created_at', { createdAt: at(1), id: 'z' }, { createdAt: at(2), id: 'a' }],
+    ['id', { id: 'a' }, { id: 'b' }],
+  ])('duplicate values are settled by %s', (_name, winner, loser) => {
+    const s = withRules([remap('dupe', 'tier:default', loser), remap('dupe', 'tier:fast', winner)]);
+    expect(resolveRoute(s, parse('dupe'))).toMatchObject({ tierKey: 'fast' });
+  });
+
+  it('a path pin yields to an alias, whether or not the pin resolves', () => {
+    const s = withRules([remap('shopping', 'tier:fast')]);
+    for (const pinnedTier of ['default', 'no-such-tier']) {
+      expect(resolveRoute(s, { ...parse('shopping'), pinnedTier })).toMatchObject({
+        tierKey: 'fast',
+        decisionLayer: 'explicit',
+      });
+    }
+  });
+
+  describe('a target that cannot serve', () => {
+    it.each(['tier:gone', 'model:gone', 'nonsense'])('%s is unresolved_target', (target) => {
+      const s = withRules([remap('a', target)]);
+      expect(explicitTierOf(s, 'a')).toEqual({ kind: 'unresolved_alias', alias: 'a', target });
+      expect(resolveRoute(s, parse('a'))).toEqual({ error: 'unresolved_target', detail: target });
+    });
+
+    it('an empty tier is empty_tier and a twin is batch_only_model', () => {
+      const empty = withRules([remap('a', 'tier:fast')], { entriesByTierId: new Map() });
+      expect(resolveRoute(empty, parse('a'))).toMatchObject({ error: 'empty_tier' });
+      const twin = withRules([remap('a', 'model:m_twin')]);
+      expect(resolveRoute(twin, parse('a'))).toMatchObject({ error: 'batch_only_model' });
+    });
+
+    it('a wholly reserved tier is refused synchronously and served to a batch', () => {
+      const s = withRules([remap('bulk', 'tier:fast')], {
+        entriesByTierId: new Map([
+          ['t_fast', [entry('m_def', 0, 'batch'), entry('m_fast', 1, 'batch')]],
+        ]),
+      });
+      expect(resolveRoute(s, parse('bulk'))).toEqual({
+        error: 'batch_reserved_tier',
+        detail: 'fast',
+      });
+      const batch = { ...parse('bulk'), mode: 'batch' as const };
+      expect(resolveRoute(s, batch)).toMatchObject({
+        modelId: 'm_def',
+        tierKey: 'fast',
+        routingReason: 'explicit alias bulk',
+      });
+      expect(resolveRoute(s, { ...batch, batchEntryPosition: 1 })).toMatchObject({
+        modelId: 'm_fast',
+      });
+    });
+  });
+
+  it('auto with the header is unaffected by the value also being an alias', () => {
+    const s = withRules([remap('shopping', 'tier:fast')]);
+    expect(resolveRoute(s, parse('auto', { 'x-polyrouter-tier': 'shopping' }))).toMatchObject({
+      tierKey: 'fast',
+      decisionLayer: 'header',
+      routingReason: 'header rule x-polyrouter-tier',
+      matchedHeader: { name: 'x-polyrouter-tier', value: 'shopping' },
+    });
+  });
+
+  it('without a tier-header remap the selection is what it was', () => {
+    const s = withRules([remap('prod', 'tier:fast', { headerName: 'x-env' })]);
+    const expected: Array<[string, unknown]> = [
+      ['', null],
+      ['auto', null],
+      ['nope', null],
+      ['prod', null],
+      ['fast', { kind: 'tier', tier: s.tiers[1] }],
+      ['gpt-4o', { kind: 'model', models: [models[1]], qualified: false }],
+      ['p1:gpt-4o', { kind: 'model', models: [models[1]], qualified: true }],
+      ['dup', { kind: 'model', models: [models[3], models[4]], qualified: false }],
+    ];
+    for (const [field, selection] of expected) {
+      expect(explicitTierOf(s, field)).toEqual(selection);
+    }
+    expect(listTierAliases(s)).toEqual([]);
+  });
+
+  // The drift guard: listed if and only if phase 1 reads the value as an alias that can serve.
+  it('lists exactly the values that resolve to a servable alias, once each, in rule order', () => {
+    const values = [
+      'auto',
+      'default',
+      'fast',
+      'gpt-4o',
+      'p1:gpt-4o',
+      'gpt-y:batch',
+      'p1:gpt-y:batch',
+      'dup',
+      'shopping',
+      'coding',
+      'Coding',
+      'p9:other',
+    ];
+    const targets = [
+      'tier:fast',
+      'tier:default',
+      'tier:gone',
+      'model:m_fast',
+      'model:m_twin',
+      'model:gone',
+    ];
+    const rules: RouteRule[] = [];
+    values.forEach((value, v) => {
+      targets.forEach((target, t) => {
+        // One rule per value and target, the priorities rotated so a different one wins each.
+        rules.push(remap(value, target, { priority: (t + v) % targets.length }));
+      });
+      rules.push(remap(`only-${value}`, targets[v % targets.length]!));
+      rules.push(remap(`other-${value}`, 'tier:fast', { headerName: 'x-env' }));
+    });
+    const s = withRules(rules);
+    const servable = (value: string): boolean => {
+      const selected = explicitTierOf(s, value);
+      if (selected === null || selected.kind === 'unresolved_alias') return false;
+      if (selected.alias === undefined) return false;
+      return selected.kind === 'tier' || selected.models.every((m) => m.variant === null);
+    };
+    const everyValue = [...new Set(rules.map((r) => r.headerValue!))];
+    const listed = listTierAliases(s);
+    expect(new Set(listed)).toEqual(new Set(everyValue.filter(servable)));
+    expect(listed).toHaveLength(new Set(listed).size);
+    // Non-vacuous on both sides, and every listed id resolves.
+    expect(listed.length).toBeGreaterThan(3);
+    expect(everyValue.length - listed.length).toBeGreaterThan(3);
+    for (const value of listed) {
+      expect(isRouteError(resolveRoute(s, parse(value)))).toBe(false);
+    }
+  });
+
+  it('orders aliases by their winning rule', () => {
+    const s = withRules([
+      remap('later', 'tier:fast', { createdAt: at(3) }),
+      remap('first', 'tier:fast', { priority: 5 }),
+      remap('middle', 'tier:fast', { createdAt: at(2) }),
+    ]);
+    expect(listTierAliases(s)).toEqual(['first', 'middle', 'later']);
   });
 });

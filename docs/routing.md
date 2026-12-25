@@ -2,7 +2,8 @@
 
 Precedence order, first match wins:
 
-1. **Explicit model** in the request body — always honored.
+1. **Explicit model** in the request body — always honored. It may be a model id, a tier key or a
+   [tier alias](#tier-aliases), read in that order.
 2. **Tier path pin** (a `/tier/<key>/v1` base URL), else the **`x-polyrouter-tier` header** → that
    tier's chain. See [Tier path pin](#tier-path-pin).
 3. **Dashboard header rules** on other headers → their target tier or model.
@@ -42,7 +43,7 @@ lowest-position reserved entry only.
 
 **Batch bridge.** One exception to that refusal is opt-in per tier. A batch-only tier whose
 bridge is turned on (the control in the tier's header on the Routing page) serves a request that
-names the tier's key in the `model` field as a single-item batch job on a reserved entry, and the
+names the tier's key, or an [alias](#tier-aliases) of it, in the `model` field as a single-item batch job on a reserved entry, and the
 agent waits for the result. The entries are tried one job at a time in position order, falling
 through to the next when one fails or runs past its deadline. Nothing else reaches it: the
 `x-polyrouter-tier` header, a header or default rule, `auto`, a band, workload or cascade target
@@ -52,6 +53,27 @@ mark bridge-ready on the Agents page can start a bridged request. See
 [Batch bridge](./batch-bridge.md) for the terms, the client settings and the errors, and its
 [Cache lifetime](./batch-bridge.md#cache-lifetime) section for keeping a bridged tier's Anthropic
 prompt cache for an hour.
+
+## Tier aliases
+
+A header rule on `x-polyrouter-tier` also makes its value usable as a model name. With a rule that
+sends `shopping` to the `research` tier, `"model": "shopping"` is served by that tier; a rule that
+targets a single model serves that model. There is nothing else to configure, and editing or
+deleting the rule changes the alias on the next request.
+
+- The `model` field is read as an owned model id first, then a tier key, then an alias. The match is
+  exact and case-sensitive. `auto` is never an alias, and rules on other headers are not aliases.
+- **A value that equals a tier key means two things.** In `model` it is the tier with that key; in
+  the `x-polyrouter-tier` header (and a tier path pin) it is the rule's target.
+- An alias works with `POST /v1/batches`, and with the batch bridge when it targets a tier.
+- A synchronous request that names an alias reads **`decision_layer = explicit`** with the reason
+  `explicit alias <value>`. Batch and bridged request rows do not name the alias: they read as the
+  tier or model it resolved to (for example `explicit tier night batch`, or
+  `explicit tier night batch bridge`).
+- An alias whose tier or model was deleted answers `400 unresolved_target`.
+- `GET /v1/models` lists the aliases that resolve after the tier keys, with no limits or price. A
+  shadowed or dangling value is left out, and so is every alias in a
+  [tiers-only list](./connect-an-agent.md#keep-the-model-list-short).
 
 ## Tier path pin
 

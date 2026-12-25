@@ -16,7 +16,12 @@ import {
   PERSISTENCE_PORT,
   userPrincipal,
 } from '@polyrouter/shared/server';
-import { resolveRoute, tierAskResolves, type PlanCooldownStore } from '@polyrouter/data-plane';
+import {
+  listTierAliases,
+  resolveRoute,
+  tierAskResolves,
+  type PlanCooldownStore,
+} from '@polyrouter/data-plane';
 import { loadRoutingSnapshot } from '../../src/proxy/routing-snapshot';
 import type {
   AgentInsertInput,
@@ -209,6 +214,28 @@ describe('tenant isolation across owned resources', () => {
     }
     expect(await harness.port.tiers.findById(alice.principal, tier.id)).not.toBeNull();
     expect(await harness.port.routingRules.findById(alice.principal, rule.id)).toEqual(rule);
+  });
+
+  // add-tier-aliases: an alias is read only from the caller's own snapshot.
+  it('another tenant’s tier alias is unknown in the model field and never listed', async () => {
+    const value = `alias-${Math.random().toString(36).slice(2, 10)}`;
+    await harness.port.tiers.insert(alice.principal, { key: `${value}-tier` });
+    await harness.port.routingRules.insert(alice.principal, {
+      matchType: 'header',
+      headerName: 'x-polyrouter-tier',
+      headerValue: value,
+      target: `tier:${value}-tier`,
+    });
+    const snapshotOf = async (p: Principal) =>
+      (await loadRoutingSnapshot(harness.port, p)).snapshot;
+    const ask = { modelField: value, headers: {} };
+    // the control: the owner's alias matches (the empty tier then has its own error)
+    const alices = await snapshotOf(alice.principal);
+    expect(resolveRoute(alices, ask)).toMatchObject({ error: 'empty_tier' });
+    expect(listTierAliases(alices)).toContain(value);
+    const bobs = await snapshotOf(bob.principal);
+    expect(resolveRoute(bobs, ask)).toEqual({ error: 'unknown_model', detail: value });
+    expect(listTierAliases(bobs)).not.toContain(value);
   });
 
   // allow-preset-client-identity: the identity-imitation switch is an owner-scoped write like

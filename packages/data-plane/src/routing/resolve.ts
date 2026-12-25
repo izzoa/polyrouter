@@ -557,33 +557,37 @@ export function autoReachTargets(
 }
 
 /** What a non-empty, non-`auto` `model` field SELECTS in phase 1 (add-batch-bridge D3):
- * an owned model (or several sharing the bare id) or a tier. */
+ * an owned model (or several sharing the bare id) or a tier. `alias` is present when a
+ * tier-header remap value named the selection (add-tier-aliases), and is that owned value. */
 export type ExplicitSelection =
   | {
       readonly kind: 'model';
       /** Every owned model the field names, routable or not: exactly one for a
-       * provider-qualified id, one or more for a bare external id. */
+       * provider-qualified id or an alias, one or more for a bare external id. */
       readonly models: readonly RouteModel[];
-      /** True when the field was a provider-qualified `<providerId>:<externalId>` naming
-       * this exact row. */
+      /** True when one exact row is named: a provider-qualified
+       * `<providerId>:<externalId>`, or an alias of a `model:<rowId>` target. */
       readonly qualified: boolean;
+      readonly alias?: string;
     }
-  | { readonly kind: 'tier'; readonly tier: RouteTier };
+  | { readonly kind: 'tier'; readonly tier: RouteTier; readonly alias?: string }
+  /** An alias whose rule names a tier or model the owner no longer has. */
+  | { readonly kind: 'unresolved_alias'; readonly alias: string; readonly target: string };
 
 /**
- * The pure phase-1 precedence — the ONE place a `model` field is read as a model or a tier.
- * An owned model id wins, bare or provider-qualified, routable or not: a name that is both a
- * model and a tier selects the model (a non-routable twin is refused by name, an ambiguous id
- * by `ambiguous_model`, never silently rerouted to the tier). Only a name no owned model
- * answers to selects the tier whose key equals it. Empty, `auto` and an unrecognized name
- * select nothing (null).
+ * The pure phase-1 precedence — the ONE place a `model` field is read as a model, a tier or
+ * an alias. An owned model id wins, bare or provider-qualified, routable or not: a name that
+ * is both a model and a tier selects the model (a non-routable twin is refused by name, an
+ * ambiguous id by `ambiguous_model`, never silently rerouted to the tier). Next, the tier
+ * whose key equals it. Last, a tier alias (add-tier-aliases): the value of an
+ * `x-polyrouter-tier` remap rule, selecting that rule's target. Empty, `auto` and an
+ * unrecognized name select nothing (null).
  *
  * `resolveRoute` calls it, and the batch bridge reads it to learn whether a request reaches
- * a tier at all, so a tier whose key collides with an owned model id is never bridged and the
- * two can never drift apart.
+ * a tier at all, so the two can never disagree about what a name selects.
  */
 export function explicitTierOf(
-  snap: RoutingSnapshot,
+  snap: Pick<RoutingSnapshot, 'tiers' | 'rules' | 'models'>,
   modelField: string,
 ): ExplicitSelection | null {
   if (modelField.length === 0 || modelField === AUTO_ALIAS) return null;
@@ -601,13 +605,64 @@ export function explicitTierOf(
   const matches = snap.models.filter((m) => m.externalModelId === modelField);
   if (matches.length > 0) return { kind: 'model', models: matches, qualified: false };
   const tier = snap.tiers.find((t) => t.key === modelField);
-  return tier === undefined ? null : { kind: 'tier', tier };
+  if (tier !== undefined) return { kind: 'tier', tier };
+  const rule = findTierRemap(snap.rules, modelField);
+  return rule === undefined ? null : aliasSelection(snap, modelField, rule.target);
+}
+
+/** What an alias's `tier:<key>` / `model:<rowId>` target selects. */
+function aliasSelection(
+  snap: Pick<RoutingSnapshot, 'tiers' | 'models'>,
+  alias: string,
+  stored: string,
+): ExplicitSelection {
+  const parsed = parseRoutingTarget(stored);
+  if (parsed?.kind === 'tier') {
+    const tier = snap.tiers.find((t) => t.key === parsed.key);
+    if (tier !== undefined) return { kind: 'tier', tier, alias };
+  } else if (parsed?.kind === 'model') {
+    const model = snap.models.find((m) => m.id === parsed.id);
+    if (model !== undefined) return { kind: 'model', models: [model], qualified: true, alias };
+  }
+  return { kind: 'unresolved_alias', alias, target: stored };
+}
+
+/** The tier aliases the listing may advertise (add-tier-aliases D5), in rule order: each
+ * remap value that `explicitTierOf` reads as an alias with an existing, routable target, so
+ * a listed id resolves by construction. */
+export function listTierAliases(
+  snap: Pick<RoutingSnapshot, 'tiers' | 'rules' | 'models'>,
+): string[] {
+  const aliases = new Set<string>();
+  for (const rule of [...snap.rules].sort(ruleOrder)) {
+    if (rule.headerValue === null) continue;
+    const selected = explicitTierOf(snap, rule.headerValue);
+    if (selected === null || selected.kind === 'unresolved_alias') continue;
+    if (selected.alias === undefined) continue;
+    if (selected.kind === 'model' && !selected.models.every(isRoutable)) continue;
+    aliases.add(selected.alias);
+  }
+  return [...aliases];
 }
 
 /** What a tier ask names: the owned remap rule or the owned tier key it matched. */
 type TierAskMatch =
   | { readonly kind: 'remap'; readonly rule: RouteRule; readonly value: string }
   | { readonly kind: 'tier'; readonly tier: RouteTier };
+
+/** The value remap an ask names: the first tier-header rule, in rule order, whose value
+ * equals it exactly. Shared by the tier ask (header and path pin) and the `model`-field
+ * alias, so the two read the same rules. */
+function findTierRemap(rules: readonly RouteRule[], ask: string): RouteRule | undefined {
+  return [...rules]
+    .sort(ruleOrder)
+    .find(
+      (r) =>
+        r.matchType === 'header' &&
+        r.headerValue === ask &&
+        r.headerName.toLowerCase() === TIER_HEADER_NAME,
+    );
+}
 
 /** The one lookup order for a tier ask, header and path pin alike: value remaps first
  * (tier-header rules matching the value, in rule order), so a remap stays effective even
@@ -618,11 +673,8 @@ function matchTierAsk<T extends Pick<RouteTier, 'key'>>(
   rules: readonly RouteRule[],
   ask: string,
 ): Exclude<TierAskMatch, { kind: 'tier' }> | { readonly kind: 'tier'; readonly tier: T } | null {
-  for (const rule of [...rules].sort(ruleOrder)) {
-    if (rule.matchType !== 'header' || rule.headerValue === null) continue;
-    if (rule.headerName.toLowerCase() !== TIER_HEADER_NAME) continue;
-    if (ask === rule.headerValue) return { kind: 'remap', rule, value: rule.headerValue };
-  }
+  const rule = findTierRemap(rules, ask);
+  if (rule !== undefined) return { kind: 'remap', rule, value: ask };
   const tier = tiers.find((t) => t.key === ask);
   return tier === undefined ? null : { kind: 'tier', tier };
 }
@@ -716,13 +768,17 @@ export function resolveRoute(
     const selected = explicitTierOf(snap, mf);
     // non-empty, unrecognized → a clear error, never a silent default
     if (selected === null) return { error: 'unknown_model', detail: mf };
-    // tier key (a name that is both a model and a tier resolved to the model above)
+    if (selected.kind === 'unresolved_alias') {
+      return { error: 'unresolved_target', detail: selected.target };
+    }
+    const aliasReason = selected.alias === undefined ? null : `explicit alias ${selected.alias}`;
+    // tier key or alias (a name that is both a model and a tier resolved to the model above)
     if (selected.kind === 'tier') {
       return resolveTier(
         snap,
         selected.tier,
         'explicit',
-        `explicit tier ${mf}`,
+        aliasReason ?? `explicit tier ${mf}`,
         resolutionMode,
         parsed.batchEntryPosition,
       );
@@ -732,7 +788,11 @@ export function resolveRoute(
       // bare id, a qualified ask names THIS one (add-model-variant-detection).
       const qualified = selected.models[0]!;
       if (!isRoutable(qualified)) return batchOnlyError(snap, qualified);
-      return modelDecision(qualified, 'explicit', `explicit model ${qualified.externalModelId}`);
+      return modelDecision(
+        qualified,
+        'explicit',
+        aliasReason ?? `explicit model ${qualified.externalModelId}`,
+      );
     }
     // Bare external id. Ambiguity is counted over ROUTABLE matches only, so this
     // phase and `GET /v1/models` (which advertises only routable ids) can never

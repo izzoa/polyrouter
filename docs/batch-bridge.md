@@ -28,10 +28,12 @@ A request is bridged only when **all** of these hold:
 
 1. It is a `/v1/chat/completions` or `/v1/messages` request, streaming or not, sent with an agent
    key.
-2. Its `model` field is the **key of a tier whose bridge is on**. Nothing else triggers it: the
+2. Its `model` field is the **key of a tier whose bridge is on**, or a
+   [tier alias](./routing.md#tier-aliases) of that tier. A value that is also a model id or a tier
+   key is not read as an alias. Nothing else triggers it: the
    `x-polyrouter-tier` header, a header or default rule, the `default` tier, `model: "auto"`, and
    a band, workload or cascade target never bridge, and a tier key that is also the id of one of
-   your models is read as the model.
+   your models is read as the model; no alias bridges such a tier either.
 3. That tier's stored chain is not empty and **every entry is reserved for batch** (the Routing
    page marks such a tier **Batch only**).
 4. For new work, the agent is **marked bridge-ready** and `BATCH_ENABLED` is not `false`.

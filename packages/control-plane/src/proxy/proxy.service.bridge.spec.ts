@@ -455,6 +455,92 @@ describe('ProxyService bridge seam (add-batch-bridge task 5.3)', () => {
     });
   });
 
+  describe('a tier alias names its tier for the bridge (add-tier-aliases)', () => {
+    const remap = (headerValue: string, target: string) => ({
+      id: `r-${headerValue}`,
+      matchType: 'header',
+      headerName: 'x-polyrouter-tier',
+      headerValue,
+      target,
+      priority: 0,
+      createdAt: new Date(0),
+    });
+    const rules = [
+      remap('overnight-chat', 'tier:night'),
+      remap('pinned-model', 'model:m1'),
+      remap('gpt-x', 'tier:night'),
+      // A value equal to another tier's key: phase 1 reads the key, never this target.
+      remap('refuse-tier', 'tier:night'),
+      // A tier whose key is an owned model id: the bridge could not address it by key.
+      remap('collide-chat', 'tier:collide'),
+    ];
+    const HIT = { budget: { name: 'monthly' }, resetAt: new Date(0) };
+    const port = () => makePort({ rules });
+
+    it('an eligible miss claims the alias’s tier, keeping the client’s own string', async () => {
+      const hook = makeHook();
+      const err = await rejection(call(makeService(port()).svc, body('overnight-chat'), { hook }));
+      expect(err).toBeInstanceOf(BridgeRequired);
+      const payload = (err as BridgeRequired<BridgeHandoff>).payload;
+      if (payload.kind !== 'claim') throw new Error(`expected a claim, got ${payload.kind}`);
+      expect(payload.tier.key).toBe('night');
+      expect(payload.request.model).toBe('overnight-chat');
+      expect(hook.lookups[0]).toMatchObject({ tierKey: 'night' });
+    });
+
+    it('a hit attaches through the alias, also after a budget refusal', async () => {
+      for (const budget of [{}, { hit: HIT }]) {
+        const hook = makeHook(ATTACH_RESULT);
+        const { svc, state } = makeService(port(), budget);
+        const err = await rejection(call(svc, body('overnight-chat'), { hook }));
+        expect((err as BridgeRequired<BridgeHandoff>).payload.kind).toBe('attach');
+        expect(hook.lookups).toHaveLength(1);
+        expect(state.notified).toBe(0);
+      }
+    });
+
+    it('a refused alias with no open job gets the original refusal', async () => {
+      const hook = makeHook();
+      const { svc } = makeService(port(), { hit: HIT });
+      const err = await rejection(call(svc, body('overnight-chat'), { hook }));
+      expect(codeOf(err)).toBe('budget_exceeded');
+      expect(hook.lookups).toHaveLength(1);
+    });
+
+    it.each([
+      ['targets a model', 'pinned-model'],
+      ['equals an owned model id', 'gpt-x'],
+      ['equals another tier’s key', 'refuse-tier'],
+      ['targets a tier whose key is an owned model id', 'collide-chat'],
+    ])('an alias that %s is never looked up as an alias', async (_name, field) => {
+      for (const budget of [{}, { hit: HIT }]) {
+        const hook = makeHook(ATTACH_RESULT);
+        const err = await rejection(call(makeService(port(), budget).svc, body(field), { hook }));
+        expect(err).not.toBeInstanceOf(BridgeRequired);
+        expect(hook.lookups).toHaveLength(0);
+      }
+    });
+
+    it('an alias of a tier whose key is a model id is refused as without the bridge', async () => {
+      const hook = makeHook();
+      const err = await rejection(call(makeService(port()).svc, body('collide-chat'), { hook }));
+      expect(err).not.toBeInstanceOf(BridgeRequired);
+      expect(codeOf(err)).toBe('batch_reserved_tier');
+    });
+
+    it('the same value sent as the header is not bridged', async () => {
+      const hook = makeHook(ATTACH_RESULT);
+      const err = await rejection(
+        call(makeService(port()).svc, body('auto'), {
+          hook,
+          headers: { 'x-polyrouter-tier': 'overnight-chat' },
+        }),
+      );
+      expect(codeOf(err)).toBe('batch_reserved_tier');
+      expect(hook.lookups).toHaveLength(0);
+    });
+  });
+
   describe('streaming takes the same seam', () => {
     it('stream() hands off exactly like completion()', async () => {
       const hook = makeHook(ATTACH_RESULT);

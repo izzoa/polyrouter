@@ -32,6 +32,7 @@ import {
   chainBillingEvidence,
   declaredStructuredOutput,
   explicitTierOf,
+  listTierAliases,
   getAdapter,
   isRouteError,
   openStreamChain,
@@ -379,6 +380,21 @@ export interface RouteAsks {
 }
 
 /**
+ * The tier a `model` field names for the batch bridge, or null. The bridge addresses its tier by
+ * KEY from the hand-off on (pre-flight, submission, later hops), so an alias of a tier whose own
+ * key reads as an owned model names no bridgeable tier (add-tier-aliases): the request resolves as
+ * it would without the bridge.
+ */
+function bridgeTierOf(
+  snapshot: RoutingSnapshot,
+  field: string,
+): RoutingSnapshot['tiers'][number] | null {
+  const selected = explicitTierOf(snapshot, field);
+  if (selected?.kind !== 'tier') return null;
+  return explicitTierOf(snapshot, selected.tier.key)?.kind === 'tier' ? selected.tier : null;
+}
+
+/**
  * Proxy orchestration (#10 Layer 0, #13 structural, #14 cascade). Loads the
  * tenant's owned config, resolves the route, decrypts the provider credential
  * (#7), builds the #6 adapter, and delegates the call/translation to `ProxyCore`.
@@ -472,9 +488,8 @@ export class ProxyService {
       if (typeof field !== 'string') return;
       try {
         const { snapshot } = await this.loadSnapshot(principal);
-        const selected = explicitTierOf(snapshot, field);
-        if (selected === null || selected.kind !== 'tier') return;
-        const tier = selected.tier;
+        const tier = bridgeTierOf(snapshot, field);
+        if (tier === null) return;
         const entries = snapshot.entriesByTierId.get(tier.id) ?? [];
         if (!bridge.isActive(tier, entries, new Date())) return;
         const found = await bridge.lookup({
@@ -721,8 +736,8 @@ export class ProxyService {
   }
 
   /**
-   * The advertised catalog: `auto`, the tier keys, and every routable model under
-   * its qualified id plus its bare id when unambiguous (expand-models-listing).
+   * The advertised catalog: `auto`, the tier keys, the resolving tier aliases, and every
+   * routable model under its qualified id plus its bare id when unambiguous (expand-models-listing).
    *
    * Protocol-neutral — the controller renders it into the caller's envelope, so
    * both shapes are built from ONE entry set and the routable filter and the
@@ -788,12 +803,20 @@ export class ProxyService {
       };
     });
     const tierKeys = tiers.map((t) => t.key);
-    const catalog = buildCatalog(models, tierKeys, this.floorsFor(snapshot, tierKeys, limits));
+    // add-tier-aliases: read from the same snapshot, so no query is added. Without one the
+    // aliases are left out, as the floors are.
+    const catalog = buildCatalog(
+      models,
+      tierKeys,
+      this.floorsFor(snapshot, tierKeys, limits),
+      snapshot === null ? [] : listTierAliases(snapshot),
+    );
     return narrowCatalog(catalog, scope);
   }
 
-  /** The routing view the tier and `auto` floors are read from, or null when it cannot be
-   * read: the listing is then served with those entries bare (add-tier-limits-to-models-listing). */
+  /** The routing view the tier and `auto` floors and the tier aliases are read from, or null
+   * when it cannot be read: the listing is then served with the floors bare and no alias
+   * (add-tier-limits-to-models-listing). */
   private async listingSnapshot(principal: Principal): Promise<RoutingSnapshot | null> {
     try {
       return (await this.loadSnapshot(principal)).snapshot;
@@ -1599,7 +1622,7 @@ export class ProxyService {
    * The hand-off to the batch bridge (add-batch-bridge D3, D7). Phase 1 of the resolver decides
    * what the `model` field names, through `explicitTierOf` (the same pure function the resolver
    * calls, so the two cannot disagree): a tier key that is also an owned model id selects the
-   * model and is never looked up or claimed. When the field names a tier that is bridge-active
+   * model, and that tier is never looked up or claimed, by its key or by an alias. When the field names a tier that is bridge-active
    * (stored `bridge` with a wholly reserved STORED chain, or its drain hint still ahead of now),
    * the claim lookup runs BEFORE the synchronous walk is chosen, so a retry of work already
    * bought is never paid twice by a tier that has since been switched off or edited.
@@ -1622,9 +1645,8 @@ export class ProxyService {
     requestChars: number,
     snapshot: RoutingSnapshot,
   ): Promise<void> {
-    const selected = explicitTierOf(snapshot, ir.model);
-    if (selected === null || selected.kind !== 'tier') return;
-    const tier = selected.tier;
+    const tier = bridgeTierOf(snapshot, ir.model);
+    if (tier === null) return;
     const entries = snapshot.entriesByTierId.get(tier.id) ?? [];
     if (!bridge.isActive(tier, entries, new Date())) return;
     const found = await bridge.lookup({

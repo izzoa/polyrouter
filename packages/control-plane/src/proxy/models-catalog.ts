@@ -92,7 +92,7 @@ export interface CatalogEntry {
   price?: CatalogPrice;
   /** Which virtual id this is; absent on a real model. Internal: the renderers pick their
    * fields, so it never reaches the wire. */
-  virtual?: 'auto' | 'tier';
+  virtual?: 'auto' | 'tier' | 'alias';
 }
 
 /** One member's stated limits, as the floor reads them. */
@@ -190,8 +190,13 @@ export function listingFloors(
   return { auto, tiers };
 }
 
-/** A tier key or `auto`: an id that resolves, described only by its floor. */
-function virtualEntry(id: string, virtual: 'auto' | 'tier', floor: ChainFloor = {}): CatalogEntry {
+/** A tier key, `auto` or a tier alias: an id that resolves, described only by its floor,
+ * and an alias by none (add-tier-aliases). */
+function virtualEntry(
+  id: string,
+  virtual: NonNullable<CatalogEntry['virtual']>,
+  floor: ChainFloor = {},
+): CatalogEntry {
   return { id, displayName: id, virtual, ...floor };
 }
 
@@ -215,8 +220,8 @@ function modelEntry(id: string, m: CatalogModel): CatalogEntry {
 }
 
 /**
- * Every id this tenant may address, in listing order: `auto`, the tier keys,
- * then per routable model its always-routable provider-qualified id plus its
+ * Every id this tenant may address, in listing order: `auto`, the tier keys, the tier
+ * aliases that resolve (already filtered by `listTierAliases`), then per routable model its always-routable provider-qualified id plus its
  * bare id when that id is unambiguous.
  *
  * Non-routable variants (today, batch-priced twins) are excluded entirely, and
@@ -227,6 +232,7 @@ export function buildCatalog(
   models: readonly CatalogModel[],
   tierKeys: readonly string[],
   floors?: CatalogFloors,
+  aliases: readonly string[] = [],
 ): CatalogEntry[] {
   const routable = models.filter((m) => !isNonRoutableVariant(m.variant));
   const bareCount = new Map<string, number>();
@@ -236,6 +242,7 @@ export function buildCatalog(
   const entries: CatalogEntry[] = [
     virtualEntry(AUTO_ALIAS, 'auto', floors?.auto),
     ...tierKeys.map((key) => virtualEntry(key, 'tier', floors?.tiers.get(key))),
+    ...aliases.map((alias) => virtualEntry(alias, 'alias')),
   ];
   for (const m of routable) {
     entries.push(modelEntry(`${m.providerId}:${m.externalModelId}`, m));

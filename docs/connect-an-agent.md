@@ -10,8 +10,9 @@ your client at your instance:
   `/v1/chat/completions`, `/v1/messages`, [`/v1/responses`](#responses-clients), and `/v1/models`.
   To pin a tier for every request from one client, see [Pin a tier in the base URL](#pin-a-tier-in-the-base-url)
 - **API key:** the `poly_…` key from the dashboard (sent as `Authorization: Bearer poly_…`)
-- **Model:** an explicit model id (e.g. `gpt-4o`), `auto` (let the router pick), or a tier
-  via the `x-polyrouter-tier` header — a tier you've created under Routing (only `default`
+- **Model:** an explicit model id (e.g. `gpt-4o`), `auto` (let the router pick), a tier key, or a
+  [tier alias](./routing.md#tier-aliases). A tier can also be asked for with the
+  `x-polyrouter-tier` header — a tier you've created under Routing (only `default`
   exists out of the box; an unknown tier value falls back to default routing)
 
 ```bash
@@ -146,6 +147,9 @@ list of a key set to **Tiers only**, and any other value is ignored.
 This changes only what is listed, not what is allowed. A model that the list leaves out still works
 when you name it in `model`, and `GET /v1/models/<id>` still returns it. The same applies under
 `/tier/<key>/v1/models`.
+
+[Tier aliases](./routing.md#tier-aliases) are listed after the tier keys in the full list. The short
+list leaves them out, and they still work.
 
 ### Limits in the model list
 

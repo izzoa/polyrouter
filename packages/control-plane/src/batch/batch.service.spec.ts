@@ -199,6 +199,9 @@ function rig(
     block?: boolean;
     /** Budget enforcement cannot be read (fail-closed): the reservation and the lookup reject. */
     fault?: boolean;
+    /** The tenant's routing rules, and the mode of the `default` tier's one entry. */
+    rules?: unknown[];
+    entryMode?: 'any' | 'batch';
   } = {},
 ): Rig {
   const log: string[] = over.log ?? [];
@@ -256,10 +259,11 @@ function rig(
         return Promise.resolve([{ id: 't-default', key: 'default' }]);
       },
     },
-    routingRules: { list: () => Promise.resolve([]) },
+    routingRules: { list: () => Promise.resolve(over.rules ?? []) },
     models: { listForPrincipal: () => Promise.resolve(models) },
     routingEntries: {
-      listForTier: () => Promise.resolve([{ modelId: 'm-other', position: 0, mode: 'any' }]),
+      listForTier: () =>
+        Promise.resolve([{ modelId: 'm-other', position: 0, mode: over.entryMode ?? 'any' }]),
     },
     providers: { findById: () => Promise.resolve(provider) },
     batchJobs: {
@@ -579,6 +583,44 @@ describe('BatchService.submitOne', () => {
         r.svc.submitOne(PRINCIPAL, AGENT, input({ modelField: 'no-such-model' })),
       );
       expect(err.status).toBe(404);
+      none(r);
+    });
+
+    // add-tier-aliases: a bridged attempt names a position of a TIER, so the guard reads an
+    // alias through the same rule.
+    it('a bridged entry position is refused for an alias that is not a tier', async () => {
+      const remap = (headerValue: string, target: string) => ({
+        id: `r-${headerValue}`,
+        matchType: 'header',
+        headerName: 'x-polyrouter-tier',
+        headerValue,
+        target,
+        priority: 0,
+        createdAt: new Date(0),
+      });
+      const r = rig({
+        entryMode: 'batch',
+        rules: [
+          remap('to-model', 'model:m-gpt'),
+          remap('to-tier', 'tier:default'),
+          remap('to-gone', 'tier:gone'),
+        ],
+      });
+      const walk = (modelField: string) =>
+        r.svc.preflightEntries(PRINCIPAL, {
+          agentId: AGENT,
+          modelField,
+          request: ir(),
+          chars: 400,
+          positions: [0],
+          firstAttempt: false,
+        });
+      for (const field of ['to-model', 'to-gone']) {
+        await expect(walk(field)).resolves.toMatchObject({
+          refusal: { reason: 'unroutable', error: { code: 'unresolved_target' } },
+        });
+      }
+      await expect(walk('to-tier')).resolves.toEqual({ position: 0 });
       none(r);
     });
 

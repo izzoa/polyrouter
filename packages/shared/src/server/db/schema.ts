@@ -777,6 +777,11 @@ export const requestLogs = pgTable(
     // Null = other layers or rows predating the columns.
     routingHeaderName: text('routing_header_name'),
     routingHeaderValue: text('routing_header_value'),
+    // The client's own label from `x-polyrouter-tag` (add-request-id-echo-and-tag); null when
+    // absent or invalid. No CHECK: the rows are written in async batches, where one refused
+    // value would fail its whole insert group; admission and the writer hold the grammar.
+    // No index: it is only ever filtered inside an owner-scoped, range-bounded listing.
+    clientTag: text('client_tag'),
     inputTokens: integer('input_tokens').notNull(),
     outputTokens: integer('output_tokens').notNull(),
     cacheReadTokens: integer('cache_read_tokens'),

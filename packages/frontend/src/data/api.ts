@@ -1017,6 +1017,9 @@ export interface RequestRow {
    * and legacy rows. */
   routingHeaderName: string | null;
   routingHeaderValue: string | null;
+  /** The client's `x-polyrouter-tag` (add-request-id-echo-and-tag); null when the request
+   * carried none, or for a legacy row. */
+  clientTag: string | null;
   status: RequestStatus;
   escalated: boolean;
   inputTokens: number;

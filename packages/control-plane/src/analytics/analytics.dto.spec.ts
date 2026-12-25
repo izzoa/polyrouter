@@ -7,7 +7,7 @@ import {
   type PersistencePort,
 } from '@polyrouter/shared/server';
 import { AnalyticsService } from './analytics.service';
-import { ModelStackQueryDto } from './analytics.dto';
+import { ModelStackQueryDto, RequestsQueryDto } from './analytics.dto';
 
 /**
  * The by-model read's query contract (add-model-stack-chart task 1.6). The pipe is the global one
@@ -66,6 +66,32 @@ describe('ModelStackQueryDto (add-model-stack-chart)', () => {
   it('shares its limit ceiling with the shared constants, one per colour slot', () => {
     expect(MODEL_STACK_MAX_LIMIT).toBe(3);
     expect(MODEL_STACK_DEFAULT_LIMIT).toBe(3);
+  });
+});
+
+describe('RequestsQueryDto clientTag and requestId (add-request-id-echo-and-tag)', () => {
+  const requests = (query: Record<string, unknown>): Promise<unknown> =>
+    pipe.transform({ ...RANGE, ...query }, { type: 'query', metatype: RequestsQueryDto });
+
+  it('accepts a tag inside the grammar and any non-empty request id', async () => {
+    await expect(requests({ clientTag: 'cron:a/b_1.2-3' })).resolves.toMatchObject({
+      clientTag: 'cron:a/b_1.2-3',
+    });
+    await expect(requests({ requestId: 'not-a-uuid' })).resolves.toMatchObject({
+      requestId: 'not-a-uuid',
+    });
+  });
+
+  it.each([
+    { clientTag: '' },
+    { clientTag: 'has space' },
+    { clientTag: '-a' },
+    { clientTag: 'x'.repeat(65) },
+    { clientTag: ['a', 'b'] },
+    { requestId: '' },
+    { requestId: ['a', 'b'] },
+  ])('rejects %o', async (query) => {
+    await expect(requests(query)).rejects.toBeInstanceOf(BadRequestException);
   });
 });
 

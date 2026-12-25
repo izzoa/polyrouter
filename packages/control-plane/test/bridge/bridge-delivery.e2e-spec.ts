@@ -213,15 +213,26 @@ describe('bridged delivery over HTTP (add-batch-bridge tasks 9.1 and 9.2)', () =
       const t = await tenant(`sync-${protocol}`);
       const j = await job(t, 'sync', protocol);
       await settle(h, t, j.job.id);
-      const bridged = await call(t, protocol, j.body, POLL).done;
+      // add-request-id-echo-and-tag: a bridged answer names no request row, and a bridged
+      // turn's row records no tag.
+      const bridged = await call(t, protocol, j.body, { ...POLL, 'x-polyrouter-tag': 'cron-a' })
+        .done;
+      expect(bridged.headers['x-polyrouter-request-id']).toBeUndefined();
+      const turnRows = await h.pool.query<{ client_tag: string | null }>(
+        'SELECT client_tag FROM request_log WHERE owner_user_id = $1',
+        [t.userId],
+      );
+      expect(turnRows.rows).toEqual([{ client_tag: null }]);
       // The same request shape to an ordinary (unreserved) model: the synchronous path.
       const model = protocol === 'openai' ? 'gpt-4o' : 'claude-x';
       const sync = await post(server, t, protocol, wire(protocol, model));
       expect(sync.status).toBe(200);
       expect(bridged.headers['content-type']).toBe(sync.headers['content-type']);
+      // The synchronous path's one extra header is the request id (add-request-id-echo-and-tag).
+      expect(sync.headers['x-polyrouter-request-id']).toBeDefined();
       const names = (headers: Record<string, unknown>): string[] =>
         Object.keys(headers)
-          .filter((k) => k !== 'x-polyrouter-batch-id' && k !== 'date')
+          .filter((k) => !['x-polyrouter-batch-id', 'x-polyrouter-request-id', 'date'].includes(k))
           .sort();
       expect(names(bridged.headers)).toEqual(names(sync.headers));
     });

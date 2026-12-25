@@ -31,6 +31,8 @@ import { configureApp } from '../../src/app.setup';
 import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
+import { MessagesController } from '../../src/proxy/messages.controller';
+import { ResponsesController } from '../../src/proxy/responses.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
 import {
   PROXY_ADAPTER_FACTORY,
@@ -207,7 +209,7 @@ describe('request-logging e2e', () => {
         // asserted end-to-end against the real recorder (not a stub).
         InflightModule,
       ],
-      controllers: [ChatCompletionsController],
+      controllers: [ChatCompletionsController, MessagesController, ResponsesController],
       providers: [
         AgentApiKeyGuard,
         ProxyService,
@@ -429,6 +431,121 @@ describe('request-logging e2e', () => {
     // earlier members genuinely failed and this is the only record of why it moved.
     expect(row!.attemptFailures).not.toBeNull();
     expect(row!.attemptFailures!.length).toBeGreaterThan(0);
+  });
+
+  describe('the request id and the client tag (add-request-id-echo-and-tag)', () => {
+    const ID = 'x-polyrouter-request-id';
+    const send = (path: string, body: object, headers: Record<string, string> = {}) =>
+      request(server).post(path).set('Authorization', `Bearer ${key}`).set(headers).send(body);
+    const chatBody = (model: string, stream = false): object => ({ model, stream, messages: [] });
+
+    /** The one row with this id, once durable (a stream records when it settles). */
+    async function rowById(id: string) {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        await writer.flush();
+        const found = (await port.requestLogs.list(principal)).filter((r) => r.id === id);
+        if (found.length > 0 || Date.now() > deadline) {
+          expect(found).toHaveLength(1);
+          return found[0]!;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    it.each([
+      ['/v1/chat/completions', { model: 'gpt-4o', messages: [] }],
+      ['/v1/messages', { model: 'gpt-4o', messages: [], max_tokens: 16 }],
+      ['/v1/responses', { model: 'gpt-4o', input: 'hi' }],
+      ['/tier/fallback/v1/chat/completions', { model: 'auto', messages: [] }],
+      ['/tier/fallback/v1/responses', { model: 'auto', input: 'hi' }],
+    ])(
+      '%s: the echoed id is the row’s, buffered and streamed, with the tag',
+      async (path, body) => {
+        for (const stream of [false, true]) {
+          const res = await send(path, { ...body, stream }, { 'x-polyrouter-tag': 'cron:a' });
+          expect(res.status).toBe(200);
+          const row = await rowById(res.headers[ID]!);
+          expect(row.clientTag).toBe('cron:a');
+          expect(row.status).toBe(path.startsWith('/tier/') ? 'fallback' : 'success');
+        }
+      },
+    );
+
+    it('records the tag on a terminal error, and echoes the id beside it', async () => {
+      for (const stream of [false, true]) {
+        const res = await send('/v1/chat/completions', chatBody('alldry', stream), {
+          'x-polyrouter-tag': 'cron-a',
+        });
+        expect(res.status).toBe(502);
+        const row = await rowById(res.headers[ID]!);
+        expect(row).toMatchObject({ status: 'error', clientTag: 'cron-a' });
+      }
+    });
+
+    it('records the tag on a client cancel', async () => {
+      const model = 'oai-tag-neverend';
+      const provider = (await port.providers.list(principal)).find((p) => p.name === 'stub')!;
+      await port.models.createForProvider(principal, provider.id, { externalModelId: model });
+      const gone = new AbortController();
+      const frames = await app
+        .get(ProxyService)
+        .stream(
+          principal,
+          'openai',
+          chatBody(model, true),
+          { 'x-polyrouter-tag': 'cron-cancel' },
+          gone.signal,
+          null,
+        );
+      const it = frames[Symbol.asyncIterator]();
+      expect((await it.next()).done).toBe(false);
+      gone.abort();
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !(await it.next()).done) {
+        /* drain to the terminal frame */
+      }
+      await writer.flush();
+      const row = (await port.requestLogs.list(principal)).find(
+        (r) => r.clientTag === 'cron-cancel',
+      );
+      expect(row?.status).toBe('cancelled');
+    });
+
+    it.each([
+      ['no header', {}],
+      ['an out-of-grammar tag', { 'x-polyrouter-tag': 'has space' }],
+      ['an over-long tag', { 'x-polyrouter-tag': 'x'.repeat(65) }],
+      ['an empty tag', { 'x-polyrouter-tag': '' }],
+    ])('serves a request with %s and records null', async (_name, headers) => {
+      const res = await send('/v1/chat/completions', chatBody('gpt-4o'), headers);
+      expect(res.status).toBe(200);
+      expect((await rowById(res.headers[ID]!)).clientTag).toBeNull();
+    });
+
+    it('echoes an id for an admitted request that writes no row, and none before admission', async () => {
+      const before = (await port.requestLogs.list(principal)).length;
+      const unknown = await send('/v1/chat/completions', chatBody('no-such-model'));
+      expect(unknown.status).toBe(404);
+      expect(unknown.headers[ID]).toBeDefined();
+      const many = await send('/v1/chat/completions', { ...chatBody('gpt-4o'), n: 2 });
+      expect(many.status).toBe(400);
+      expect(many.headers[ID]).toBeDefined();
+      const unauthorised = await request(server)
+        .post('/v1/chat/completions')
+        .send(chatBody('gpt-4o'));
+      expect(unauthorised.status).toBe(401);
+      expect(unauthorised.headers[ID]).toBeUndefined();
+      const unparseable = await request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${key}`)
+        .set('Content-Type', 'application/json')
+        .send('{not json');
+      expect(unparseable.status).toBe(400);
+      expect(unparseable.headers[ID]).toBeUndefined();
+      await writer.flush();
+      expect(await port.requestLogs.list(principal)).toHaveLength(before);
+    });
   });
 
   describe('per-attempt failure metadata (add-fallback-attempt-detail)', () => {

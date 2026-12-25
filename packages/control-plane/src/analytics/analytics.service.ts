@@ -389,6 +389,8 @@ export class AnalyticsService {
       ...(q.mode !== undefined ? { mode: q.mode } : {}),
       ...(q.batchId !== undefined ? { batchId: q.batchId } : {}),
       ...(q.agentId !== undefined ? { agentId: q.agentId } : {}),
+      ...(q.clientTag !== undefined ? { clientTag: q.clientTag } : {}),
+      ...(q.requestId !== undefined ? { requestId: q.requestId } : {}),
     });
     // ONE batched existence read for the page (no N+1, no content).
     const withBodies = await this.db.bodyCapture.existsForRequests(

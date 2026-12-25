@@ -77,7 +77,9 @@ import {
   type BridgeHandoff,
   type BridgeHook,
   type BridgeProtocol,
+  CLIENT_TAG_HEADER,
 } from '../bridge/bridge.types';
+import { parseClientTag } from './client-tag';
 import { attemptHealthHook, type AttemptHealthState } from './attempt-health';
 import { keyPresetForRow } from '../subscription-presets/key-presets';
 import { planUsageHook } from '../plan-usage/plan-usage-hook';
@@ -273,6 +275,9 @@ interface Prepared {
   /** Row id pre-allocated at admission (add-inflight-requests): shared by the
    * served request_log row and the in-flight registry entry. */
   requestId: string;
+  /** The client's `x-polyrouter-tag`, when valid (add-request-id-echo-and-tag): recorded on
+   * the parent row only. Nothing that routes reads it. */
+  clientTag?: string;
   /** Set after the in-flight `mark` (add-inflight-requests); invoked by the
    * recorder at settle to clear the entry + stop its lease. */
   onSettle?: () => void;
@@ -535,6 +540,9 @@ export class ProxyService {
      * dependencies are untouched. Absent = exactly today's behaviour. */
     bridge?: BridgeHook,
     routeAsks?: RouteAsks,
+    /** The id the HTTP layer already put on the response (add-request-id-echo-and-tag).
+     * Absent = one is minted at preparation. */
+    requestId?: string,
   ): Promise<unknown> {
     await this.enforceBudgets(
       principal,
@@ -551,6 +559,7 @@ export class ProxyService {
       agentCalibration,
       bridge,
       routeAsks,
+      requestId,
     );
     // Publish in-flight presence (add-inflight-requests): fire-and-forget after
     // routing, settled via `onSettle` when the parent row records. The catch is a
@@ -614,6 +623,7 @@ export class ProxyService {
     /** The batch bridge's per-call hook; see `completion`. */
     bridge?: BridgeHook,
     routeAsks?: RouteAsks,
+    requestId?: string,
   ): Promise<AsyncGenerator<string>> {
     await this.enforceBudgets(
       principal,
@@ -630,6 +640,7 @@ export class ProxyService {
       agentCalibration,
       bridge,
       routeAsks,
+      requestId,
     );
     const lease = this.beginInflight(p, true);
     try {
@@ -1470,6 +1481,7 @@ export class ProxyService {
     agentCalibration: AgentCalibrationAttachment | null = null,
     bridge?: BridgeHook,
     routeAsks?: RouteAsks,
+    admittedId?: string,
   ): Promise<Prepared> {
     // #21 `routing` span: covers route resolution, the structural/cascade
     // evaluation, and chain building. A no-op when tracing is off.
@@ -1485,6 +1497,7 @@ export class ProxyService {
         agentCalibration,
         bridge,
         routeAsks,
+        admittedId,
       );
       span.setAttributes({
         'polyrouter.decision_layer': p.decision.decisionLayer,
@@ -1587,11 +1600,14 @@ export class ProxyService {
     agentCalibration: AgentCalibrationAttachment | null = null,
     bridge?: BridgeHook,
     routeAsks?: RouteAsks,
+    admittedId?: string,
   ): Promise<Prepared> {
     const startedAt = Date.now();
-    // Pre-allocate the row id at admission so the in-flight registry entry and the
-    // eventual request_log row share it (add-inflight-requests).
-    const requestId = randomUUID();
+    // The row id is allocated at admission so the in-flight registry entry and the
+    // eventual request_log row share it (add-inflight-requests); the HTTP layer allocates it
+    // there when it echoes it (add-request-id-echo-and-tag).
+    const requestId = admittedId ?? randomUUID();
+    const clientTag = parseClientTag(headers[CLIENT_TAG_HEADER]);
     // n>1 is rejected before normalization (the IR is n=1 and discards `n`), so
     // its explanatory message isn't overwritten by the generic body-parse catch
     // below. OpenAI-only: Anthropic has no `n` (E2.10).
@@ -1982,6 +1998,7 @@ export class ProxyService {
     return {
       client,
       requestId,
+      ...(clientTag !== null ? { clientTag } : {}),
       protocol,
       routed: ir, // the model is retargeted per-attempt inside the walker
       structuredDemand: declaredStructuredOutput(ir),
@@ -2454,10 +2471,11 @@ export function withFallthroughSuffix(
   return { ...decision, routingReason: `${decision.routingReason}; ${parts.join('; ')}` };
 }
 
-/** The request-level L1 verdict as recording-context fields (add-auto-
- * decision-telemetry): every parent request_log row of an evaluated request
+/** The request-level fields every PARENT-row context carries: the client tag
+ * (add-request-id-echo-and-tag) and the L1 verdict (add-auto-decision-telemetry): every parent request_log row of an evaluated request
  * carries the same band/score/source; absent verdict = all null. */
 function verdictFields(p: Prepared): {
+  clientTag?: string;
   structuralBand?: string;
   structuralScore?: number;
   structuralBandSource?: string;
@@ -2476,6 +2494,7 @@ function verdictFields(p: Prepared): {
   const s = p.semanticVerdict;
   const w = p.workloadVerdict;
   return {
+    ...(p.clientTag !== undefined ? { clientTag: p.clientTag } : {}),
     ...(v !== undefined
       ? {
           structuralBand: v.band,

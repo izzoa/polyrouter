@@ -1113,6 +1113,10 @@ export interface AnalyticsRequestsQuery {
    * the caller's own rows that happen to carry it — the owner scope, applied
    * alongside this, is what makes that safe. */
   agentId?: string;
+  /** Exactly the rows recorded with this client tag (add-request-id-echo-and-tag). */
+  clientTag?: string;
+  /** Exactly the row with this id, if the principal owns it. */
+  requestId?: string;
 }
 
 /** A request-log row enriched for the dashboard listing: owner-scoped labels

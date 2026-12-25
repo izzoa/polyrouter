@@ -457,6 +457,21 @@ describe('non-routable targets are refused at write time (add-model-variant-dete
 });
 
 describe('RoutingConfigService — rules', () => {
+  it('refuses a rule keyed on the client tag, on create and on patch (add-request-id-echo-and-tag)', async () => {
+    const { svc } = svcWith({ tiers: [tier('default')], models: [], rules: [rule()] });
+    await expect(
+      svc.createRule(P, {
+        matchType: 'header',
+        headerName: 'X-Polyrouter-Tag',
+        headerValue: 'x',
+        target: 'tier:default',
+      }),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    await expect(
+      svc.updateRule(P, rule().id, { headerName: 'x-polyrouter-tag' }),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+  });
+
   const seed = () => ({ tiers: [tier('default'), tier('fast')], models: [model('m1')] });
 
   it('validates target existence and structure', async () => {

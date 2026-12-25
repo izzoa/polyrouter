@@ -155,6 +155,17 @@ describe('resolveRoute — auto / header / default cascade', () => {
     expect(r).toMatchObject({ modelId: 'm_fast', decisionLayer: 'header' });
   });
 
+  it('a header rule keyed on the client tag never matches (add-request-id-echo-and-tag)', () => {
+    const s = snap({
+      rules: [
+        rule({ headerName: 'X-Polyrouter-Tag', headerValue: 'nightly', target: 'tier:fast' }),
+      ],
+    });
+    const untagged = resolveRoute(s, parse('', {}));
+    expect(resolveRoute(s, parse('', { 'x-polyrouter-tag': 'nightly' }))).toEqual(untagged);
+    expect(untagged).toMatchObject({ decisionLayer: 'default' });
+  });
+
   it('a header rule can target a model directly', () => {
     const s = snap({
       rules: [rule({ headerName: 'x-tenant', headerValue: 'vip', target: 'model:m_fast' })],

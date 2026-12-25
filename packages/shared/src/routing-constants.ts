@@ -35,6 +35,10 @@ export const TIER_BRIDGE_ATTEMPT_DEADLINE_DEFAULT_MS = 10_800_000;
  * Stored lower-cased; HTTP header names are case-insensitive. */
 export const TIER_HEADER_NAME = 'x-polyrouter-tier';
 
+/** The client's own label for a request (add-request-id-echo-and-tag). It is recorded and never
+ * routed on: the resolver skips a header rule keyed on it and a rule write naming it is refused. */
+export const CLIENT_TAG_HEADER = 'x-polyrouter-tag';
+
 /** The opt-in automatic-routing alias (spec §2, §6.1). Reserved — it can never
  * be a user-defined tier key, so it cannot shadow the alias. */
 export const AUTO_ALIAS = 'auto';

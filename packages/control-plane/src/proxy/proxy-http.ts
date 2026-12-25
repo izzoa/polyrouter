@@ -1,10 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
-import { BRIDGE_BATCH_ID_HEADER, bridgeProtocolOf, type HoldControl } from '../bridge/bridge.types';
+import {
+  BRIDGE_BATCH_ID_HEADER,
+  bridgeProtocolOf,
+  REQUEST_ID_HEADER,
+  type HoldControl,
+} from '../bridge/bridge.types';
 import type { BridgeService } from '../bridge/bridge.service';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import type { ClientProtocol } from './proxy-errors';
-import { asProxyError, proxyErrorFrame } from './proxy-errors';
+import { asProxyError, BridgeRequired, proxyErrorFrame } from './proxy-errors';
 import type { StreamKeepaliveConfig } from './proxy.config';
 import { IdleTimer, isTerminalFrame, keepaliveFrame } from './stream-keepalive';
 import type { ProxyService, RouteAsks } from './proxy.service';
@@ -38,6 +44,16 @@ function setBatchIdHeader(res: Response, jobId: string | null): boolean {
   return true;
 }
 
+/**
+ * A hand-off to the batch bridge takes the request id off the response: a bridged turn is
+ * recorded under an id derived from its FINAL job, so the admission id would name no row
+ * (add-request-id-echo-and-tag D2). Any other error the bridge rethrows keeps it. Once an early
+ * commit has sent the headers it can no longer be removed.
+ */
+function dropRequestIdOnHandoff(res: Response, error: unknown): void {
+  if (error instanceof BridgeRequired && !res.headersSent) res.removeHeader(REQUEST_ID_HEADER);
+}
+
 /** Branch streaming vs buffered on the request body's `stream` flag. Throws a
  * ProxyError (rendered by the exception filter) on any pre-commit failure. */
 export async function handleInference(
@@ -50,6 +66,10 @@ export async function handleInference(
 ): Promise<void> {
   // Refuse ALL new inference (streaming or not) once shutdown has begun.
   if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
+  // The row id, minted here and set at once so it is on the response before an early commit or
+  // any error (add-request-id-echo-and-tag). `writeProxyError` clears no header.
+  const requestId = randomUUID();
+  res.setHeader(REQUEST_ID_HEADER, requestId);
   const agentId = (req as { agentId?: string }).agentId ?? null;
   // add-per-agent-calibration: attached by the agent-key guard from the record
   // it already read. Null for a session-plane caller, which has no agent pair.
@@ -78,14 +98,16 @@ export async function handleInference(
         agentCalibration,
         bridge?.hook,
         routeAsks,
+        requestId,
       );
       // A buffered attempt has no early commit, so `cancelEarlyCommit` has nothing to cancel;
       // the waiter's binding still decides `x-polyrouter-batch-id` through the same control
       // (add-batch-bridge D3, U6 Q3), and any error the `/v1` filter renders afterwards carries
       // it beside the error's own headers.
       const wire = await (bridge !== undefined && bridged !== null && agentId !== null
-        ? served.catch((e: unknown) =>
-            bridge.serve(
+        ? served.catch((e: unknown) => {
+            dropRequestIdOnHandoff(res, e);
+            return bridge.serve(
               e,
               {
                 principal,
@@ -105,8 +127,8 @@ export async function handleInference(
                   res.once('finish', callback);
                 },
               },
-            ),
-          )
+            );
+          })
         : served);
       res.status(200).json(wire); // a completion is 200, not Nest's POST-default 201
     } finally {
@@ -114,7 +136,18 @@ export async function handleInference(
     }
     return;
   }
-  await pumpSse(deps, protocol, principal, body, req, res, agentId, agentCalibration, arrivedAt);
+  await pumpSse(
+    deps,
+    protocol,
+    principal,
+    body,
+    req,
+    res,
+    agentId,
+    agentCalibration,
+    arrivedAt,
+    requestId,
+  );
 }
 
 /** What the connection itself asks of the router (add-tier-path-prefix). */
@@ -133,6 +166,7 @@ async function pumpSse(
   agentId: string | null,
   agentCalibration: AgentCalibrationAttachment | null,
   arrivedAt: Date,
+  requestId: string,
 ): Promise<void> {
   if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
   const ka = deps.keepalive ?? KEEPALIVE_DISABLED;
@@ -192,6 +226,7 @@ async function pumpSse(
       agentCalibration,
       bridge?.hook,
       routeAsksOf(req),
+      requestId,
     );
     // The batch bridge's two controls (add-batch-bridge D3): cancel the pending early commit
     // when the attempt is held pre-header, and put the caller's job id on the headers the early
@@ -215,8 +250,9 @@ async function pumpSse(
     };
     const streamP =
       bridge !== undefined && bridged !== null && agentId !== null
-        ? served.catch((e: unknown) =>
-            bridge.serveStream(
+        ? served.catch((e: unknown) => {
+            dropRequestIdOnHandoff(res, e);
+            return bridge.serveStream(
               e,
               {
                 principal,
@@ -230,8 +266,8 @@ async function pumpSse(
                 keepalive: ka,
               },
               hold,
-            ),
-          )
+            );
+          })
         : served;
     const outcome = await new Promise<
       | { readonly kind: 'ok'; readonly frames: AsyncGenerator<string> }

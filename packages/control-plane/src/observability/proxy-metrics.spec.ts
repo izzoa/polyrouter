@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { userPrincipal, type PersistencePort } from '@polyrouter/shared/server';
+import type { PricingService } from '../pricing/pricing.service';
+import { LogWriter } from '../recording/log-writer';
+import { RequestRecorder, type RecordingContext } from '../recording/request-recorder';
 import {
   BATCH_ADMISSION_OUTCOMES,
   BATCH_CLEANUP_OUTCOMES,
@@ -720,5 +725,111 @@ describe('ProxyMetrics (#21)', () => {
       };
       expect(never).toBeInstanceOf(Function);
     });
+  });
+});
+
+describe('the client tag and the request id are never metric labels (add-request-id-echo-and-tag)', () => {
+  it('many distinct tags and ids add no metric name, label name or series', async () => {
+    const metrics = new ProxyMetrics();
+    // The real writer, sharing the registry: it emits series of its own (cost) from a draft
+    // that carries the tag.
+    const inserted: { id?: string; clientTag?: string | null }[] = [];
+    const writer = new LogWriter(
+      {
+        requestLogs: {
+          insertMany: (_: unknown, rows: typeof inserted) =>
+            Promise.resolve(void inserted.push(...rows)),
+        },
+      } as unknown as PersistencePort,
+      {
+        resolveForModel: () =>
+          Promise.resolve({
+            priceVersionId: 'v1',
+            modelKey: 'stub:gpt-x',
+            inputPricePer1m: 1,
+            outputPricePer1m: 2,
+            cacheReadPricePer1m: null,
+            cacheWritePricePer1m: null,
+            cacheWrite1hPricePer1m: null,
+            cacheWrite1hBasis: null,
+            isFree: false,
+            source: 'bundled',
+            validFrom: new Date(),
+            mode: 'sync',
+          }),
+      } as unknown as PricingService,
+      {
+        intervalMs: 1_000_000,
+        batchSize: 1_000_000,
+        maxQueue: 100,
+        maxRetries: 0,
+        backoffMs: 1,
+        opTimeoutMs: 1_000,
+      },
+      metrics,
+      {
+        selfhosted: true,
+        maxBytes: 262_144,
+        queueBudgetBytes: 1_048_576,
+        batchBudgetBytes: 1_048_576,
+        credentialKey: 'c'.repeat(64),
+      },
+    );
+    const recorder = new RequestRecorder(writer, metrics);
+    const context = (requestId: string, clientTag?: string): RecordingContext =>
+      ({
+        principal: userPrincipal('u1'),
+        requestId,
+        ...(clientTag !== undefined ? { clientTag } : {}),
+        agentId: 'a1',
+        protocol: 'openai',
+        providerId: 'p1',
+        providerName: 'stub',
+        modelId: 'm1',
+        tierAssigned: 'default',
+        decisionLayer: 'default',
+        routingReason: 'default tier',
+        provider: {
+          baseUrl: 'http://stub',
+          kind: 'local',
+          billingMode: 'per_token',
+          protocol: 'openai_compatible',
+        },
+        model: { externalModelId: 'gpt-x' },
+        startedAt: Date.now(),
+        requestChars: 4,
+      }) as unknown as RecordingContext;
+    const serve = (requestId: string, tag?: string): void => {
+      recorder.record(context(requestId, tag), {
+        status: 'success',
+        providerUsage: { inputTokens: 1, outputTokens: 1 },
+        outputChars: 1,
+      });
+    };
+    // Series identities (name plus label set), without their values; the Node process
+    // collectors are left out, since they grow with the runtime and not with traffic.
+    const series = async (): Promise<string[]> => {
+      await writer.flush();
+      return (await metrics.metricsText())
+        .split('\n')
+        .filter((l) => l.startsWith('polyrouter_'))
+        .map((l) => l.slice(0, l.lastIndexOf(' ')))
+        .sort();
+    };
+
+    serve(randomUUID());
+    const before = await series();
+    const values: string[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      const id = randomUUID();
+      const tag = `cron:job-${String(i)}`;
+      values.push(id, tag);
+      serve(id, tag);
+    }
+    expect(before.some((l) => l.includes('cost'))).toBe(true);
+    expect(await series()).toEqual(before);
+    expect(inserted.filter((r) => r.clientTag != null)).toHaveLength(50);
+    const text = await metrics.metricsText();
+    for (const value of values) expect(text).not.toContain(`"${value}"`);
   });
 });

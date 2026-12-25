@@ -77,7 +77,9 @@ describe('handleInference while the server is draining', () => {
         PRINCIPAL,
         { model: 'm', stream: true },
         REQ,
-        {} as Response,
+        // Admitted by the first check, so the request id is set (add-request-id-echo-and-tag).
+        // No await separates the two checks, so no real drain can begin between them.
+        { setHeader: jest.fn() } as unknown as Response,
       ),
     ).rejects.toBe(refusal);
     expect(calls).toBe(2);

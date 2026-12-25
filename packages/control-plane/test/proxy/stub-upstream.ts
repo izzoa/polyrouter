@@ -16,6 +16,9 @@ export interface StubRequestRecord {
   xApiKey: string | undefined;
   /** The `User-Agent` header the upstream received (add-honest-user-agent). */
   userAgent: string | undefined;
+  /** The names of the `x-polyrouter-*` headers the upstream received (add-request-id-echo-and-
+   * tag: none may be forwarded). */
+  polyrouterHeaders: string[];
   /** How many raw `user-agent` header lines arrived, in any case. Node folds
    * duplicates of this header away in `req.headers`, so only `rawHeaders` can
    * prove "exactly one". */
@@ -920,6 +923,7 @@ export async function startStubUpstream(): Promise<StubUpstream> {
           typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined,
         userAgent:
           typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+        polyrouterHeaders: Object.keys(req.headers).filter((h) => h.startsWith('x-polyrouter-')),
         userAgentCount: req.rawHeaders.filter(
           (v, i) => i % 2 === 0 && v.toLowerCase() === 'user-agent',
         ).length,

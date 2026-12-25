@@ -62,6 +62,8 @@ export interface RecordingContext {
    * `recordAttempt`, which is a sub-attempt, not a request-settle point). */
   readonly onSettle?: () => void;
   readonly agentId: string | null;
+  /** The client's validated `x-polyrouter-tag` (add-request-id-echo-and-tag). */
+  readonly clientTag?: string;
   /** Client protocol — a #21 metric label, never persisted. */
   readonly protocol: ClientProtocol;
   readonly providerId: string | null;
@@ -264,6 +266,7 @@ export class RequestRecorder {
         id,
         principal: ctx.principal,
         agentId: ctx.agentId,
+        ...(ctx.clientTag !== undefined ? { clientTag: ctx.clientTag } : {}),
         providerId: ctx.providerId,
         providerName: ctx.providerName,
         modelId: ctx.modelId,

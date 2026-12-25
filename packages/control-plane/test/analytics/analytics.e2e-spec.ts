@@ -110,6 +110,8 @@ interface LogSeed {
   /** The commit time (record-commit-time), stored verbatim. Omitted = NULL: a row that
    * never committed a stream, or one predating the column — every older seed stays one. */
   committedMs?: number | null;
+  /** The client tag (add-request-id-echo-and-tag); omitted = NULL. */
+  clientTag?: string | null;
 }
 
 describe('analytics API (#17)', () => {
@@ -154,8 +156,8 @@ describe('analytics API (#17)', () => {
          semantic_band, semantic_score, semantic_source, semantic_revision, provider_kind,
          attempt_failures, workload_class, workload_score, workload_source, workload_revision,
          batch_id, price_mode, escalation_source, structural_epoch, billed,
-         price_version_id, structural_scope, route_legs, committed_ms)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'test',$8,$9,$10,$11,1,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44)`,
+         price_version_id, structural_scope, route_legs, committed_ms, client_tag)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'test',$8,$9,$10,$11,1,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45)`,
       [
         id,
         owner,
@@ -201,6 +203,7 @@ describe('analytics API (#17)', () => {
         s.structuralScope ?? null,
         s.routeLegs !== undefined ? JSON.stringify(s.routeLegs) : null,
         s.committedMs ?? null,
+        s.clientTag ?? null,
       ],
     );
     return id;
@@ -942,6 +945,56 @@ describe('analytics API (#17)', () => {
     const bSummary = (await q('summary', B, RANGE)).body;
     expect(bSummary.requests).toBe(1);
     expect(bSummary.spend).toBeCloseTo(99, 9);
+  });
+
+  it('requests: the client tag rides the view and filters it, inside the owner scope (add-request-id-echo-and-tag)', async () => {
+    const C = await mkUser();
+    const D = await mkUser();
+    try {
+      const agent = await mkAgent(C, 'AgentC');
+      const tagged1 = await seedLog(C, { cost: 0, at: DAY1, clientTag: 'a', agentId: agent });
+      const tagged2 = await seedLog(C, { cost: 0, at: DAY2, clientTag: 'a', status: 'error' });
+      const other = await seedLog(C, { cost: 0, at: DAY1, clientTag: 'b', agentId: agent });
+      const bare = await seedLog(C, { cost: 0, at: DAY1B });
+      const foreign = await seedLog(D, { cost: 0, at: DAY1, clientTag: 'x' });
+      const rows = async (
+        owner: string,
+        query: Record<string, string | number>,
+      ): Promise<Array<{ id: string; clientTag: string | null }>> => {
+        const res = await q('requests', owner, { ...RANGE, ...query });
+        expect(res.status).toBe(200);
+        return res.body.rows as Array<{ id: string; clientTag: string | null }>;
+      };
+      const ids = async (query: Record<string, string | number>): Promise<string[]> =>
+        (await rows(C, query)).map((r) => r.id);
+
+      const all = new Map((await rows(C, {})).map((r) => [r.id, r.clientTag]));
+      expect(all.get(tagged1)).toBe('a');
+      expect(all.get(other)).toBe('b');
+      expect(all.get(bare)).toBeNull();
+
+      expect(await ids({ clientTag: 'a' })).toEqual([tagged2, tagged1]);
+      expect(await ids({ clientTag: 'A' })).toEqual([]);
+      expect(await ids({ clientTag: 'a', agentId: agent })).toEqual([tagged1]);
+      expect(await ids({ clientTag: 'a', status: 'error' })).toEqual([tagged2]);
+      const first = await q('requests', C, { ...RANGE, clientTag: 'a', limit: 1 });
+      expect(first.body.rows.map((r: { id: string }) => r.id)).toEqual([tagged2]);
+      expect(
+        await ids({ clientTag: 'a', limit: 1, cursor: first.body.nextCursor as string }),
+      ).toEqual([tagged1]);
+
+      // Tenant isolation: another tenant's tag or id is indistinguishable from an unknown one.
+      expect(await ids({ clientTag: 'x' })).toEqual([]);
+      expect(await ids({ requestId: foreign })).toEqual([]);
+      expect(await ids({ requestId: randomUUID() })).toEqual([]);
+      expect(await ids({ requestId: other })).toEqual([other]);
+
+      for (const bad of [{ clientTag: '' }, { clientTag: 'has space' }, { requestId: '' }]) {
+        expect((await q('requests', C, { ...RANGE, ...bad })).status).toBe(400);
+      }
+    } finally {
+      await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[C, D]]);
+    }
   });
 
   it('guards: bad enum/ISO → 400 (DTO); from>=to / over-range / bad cursor → 422 (service)', async () => {

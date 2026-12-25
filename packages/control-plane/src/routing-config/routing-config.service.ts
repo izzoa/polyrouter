@@ -12,6 +12,7 @@ import {
   MAX_MODELS_PER_TIER,
   PERSISTENCE_PORT,
   TIER_HEADER_NAME,
+  CLIENT_TAG_HEADER,
   batchReservedEntries,
   deriveProviderFamily,
   isWhollyBatchReserved,
@@ -650,6 +651,12 @@ export class RoutingConfigService {
     const lowered = (name ?? TIER_HEADER_NAME).toLowerCase();
     if (!HEADER_NAME_PATTERN.test(lowered)) {
       throw new UnprocessableEntityException('header_name is not a valid HTTP header name');
+    }
+    // A rule that could never match is refused when it is written (add-request-id-echo-and-tag).
+    if (lowered === CLIENT_TAG_HEADER) {
+      throw new UnprocessableEntityException(
+        `header_name "${CLIENT_TAG_HEADER}" is a recorded label and never routes a request`,
+      );
     }
     return lowered;
   }

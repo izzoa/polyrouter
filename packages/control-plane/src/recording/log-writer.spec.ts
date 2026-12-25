@@ -494,6 +494,29 @@ describe('LogWriter', () => {
     expect(text).toContain('polyrouter_cost_microusd_total{provider="openai",model="metered"} 75');
   });
 
+  it('a failed insert is logged without its bound parameters, so no client tag (add-request-id-echo-and-tag)', async () => {
+    const cause = Object.assign(new Error('connection terminated'), { code: '57P01' });
+    // The shape drizzle-orm throws: the statement and every bound value in the message.
+    const failure = new Error('Failed query: insert into "request_log"\nparams: cron:secret-job', {
+      cause,
+    });
+    const insertMany = jest.fn().mockRejectedValue(failure);
+    const attemptInsertMany = jest.fn().mockRejectedValue(failure);
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    // Two writers: an attempt is only inserted once its parent row has landed.
+    const parent = makeWriter({ insertMany }).writer;
+    parent.enqueue(draft({ clientTag: 'cron:secret-job' }));
+    await parent.flush();
+    const ledger = makeWriter({ attemptInsertMany }).writer;
+    ledger.enqueue(draft({ id: 'L1', clientTag: 'cron:secret-job' }));
+    ledger.enqueueAttempt(attemptDraft({ requestLogId: 'L1' }));
+    await ledger.flush();
+    const lines = warn.mock.calls.map((c) => String(c[0]));
+    warn.mockRestore();
+    expect(lines.filter((l) => l.includes('57P01 connection terminated'))).toHaveLength(2);
+    expect(lines.join('\n')).not.toContain('cron:secret-job');
+  });
+
   it('drops the oldest on queue overflow, still flushing the rest', async () => {
     const { writer, insertMany } = makeWriter({});
     for (let i = 0; i < CONFIG.maxQueue + 2; i++) writer.enqueue(draft({ id: `d${i}` }));
@@ -1228,6 +1251,18 @@ describe('committedMsColumn — the writer keeps the commit time an integer', ()
     await writer.flush();
     const [, rows] = insertMany.mock.calls[0] as [Principal, { committedMs: number | null }[]];
     expect(rows.map((r) => r.committedMs)).toEqual([412, null, null]);
+  });
+});
+
+describe('LogWriter client tag (add-request-id-echo-and-tag)', () => {
+  it('writes the tag, null without one, and null for an out-of-grammar value', async () => {
+    const { writer, insertMany } = makeWriter({});
+    writer.enqueue(draft({ clientTag: 'nightly:summarize' }));
+    writer.enqueue(draft());
+    writer.enqueue(draft({ clientTag: 'has space' }));
+    await writer.flush();
+    const [, rows] = insertMany.mock.calls[0] as [Principal, { clientTag: string | null }[]];
+    expect(rows.map((r) => r.clientTag)).toEqual(['nightly:summarize', null, null]);
   });
 });
 

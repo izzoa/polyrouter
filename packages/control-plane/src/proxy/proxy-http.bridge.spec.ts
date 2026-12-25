@@ -20,6 +20,7 @@ import type { ProxyService } from './proxy.service';
 import type { StreamDrainRegistry } from './stream-drain.registry';
 
 const BATCH_ID = 'x-polyrouter-batch-id';
+const REQUEST_ID = 'x-polyrouter-request-id';
 const COMMENT = ': keep-alive\n\n';
 
 class FakeRes extends EventEmitter {
@@ -470,5 +471,101 @@ describe('buffered: the hold control and the hook', () => {
     );
     await expect(run).rejects.toBe(boom);
     expect(raw.serve).not.toHaveBeenCalled();
+  });
+});
+
+// add-request-id-echo-and-tag task 4.2: a bridged turn is recorded under its final job's derived
+// id, so a hand-off takes the admission id off the response; nothing else does.
+describe.each([false, true])('the request id and the hand-off (stream: %s)', (streaming) => {
+  function attempt(bridged = true) {
+    const res = new FakeRes();
+    const first = deferred<unknown>();
+    const answer = deferred<unknown>();
+    const { bridge, captured } = fakeBridge(answer.promise);
+    const svc = {
+      completion: () => first.promise,
+      stream: () => first.promise,
+    } as unknown as ProxyService;
+    const run = handleInference(
+      {
+        svc,
+        registry,
+        keepalive: { heartbeatMs: 1_000, earlyCommitMs: 3_000 },
+        ...(bridged ? { bridge } : {}),
+      },
+      'openai',
+      PRINCIPAL,
+      { stream: streaming, model: 'night' },
+      request(),
+      res as unknown as Response,
+    );
+    const settled = run.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    return { res, first, answer, captured, settled };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await
+  async function* frames(): AsyncGenerator<string> {
+    yield 'data: {}\n\n';
+  }
+  const delivery = (): unknown => (streaming ? frames() : { id: 'x' });
+
+  it('a bridged answer names its batch and carries no request id', async () => {
+    const h = attempt();
+    expect(h.res.headers[REQUEST_ID]).toBeDefined();
+    h.first.reject(handoff());
+    await tick();
+    h.captured.hold!.setBatchIdHeader('job-1');
+    h.answer.resolve(delivery());
+    await expect(h.settled).resolves.toBeNull();
+    expect(h.res.sentHeaders![BATCH_ID]).toBe('job-1');
+    expect(h.res.sentHeaders![REQUEST_ID]).toBeUndefined();
+  });
+
+  it('a bridged refusal before any job carries neither id', async () => {
+    const h = attempt();
+    h.first.reject(handoff());
+    await tick();
+    const error = bridgePending(10);
+    h.answer.reject(error);
+    await expect(h.settled).resolves.toBe(error);
+    writeProxyError(h.res as unknown as Response, error, 'openai');
+    expect(h.res.sentHeaders![REQUEST_ID]).toBeUndefined();
+    expect(h.res.sentHeaders![BATCH_ID]).toBeUndefined();
+  });
+
+  it('a request with no hand-off keeps the id', async () => {
+    const h = attempt();
+    const id = h.res.headers[REQUEST_ID];
+    h.first.resolve(delivery());
+    await expect(h.settled).resolves.toBeNull();
+    expect(h.res.sentHeaders![REQUEST_ID]).toBe(id);
+  });
+
+  it('an error the bridge rethrows that is not its hand-off keeps the id', async () => {
+    const h = attempt();
+    const id = h.res.headers[REQUEST_ID];
+    const boom = new Error('boom');
+    h.first.reject(boom);
+    await tick();
+    h.answer.reject(boom);
+    await expect(h.settled).resolves.toBe(boom);
+    expect(h.res.headers[REQUEST_ID]).toBe(id);
+  });
+
+  // Documented residual (design D2): sent headers cannot be taken back.
+  it('a hand-off after the early commit has fired leaves the already-sent id', async () => {
+    if (!streaming) return;
+    const h = attempt();
+    await jest.advanceTimersByTimeAsync(3_000);
+    const id = h.res.sentHeaders![REQUEST_ID];
+    expect(id).toBeDefined();
+    h.first.reject(handoff());
+    await tick();
+    h.answer.resolve(frames());
+    await expect(h.settled).resolves.toBeNull();
+    expect(h.res.headers[REQUEST_ID]).toBe(id);
   });
 });

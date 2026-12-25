@@ -480,6 +480,42 @@ describe('inference proxy e2e', () => {
     expect(conflict.status).toBe(401);
   });
 
+  // --- add-request-id-echo-and-tag ---
+
+  it('echoes the id the request is recorded under, buffered, streamed and fallback-served', async () => {
+    const cases: Array<[string, object]> = [
+      ['/v1/chat/completions', { model: 'gpt-4o', messages: [] }],
+      ['/v1/chat/completions', { model: 'gpt-4o', messages: [], stream: true }],
+      ['/v1/messages', { model: 'gpt-4o', messages: [], max_tokens: 16 }],
+      ['/v1/messages', { model: 'gpt-4o', messages: [], max_tokens: 16, stream: true }],
+      ['/v1/responses', { model: 'gpt-4o', input: 'hi' }],
+      ['/v1/responses', { model: 'gpt-4o', input: 'hi', stream: true }],
+      ['/v1/chat/completions', { model: 'fallback', messages: [] }],
+    ];
+    for (const [path, body] of cases) {
+      const before = recorded.length;
+      const res = await request(server)
+        .post(path)
+        .set('Authorization', `Bearer ${A.key}`)
+        .set('x-polyrouter-tag', 'cron-a')
+        .send(body);
+      expect(res.status).toBe(200);
+      const deadline = Date.now() + 5_000;
+      while (recorded.length === before && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const { ctx } = recorded[before]!;
+      expect(res.headers['x-polyrouter-request-id']).toBe(ctx.requestId);
+      expect(ctx.clientTag).toBe('cron-a');
+    }
+  });
+
+  it('echoes no id on a route that is not an inference endpoint', async () => {
+    const res = await request(server).get('/v1/models').set('Authorization', `Bearer ${A.key}`);
+    expect(res.status).toBe(200);
+    expect(res.headers['x-polyrouter-request-id']).toBeUndefined();
+  });
+
   // --- routing ---
 
   it('routes auto/explicit/tier-key/header and errors on unknown', async () => {

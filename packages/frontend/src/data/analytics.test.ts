@@ -112,6 +112,7 @@ const ROW: RequestRow = {
   routingReason: 'auto → L1 structural → default',
   routingHeaderName: null,
   routingHeaderValue: null,
+  clientTag: null,
   status: 'success',
   escalated: false,
   inputTokens: 1000,

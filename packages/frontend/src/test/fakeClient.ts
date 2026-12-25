@@ -544,6 +544,7 @@ export function buildRequestRows(n: number): RequestRow[] {
             : 'x-team'
           : null,
       routingHeaderValue: layer === 'header' && i % 15 === 1 ? 'default' : null,
+      clientTag: null,
       // Bodies stored for a deterministic slice (add-body-capture): every 5th
       // row starting at 0 — includes success (0), error (15) and req-005.
       hasBodies: i % 5 === 0 || i === 5,

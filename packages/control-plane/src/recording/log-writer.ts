@@ -49,6 +49,7 @@ import { TRACER_NAME } from '../observability/tracing';
 import { BODY_CAPTURE_CONFIG, type BodyCaptureConfig } from '../body-capture/body-capture.config';
 import { PricingService } from '../pricing/pricing.service';
 import { cacheWrite1hOf } from './cache-write-1h';
+import { parseClientTag } from '../proxy/client-tag';
 
 /** Pricing inputs captured at request-completion time, resolved later in the
  * writer against the effective-dated catalog at `at` (so cost stays immutable). */
@@ -99,6 +100,8 @@ export interface RequestLogDraft {
   readonly id: string;
   readonly principal: Principal;
   readonly agentId: string | null;
+  /** The client's tag (add-request-id-echo-and-tag); absent = null column. */
+  readonly clientTag?: string;
   readonly providerId: string | null;
   /** Provider display name — #21 metric label only, never persisted. */
   readonly providerName: string;
@@ -441,6 +444,19 @@ export function committedMsColumn(value: unknown): number | null {
     : null;
 }
 
+/** What a failed insert may say in a log line. A query error's own message lists every bound
+ * parameter, the client tag among them (add-request-id-echo-and-tag), so it is never printed:
+ * only the driver's cause, with its SQLSTATE. */
+function describeWriteError(err: unknown): string {
+  if (!(err instanceof Error)) return 'unknown error';
+  const source: unknown = err.cause ?? err;
+  if (!(source instanceof Error) || source.message.startsWith('Failed query')) {
+    return 'query failed';
+  }
+  const code = (source as { code?: unknown }).code;
+  return typeof code === 'string' ? `${code} ${source.message}` : source.message;
+}
+
 /** Reject after `ms` if `op` hasn't settled. The underlying DB call keeps running
  * (no driver AbortSignal); a retry reuses the same idempotent row ids, so a late
  * commit is conflict-ignored, not double-counted. */
@@ -706,7 +722,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
           span.setStatus({ code: SpanStatusCode.ERROR });
           span.setAttribute('polyrouter.dropped', retry.length);
           this.logger.warn(
-            `request-log write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${String(lastErr)}`,
+            `request-log write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${describeWriteError(lastErr)}`,
           );
           return;
         }
@@ -753,6 +769,8 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
     return {
       id: d.id,
       agentId: d.agentId,
+      // Re-checked here because the column has no CHECK: an out-of-grammar value is nulled.
+      clientTag: parseClientTag(d.clientTag),
       providerId: d.providerId,
       modelId: d.modelId,
       tierAssigned: d.tierAssigned,
@@ -983,7 +1001,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
           span.setStatus({ code: SpanStatusCode.ERROR });
           span.setAttribute('polyrouter.dropped', retry.length);
           this.logger.warn(
-            `request-attempt write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${String(lastErr)}`,
+            `request-attempt write failed after ${attempt + 1} attempts; dropped ${retry.length} row(s): ${describeWriteError(lastErr)}`,
           );
           return;
         }

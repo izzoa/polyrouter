@@ -35,6 +35,48 @@ The router applies your configured fallbacks, spend limits, and cost tracking on
 call. Explicit routing (a named model) is the reliable core; `auto` and tier routing are
 opt-in and always degrade back to explicit/default.
 
+### Find a request: the request id and the client tag
+
+Every response from `/v1/chat/completions`, `/v1/messages` and `/v1/responses` (also under a
+`/tier/<key>` base URL), success or error, streamed or not, carries the header
+`x-polyrouter-request-id`. It is the id of the request's row in polyrouter.
+
+To tell apart jobs that share one agent key, send your own label in `x-polyrouter-tag`:
+
+```bash
+curl -i https://<your-instance>/v1/chat/completions \
+  -H "Authorization: Bearer poly_your_key" \
+  -H "x-polyrouter-tag: nightly:summarize" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
+```
+
+- A tag is 1 to 64 characters: first an ASCII letter or digit, then letters, digits or
+  `.` `_` `:` `/` `-`. It is case-sensitive and is never trimmed or shortened.
+- An invalid or repeated header is ignored: the request is served as usual and no tag is recorded.
+- The tag is a label only. It never changes routing, is not sent to the provider, and is not a
+  metric label. Do not put prompt text or anything secret in it.
+- A custom header rule cannot be keyed on `x-polyrouter-tag`: saving one is refused, and one
+  saved earlier no longer matches.
+- A request refused before it is admitted has no id: a `401`, a body that is not valid JSON or
+  is too large, and the shutdown `503`. An admitted request refused early (an unknown model, for
+  example) still carries an id, though no row is written for it.
+- A request answered through the [batch bridge](#unattended-agents-on-the-batch-bridge) carries
+  no request id (its join key is `x-polyrouter-batch-id`, present once the attempt is bound to a
+  batch job), and records no tag. Nor do `/v1/batches` items.
+  (If the bridge takes a stream over only after its response headers have already been sent, the
+  request id on it names no row.)
+
+To look rows up, call the dashboard API signed in (it takes your session, not the agent key),
+with a time range that contains the request:
+
+```
+GET /api/analytics/requests?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z&requestId=<id>
+GET /api/analytics/requests?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z&clientTag=nightly:summarize
+```
+
+Each row returns its `clientTag`.
+
 ### Pin a tier in the base URL
 
 A client that lets you set a base URL and a key but no header, and that has to send a `model`,

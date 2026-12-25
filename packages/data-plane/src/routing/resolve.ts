@@ -8,6 +8,7 @@ import {
   AUTO_ALIAS,
   DEFAULT_TIER_KEY,
   TIER_HEADER_NAME,
+  CLIENT_TAG_HEADER,
   type TierBridgeCacheTtl,
   type TierInteractiveMode,
   batchReservedEntries,
@@ -738,6 +739,9 @@ export function resolveRoute(
   for (const r of rules) {
     if (r.matchType !== 'header' || r.headerValue === null) continue;
     if (r.headerName.toLowerCase() === TIER_HEADER_NAME) continue;
+    // The client tag is a label, never a routing input: a rule stored under its name before
+    // the header had that meaning no longer matches (add-request-id-echo-and-tag).
+    if (r.headerName.toLowerCase() === CLIENT_TAG_HEADER) continue;
     if (parsed.headers[r.headerName.toLowerCase()] === r.headerValue) {
       const d = resolveTarget(snap, r.target, 'header', `header rule ${r.headerName}`);
       if (isRouteError(d)) return d;

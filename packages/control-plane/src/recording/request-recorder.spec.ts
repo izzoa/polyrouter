@@ -43,6 +43,14 @@ const ctx = (over: Partial<RecordingContext> = {}): RecordingContext => ({
 });
 
 describe('RequestRecorder', () => {
+  it('carries the client tag onto the draft, and none when there is none (add-request-id-echo-and-tag)', () => {
+    const { recorder, enqueue } = makeRecorder();
+    recorder.record(ctx({ clientTag: 'cron:a' }), { status: 'success', outputChars: 0 });
+    recorder.record(ctx(), { status: 'success', outputChars: 0 });
+    expect((enqueue.mock.calls[0]![0] as RequestLogDraft).clientTag).toBe('cron:a');
+    expect('clientTag' in (enqueue.mock.calls[1]![0] as RequestLogDraft)).toBe(false);
+  });
+
   it('builds a metadata draft from a success outcome (no bodies)', () => {
     const { recorder, enqueue } = makeRecorder();
     recorder.record(ctx(), {

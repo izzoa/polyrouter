@@ -16,9 +16,11 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Matches,
   Max,
   Min,
 } from 'class-validator';
+import { CLIENT_TAG_PATTERN } from '../proxy/client-tag';
 
 export const ANALYTICS_BUCKETS = ['hour', 'day', 'week', 'month'] as const;
 export const ANALYTICS_DIMENSIONS = ['model', 'provider', 'agent', 'tier'] as const;
@@ -152,4 +154,18 @@ export class RequestsQueryDto extends RangeQueryDto {
   @IsString()
   @IsNotEmpty()
   agentId?: string;
+
+  /** add-request-id-echo-and-tag: exactly the rows recorded with this tag, inside the owner
+   * scope. Held to the header's grammar, so an empty or out-of-grammar value is a 400. */
+  @IsOptional()
+  @IsString()
+  @Matches(CLIENT_TAG_PATTERN)
+  clientTag?: string;
+
+  /** add-request-id-echo-and-tag: the row an `x-polyrouter-request-id` header named, inside
+   * the owner scope. */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  requestId?: string;
 }

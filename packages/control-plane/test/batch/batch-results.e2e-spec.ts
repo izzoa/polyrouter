@@ -76,6 +76,24 @@ describe('batch results + the broker guarantee — Phase B §4 (add-batch-infere
     await h.close(userIds);
   });
 
+  // add-request-id-echo-and-tag: a batch item's row is built from the job, which holds no
+  // request headers; `/v1/batches` is not an inference route, so it echoes no id either.
+  it('records no client tag on a batch item and echoes no request id', async () => {
+    const t = await tenant('res-tag');
+    const submitted = await submitAnthropic(t.key, 'claude-x', [antItem('r1', 'hello')]).set(
+      'x-polyrouter-tag',
+      'cron-a',
+    );
+    expect(submitted.headers['x-polyrouter-request-id']).toBeUndefined();
+    completeStubBatch(await upstreamOf(t, submitted.body.id as string));
+    await poller.sweep();
+    const rows = await h.pool.query<{ client_tag: string | null }>(
+      'SELECT client_tag FROM request_log WHERE owner_user_id = $1',
+      [t.userId],
+    );
+    expect(rows.rows).toEqual([{ client_tag: null }]);
+  });
+
   // --- 4.5 the results sub-resource ----------------------------------------
 
   it('is 409 before completion, and the metadata read never carries results at any point', async () => {

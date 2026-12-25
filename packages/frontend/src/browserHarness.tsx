@@ -753,6 +753,7 @@ if (params.get('path') === '1') {
           escalated: false,
           routingHeaderName: null,
           routingHeaderValue: null,
+          clientTag: null,
         }
       : r,
   );

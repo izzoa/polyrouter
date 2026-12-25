@@ -21,6 +21,12 @@ import type { MatchDecision } from './retry-rule';
  * attempt is bound to a committed job row (design D13, D16). Its value is a server-generated
  * job id: readable only through that agent's own `GET /v1/batches/:id`. */
 export const BRIDGE_BATCH_ID_HEADER = 'x-polyrouter-batch-id';
+/** Response header: the id of the request's `request_log` row (add-request-id-echo-and-tag).
+ * Never set on a bridged answer, whose join key is the batch id. */
+export const REQUEST_ID_HEADER = 'x-polyrouter-request-id';
+/** Request header: the client's own label for the request (add-request-id-echo-and-tag).
+ * Defined in shared, where the resolver and rule writes exclude it from routing. */
+export { CLIENT_TAG_HEADER } from '@polyrouter/shared/server';
 
 /** The client wires the bridge serves. Responses is not one (add-responses-endpoint), so the
  * bridge cannot be handed it. */

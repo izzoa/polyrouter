@@ -1177,6 +1177,10 @@ export function createAnalyticsAccessor(db: Db): AnalyticsAccessor {
       // id matches only the caller's own rows that carry it — never another
       // tenant's, because the owner predicate still stands beside it.
       if (query.agentId !== undefined) conds.push(eq(requestLogs.agentId, query.agentId));
+      // add-request-id-echo-and-tag: two more exact matches beside the owner predicate, so a
+      // foreign tag or id matches nothing, exactly like an unknown one.
+      if (query.clientTag !== undefined) conds.push(eq(requestLogs.clientTag, query.clientTag));
+      if (query.requestId !== undefined) conds.push(eq(requestLogs.id, query.requestId));
       if (query.cursor !== undefined) {
         // Bind the cursor timestamp as ::timestamptz so Postgres compares at the
         // column's full µs precision (the cursor carries the raw ::text value).

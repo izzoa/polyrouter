@@ -487,6 +487,119 @@ describe('cascade routing e2e', () => {
     await setBand('auto_low', 'cheap-bad');
   });
 
+  // add-request-id-echo-and-tag task 3.2: the tag is a label. Every routing path decides the
+  // same with and without it, and nothing about it goes upstream.
+  describe('the client tag changes no decision and is never sent upstream', () => {
+    const TAG = 'nightly:summarize';
+    /** A distinct, equal-length system prompt per send: each gets a fresh baseline bucket. */
+    let sends = 0;
+    const system = (): string => `tag-probe-${String((sends += 1)).padStart(4, '0')}`;
+    const plain = (model: string): Record<string, unknown> => ({
+      model,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    beforeAll(async () => {
+      await port.routingRules.insert(principal, {
+        matchType: 'header',
+        headerName: 'x-team',
+        headerValue: 'strong',
+        target: 'tier:premium',
+        priority: 0,
+      });
+      await port.routingRules.insert(principal, {
+        matchType: 'auto_workload',
+        headerName: 'x-polyrouter-tier',
+        headerValue: null,
+        workloadClass: 'structured',
+        target: 'tier:premium',
+        priority: 0,
+      });
+    });
+
+    afterAll(async () => {
+      for (const r of await port.routingRules.list(principal)) {
+        if (r.headerName === 'x-team' || r.matchType === 'auto_workload') {
+          await port.routingRules.remove(principal, r.id);
+        }
+      }
+    });
+
+    async function observe(make: () => Record<string, unknown>, headers: Record<string, string>) {
+      await pool.query('DELETE FROM request_log WHERE owner_user_id = $1', [userId]);
+      const from = stub.requests.length;
+      const res = await request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${key}`)
+        .set(headers)
+        .send(make());
+      await new Promise((r) => setTimeout(r, 40));
+      await writer.flush();
+      const row = (await port.requestLogs.list(principal))[0]!;
+      const upstream = stub.requests.slice(from);
+      expect(upstream.length).toBeGreaterThan(0);
+      for (const call of upstream) {
+        expect(call.polyrouterHeaders).toEqual([]);
+        expect(JSON.stringify(call.body)).not.toContain(TAG);
+      }
+      expect(res.headers['x-polyrouter-tag']).toBeUndefined();
+      expect(res.headers['x-polyrouter-request-id']).toBe(row.id);
+      return {
+        status: res.status,
+        headerNames: Object.keys(res.headers).sort(),
+        clientTag: row.clientTag,
+        decided: {
+          decisionLayer: row.decisionLayer,
+          routingReason: row.routingReason,
+          tierAssigned: row.tierAssigned,
+          modelId: row.modelId,
+          escalated: row.escalated,
+          chain: upstream.map((c) => (c.body as { model: string }).model),
+        },
+      };
+    }
+
+    const stream = (): Record<string, unknown> => body(system(), true);
+    // The semantic layer is not driven here (it needs an embedder): the tag is read only into
+    // the recording context, so no layer can see it.
+    it.each<[string, () => Record<string, unknown>, Record<string, string>, string, boolean]>([
+      ['explicit', () => plain('gpt-4o-hi'), {}, 'explicit', false],
+      ['tier header', () => plain('auto'), { 'x-polyrouter-tier': 'premium' }, 'header', false],
+      ['rule', () => plain('auto'), { 'x-team': 'strong' }, 'header', false],
+      [
+        'auto',
+        () => ({ ...plain('auto'), messages: [{ role: 'system', content: system() }] }),
+        {},
+        'structural',
+        false,
+      ],
+      [
+        'workload',
+        () => ({ ...plain('auto'), response_format: { type: 'json_object' } }),
+        {},
+        'workload',
+        false,
+      ],
+      ['cascade (escalating)', () => body(system()), {}, 'cascade', true],
+      ['cascade (escalating, streamed)', stream, {}, 'cascade', true],
+    ])('%s', async (_name, make, headers, layer, escalated) => {
+      const without = await observe(make, headers);
+      const tagged = await observe(make, { ...headers, 'x-polyrouter-tag': TAG });
+      expect(without.decided).toMatchObject({ decisionLayer: layer, escalated });
+      expect(tagged.decided).toEqual(without.decided);
+      expect(tagged.status).toBe(without.status);
+      expect(tagged.headerNames).toEqual(without.headerNames);
+      expect(without.clientTag).toBeNull();
+      expect(tagged.clientTag).toBe(TAG);
+      // A cascade records the tag on the parent only: the ledger has no such column.
+      const columns = await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'request_attempt' AND column_name = 'client_tag'`,
+      );
+      expect(columns.rowCount).toBe(0);
+    });
+  });
+
   it('demanded-JSON prose escalates buffered; the same request without the demand serves cheap (harden-cascade-quality-gate)', async () => {
     await setBand('auto_low', 'cheap-good'); // stub prose 'Hello from stub' — valid answer, invalid JSON
     const demanded = await sendWith('sysConf', { response_format: { type: 'json_object' } });

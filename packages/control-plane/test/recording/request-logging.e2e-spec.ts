@@ -832,6 +832,53 @@ describe('request-logging e2e', () => {
     });
   });
 
+  // add-agent-default-tier: the row shape of a pinned request, and of a degraded one.
+  describe('the agent default tier', () => {
+    const pin = async (defaultTierKey: string | null): Promise<void> => {
+      const [agent] = await port.agents.list(principal);
+      await port.agents.update(principal, agent!.id, { defaultTierKey });
+    };
+    afterAll(() => pin(null));
+
+    async function rowOfAuto() {
+      await writer.flush();
+      const before = new Set((await port.requestLogs.list(principal)).map((r) => r.id));
+      const res = await request(server)
+        .post('/v1/chat/completions')
+        .set('Authorization', `Bearer ${key}`)
+        .send({ model: 'auto', messages: [] });
+      expect(res.status).toBe(200);
+      await writer.flush();
+      const added = (await port.requestLogs.list(principal)).filter((r) => !before.has(r.id));
+      expect(added).toHaveLength(1);
+      return added[0]!;
+    }
+
+    it('a pinned request records the agent layer and no header or smart-layer column', async () => {
+      await pin('fallback');
+      const row = await rowOfAuto();
+      expect(row).toMatchObject({
+        decisionLayer: 'agent',
+        tierAssigned: 'fallback',
+        routingHeaderName: null,
+        routingHeaderValue: null,
+        structuralScore: null,
+        structuralBand: null,
+        semanticBand: null,
+        workloadClass: null,
+      });
+      expect(row.routingReason.startsWith('agent default tier fallback')).toBe(true);
+    });
+
+    it('a degraded pin records the layer that served and names the pin in the reason', async () => {
+      await pin('vanished');
+      const row = await rowOfAuto();
+      expect(row.tierAssigned).toBe('default');
+      expect(row.routingReason).toContain('(agent default tier "vanished" unavailable)');
+      expect(JSON.stringify({ ...row, routingReason: '' })).not.toContain('vanished');
+    });
+  });
+
   describe('terminal error detail (add-request-error-detail)', () => {
     it('a whole-chain failure records kind/status and the provider-verbatim operational message', async () => {
       const res = await request(server)

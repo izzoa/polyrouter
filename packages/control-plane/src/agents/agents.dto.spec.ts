@@ -3,7 +3,7 @@
 import { ValidationPipe } from '@nestjs/common';
 import { userPrincipal, type PersistencePort } from '@polyrouter/shared/server';
 import { AgentsController } from './agents.controller';
-import { PatchAgentDto } from './agents.dto';
+import { PatchAgentDto, PutAgentDefaultTierDto } from './agents.dto';
 import '../auth/auth.config';
 
 const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
@@ -43,5 +43,29 @@ describe('PatchAgentDto', () => {
       controller.update(userPrincipal('u'), 'a', (await validate({})) as PatchAgentDto),
     ).rejects.toMatchObject({ status: 400 });
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe('PutAgentDefaultTierDto', () => {
+  const put = (body: object): Promise<unknown> =>
+    pipe.transform(body, { type: 'body', metatype: PutAgentDefaultTierDto }) as Promise<unknown>;
+
+  it.each([{ tierKey: 'heavy' }, { tierKey: 'auto' }, { tierKey: null }])(
+    'accepts %j',
+    async (body) => {
+      await expect(put(body)).resolves.toMatchObject(body);
+    },
+  );
+
+  it.each([
+    {},
+    { tierKey: '' },
+    { tierKey: 'Heavy' },
+    { tierKey: 'a b' },
+    { tierKey: 1 },
+    { tierKey: ['heavy'] },
+    { tierKey: 'heavy', name: 'x' },
+  ])('rejects %j', async (body) => {
+    await expect(put(body)).rejects.toMatchObject({ status: 400 });
   });
 });

@@ -50,6 +50,7 @@ const AGENT: AgentDto = {
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes: null,
+  defaultTierKey: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',

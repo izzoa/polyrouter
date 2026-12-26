@@ -38,6 +38,9 @@ export interface AgentAuthRecord {
    * projection, so the guard issues no extra query. NULL = no limit. */
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
+  /** The tier key the agent is pinned to (add-agent-default-tier), on the same projection.
+   * NULL = no pin. Routing configuration, not a credential. */
+  defaultTierKey: string | null;
 }
 
 export interface AgentAuthAccessor {

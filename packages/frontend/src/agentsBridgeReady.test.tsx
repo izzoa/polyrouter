@@ -29,6 +29,7 @@ const agent = (id: string, name: string, harness: string, bridgeReady = false): 
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes: null,
+  defaultTierKey: null,
   bridgeReady,
   modelListing: 'all',
 });

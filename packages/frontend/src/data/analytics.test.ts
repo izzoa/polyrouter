@@ -269,8 +269,10 @@ describe('filterToRequestParams', () => {
   it('maps every chip to server-side params', () => {
     expect(filterToRequestParams('all')).toEqual({});
     expect(filterToRequestParams('explicit')).toEqual({
-      decisionLayers: ['explicit', 'header', 'default', 'path'],
+      decisionLayers: ['explicit', 'header', 'default', 'path', 'agent'],
     });
+    // add-agent-default-tier: the owner's pin is a Layer-0 choice, never automatic routing.
+    expect(filterToRequestParams('auto').decisionLayers).not.toContain('agent');
     expect(filterToRequestParams('auto')).toEqual({
       decisionLayers: ['structural', 'workload', 'semantic', 'cascade'],
     });

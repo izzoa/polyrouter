@@ -404,6 +404,13 @@ export interface AppState {
   agentListingFailed: Record<string, boolean>;
   agentSilenceSaving: Record<string, boolean>;
   agentSilenceFailed: Record<string, boolean>;
+  /** The Agents page's own read of the tier keys (add-agent-default-tier): null until one
+   * succeeds and after one fails, so a pin is only called missing on a current list. */
+  agentTierKeys: string[] | null;
+  agentTierKeysFailed: boolean;
+  agentDefaultTierSaving: Record<string, boolean>;
+  /** The choice a failed save asked for, kept for Retry. */
+  agentDefaultTierFailed: Record<string, { tierKey: string | null } | undefined>;
   /** The same two for the per-agent request-limits write
    * (add-agent-rate-and-concurrency-caps). */
   agentLimitsSaving: Record<string, boolean>;
@@ -842,6 +849,7 @@ function toAgent(a: AgentDto): Agent {
     bridgeReady: a.bridgeReady,
     modelListing: a.modelListing,
     silentAfterMinutes: a.silentAfterMinutes,
+    defaultTierKey: a.defaultTierKey,
     maxRequestsPerMinute: a.maxRequestsPerMinute,
     maxConcurrent: a.maxConcurrent,
   };
@@ -1252,6 +1260,10 @@ function initialState(): AppState {
     agentListingFailed: {},
     agentSilenceSaving: {},
     agentSilenceFailed: {},
+    agentTierKeys: null,
+    agentTierKeysFailed: false,
+    agentDefaultTierSaving: {},
+    agentDefaultTierFailed: {},
     agentLimitsSaving: {},
     agentLimitsFailed: {},
     agentStats: {},
@@ -1628,6 +1640,11 @@ export interface AppStore {
   setAgentLimits: (agent: Agent, limits: AgentLimitsDto) => Promise<boolean>;
   clearAgentLimitsFailure: (id: string) => void;
   setAgentSilenceAlert: (agent: Agent, afterMinutes: number | null) => Promise<void>;
+  /** The tier keys the Agents page's Default tier controls offer (add-agent-default-tier). */
+  loadAgentTiers: () => Promise<void>;
+  /** Pin an agent to a tier, or clear the pin: optimistic, the server's value wins, a failed
+   * write restores the old one and keeps the choice for Retry. One write per agent at a time. */
+  setAgentDefaultTier: (agent: Agent, tierKey: string | null) => Promise<void>;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
   loadProviders: () => Promise<void>;
@@ -1963,6 +1980,28 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     } catch (e) {
       if (gen !== identityGen) return;
       setState('agentsError', err(e));
+    }
+  };
+
+  /** Orders the Agents page's tier reads: the mount load, a Retry and the re-read after a
+   * refused save can overlap, and only the latest may commit. */
+  let agentTiersGen = 0;
+  const loadAgentTiers = async (): Promise<void> => {
+    const idGen = identityGen;
+    const token = (agentTiersGen += 1);
+    const current = (): boolean => token === agentTiersGen && idGen === identityGen;
+    setState('agentTierKeysFailed', false);
+    try {
+      const tiers = await client.listTiers();
+      if (current())
+        setState(
+          'agentTierKeys',
+          tiers.map((t) => t.key),
+        );
+    } catch {
+      // An older list may no longer be true: drop it, so it is neither offered nor used to
+      // call a pin missing.
+      if (current()) setState({ agentTierKeys: null, agentTierKeysFailed: true });
     }
   };
 
@@ -2352,6 +2391,10 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.agentListingFailed = {};
         s.agentSilenceSaving = {};
         s.agentSilenceFailed = {};
+        s.agentTierKeys = null;
+        s.agentTierKeysFailed = false;
+        s.agentDefaultTierSaving = {};
+        s.agentDefaultTierFailed = {};
         s.agentLimitsSaving = {};
         s.agentLimitsFailed = {};
         // The per-agent figures are one account's data: the ONLY place `agentStatsLoaded` is
@@ -4827,6 +4870,41 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         );
       } finally {
         if (gen === identityGen) setState('agentSilenceSaving', id, false);
+      }
+    },
+    loadAgentTiers,
+    setAgentDefaultTier: async (agent, tierKey) => {
+      const id = agent.id;
+      if (state.agentDefaultTierSaving[id]) return;
+      // Read BEFORE the optimistic write, as in `setAgentBridgeReady`.
+      const previous = agent.defaultTierKey;
+      if (previous === tierKey) return;
+      const gen = identityGen;
+      setState(
+        produce((s) => {
+          s.agentDefaultTierSaving[id] = true;
+          s.agentDefaultTierFailed[id] = undefined;
+          const row = s.agents.find((a) => a.id === id);
+          if (row) row.defaultTierKey = tierKey;
+        }),
+      );
+      try {
+        const updated = await client.setAgentDefaultTier(id, tierKey);
+        if (gen !== identityGen) return;
+        setState('agents', (a) => a.id === id, 'defaultTierKey', updated.defaultTierKey);
+      } catch {
+        if (gen !== identityGen) return;
+        setState(
+          produce((s) => {
+            const row = s.agents.find((a) => a.id === id);
+            if (row) row.defaultTierKey = previous;
+            s.agentDefaultTierFailed[id] = { tierKey };
+          }),
+        );
+        // A refusal may mean the tier is gone: offer the list as it is now.
+        void loadAgentTiers();
+      } finally {
+        if (gen === identityGen) setState('agentDefaultTierSaving', id, false);
       }
     },
     deleteAgent: async (agent, call) => {

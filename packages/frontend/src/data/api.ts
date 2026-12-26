@@ -119,6 +119,8 @@ export interface AgentDto {
   maxConcurrent: number | null;
   /** Minutes unused before the owner is alerted (add-agent-health-alerts); null = off. */
   silentAfterMinutes: number | null;
+  /** The tier key this agent is pinned to (add-agent-default-tier); null = routing defaults. */
+  defaultTierKey: string | null;
 }
 
 /** The pair `PUT /agents/:id/limits` replaces as a unit. */
@@ -1499,6 +1501,8 @@ export interface ApiClient {
   setAgentLimits(id: string, limits: AgentLimitsDto): Promise<AgentLimitsDto>;
   /** Set or clear an agent's silence alert (`PUT /agents/:id/silence-alert`). */
   setAgentSilenceAlert(id: string, afterMinutes: number | null): Promise<AgentDto>;
+  /** Pin an agent to a tier, or clear the pin (`PUT /agents/:id/default-tier`). */
+  setAgentDefaultTier(id: string, tierKey: string | null): Promise<AgentDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
   listProviders(): Promise<ProviderDto[]>;
@@ -1749,6 +1753,11 @@ export const realClient: ApiClient = {
     http<AgentDto>(
       `${API_BASE}/agents/${encodeURIComponent(id)}/silence-alert`,
       jsonInit('PUT', { afterMinutes }),
+    ),
+  setAgentDefaultTier: (id, tierKey) =>
+    http<AgentDto>(
+      `${API_BASE}/agents/${encodeURIComponent(id)}/default-tier`,
+      jsonInit('PUT', { tierKey }),
     ),
   rotateAgentKey: (id) =>
     http<AgentReveal>(

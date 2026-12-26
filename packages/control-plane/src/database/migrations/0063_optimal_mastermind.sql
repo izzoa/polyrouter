@@ -1,0 +1,1 @@
+ALTER TABLE "agent" ADD COLUMN "default_tier_key" text;

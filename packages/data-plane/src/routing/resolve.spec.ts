@@ -1366,7 +1366,7 @@ describe('explicitTierOf — the phase-1 precedence the batch bridge shares (add
 });
 
 describe('DECISION_LAYERS', () => {
-  it('pins the full layer vocabulary, path included', () => {
+  it('pins the full layer vocabulary, path and agent included', () => {
     expect([...DECISION_LAYERS]).toEqual([
       'explicit',
       'header',
@@ -1376,6 +1376,7 @@ describe('DECISION_LAYERS', () => {
       'semantic',
       'workload',
       'path',
+      'agent',
     ]);
   });
 });
@@ -1741,5 +1742,120 @@ describe('tier aliases in the model field (add-tier-aliases)', () => {
       remap('middle', 'tier:fast', { createdAt: at(2) }),
     ]);
     expect(listTierAliases(s)).toEqual(['first', 'middle', 'later']);
+  });
+});
+
+describe('resolveRoute — agent default tier (add-agent-default-tier)', () => {
+  const rules: RouteRule[] = [
+    rule({ id: 'shop', headerValue: 'shopping', target: 'tier:fast' }),
+    rule({ id: 'other', headerName: 'x-team', headerValue: 'a', target: 'tier:fast' }),
+    rule({ id: 'dflt', matchType: 'default', target: 'tier:fast' }),
+  ];
+  const s = snap({
+    tiers: [
+      routeTier('t_default', 'default'),
+      routeTier('t_fast', 'fast'),
+      routeTier('t_heavy', 'heavy'),
+      routeTier('t_empty', 'empty'),
+      routeTier('t_night', 'night', { interactiveMode: 'bridge' }),
+    ],
+    entriesByTierId: new Map<string, RouteEntry[]>([
+      ['t_default', [entry('m_def', 0)]],
+      ['t_fast', [entry('m_fast', 0)]],
+      ['t_heavy', [entry('m_heavy', 0)]],
+      ['t_night', [entry('m_def', 0, 'batch')]],
+    ]),
+    models: [
+      model('m_def', 'p1', 'gpt-4o-mini'),
+      model('m_fast', 'p1', 'gpt-4o'),
+      model('m_heavy', 'p1', 'big'),
+    ],
+    rules,
+  });
+  const ask = (
+    agentDefaultTier: string,
+    modelField = 'auto',
+    headers: Record<string, string> = {},
+    pinnedTier?: string,
+  ) =>
+    resolveRoute(s, {
+      modelField,
+      headers,
+      agentDefaultTier,
+      ...(pinnedTier !== undefined ? { pinnedTier } : {}),
+    });
+
+  it.each(['auto', ''])('pins on model %j, over the default rule', (modelField) => {
+    expect(ask('heavy', modelField)).toMatchObject({
+      modelId: 'm_heavy',
+      tierKey: 'heavy',
+      decisionLayer: 'agent',
+      routingReason: 'agent default tier heavy',
+      matchedHeader: null,
+    });
+  });
+
+  it('pins over the seeded default tier too', () => {
+    const bare = { ...s, rules: [] };
+    expect(
+      resolveRoute(bare, { modelField: 'auto', headers: {}, agentDefaultTier: 'heavy' }),
+    ).toMatchObject({ modelId: 'm_heavy', decisionLayer: 'agent' });
+  });
+
+  it('loses to an explicit model, tier key and alias', () => {
+    expect(ask('heavy', 'gpt-4o')).toMatchObject({ modelId: 'm_fast', decisionLayer: 'explicit' });
+    expect(ask('heavy', 'fast')).toMatchObject({ tierKey: 'fast', decisionLayer: 'explicit' });
+    expect(ask('heavy', 'shopping')).toMatchObject({ tierKey: 'fast', decisionLayer: 'explicit' });
+  });
+
+  it('loses to a resolving header ask, a path pin and an other-header rule', () => {
+    expect(ask('heavy', 'auto', { 'x-polyrouter-tier': 'fast' })).toMatchObject({
+      decisionLayer: 'header',
+    });
+    expect(ask('heavy', 'auto', {}, 'fast')).toMatchObject({ decisionLayer: 'path' });
+    expect(ask('heavy', 'auto', { 'x-team': 'a' })).toMatchObject({ decisionLayer: 'header' });
+    // an advisory header value matches nothing, so the pin still applies
+    expect(ask('heavy', 'auto', { 'x-polyrouter-tier': 'no-such' })).toMatchObject({
+      decisionLayer: 'agent',
+    });
+  });
+
+  it('never maps an unrecognized model to the pin', () => {
+    expect(ask('heavy', 'typo')).toEqual({ error: 'unknown_model', detail: 'typo' });
+  });
+
+  it('a pinned tier that cannot serve is its own error', () => {
+    expect(ask('empty')).toEqual({ error: 'empty_tier', detail: 'empty' });
+    expect(ask('night')).toEqual({ error: 'batch_reserved_tier', detail: 'night' });
+  });
+
+  it('a missing pinned tier degrades and only the default decision names it', () => {
+    expect(ask('gone')).toMatchObject({
+      modelId: 'm_fast',
+      decisionLayer: 'default',
+      routingReason: 'default rule (agent default tier "gone" unavailable)',
+    });
+    const bare = { ...s, rules: [] };
+    expect(
+      resolveRoute(bare, { modelField: 'auto', headers: {}, agentDefaultTier: 'gone' }),
+    ).toMatchObject({
+      tierKey: 'default',
+      routingReason: 'auto → default tier (agent default tier "gone" unavailable)',
+    });
+    // a more specific ask never mentions it
+    expect(JSON.stringify(ask('gone', 'fast'))).not.toContain('gone');
+    expect(JSON.stringify(ask('gone', 'auto', { 'x-team': 'a' }))).not.toContain('gone');
+  });
+
+  it('no pin is identical to today’s output', () => {
+    for (const modelField of ['auto', '', 'fast']) {
+      const plain = resolveRoute(s, { modelField, headers: {} });
+      expect(plain).not.toHaveProperty('error');
+      expect(JSON.stringify(plain)).not.toContain('agent');
+    }
+  });
+
+  it('is a listed decision layer', () => {
+    expect(DECISION_LAYERS).toContain('agent');
   });
 });

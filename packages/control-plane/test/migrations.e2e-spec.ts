@@ -116,6 +116,7 @@ const LATER_AGENT_COLUMNS: readonly string[] = [
   'max_requests_per_minute',
   'max_concurrent',
   'silent_after_minutes',
+  'default_tier_key',
 ];
 
 describe('migrations on boot (database-schema)', () => {
@@ -4235,6 +4236,7 @@ describe('agent limit columns migration (database-schema, add-agent-rate-and-con
         max_concurrent: null,
         // Added by a later migration, which `runMigrations` also applies.
         silent_after_minutes: null,
+        default_tier_key: null,
       })),
     );
     for (const column of ['max_requests_per_minute', 'max_concurrent']) {
@@ -4317,12 +4319,92 @@ describe('agent silence threshold migration (database-schema, add-agent-health-a
     await runMigrations(drizzle(pool));
 
     expect(await agentRows()).toEqual(
-      before.map((row) => ({ ...row, silent_after_minutes: null })),
+      // `default_tier_key` is added by a later migration, which `runMigrations` also applies.
+      before.map((row) => ({ ...row, silent_after_minutes: null, default_tier_key: null })),
     );
     const set = (value: number | null): Promise<unknown> =>
       pool.query(`UPDATE agent SET silent_after_minutes = $1 WHERE id = 'A-sa'`, [value]);
     for (const value of [4, 43_201]) await expect(set(value)).rejects.toThrow(/_range/);
     for (const value of [5, 43_200, null]) await set(value);
+    await expect(runMigrations(drizzle(pool))).resolves.toBeUndefined();
+  }, 120_000);
+});
+
+describe('agent default tier migration (database-schema, add-agent-default-tier)', () => {
+  const OWNER = 'u-mig-dt';
+  const MARKER = 'ADD COLUMN "default_tier_key"';
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_dt_${process.pid}_${Date.now()}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('agent default tier migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-dt-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const agentRows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM agent ORDER BY id`)).rows;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('is additive: existing agents read null, and the column takes a key and null', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-dt@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type,
+         bridge_ready, last_used_at)
+       VALUES ('A-dt', $1, 'a', 'h', 'poly_dt', 'curl', true, now())`,
+      [OWNER],
+    );
+    const before = await agentRows();
+
+    await runMigrations(drizzle(pool));
+
+    expect(await agentRows()).toEqual(before.map((row) => ({ ...row, default_tier_key: null })));
+    // No foreign key: a key naming no tier is storable.
+    for (const value of ['heavy', null]) {
+      await pool.query(`UPDATE agent SET default_tier_key = $1 WHERE id = 'A-dt'`, [value]);
+      expect((await agentRows())[0]!['default_tier_key']).toBe(value);
+    }
     await expect(runMigrations(drizzle(pool))).resolves.toBeUndefined();
   }, 120_000);
 });

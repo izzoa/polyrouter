@@ -24,6 +24,7 @@ const agent = (id: string, name: string, modelListing: ModelListing = 'all'): Ag
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes: null,
+  defaultTierKey: null,
   bridgeReady: false,
   modelListing,
 });

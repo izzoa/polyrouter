@@ -256,6 +256,10 @@ export const agents = pgTable(
     /** Minutes without an authenticated request after which the owner is alerted
      * (add-agent-health-alerts). NULL = no alert, the default. */
     silentAfterMinutes: integer('silent_after_minutes'),
+    // The tier key this agent is pinned to (add-agent-default-tier); NULL = the routing
+    // defaults. A key, never an id, with no foreign key: a tier is late-bound by key, so
+    // deleting one rewrites no agent and recreating it rebinds.
+    defaultTierKey: text('default_tier_key'),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },

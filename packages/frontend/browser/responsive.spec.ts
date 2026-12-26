@@ -4308,6 +4308,51 @@ for (const vp of BRIDGE_WIDTHS) {
       await expectNoSidewaysScroll(page, 'Agents with silence alerts');
     });
 
+    // add-agent-default-tier: the tier select and the missing-tier note on the bridge line.
+    test('the Agents row’s default tier and its missing note sit inside their agent’s block', async ({
+      page,
+    }) => {
+      await open(page, '#/agents');
+      const groups = page.locator('.rs-agent-group');
+      await expect(groups.first()).toBeVisible();
+      await expect(page.locator('.rs-agent-tier-note')).toHaveText(
+        'Tier overnight-summaries-retired is missing. This agent is using the routing defaults.',
+      );
+      const count = await groups.count();
+      for (let i = 0; i < count; i += 1) {
+        const boxes = await groups.nth(i).evaluate((group) => {
+          const box = (el: Element) => {
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+          };
+          const select = group.querySelector('select[aria-label^="Default tier for "]')!;
+          return {
+            block: box(group),
+            // Every setting on the line, not only the new one: a long tier key must not push
+            // its neighbours past the card either.
+            settings: [...group.querySelectorAll('.rs-agent-bridge > *, select')].map(box),
+            own: [select, ...group.querySelectorAll('.rs-agent-tier-note')].map(box),
+            others: [...group.querySelectorAll('button, [role="switch"], select')]
+              .filter((el) => el !== select)
+              .map(box)
+              .filter((r) => r.right > r.left && r.bottom > r.top),
+          };
+        });
+        for (const own of boxes.own) {
+          expect(inside(own, boxes.block), `agent ${String(i)}: escapes its block`).toBe(true);
+          for (const other of boxes.others)
+            expect(overlaps(own, other), `agent ${String(i)}: overlaps a control`).toBe(false);
+        }
+        for (const setting of boxes.settings)
+          expect(inside(setting, boxes.block), `agent ${String(i)}: a setting is clipped`).toBe(
+            true,
+          );
+        const select = boxes.own[0]!;
+        expect(select.bottom - select.top).toBeGreaterThanOrEqual(24);
+      }
+      await expectNoSidewaysScroll(page, 'Agents with default tiers');
+    });
+
     test('the Routing tier header’s bridge control sits inside its card in every state', async ({
       page,
     }) => {

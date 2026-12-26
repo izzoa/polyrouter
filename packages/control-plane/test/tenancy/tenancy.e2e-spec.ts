@@ -216,6 +216,39 @@ describe('tenant isolation across owned resources', () => {
     expect(await harness.port.routingRules.findById(alice.principal, rule.id)).toEqual(rule);
   });
 
+  // add-agent-default-tier: a pin is matched only against the caller's own snapshot, and the
+  // agent row that holds it is owner-scoped.
+  it('another tenant’s tier key pins nothing, and their agent’s pin cannot be written', async () => {
+    const key = `dflt-${Math.random().toString(36).slice(2, 10)}`;
+    await harness.port.tiers.insert(alice.principal, { key });
+    const resolve = async (p: Principal) =>
+      resolveRoute((await loadRoutingSnapshot(harness.port, p)).snapshot, {
+        modelField: 'auto',
+        headers: {},
+        agentDefaultTier: key,
+      });
+    // the control: the owner's pin matches (the empty tier then has its own error)
+    expect(await resolve(alice.principal)).toEqual({ error: 'empty_tier', detail: key });
+    const bobs = await resolve(bob.principal);
+    expect(bobs).not.toMatchObject({ decisionLayer: 'agent' });
+    expect(bobs).not.toMatchObject({ detail: key });
+
+    const agent = await harness.port.agents.insert(bob.principal, {
+      name: 'pinned',
+      harnessType: 'curl',
+      apiKeyHash: 'h',
+      apiKeyPrefix: `poly_${key}`,
+      defaultTierKey: 'mine',
+    });
+    expect(
+      await harness.port.agents.update(alice.principal, agent.id, { defaultTierKey: key }),
+    ).toBeNull();
+    expect((await harness.port.agents.findById(bob.principal, agent.id))?.defaultTierKey).toBe(
+      'mine',
+    );
+    await harness.port.agents.remove(bob.principal, agent.id);
+  });
+
   // add-tier-aliases: an alias is read only from the caller's own snapshot.
   it('another tenant’s tier alias is unknown in the model field and never listed', async () => {
     const value = `alias-${Math.random().toString(36).slice(2, 10)}`;

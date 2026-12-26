@@ -377,6 +377,8 @@ function countOutputChars(content: readonly ContentBlock[]): number {
 export interface RouteAsks {
   /** The tier a `/tier/<key>/v1` base URL pinned (add-tier-path-prefix). */
   readonly pinnedTier?: string;
+  /** The calling agent's default tier key (add-agent-default-tier). */
+  readonly agentDefaultTier?: string;
 }
 
 /**
@@ -751,6 +753,7 @@ export class ProxyService {
     principal: Principal,
     pinnedTier?: string,
     scope: ModelListing = 'all',
+    agentDefaultTier?: string | null,
   ): Promise<readonly CatalogEntry[]> {
     const [rows, tiers, snapshot] = await Promise.all([
       this.db.models.listForPrincipal(principal),
@@ -808,7 +811,7 @@ export class ProxyService {
     const catalog = buildCatalog(
       models,
       tierKeys,
-      this.floorsFor(snapshot, tierKeys, limits),
+      this.floorsFor(snapshot, tierKeys, limits, agentDefaultTier),
       snapshot === null ? [] : listTierAliases(snapshot),
     );
     return narrowCatalog(catalog, scope);
@@ -830,10 +833,11 @@ export class ProxyService {
     snapshot: RoutingSnapshot | null,
     tierKeys: readonly string[],
     limits: ReadonlyMap<string, ModelLimits>,
+    agentDefaultTier?: string | null,
   ): CatalogFloors | undefined {
     if (snapshot === null) return undefined;
     try {
-      return listingFloors(snapshot, tierKeys, limits);
+      return listingFloors(snapshot, tierKeys, limits, agentDefaultTier);
     } catch (error) {
       this.warnBareFloors(error);
       return undefined;
@@ -861,8 +865,10 @@ export class ProxyService {
     principal: Principal,
     id: string,
     pinnedTier?: string,
+    agentDefaultTier?: string | null,
   ): Promise<CatalogEntry> {
-    const entry = (await this.listModels(principal, pinnedTier)).find((e) => e.id === id);
+    const entries = await this.listModels(principal, pinnedTier, 'all', agentDefaultTier);
+    const entry = entries.find((e) => e.id === id);
     if (entry === undefined) throw routeError({ error: 'unknown_model' });
     return entry;
   }
@@ -1742,6 +1748,9 @@ export class ProxyService {
       modelField: ir.model,
       headers: normalizeHeaders(headers),
       ...(routeAsks?.pinnedTier !== undefined ? { pinnedTier: routeAsks.pinnedTier } : {}),
+      ...(routeAsks?.agentDefaultTier !== undefined
+        ? { agentDefaultTier: routeAsks.agentDefaultTier }
+        : {}),
     });
     if (isRouteError(decision)) throw routeError(decision);
 

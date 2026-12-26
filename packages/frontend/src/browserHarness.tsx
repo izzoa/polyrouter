@@ -206,6 +206,7 @@ const AGENTS: AgentDto[] = [
     maxRequestsPerMinute: null,
     maxConcurrent: null,
     silentAfterMinutes: null,
+    defaultTierKey: null,
     id: 'a1',
     name: 'claude-code-production-worker',
     harness: 'claude-code',
@@ -220,6 +221,8 @@ const AGENTS: AgentDto[] = [
     maxConcurrent: 2,
     // Not one of the control's presets, so the read-only custom option is drawn.
     silentAfterMinutes: 90,
+    // add-agent-default-tier: a pin whose tier is gone, so the missing state is drawn.
+    defaultTierKey: 'overnight-summaries-retired',
     id: 'a2',
     name: 'nightly-batch',
     harness: 'custom',
@@ -2044,6 +2047,7 @@ if (params.get('live') === 'crowd') {
     maxRequestsPerMinute: null,
     maxConcurrent: null,
     silentAfterMinutes: null,
+    defaultTierKey: null,
   }));
   client.agents = [...client.agents, ...live];
   const providers = ['openrouter', 'anthropic', 'openai', 'a-very-long-provider-label'];

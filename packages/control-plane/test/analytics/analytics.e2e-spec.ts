@@ -894,6 +894,32 @@ describe('analytics API (#17)', () => {
     await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[c, other]]);
   });
 
+  // add-agent-default-tier: `agent` is a filterable Layer-0 value, composing like any other.
+  it('requests: layer=agent returns exactly the owner’s pinned rows', async () => {
+    const c = await mkUser();
+    const other = await mkUser();
+    await seedLog(c, { layer: 'default', cost: 1, at: DAY1 });
+    await seedLog(c, { layer: 'header', cost: 1, at: DAY1 });
+    const ok = await seedLog(c, { layer: 'agent', tier: 'heavy', cost: 1, at: DAY1 });
+    const failed = await seedLog(c, { layer: 'agent', cost: 0, at: DAY1, status: 'error' });
+    await seedLog(other, { layer: 'agent', cost: 1, at: DAY1 });
+
+    const ids = (res: request.Response): string[] =>
+      (res.body as { rows: { id: string }[] }).rows.map((r) => r.id).sort();
+    expect(ids(await q('requests', c, { ...RANGE, layer: 'agent', limit: 50 }))).toEqual(
+      [ok, failed].sort(),
+    );
+    expect(
+      ids(await q('requests', c, { ...RANGE, layer: 'agent', status: 'error', limit: 50 })),
+    ).toEqual([failed]);
+    const first = await q('requests', c, { ...RANGE, layer: 'agent', limit: 1 });
+    const cursor = (first.body as { nextCursor: string }).nextCursor;
+    const second = await q('requests', c, { ...RANGE, layer: 'agent', limit: 1, cursor });
+    expect([...ids(first), ...ids(second)].sort()).toEqual([ok, failed].sort());
+    expect((await q('requests', c, { ...RANGE, layer: 'bogus' })).status).toBe(400);
+    await pool.query('DELETE FROM "user" WHERE id = ANY($1)', [[c, other]]);
+  });
+
   it('listRequests: a microsecond-precision batch pages exactly once (E3)', async () => {
     // Production LogWriter flushes a batch in one INSERT, so every row shares one
     // µs-precision now(). Reproduce with a fresh owner + a shared µs timestamp;

@@ -28,6 +28,11 @@ function listingScopeOf(req: Request): ModelListing {
   return agent === 'tiers' || req.query['scope'] === 'tiers' ? 'tiers' : 'all';
 }
 
+/** The calling agent's default tier, attached by the guard (add-agent-default-tier). */
+function agentDefaultTierOf(req: Request): string | null {
+  return (req as Request & { agentDefaultTier?: string | null }).agentDefaultTier ?? null;
+}
+
 /**
  * `GET /v1/models` and `GET /v1/models/{id}` — the caller's routable model ids,
  * tier keys, and `auto`.
@@ -57,7 +62,12 @@ export class ModelsController {
   @Get('models')
   async list(@CurrentPrincipal() principal: Principal, @Req() req: Request): Promise<unknown> {
     const protocol = this.protocolFor(req);
-    const entries = await this.svc.listModels(principal, tierPinOf(req), listingScopeOf(req));
+    const entries = await this.svc.listModels(
+      principal,
+      tierPinOf(req),
+      listingScopeOf(req),
+      agentDefaultTierOf(req),
+    );
     switch (protocol) {
       case 'openai':
         return renderOpenAiList(entries);
@@ -82,7 +92,12 @@ export class ModelsController {
   ): Promise<unknown> {
     const protocol = this.protocolFor(req);
     const id = Array.isArray(path) ? path.join('/') : path;
-    const entry = await this.svc.retrieveModel(principal, id, tierPinOf(req));
+    const entry = await this.svc.retrieveModel(
+      principal,
+      id,
+      tierPinOf(req),
+      agentDefaultTierOf(req),
+    );
     switch (protocol) {
       case 'openai':
         return renderOpenAiEntry(entry);

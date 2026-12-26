@@ -83,6 +83,7 @@ export class AgentApiKeyGuard implements CanActivate {
       bridgeReady?: boolean;
       modelListing?: ModelListing;
       agentLimits?: AgentLimits;
+      agentDefaultTier?: string | null;
     };
     authed.agentId = record.id;
     // add-batch-bridge: the owner's "this client is set up for long waits" flag rides the
@@ -97,6 +98,8 @@ export class AgentApiKeyGuard implements CanActivate {
       maxRequestsPerMinute: record.maxRequestsPerMinute,
       maxConcurrent: record.maxConcurrent,
     };
+    // add-agent-default-tier: the owner's pin, from the same record.
+    authed.agentDefaultTier = record.defaultTierKey ?? null;
     // add-per-agent-calibration: the pair rides the record the guard already
     // read. Attaching it here is what lets the structural router resolve the
     // three-level chain without a second query — the same argument the tenant

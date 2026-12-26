@@ -164,6 +164,7 @@ export function listingFloors(
   snap: RoutingSnapshot,
   tierKeys: readonly string[],
   limitsByModelId: ReadonlyMap<string, ModelLimits>,
+  agentDefaultTier?: string | null,
 ): CatalogFloors {
   const chainOf = (target: string): string[] | null => {
     const decision = resolveTarget(snap, target, 'default', 'models listing');
@@ -181,7 +182,9 @@ export function listingFloors(
   const tiers = new Map(
     tierKeys.map((key) => [key, tierFloor(reachedByKey(key), limitsByModelId)]),
   );
-  const reach = autoReachTargets(snap);
+  // The calling agent's pin, when it names a tier, is all `auto` reaches for it
+  // (add-agent-default-tier).
+  const reach = autoReachTargets(snap, agentDefaultTier);
   const baseline = reach.baseline === null ? null : chainOf(reach.baseline);
   const auto =
     baseline === null

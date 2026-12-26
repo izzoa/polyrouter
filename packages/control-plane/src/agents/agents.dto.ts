@@ -5,6 +5,7 @@ import {
   AGENT_SILENT_AFTER_MIN,
   HARNESS_TYPES,
   MODEL_LISTING_MODES,
+  TIER_KEY_PATTERN,
   type HarnessType,
   type ModelListing,
 } from '@polyrouter/shared';
@@ -13,6 +14,7 @@ import {
   IsIn,
   IsInt,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -70,4 +72,14 @@ export class SilenceAlertDto {
   @Min(AGENT_SILENT_AFTER_MIN)
   @Max(AGENT_SILENT_AFTER_MAX)
   afterMinutes!: number | null;
+}
+
+/** `PUT /api/agents/:id/default-tier` (add-agent-default-tier): the field is required, a tier
+ * key or null (the routing defaults). Whether the key is one of the caller's tiers is the
+ * controller's check. */
+export class PutAgentDefaultTierDto {
+  @ValidateIf((_, value) => value !== null)
+  @IsString()
+  @Matches(TIER_KEY_PATTERN, { message: 'tierKey must be a lowercase slug (1–64 chars) or null' })
+  tierKey!: string | null;
 }

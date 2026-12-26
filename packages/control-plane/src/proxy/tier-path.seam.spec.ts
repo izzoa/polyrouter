@@ -80,3 +80,26 @@ describe('the path pin through ProxyService', () => {
     expect(layers).toHaveBeenCalledTimes(1);
   });
 });
+
+// add-agent-default-tier: the agent's pin rides the same argument.
+describe('the agent default tier through ProxyService', () => {
+  it.each([
+    ['buffered', buffered],
+    ['streamed', streamed],
+  ])('reaches the resolver on the %s path', async (_name, run) => {
+    await expect(run({ agentDefaultTier: 'night' })).rejects.toMatchObject({
+      code: 'batch_reserved_tier',
+    });
+  });
+
+  it('an agent decision never reaches the automatic layers', async () => {
+    const layers = jest.fn();
+    const run = (asks: RouteAsks): Promise<unknown> =>
+      makeService(layers).completion(P, 'openai', body, {}, null, signal(), null, undefined, asks);
+    await expect(run({ agentDefaultTier: 'default' })).rejects.toBeDefined();
+    expect(layers).not.toHaveBeenCalled();
+    // the control: a pin naming no tier falls through to the default decision, which does
+    await expect(run({ agentDefaultTier: 'gone' })).rejects.toBeDefined();
+    expect(layers).toHaveBeenCalledTimes(1);
+  });
+});

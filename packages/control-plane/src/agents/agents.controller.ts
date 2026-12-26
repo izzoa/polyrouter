@@ -11,6 +11,7 @@ import {
   Patch,
   Post,
   Put,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { connectionSnippet, type HarnessType, type ModelListing } from '@polyrouter/shared';
 import {
@@ -23,7 +24,13 @@ import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { mintAgentKey } from './agent-keys';
 import type { AgentLimits } from '../agent-limits/agent-limits.types';
-import { CreateAgentDto, PatchAgentDto, PutAgentLimitsDto, SilenceAlertDto } from './agents.dto';
+import {
+  CreateAgentDto,
+  PatchAgentDto,
+  PutAgentDefaultTierDto,
+  PutAgentLimitsDto,
+  SilenceAlertDto,
+} from './agents.dto';
 
 interface SafeAgent {
   id: string;
@@ -42,6 +49,8 @@ interface SafeAgent {
   maxConcurrent: number | null;
   /** Minutes of silence before the owner is alerted (add-agent-health-alerts); null = off. */
   silentAfterMinutes: number | null;
+  /** The tier key this agent is pinned to (add-agent-default-tier); null = routing defaults. */
+  defaultTierKey: string | null;
 }
 
 const limitsOf = (a: AgentRow): AgentLimits => ({
@@ -61,6 +70,7 @@ function toSafe(a: AgentRow): SafeAgent {
     modelListing: a.modelListing === 'tiers' ? 'tiers' : 'all',
     ...limitsOf(a),
     silentAfterMinutes: a.silentAfterMinutes,
+    defaultTierKey: a.defaultTierKey,
   };
 }
 
@@ -164,6 +174,28 @@ export class AgentsController {
     const agent = await this.db.agents.update(principal, id, {
       silentAfterMinutes: dto.afterMinutes,
     });
+    if (!agent) throw new NotFoundException();
+    return toSafe(agent);
+  }
+
+  /** Pin the agent to one of the caller's tiers, or clear the pin. Its own sub-resource, so
+   * `PATCH`'s allow-list is untouched. The agent is looked up first, so another tenant's id is
+   * a 404 whatever the body names; an absent tier and another tenant's read the same. */
+  @Put(':id/default-tier')
+  @Header('Cache-Control', 'no-store')
+  async setDefaultTier(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+    @Body() dto: PutAgentDefaultTierDto,
+  ): Promise<SafeAgent> {
+    if (!(await this.db.agents.findById(principal, id))) throw new NotFoundException();
+    if (dto.tierKey !== null) {
+      const tiers = await this.db.tiers.list(principal);
+      if (!tiers.some((t) => t.key === dto.tierKey)) {
+        throw new UnprocessableEntityException('tierKey names no tier');
+      }
+    }
+    const agent = await this.db.agents.update(principal, id, { defaultTierKey: dto.tierKey });
     if (!agent) throw new NotFoundException();
     return toSafe(agent);
   }

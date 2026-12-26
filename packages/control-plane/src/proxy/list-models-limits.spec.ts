@@ -266,6 +266,79 @@ describe('listModels floors', () => {
   });
 });
 
+describe('listModels for a pinned agent (add-agent-default-tier)', () => {
+  const tiers: World['tiers'] = {
+    default: [['m-tiny', 0]],
+    heavy: [
+      ['m-big', 0],
+      ['m-small', 1],
+    ],
+    low: [['m-tiny', 0]],
+    empty: [],
+    bulk: [['m-big', 0, 'batch']],
+  };
+  const rules = [
+    { matchType: 'auto_low', target: 'tier:low' },
+    { matchType: 'auto_workload', target: 'tier:low', workloadClass: 'code' },
+  ];
+  const pinned = async (pin: string | null): Promise<CatalogEntry> =>
+    service(world({ tiers, rules })).retrieveModel(principal, 'auto', undefined, pin);
+
+  it('gives auto the pinned tier’s floor alone, unpriced, with one window number', async () => {
+    const auto = await pinned('heavy');
+    expect(auto).toMatchObject({ contextWindow: 128_000, maxOutputTokens: 8000 });
+    expect(auto).not.toHaveProperty('price');
+    expect(renderOpenAiEntry(auto)).toMatchObject({
+      context_window: 128_000,
+      context_length: 128_000,
+      max_input_tokens: 128_000,
+    });
+  });
+
+  it('leaves no pin, the session plane and a deleted pin at the instance-wide figure', async () => {
+    const plain = await service(world({ tiers, rules })).retrieveModel(principal, 'auto');
+    expect(plain).toMatchObject({ contextWindow: 8000 });
+    await expect(pinned(null)).resolves.toEqual(plain);
+    await expect(pinned('gone')).resolves.toEqual(plain);
+  });
+
+  it.each(['empty', 'bulk'])(
+    'leaves auto bare for a pinned tier that cannot serve (%s)',
+    async (pin) => {
+      await expect(pinned(pin)).resolves.toEqual({
+        id: 'auto',
+        displayName: 'auto',
+        virtual: 'auto',
+      });
+    },
+  );
+
+  it('moves only the auto entry, and lists what it retrieves', async () => {
+    const svc = service(world({ tiers, rules }));
+    const plain = await svc.listModels(principal);
+    const mine = await svc.listModels(principal, undefined, 'all', 'heavy');
+    expect(mine.slice(1)).toEqual(plain.slice(1));
+    expect(mine[0]).toEqual(await pinned('heavy'));
+    const narrow = await svc.listModels(principal, undefined, 'tiers', 'heavy');
+    expect(narrow[0]).toEqual(mine[0]);
+  });
+
+  it('issues no read the unpinned listing does not', async () => {
+    const count = async (pin: string | null): Promise<number> => {
+      const svc = service(world({ tiers, rules }));
+      const { db } = svc as unknown as { db: Record<string, Record<string, unknown>> };
+      const spies = Object.values(db).flatMap((accessor) =>
+        Object.keys(accessor).map((name) =>
+          jest.spyOn(accessor as Record<string, () => unknown>, name),
+        ),
+      );
+      await svc.listModels(principal, undefined, 'all', pin);
+      return spies.reduce((n, spy) => n + spy.mock.calls.length, 0);
+    };
+    await expect(count('heavy')).resolves.toBe(await count(null));
+  });
+});
+
 describe('listModels real-model limits', () => {
   // A host that derives no native-family key and one that does (openrouter).
   const listedClaim = {

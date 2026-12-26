@@ -59,6 +59,7 @@ const agent = (id: string, name: string): AgentDto => ({
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes: null,
+  defaultTierKey: null,
   bridgeReady: false,
   modelListing: 'all',
   id,

@@ -7,13 +7,15 @@ Precedence order, first match wins:
 2. **Tier path pin** (a `/tier/<key>/v1` base URL), else the **`x-polyrouter-tier` header** → that
    tier's chain. See [Tier path pin](#tier-path-pin).
 3. **Dashboard header rules** on other headers → their target tier or model.
-4. **`model: "auto"`** → the enabled smart layers, which engage only once nothing above
+4. **Agent default tier** — for a request whose model is `auto` or empty, the tier the agent is
+   pinned to. No smart layer runs. See [Agent default tier](#agent-default-tier).
+5. **`model: "auto"`** → the enabled smart layers, which engage only once nothing above
    matched, in this order: a **Workload target** for the request's detected class (if one
    is configured and usable), then the band targets — a class's own **scoped**
    `auto_high` / `auto_low` pair when you set one, the generic pair otherwise — through L1
    structural → L2 semantic (optional) → L3 cascade (whose cheap/strong legs honour the
    same class scope). See [Workload routing](#workload-routing).
-5. **`default` tier** — the guaranteed catch-all.
+6. **`default` tier** — the guaranteed catch-all.
 
 The same order applies on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`: tier ids,
 model ids, `auto` and the `x-polyrouter-tier` header work alike on all three. `/v1/responses` is
@@ -93,6 +95,24 @@ In Requests, a pinned request reads **`decision_layer = path`** with the reason 
 or `tier path rule: <value>` when a remap rule matched. It has no matched header, because none was
 sent. It is listed under the **Explicit** filter; the API's `layer=path` returns only pinned
 requests.
+
+## Agent default tier
+
+An owner can pin one agent to a tier: **Default tier** on its row on the Agents page, or
+`PUT /api/agents/:id/default-tier` with `{ "tierKey": "heavy" }` (`null` clears it). It needs no
+change to the client.
+
+- It applies only when `model` is `auto` or empty. A named model, tier key or alias, a tier path
+  pin, the `x-polyrouter-tier` header and other header rules all still win.
+- It replaces the automatic layers and the `default` rule for that agent: a pinned request runs no
+  workload, structural, semantic or cascade routing, and records the decision layer `agent`
+  (listed under the Explicit filter).
+- It chooses a default; it does not restrict which models the agent may use.
+- **It never starts a batch request.** A tier reserved for batch answers `400 batch_reserved_tier`,
+  and a tier with no models answers `400 empty_tier`.
+- If the pinned tier is deleted, the agent's requests route as an unpinned agent's would. The
+  recorded reason names the unavailable pin when the default decision serves the request, not when
+  a smart layer decides an `auto` request. Creating a tier with the same key restores the pin.
 
 ## Workload routing
 

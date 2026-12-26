@@ -30,6 +30,7 @@ const agent = (
   maxRequestsPerMinute,
   maxConcurrent,
   silentAfterMinutes: null,
+  defaultTierKey: null,
 });
 
 interface Harness {

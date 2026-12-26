@@ -525,6 +525,48 @@ describe('structural routing e2e', () => {
     }
   });
 
+  // add-agent-default-tier: the pin is a Layer-0 choice, so no automatic layer runs for it; a
+  // deleted pin leaves the request to those layers, which record their own reason.
+  it('a pinned agent skips the automatic layers, and a deleted pin does not', async () => {
+    const [agent] = await port.agents.list(principal);
+    const complex = body({ system: 'sysPin', userChars: 9_000, code: true, tools: 8 });
+    const classify = jest.spyOn(app.get(StructuralRouter), 'classify');
+    const plan = jest.spyOn(app.get(CascadeRouter), 'plan');
+    try {
+      await port.agents.update(principal, agent!.id, { defaultTierKey: 'cheap' });
+      await send(complex);
+      const pinned = await lastLog();
+      expect(pinned).toMatchObject({
+        modelId: idCheap,
+        decisionLayer: 'agent',
+        routingReason: 'agent default tier cheap',
+        structuralBand: null,
+        structuralScore: null,
+        structuralBandSource: null,
+        structuralEpoch: null,
+        workloadClass: null,
+        workloadScore: null,
+        workloadSource: null,
+        workloadRevision: null,
+      });
+      expect(classify).not.toHaveBeenCalled();
+      expect(plan).not.toHaveBeenCalled();
+
+      await port.agents.update(principal, agent!.id, { defaultTierKey: 'deleted-tier' });
+      await pool.query('DELETE FROM request_log WHERE owner_user_id = $1', [userId]);
+      await send(complex);
+      const degraded = await lastLog();
+      expect(degraded).toMatchObject({ modelId: idPremium, decisionLayer: 'structural' });
+      expect(degraded.routingReason).toContain('structural:high');
+      expect(degraded.routingReason).not.toContain('deleted-tier');
+      expect(classify).toHaveBeenCalled();
+    } finally {
+      classify.mockRestore();
+      plan.mockRestore();
+      await port.agents.update(principal, agent!.id, { defaultTierKey: null });
+    }
+  });
+
   it('workload: invariant 8 — sentinels in messages, system, and a tool schema reach no column, revision, reason, or log line', async () => {
     const SENTINELS = [
       'SENTINEL_SYS_9f3a',

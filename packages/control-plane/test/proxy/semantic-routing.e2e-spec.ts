@@ -694,6 +694,30 @@ describe('Layer-2 semantic routing e2e', () => {
     expect(embedCalls).toBeGreaterThan(before);
   });
 
+  // add-agent-default-tier: a pin is a Layer-0 choice, so Layer 2 is never consulted for it.
+  it('a pinned agent is never embedded and records no semantic column', async () => {
+    const [agent] = await port.agents.list(T.principal);
+    await port.agents.update(T.principal, agent!.id, { defaultTierKey: 'cheap' });
+    try {
+      const before = embedCalls;
+      await proxy(T, ambiguousBody('sem-pinned', ESCALATE));
+      const row = await lastRow(T);
+      expect(row).toMatchObject({
+        decisionLayer: 'agent',
+        modelId: T.model.cheap,
+        structuralBand: null,
+        semanticBand: null,
+        semanticScore: null,
+        semanticSource: null,
+        semanticRevision: null,
+        workloadClass: null,
+      });
+      expect(embedCalls).toBe(before);
+    } finally {
+      await port.agents.update(T.principal, agent!.id, { defaultTierKey: null });
+    }
+  });
+
   // ── add-semantic-workloads: the semantic WORKLOAD source ───────────────────
 
   describe('semantic workload source (add-semantic-workloads)', () => {

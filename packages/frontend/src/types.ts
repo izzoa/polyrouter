@@ -128,6 +128,8 @@ export interface Agent {
    * the tier keys (add-model-listing-scope). Visibility, never authorization. */
   modelListing: ModelListing;
   silentAfterMinutes: number | null;
+  /** The tier key the agent is pinned to (add-agent-default-tier); null = routing defaults. */
+  defaultTierKey: string | null;
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
 }

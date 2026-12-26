@@ -25,6 +25,7 @@ const agent = (id: string, name: string, silentAfterMinutes: number | null = nul
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes,
+  defaultTierKey: null,
 });
 
 interface Harness {

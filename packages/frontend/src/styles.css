@@ -4147,6 +4147,38 @@ button:disabled[aria-busy='true'] {
   width: auto;
   max-width: 100%;
 }
+/* The Default tier select on the same line (add-agent-default-tier), shaped as the Silence
+   alert's: its label and itself, never past its pane. A long tier key is cut by the select. */
+.rs-agent-tier {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.rs-agent-tier > select {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.rs-agent-tier-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 0 16px 12px;
+}
+.rs-agent-tier-note {
+  overflow-wrap: anywhere;
+  color: var(--amber-text);
+}
+.rs-agent-tier-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
 .rs-agent-listing {
   display: flex;
   flex-wrap: wrap;
@@ -4935,6 +4967,28 @@ button:disabled[aria-busy='true'] {
   .rs-table-users td > .rs-cell-label {
     flex: none;
     min-width: 0;
+  }
+  /* Stacked, the agent's settings are one field per line, label at the start and control at the
+     end like the figures above them, instead of wrapping wherever each happens to fit. */
+  .rs-agent-bridge {
+    flex-direction: column;
+    /* a wrapping column sizes its line to the widest field, past the card's edge */
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .rs-agent-bridge-field {
+    flex-direction: row-reverse;
+    justify-content: space-between;
+  }
+  .rs-agent-tier,
+  .rs-agent-listing,
+  .rs-agent-silence {
+    justify-content: space-between;
+  }
+  .rs-agent-bridge-action {
+    margin-left: 0;
+    align-self: flex-end;
   }
 }
 

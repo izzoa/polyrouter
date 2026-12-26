@@ -207,6 +207,22 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the Model list choice, per agent (locked while its PATCH runs; add-model-listing-scope)',
   },
 
+  { key: 'pages/Agents.tsx app.loadAgentTiers#1', cls: 'not-a-button', why: 'the mount load' },
+  {
+    key: 'pages/Agents.tsx app.loadAgentTiers#2',
+    cls: 'unmounts',
+    why: 'the tier list failure notice’s Retry: the load clears the failure it sits in',
+  },
+  {
+    key: 'components/AgentDefaultTier.tsx app.setAgentDefaultTier#1',
+    cls: 'not-a-button',
+    why: 'the Default tier select, per agent (ignores changes while its PUT runs; add-agent-default-tier)',
+  },
+  {
+    key: 'components/AgentDefaultTier.tsx app.setAgentDefaultTier#2',
+    cls: 'unmounts',
+    why: 'the failed save’s Retry: the write clears the failure it sits in',
+  },
   {
     key: 'components/AgentSilence.tsx app.setAgentSilenceAlert',
     cls: 'not-a-button',

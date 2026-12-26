@@ -118,10 +118,22 @@ export interface ParsedRoute {
    * `x-polyrouter-tier` as the ask and is HARD: a value naming no remap rule and no owned
    * tier is `unknown_tier`, never a fall-through. Never read from a header. */
   readonly pinnedTier?: string;
+  /** The tier key the calling agent is pinned to (add-agent-default-tier), from its own
+   * record, never from the request. Consulted after the tier ask and the other-header rules,
+   * before the default rule; a key naming no tier is skipped. */
+  readonly agentDefaultTier?: string;
 }
 
 export type DecisionLayer =
-  'explicit' | 'header' | 'default' | 'structural' | 'cascade' | 'semantic' | 'workload' | 'path';
+  | 'explicit'
+  | 'header'
+  | 'default'
+  | 'structural'
+  | 'cascade'
+  | 'semantic'
+  | 'workload'
+  | 'path'
+  | 'agent';
 
 /** The complete decision-layer value list (add-semantic-routing): the one
  * source the analytics `layer` filter validates against per-element. */
@@ -134,6 +146,7 @@ export const DECISION_LAYERS: readonly DecisionLayer[] = [
   'semantic',
   'workload',
   'path',
+  'agent',
 ];
 
 /** One member of a fallback chain (#12). */
@@ -856,6 +869,39 @@ export function resolveRoute(
     }
   }
 
+  // The agent's default tier (add-agent-default-tier): a pin on the calling agent, replacing
+  // the tenant-wide default below. Its own layer, so no automatic layer runs, and a tier that
+  // cannot serve is its own error. A key naming no tier (deleted) is skipped, and the default
+  // decision's reason says so; the key is the owner's stored value, never request bytes.
+  const pin = parsed.agentDefaultTier;
+  const pinned = pin === undefined ? undefined : snap.tiers.find((t) => t.key === pin);
+  if (pinned !== undefined) {
+    return resolveTier(
+      snap,
+      pinned,
+      'agent',
+      `agent default tier ${pinned.key}`,
+      resolutionMode,
+      parsed.batchEntryPosition,
+    );
+  }
+
+  const fallback = resolveDefault(snap, rules, mf, resolutionMode, parsed.batchEntryPosition);
+  if (pin === undefined || isRouteError(fallback)) return fallback;
+  return {
+    ...fallback,
+    routingReason: `${fallback.routingReason} (agent default tier "${pin}" unavailable)`,
+  };
+}
+
+/** The tenant-wide default: a `default`-match rule, else the seeded `default` tier. */
+function resolveDefault(
+  snap: RoutingSnapshot,
+  rules: readonly RouteRule[],
+  modelField: string,
+  mode: ResolutionMode,
+  batchEntryPosition: number | undefined,
+): RouteDecision | RouteError {
   // Phase 4 — a `default`-match rule.
   for (const r of rules) {
     if (r.matchType === 'default') {
@@ -870,8 +916,8 @@ export function resolveRoute(
     snap,
     def,
     'default',
-    mf === AUTO_ALIAS ? 'auto → default tier' : 'default tier',
-    resolutionMode,
-    parsed.batchEntryPosition,
+    modelField === AUTO_ALIAS ? 'auto → default tier' : 'default tier',
+    mode,
+    batchEntryPosition,
   );
 }

@@ -99,6 +99,7 @@ const AGENT: AgentDto = {
   maxRequestsPerMinute: null,
   maxConcurrent: null,
   silentAfterMinutes: null,
+  defaultTierKey: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',
@@ -1015,6 +1016,27 @@ const SCENARIOS: Record<string, Scenario> = {
     page: 'agents',
     opts: { agents: [AGENT], analyticsFailure: new ApiError(500, 'internal', 'analytics down') },
     find: (h) => byLabel(h.host, 'Retry'),
+  },
+  'pages/Agents.tsx app.loadAgentTiers#2': {
+    page: 'agents',
+    opts: { agents: [AGENT] },
+    prepare: async (h) => {
+      h.store.setState('agentTierKeysFailed', true);
+      await flush();
+    },
+    find: (h) => byLabel(h.host, 'Retry'),
+  },
+  'components/AgentDefaultTier.tsx app.setAgentDefaultTier#2': {
+    page: 'agents',
+    opts: { agents: [AGENT] },
+    prepare: async (h) => {
+      h.store.setState('agentDefaultTierFailed', 'a1', { tierKey: 'default' });
+      await flush();
+    },
+    find: (h) =>
+      h.host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Retry default tier for claude-code"]',
+      ),
   },
   'pages/Costs.tsx app.loadCosts#2': {
     page: 'costs',

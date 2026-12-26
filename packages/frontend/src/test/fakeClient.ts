@@ -1441,6 +1441,7 @@ export class FakeApiClient implements ApiClient {
       maxRequestsPerMinute: null,
       maxConcurrent: null,
       silentAfterMinutes: null,
+      defaultTierKey: null,
     };
     this.agents = [agent, ...this.agents];
     return Promise.resolve({ ...agent, key, snippet: snippetFor(agent.harness, key) });
@@ -1483,6 +1484,22 @@ export class FakeApiClient implements ApiClient {
     const existing = this.agents.find((a) => a.id === id);
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
     const updated: AgentDto = { ...existing, silentAfterMinutes: afterMinutes };
+    this.agents = this.agents.map((a) => (a.id === id ? updated : a));
+    return Promise.resolve(updated);
+  }
+
+  /** When set, `setAgentDefaultTier` rejects with this error and changes nothing. */
+  setAgentDefaultTierFailure: ApiError | null = null;
+
+  setAgentDefaultTier(id: string, tierKey: string | null): Promise<AgentDto> {
+    this.record('setAgentDefaultTier', id, { tierKey });
+    if (this.setAgentDefaultTierFailure) return Promise.reject(this.setAgentDefaultTierFailure);
+    const existing = this.agents.find((a) => a.id === id);
+    if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
+    if (tierKey !== null && !this.tiers.some((t) => t.key === tierKey)) {
+      return Promise.reject(new ApiError(422, 'Unprocessable Entity', 'tierKey names no tier'));
+    }
+    const updated: AgentDto = { ...existing, defaultTierKey: tierKey };
     this.agents = this.agents.map((a) => (a.id === id ? updated : a));
     return Promise.resolve(updated);
   }

@@ -13,6 +13,12 @@ import { createBusyMap } from '../components/busy';
 import { FigureSkeleton } from '../components/FigureSkeleton';
 import { Notice } from '../components/Notice';
 import { BridgeRecipes } from '../components/BridgeRecipes';
+import {
+  AgentDefaultTier,
+  AgentDefaultTierStatus,
+  TIER_HELP,
+  TIER_HELP_ID,
+} from '../components/AgentDefaultTier';
 import { AgentLimits } from '../components/AgentLimits';
 import { AgentSilence, SILENCE_HELP, SILENCE_HELP_ID } from '../components/AgentSilence';
 import { Toggle } from '../components/Toggle';
@@ -56,7 +62,10 @@ export function Agents() {
   // Rotate key starts a request and stays on screen while it runs (D14), per agent.
   const rotating = createBusyMap();
 
-  onMount(() => void app.loadAgentStats());
+  onMount(() => {
+    void app.loadAgentStats();
+    void app.loadAgentTiers();
+  });
 
   /** The per-agent figures' state (adopt-figure-states D5): skeletons until they first load
    * (and while a Retry reloads figures a failure removed), removed under the notice after a
@@ -128,6 +137,16 @@ export function Agents() {
       <Show when={statsLoad() === 'failed'}>
         <Notice tone="info" title="Couldn’t load" action={{ label: 'Retry', onClick: retryStats }}>
           Agent activity couldn’t be loaded. Routing is unaffected.
+        </Notice>
+      </Show>
+      <Show when={state.agentTierKeysFailed}>
+        <Notice
+          tone="info"
+          title="Couldn’t load"
+          action={{ label: 'Retry', onClick: () => void app.loadAgentTiers() }}
+        >
+          The tier list couldn’t be loaded, so Default tier offers only what each agent already has.
+          Routing is unaffected.
         </Notice>
       </Show>
       <div
@@ -246,6 +265,7 @@ export function Agents() {
                       again.
                     </span>
                   </Show>
+                  <AgentDefaultTier agent={a} />
                   <span class="rs-agent-listing">
                     <span class="t-label" style="color:var(--text2)" aria-hidden="true">
                       Model list
@@ -277,6 +297,7 @@ export function Agents() {
                     Client recipes
                   </button>
                 </div>
+                <AgentDefaultTierStatus agent={a} />
                 <AgentLimits agent={a} />
                 <Show when={recipesFor() === a.id}>
                   <BridgeRecipes
@@ -292,6 +313,9 @@ export function Agents() {
       </div>
       <div id={BRIDGE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
         {BRIDGE_HELP}
+      </div>
+      <div id={TIER_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
+        {TIER_HELP}
       </div>
       <div id={LISTING_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
         {LISTING_HELP}

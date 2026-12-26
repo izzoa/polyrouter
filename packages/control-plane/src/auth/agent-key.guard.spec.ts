@@ -14,6 +14,7 @@ interface Attached {
   bridgeReady?: boolean;
   modelListing?: string;
   agentLimits?: unknown;
+  agentDefaultTier?: string | null;
   headers: Record<string, string>;
 }
 
@@ -33,6 +34,7 @@ function record(over: Partial<AgentAuthRecord> = {}, key = mintAgentKey(SECRET))
     modelListing: 'all',
     maxRequestsPerMinute: null,
     maxConcurrent: null,
+    defaultTierKey: null,
     ...over,
   };
   return { rec, key };
@@ -112,6 +114,18 @@ describe('AgentApiKeyGuard bridge readiness (add-batch-bridge D2)', () => {
     const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
     await run(req);
     expect(req.agentLimits).toEqual({ maxRequestsPerMinute: 30, maxConcurrent: 2 });
+    expect(findByPrefix).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['heavy', 'heavy'],
+    [null, null],
+  ])('attaches a stored default tier of %s as %s, with ONE port read', async (stored, seen) => {
+    const { rec, key } = record({ defaultTierKey: stored });
+    const { run, findByPrefix } = harness(rec);
+    const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
+    await run(req);
+    expect(req.agentDefaultTier).toBe(seen);
     expect(findByPrefix).toHaveBeenCalledTimes(1);
   });
 

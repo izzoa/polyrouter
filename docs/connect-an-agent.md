@@ -122,6 +122,14 @@ curl https://<your-instance>/tier/<key>/v1/messages \
 - Nothing else is served under the prefix: batches, and any other path there, answer `404`. A tier
   reserved for batch answers `400 batch_reserved_tier`; the path never uses the batch bridge.
 
+### Pin an agent to a tier on the server
+
+If the client can set neither a header nor a base URL path, set the agent's **Default tier** on the
+Agents page (see [Agent default tier](./routing.md#agent-default-tier)): its `auto` and unnamed
+requests then go to that tier. When the client can change its base URL or its model name, a
+[tier path pin](#pin-a-tier-in-the-base-url) or a [tier alias](./routing.md#tier-aliases) is usually
+enough.
+
 ### Keep the model list short
 
 `GET /v1/models` normally lists every model the router can use, which can be hundreds of ids. Some
@@ -215,6 +223,11 @@ layer that uses a rule is switched on. A request that sends `x-polyrouter-tier`,
 another header, or uses a `/tier/<key>` base URL is routed by that instead, and can land on a model
 smaller than `auto`'s floor. One unknown member among the counted ones withholds the number, and
 `auto` is bare when its default target cannot serve. `auto` never carries a price.
+
+**A pinned agent's `auto` is different.** For a key whose agent has a
+[default tier](./routing.md#agent-default-tier), `auto`'s limits are the pinned tier's floor, so two
+keys on one instance may see different numbers. A pin whose tier was deleted shows the
+instance-wide figure; an empty or batch-reserved pinned tier shows none.
 
 The limits are advice to the client: polyrouter does not check a request's size against them.
 

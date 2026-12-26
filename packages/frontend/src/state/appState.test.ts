@@ -206,6 +206,7 @@ describe('auth bootstrap & gate', () => {
       maxRequestsPerMinute: null,
       maxConcurrent: null,
       silentAfterMinutes: null,
+      defaultTierKey: null,
       bridgeReady: false,
       modelListing: 'all',
       id: 'a1',
@@ -357,6 +358,7 @@ describe('an agent’s model list (add-model-listing-scope)', () => {
     maxRequestsPerMinute: null,
     maxConcurrent: null,
     silentAfterMinutes: null,
+    defaultTierKey: null,
     bridgeReady: true,
     modelListing: 'all',
   };
@@ -2854,6 +2856,7 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
     maxRequestsPerMinute: null,
     maxConcurrent: null,
     silentAfterMinutes: null,
+    defaultTierKey: null,
     bridgeReady: false,
     modelListing: 'all',
     id: 'a1',

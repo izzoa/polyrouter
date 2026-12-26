@@ -208,6 +208,11 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
   },
 
   {
+    key: 'components/AgentSilence.tsx app.setAgentSilenceAlert',
+    cls: 'not-a-button',
+    why: 'the Silence alert select, per agent (ignores changes while its PUT runs; add-agent-health-alerts)',
+  },
+  {
     key: 'components/AgentLimits.tsx submit',
     cls: 'busy',
     busyLabel: 'Saving…',

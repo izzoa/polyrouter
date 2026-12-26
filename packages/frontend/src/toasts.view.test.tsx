@@ -26,6 +26,7 @@ const NOW = '2026-11-01T12:00:00.000Z';
 const AGENT: Agent = {
   maxRequestsPerMinute: null,
   maxConcurrent: null,
+  silentAfterMinutes: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',

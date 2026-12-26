@@ -231,7 +231,9 @@ const BASELINE: Record<string, [number, number, number, number]> = {
   // change: the new event subscription ("Batch caching not paying off") starts a fourth line of
   // checkboxes, so the card is 27px taller and still centred; x and the width did not move. macOS
   // value on this change's tree; the runner's capture is pending (it needs a push).
-  'modal:channel': [480, 129, 480, 642],
+  // RE-PINNED by add-agent-health-alerts (was [480, 129, 480, 642]): two more event types
+  // wrap the subscription checkboxes onto one more 26px row, re-centring the dialog.
+  'modal:channel': [480, 116, 480, 668],
   // RE-PINNED 2026-11-02 (was [480, 341, 480, 219]).
   // RE-PINNED 2026-12-02 by add-bridge-dashboard (was [480, 336, 480, 228]), a RECORDED desktop
   // change: the snippet now has a `Copy snippet` row above it and a collapsed "Use this agent

@@ -127,6 +127,7 @@ export interface Agent {
   /** What `GET /v1/models` shows this agent's key: every routable model, or only `auto` and
    * the tier keys (add-model-listing-scope). Visibility, never authorization. */
   modelListing: ModelListing;
+  silentAfterMinutes: number | null;
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
 }

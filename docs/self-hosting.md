@@ -200,6 +200,8 @@ healthcheck:
 | `GOOGLE_/GITHUB_/DISCORD_CLIENT_ID`+`_SECRET`                                                             | unset                                 | Optional OAuth sign-in providers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `APPRISE_API_URL` + `NOTIFY_ALLOWED_ENDPOINTS`                                                            | unset                                 | Optional Apprise fan-out — see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` / `SMTP_SECURE`                       | unset (`PORT` 587, `SECURE` starttls) | Server-wide SMTP for password-reset **and invite** email — **active only when both `SMTP_HOST` and `SMTP_FROM` are set; otherwise password reset silently never sends and invites must be delivered by copying the link.** Rely on OAuth if you don't set it                                                                                                                                                                                                                                                                                                                                                           |
+| `NOTIFY_AGENT_FAILURE_THRESHOLD` / `NOTIFY_AGENT_FAILURE_WINDOW_MS`                                       | unset (off) / `3600000`               | Per-agent failure alert: errors by one agent within the window (threshold at least 1, window at least 1000 ms) — see [Agent health alerts](#agent-health-alerts)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `NOTIFY_AGENT_SILENT_SWEEP_MS`                                                                            | `300000`                              | How often silent agents are looked for: `0` (never) or at least `60000` — see [Agent health alerts](#agent-health-alerts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `ROUTING_AUTO_LAYERS`                                                                                     | `structural`                          | Which smart-routing layers are on. **Cascade (cheap→escalate) is OFF until you set `structural,cascade`** — the dashboard toggle just shows it greyed out otherwise                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `ROUTING_STRUCTURAL_WEIGHTS`                                                                              | built-ins                             | JSON override for the Layer-1 classifier. Ambient keys (`size` `code` `tools` `schema` `depth` `multimodal` `maxTokens`) merge over the defaults and normalize to sum 1; the `reasoning` key is the declared-hint adjustment magnitude in `[0, 0.5]` (default `0.1`), NOT normalized. A declared `reasoning_effort`/`thinking` steers the score; a maximal declaration routes `auto_high` directly                                                                                                                                                                                                                     |
 | `ROUTING_WORKLOAD_THRESHOLDS`                                                                             | built-ins                             | JSON override for the structural **workload** classifier (detection only — routing happens through a configured Workload target): `codeShare` in `(0, 1]` (default `0.3`) and integer `codeMinChars ≥ 0` (default `200`). An `auto` request records workload `code` when fenced code is at least that share of the scanned window AND at least that many chars; `vision` (an image block) and `structured` (a declared JSON output format) are binary. Unknown keys / out-of-range values fail boot.                                                                                                                   |
@@ -845,6 +847,31 @@ links.
 Chat channels (Apprise) additionally carry a per-event severity, so a
 provider-down or budget-block notification is visually distinct from an
 informational summary at the target, with the page link on its own line.
+
+### Agent health alerts
+
+Two alerts watch one agent at a time, for unattended jobs that stop calling or call and fail. Both
+are off until you ask for them, and **neither reaches a channel until you subscribe it**: tick
+**Agent silent** and/or **Agent failure spike** on a channel in Settings. Existing channels are not
+subscribed for you.
+
+- **Agent silent.** Pick **Silence alert** on the agent's row on the Agents page (30 minutes to 7
+  days), or `PUT /api/agents/:id/silence-alert` with `{ "afterMinutes": 90 }` (5 to 43200, or `null`
+  to turn it off). "Silent" means **no authenticated request** from the agent's key for that long,
+  measured from its last one, or from its creation if it never made one. A call that only lists
+  models (`GET /v1/models`) counts, so a health ping can hide a dead job, and so does a request
+  refused by the agent's own rate or concurrency limit. A long silence is repeated at most once a
+  day. `NOTIFY_AGENT_SILENT_SWEEP_MS=0` switches the check off for the whole instance: thresholds
+  can still be set, but nothing is sent.
+- **Agent failure spike.** Set `NOTIFY_AGENT_FAILURE_THRESHOLD` (for example `5`); an agent whose
+  failed requests reach it within `NOTIFY_AGENT_FAILURE_WINDOW_MS` (1 hour) is announced once per
+  window. It counts exactly what the owner-wide `NOTIFY_FAILURE_THRESHOLD` alert counts: live proxy
+  requests that end in an error. **Not counted**, even when the request log shows an error: failed
+  batch jobs, [batch-bridge](./batch-bridge.md) turns, and a cascade whose cheap model rejects the
+  request as invalid or for legal reasons (`451`). A client that disconnects is not counted either,
+  and a request refused by a limit is not an error. The owner-wide alert itself is unchanged.
+
+Both alerts carry the agent's name and a number, never a key, a prompt or an error text.
 
 ### Operations
 

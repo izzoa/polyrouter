@@ -188,4 +188,9 @@ export type {
   ReasoningEffortsSource,
   ResolvedReasoningEfforts,
 } from './reasoning-efforts';
-export { AGENT_LIMIT_MIN, AGENT_LIMIT_MAX } from './agent-limits';
+export {
+  AGENT_LIMIT_MIN,
+  AGENT_LIMIT_MAX,
+  AGENT_SILENT_AFTER_MIN,
+  AGENT_SILENT_AFTER_MAX,
+} from './agent-limits';

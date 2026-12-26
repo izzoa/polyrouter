@@ -49,6 +49,8 @@ export const EVENT_LABELS: Record<EventType, string> = {
   batch_stalled: 'Batch job stalled',
   bridge_failed: 'Batch-bridged request failed',
   bridge_cache_below_breakeven: 'Batch caching not paying off',
+  agent_silent: 'Agent silent',
+  agent_failures_spike: 'Agent failure spike',
   test: 'Test',
 };
 

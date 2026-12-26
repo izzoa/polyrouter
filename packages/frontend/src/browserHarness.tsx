@@ -205,6 +205,7 @@ const AGENTS: AgentDto[] = [
     modelListing: 'all',
     maxRequestsPerMinute: null,
     maxConcurrent: null,
+    silentAfterMinutes: null,
     id: 'a1',
     name: 'claude-code-production-worker',
     harness: 'claude-code',
@@ -217,6 +218,8 @@ const AGENTS: AgentDto[] = [
     modelListing: 'all',
     maxRequestsPerMinute: 30,
     maxConcurrent: 2,
+    // Not one of the control's presets, so the read-only custom option is drawn.
+    silentAfterMinutes: 90,
     id: 'a2',
     name: 'nightly-batch',
     harness: 'custom',
@@ -2040,6 +2043,7 @@ if (params.get('live') === 'crowd') {
     modelListing: 'all' as const,
     maxRequestsPerMinute: null,
     maxConcurrent: null,
+    silentAfterMinutes: null,
   }));
   client.agents = [...client.agents, ...live];
   const providers = ['openrouter', 'anthropic', 'openai', 'a-very-long-provider-label'];

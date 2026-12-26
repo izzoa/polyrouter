@@ -1,6 +1,8 @@
 import {
   AGENT_LIMIT_MAX,
   AGENT_LIMIT_MIN,
+  AGENT_SILENT_AFTER_MAX,
+  AGENT_SILENT_AFTER_MIN,
   HARNESS_TYPES,
   MODEL_LISTING_MODES,
   type HarnessType,
@@ -58,4 +60,14 @@ export class PutAgentLimitsDto {
   @Min(AGENT_LIMIT_MIN)
   @Max(AGENT_LIMIT_MAX)
   maxConcurrent!: number | null;
+}
+
+/** `PUT /api/agents/:id/silence-alert` (add-agent-health-alerts): the field is required, a whole
+ * number of minutes or null (no alert). */
+export class SilenceAlertDto {
+  @ValidateIf((_, value) => value !== null)
+  @IsInt()
+  @Min(AGENT_SILENT_AFTER_MIN)
+  @Max(AGENT_SILENT_AFTER_MAX)
+  afterMinutes!: number | null;
 }

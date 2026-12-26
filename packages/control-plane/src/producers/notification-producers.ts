@@ -1,13 +1,18 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { REDIS_CLIENT, type Principal } from '@polyrouter/shared/server';
 import { Redis } from 'ioredis';
 import type { TurnEndReason } from '../bridge/walk-rule';
+import { AGENT_HEALTH_READER, type AgentLabelReader } from '../database/agent-health.reader';
+import { withDeadline } from '../notifications/notify.queue';
 import { NotificationService } from '../notifications/notification.service';
 import { PRODUCERS_CONFIG, type ProducersConfig } from './producers.config';
 
 /** Atomic spike counter: INCR + set the window TTL only on the first increment
  * (one round-trip, so increment+expiry can't split). Returns the new count. */
 const SPIKE_LUA = `local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]) end; return n`;
+
+/** How long the failure alert waits for the agent's name before naming it generically. */
+const LABEL_TIMEOUT_MS = 1_000;
 
 function ownerOf(principal: Principal): string {
   return principal.kind === 'user' ? principal.userId : principal.orgId;
@@ -51,14 +56,19 @@ export class NotificationProducers {
   private readonly logger = new Logger('NotificationProducers');
   private readonly threshold: number;
   private readonly windowMs: number;
+  private readonly agentThreshold: number | null;
+  private readonly agentWindowMs: number;
 
   constructor(
     private readonly notifications: NotificationService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(PRODUCERS_CONFIG) cfg: ProducersConfig,
+    @Optional() @Inject(AGENT_HEALTH_READER) private readonly agentLabels?: AgentLabelReader,
   ) {
     this.threshold = Math.max(1, Math.floor(cfg.failureThreshold));
     this.windowMs = Math.max(1000, Math.floor(cfg.failureWindowMs));
+    this.agentThreshold = cfg.agentFailureThreshold;
+    this.agentWindowMs = Math.max(1000, Math.floor(cfg.agentFailureWindowMs));
   }
 
   /** A provider's shared breaker just opened → alert its owner. Deduped per
@@ -255,7 +265,7 @@ export class NotificationProducers {
 
   /** A request was recorded as an error → bump the owner's windowed Redis
    * counter; emit a spike alert exactly when it reaches the threshold. */
-  async onRequestFailed(principal: Principal): Promise<void> {
+  async onRequestFailed(principal: Principal, agentId?: string | null): Promise<void> {
     try {
       const owner = ownerOf(principal);
       const bucket = Math.floor(Date.now() / this.windowMs);
@@ -271,6 +281,45 @@ export class NotificationProducers {
     } catch (err) {
       // A Redis fault just skips the check; never surfaces to the caller.
       this.logger.warn(`spike check skipped: ${String((err as Error).message)}`);
+    }
+    if (this.agentThreshold !== null && typeof agentId === 'string') {
+      await this.countAgentFailure(ownerOf(principal), agentId, this.agentThreshold);
+    }
+  }
+
+  /** The same signal, counted for one agent (add-agent-health-alerts D6). */
+  private async countAgentFailure(
+    owner: string,
+    agentId: string,
+    threshold: number,
+  ): Promise<void> {
+    try {
+      const bucket = Math.floor(Date.now() / this.agentWindowMs);
+      const key = `spike:agent:${owner}:${agentId}:${bucket}`;
+      const n = Number(await this.redis.eval(SPIKE_LUA, 1, key, this.agentWindowMs));
+      if (n !== threshold) return;
+      void this.notifications.emit({
+        type: 'agent_failures_spike',
+        scope: { ownerUserId: owner, agentId, lifecycleId: String(bucket) },
+        fields: { agentName: await this.agentName(owner, agentId), count: n },
+      });
+    } catch (err) {
+      this.logger.warn(`agent spike check skipped: ${String((err as Error).message)}`);
+    }
+  }
+
+  private async agentName(owner: string, agentId: string): Promise<string> {
+    try {
+      const name = this.agentLabels
+        ? await withDeadline(
+            this.agentLabels.labelOf(owner, agentId),
+            LABEL_TIMEOUT_MS,
+            'label_timeout',
+          )
+        : null;
+      return name ?? 'an agent';
+    } catch {
+      return 'an agent';
     }
   }
 }

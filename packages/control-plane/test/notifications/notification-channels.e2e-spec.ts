@@ -418,6 +418,9 @@ describe('notification channels — delivery core (#15a)', () => {
       failureWindowMs: 900_000,
       weeklyEnabled: false,
       weeklyCron: '0 8 * * 1',
+      agentFailureThreshold: null,
+      agentFailureWindowMs: 3_600_000,
+      agentSilentSweepMs: 0,
     });
     const mails = smtpAccept.messages.length;
     const chats = apprise.requests.length;
@@ -473,6 +476,9 @@ describe('notification channels — delivery core (#15a)', () => {
       failureWindowMs: 900_000,
       weeklyEnabled: false,
       weeklyCron: '0 8 * * 1',
+      agentFailureThreshold: null,
+      agentFailureWindowMs: 3_600_000,
+      agentSilentSweepMs: 0,
     });
     const mails = smtpAccept.messages.length;
     const chats = apprise.requests.length;
@@ -505,6 +511,49 @@ describe('notification channels — delivery core (#15a)', () => {
     // The next day's bucket is a new lifecycle.
     producers.bridgeCacheBelowBreakeven({ ...below, day: '20261202' });
     expect(await waitFor(() => smtpAccept.messages.length === mails + 2)).toBe(true);
+  }, 30_000);
+
+  // add-agent-health-alerts task 1.3: "A channel opts in explicitly".
+  it('agent_silent and agent_failures_spike reach only a channel that subscribes them, once per window', async () => {
+    const principal = await newUser('agent-health');
+    const ownerUserId = (principal as { userId: string }).userId;
+    const older = await svc.create(principal, {
+      name: 'predates the types',
+      kind: 'apprise',
+      eventsSubscribed: ['provider_down', 'request_failures_spike'],
+      config: { urls: [`discord://id/${APPRISE_TOKEN}`] },
+    });
+    await svc.create(principal, {
+      name: 'agent health',
+      kind: 'smtp',
+      eventsSubscribed: ['agent_silent', 'agent_failures_spike'],
+      config: smtpConfig(smtpAccept.port),
+    });
+    const mails = smtpAccept.messages.length;
+    const chats = apprise.requests.length;
+    const agentId = randomUUID();
+    const events: NotificationEvent[] = [
+      {
+        type: 'agent_silent',
+        scope: { ownerUserId, agentId, lifecycleId: '1' },
+        fields: { agentName: 'nightly', afterMinutes: 60 },
+      },
+      {
+        type: 'agent_failures_spike',
+        scope: { ownerUserId, agentId, lifecycleId: '1' },
+        fields: { agentName: 'nightly', count: 5 },
+      },
+    ];
+    for (const e of [...events, ...events]) await notifications.emit(e);
+    expect(await waitFor(() => smtpAccept.messages.length === mails + 2)).toBe(true);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(smtpAccept.messages.length).toBe(mails + 2);
+    expect(apprise.requests.length).toBe(chats);
+    const stored = await pool.query<{ events_subscribed: string }>(
+      'SELECT events_subscribed FROM notification_channel WHERE id = $1',
+      [older.id],
+    );
+    expect(stored.rows[0]!.events_subscribed).toBe('provider_down,request_failures_spike');
   }, 30_000);
 
   it('isolates a failing channel: a healthy channel still delivers', async () => {

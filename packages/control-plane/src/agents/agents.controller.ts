@@ -23,7 +23,7 @@ import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { mintAgentKey } from './agent-keys';
 import type { AgentLimits } from '../agent-limits/agent-limits.types';
-import { CreateAgentDto, PatchAgentDto, PutAgentLimitsDto } from './agents.dto';
+import { CreateAgentDto, PatchAgentDto, PutAgentLimitsDto, SilenceAlertDto } from './agents.dto';
 
 interface SafeAgent {
   id: string;
@@ -40,6 +40,8 @@ interface SafeAgent {
   /** The agent's `/v1` limits (add-agent-rate-and-concurrency-caps); null = none. */
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
+  /** Minutes of silence before the owner is alerted (add-agent-health-alerts); null = off. */
+  silentAfterMinutes: number | null;
 }
 
 const limitsOf = (a: AgentRow): AgentLimits => ({
@@ -58,6 +60,7 @@ function toSafe(a: AgentRow): SafeAgent {
     bridgeReady: a.bridgeReady,
     modelListing: a.modelListing === 'tiers' ? 'tiers' : 'all',
     ...limitsOf(a),
+    silentAfterMinutes: a.silentAfterMinutes,
   };
 }
 
@@ -148,6 +151,21 @@ export class AgentsController {
     });
     if (!agent) throw new NotFoundException();
     return limitsOf(agent);
+  }
+
+  /** Set or clear the silence alert. Its own sub-resource, so `PATCH`'s allow-list is untouched. */
+  @Put(':id/silence-alert')
+  @Header('Cache-Control', 'no-store')
+  async setSilenceAlert(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+    @Body() dto: SilenceAlertDto,
+  ): Promise<SafeAgent> {
+    const agent = await this.db.agents.update(principal, id, {
+      silentAfterMinutes: dto.afterMinutes,
+    });
+    if (!agent) throw new NotFoundException();
+    return toSafe(agent);
   }
 
   @Post(':id/rotate-key')

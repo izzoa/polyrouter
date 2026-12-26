@@ -115,6 +115,7 @@ const LATER_AGENT_COLUMNS: readonly string[] = [
   'model_listing',
   'max_requests_per_minute',
   'max_concurrent',
+  'silent_after_minutes',
 ];
 
 describe('migrations on boot (database-schema)', () => {
@@ -4228,7 +4229,13 @@ describe('agent limit columns migration (database-schema, add-agent-rate-and-con
 
     const after = await agentRows();
     expect(after).toEqual(
-      before.map((row) => ({ ...row, max_requests_per_minute: null, max_concurrent: null })),
+      before.map((row) => ({
+        ...row,
+        max_requests_per_minute: null,
+        max_concurrent: null,
+        // Added by a later migration, which `runMigrations` also applies.
+        silent_after_minutes: null,
+      })),
     );
     for (const column of ['max_requests_per_minute', 'max_concurrent']) {
       for (const value of [0, -1, 100_001]) {
@@ -4237,5 +4244,85 @@ describe('agent limit columns migration (database-schema, add-agent-rate-and-con
         ).rejects.toThrow(/_range/);
       }
     }
+  }, 120_000);
+});
+
+describe('agent silence threshold migration (database-schema, add-agent-health-alerts)', () => {
+  const OWNER = 'u-mig-sa';
+  const MARKER = 'ADD COLUMN "silent_after_minutes"';
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_sa_${process.pid}_${Date.now()}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('agent silence migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-sa-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const agentRows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM agent ORDER BY id`)).rows;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('is additive, refuses an out-of-range value, and a second boot reapplies nothing', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-sa@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type,
+         bridge_ready, last_used_at)
+       VALUES ('A-sa', $1, 'a', 'h', 'poly_sa', 'curl', true, now())`,
+      [OWNER],
+    );
+    const before = await agentRows();
+
+    await runMigrations(drizzle(pool));
+
+    expect(await agentRows()).toEqual(
+      before.map((row) => ({ ...row, silent_after_minutes: null })),
+    );
+    const set = (value: number | null): Promise<unknown> =>
+      pool.query(`UPDATE agent SET silent_after_minutes = $1 WHERE id = 'A-sa'`, [value]);
+    for (const value of [4, 43_201]) await expect(set(value)).rejects.toThrow(/_range/);
+    for (const value of [5, 43_200, null]) await set(value);
+    await expect(runMigrations(drizzle(pool))).resolves.toBeUndefined();
   }, 120_000);
 });

@@ -31,6 +31,8 @@ const EVENTS: EventType[] = [
   'weekly_spend_summary',
   'bridge_failed',
   'bridge_cache_below_breakeven',
+  'agent_silent',
+  'agent_failures_spike',
 ];
 
 const ev = (
@@ -65,6 +67,8 @@ const richFields: Partial<Record<EventType, Record<string, string | number | boo
     lastKind: 'rate_limit',
     turnId: 'job-1',
   },
+  agent_silent: { agentName: 'nightly', afterMinutes: 60 },
+  agent_failures_spike: { agentName: 'nightly', count: 5 },
   bridge_cache_below_breakeven: {
     tier: 'night',
     model: 'claude-sonnet-5-5',
@@ -299,6 +303,51 @@ describe('the notional-basis sentence (stop-pricing-subscriptions D8)', () => {
     expect(renderNotificationChat(cash, noLinkCtx).body).toContain(
       'This budget counts money spent.',
     );
+  });
+});
+
+describe.each([
+  [
+    'agent_silent',
+    'agents',
+    { agentName: 'nightly <b>', afterMinutes: 90 },
+    /90 minutes/,
+    86_400_000,
+  ],
+  [
+    'agent_failures_spike',
+    'requests',
+    { agentName: 'nightly <b>', count: 7 },
+    /7 failed/,
+    3_600_000,
+  ],
+] as const)('%s (add-agent-health-alerts)', (type, page, fields, words, window) => {
+  const event = ev(type, fields);
+
+  it('is part of the closed vocabulary, with its window, a warning', () => {
+    expect(EVENT_TYPES).toContain(type);
+    expect(windowMs(type)).toBe(window);
+    expect(severityFor(type)).toBe('warning');
+  });
+
+  it('names the agent and the figure, and nothing else', () => {
+    const { title, body } = renderEvent(event);
+    expect(title).toContain('nightly <b>');
+    expect(body).toMatch(words);
+    expect(`${title} ${body}`).not.toMatch(/poly_|request id|u1/);
+  });
+
+  it('links its page on a routable origin and nothing on loopback', () => {
+    expect(deepLink(type, ORIGIN)).toBe(`${ORIGIN}/#/${page}`);
+    expect(deepLink(type, normalizeOrigin('http://127.0.0.1:3001'))).toBeNull();
+    expect(renderNotificationEmail(event, ctx).text).toContain(`${ORIGIN}/#/${page}`);
+    expect(renderNotificationEmail(event, noLinkCtx).html).not.toContain('<a ');
+  });
+
+  it('escapes a hostile agent name in HTML', () => {
+    const { html } = renderNotificationEmail(event, ctx);
+    expect(html).toContain('nightly &lt;b&gt;');
+    expect(html).not.toContain('<b>');
   });
 });
 

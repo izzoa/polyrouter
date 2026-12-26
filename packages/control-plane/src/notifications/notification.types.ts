@@ -13,6 +13,8 @@ export type EventType =
   | 'batch_stalled'
   | 'bridge_failed'
   | 'bridge_cache_below_breakeven'
+  | 'agent_silent'
+  | 'agent_failures_spike'
   | 'test';
 
 export const EVENT_TYPES: readonly EventType[] = [
@@ -24,6 +26,8 @@ export const EVENT_TYPES: readonly EventType[] = [
   'batch_stalled',
   'bridge_failed',
   'bridge_cache_below_breakeven',
+  'agent_silent',
+  'agent_failures_spike',
   'test',
 ];
 
@@ -103,6 +107,11 @@ const WINDOW_MS: Record<EventType, number> = {
   // The lifecycle is one counter bucket's day (`<tierKey>|<entry>|<ttl>|<yyyymmdd>`), so the
   // window spans it (add-bridge-cache-policy D13).
   bridge_cache_below_breakeven: 86_400_000,
+  // The `lifecycleId` is the instant of the agent's last use, so one silence is reminded once a
+  // day and a use followed by a second silence is a new episode (add-agent-health-alerts D5).
+  agent_silent: 86_400_000,
+  // The `lifecycleId` is the counter's bucket, so the next window may alert again.
+  agent_failures_spike: 3_600_000,
 };
 export function windowMs(type: EventType): number {
   return WINDOW_MS[type];
@@ -231,6 +240,17 @@ export function renderEvent(event: NotificationEvent): { title: string; body: st
             ? 'On this model a batch cache read costs as much as a live one or more, so no cache share would make batch cheaper than a fully cached live request.'
             : `Batch only costs less than a fully cached live request from about ${f['breakEvenPercent'] ?? '?'}%.`
         } Time since the agent's previous request: 5 minutes or less ${f['gapLe5mPercent'] ?? '?'}%, 5 minutes to 1 hour ${f['gapLe1hPercent'] ?? '?'}%, over 1 hour ${f['gapGt1hPercent'] ?? '?'}%. If this keeps up, take a look at the tier's batch settings.`,
+      };
+    case 'agent_silent':
+      return {
+        // Metadata only (invariant 8): the agent's display name and its threshold.
+        title: `polyrouter — agent silent: ${f['agentName'] ?? 'an agent'}`,
+        body: `No authenticated request from agent "${String(f['agentName'] ?? '')}" for more than ${f['afterMinutes'] ?? '?'} minutes, its silence threshold.`,
+      };
+    case 'agent_failures_spike':
+      return {
+        title: `polyrouter — agent failure spike: ${f['agentName'] ?? 'an agent'}`,
+        body: `${f['count'] ?? 'Several'} failed requests from agent "${String(f['agentName'] ?? '')}" in the recent window.`,
       };
     case 'weekly_spend_summary':
       return {

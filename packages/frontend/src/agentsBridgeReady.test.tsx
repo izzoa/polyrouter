@@ -28,6 +28,7 @@ const agent = (id: string, name: string, harness: string, bridgeReady = false): 
   createdAt: '2026-11-01T00:00:00.000Z',
   maxRequestsPerMinute: null,
   maxConcurrent: null,
+  silentAfterMinutes: null,
   bridgeReady,
   modelListing: 'all',
 });

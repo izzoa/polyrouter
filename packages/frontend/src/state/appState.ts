@@ -402,6 +402,8 @@ export interface AppState {
   /** The same two for the per-agent Model list write (add-model-listing-scope). */
   agentListingSaving: Record<string, boolean>;
   agentListingFailed: Record<string, boolean>;
+  agentSilenceSaving: Record<string, boolean>;
+  agentSilenceFailed: Record<string, boolean>;
   /** The same two for the per-agent request-limits write
    * (add-agent-rate-and-concurrency-caps). */
   agentLimitsSaving: Record<string, boolean>;
@@ -839,6 +841,7 @@ function toAgent(a: AgentDto): Agent {
     createdAt: a.createdAt,
     bridgeReady: a.bridgeReady,
     modelListing: a.modelListing,
+    silentAfterMinutes: a.silentAfterMinutes,
     maxRequestsPerMinute: a.maxRequestsPerMinute,
     maxConcurrent: a.maxConcurrent,
   };
@@ -1247,6 +1250,8 @@ function initialState(): AppState {
     agentBridgeFailed: {},
     agentListingSaving: {},
     agentListingFailed: {},
+    agentSilenceSaving: {},
+    agentSilenceFailed: {},
     agentLimitsSaving: {},
     agentLimitsFailed: {},
     agentStats: {},
@@ -1622,6 +1627,7 @@ export interface AppStore {
    * the server answers. False = not saved. */
   setAgentLimits: (agent: Agent, limits: AgentLimitsDto) => Promise<boolean>;
   clearAgentLimitsFailure: (id: string) => void;
+  setAgentSilenceAlert: (agent: Agent, afterMinutes: number | null) => Promise<void>;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
   loadProviders: () => Promise<void>;
@@ -2344,6 +2350,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.agentBridgeFailed = {};
         s.agentListingSaving = {};
         s.agentListingFailed = {};
+        s.agentSilenceSaving = {};
+        s.agentSilenceFailed = {};
         s.agentLimitsSaving = {};
         s.agentLimitsFailed = {};
         // The per-agent figures are one account's data: the ONLY place `agentStatsLoaded` is
@@ -4788,6 +4796,37 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         );
       } finally {
         if (gen === identityGen) setState('agentListingSaving', id, false);
+      }
+    },
+    setAgentSilenceAlert: async (agent, afterMinutes) => {
+      const id = agent.id;
+      if (state.agentSilenceSaving[id] || agent.silentAfterMinutes === afterMinutes) return;
+      const gen = identityGen;
+      // Read BEFORE the optimistic write, as in `setAgentBridgeReady`.
+      const previous = agent.silentAfterMinutes;
+      setState(
+        produce((s) => {
+          s.agentSilenceSaving[id] = true;
+          s.agentSilenceFailed[id] = false;
+          const row = s.agents.find((a) => a.id === id);
+          if (row) row.silentAfterMinutes = afterMinutes;
+        }),
+      );
+      try {
+        const updated = await client.setAgentSilenceAlert(id, afterMinutes);
+        if (gen !== identityGen) return;
+        setState('agents', (a) => a.id === id, 'silentAfterMinutes', updated.silentAfterMinutes);
+      } catch {
+        if (gen !== identityGen) return;
+        setState(
+          produce((s) => {
+            const row = s.agents.find((a) => a.id === id);
+            if (row) row.silentAfterMinutes = previous;
+            s.agentSilenceFailed[id] = true;
+          }),
+        );
+      } finally {
+        if (gen === identityGen) setState('agentSilenceSaving', id, false);
       }
     },
     deleteAgent: async (agent, call) => {

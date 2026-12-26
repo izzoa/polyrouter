@@ -62,6 +62,9 @@ const PRODUCERS_CFG: ProducersConfig = {
   failureWindowMs: 900_000,
   weeklyEnabled: false,
   weeklyCron: '0 8 * * 1',
+  agentFailureThreshold: null,
+  agentFailureWindowMs: 3_600_000,
+  agentSilentSweepMs: 0,
 };
 
 const METRICS = new ProxyMetrics();

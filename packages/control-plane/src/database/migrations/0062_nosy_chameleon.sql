@@ -1,0 +1,2 @@
+ALTER TABLE "agent" ADD COLUMN "silent_after_minutes" integer;--> statement-breakpoint
+ALTER TABLE "agent" ADD CONSTRAINT "agent_silent_after_minutes_range" CHECK ("agent"."silent_after_minutes" IS NULL OR "agent"."silent_after_minutes" BETWEEN 5 AND 43200);

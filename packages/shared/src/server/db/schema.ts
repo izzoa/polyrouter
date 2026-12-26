@@ -36,7 +36,12 @@ import {
 } from '../../routing-constants';
 import { CACHE_WRITE_1H_BASES } from '../../pricing-rules';
 import { MODEL_LISTING_MODES } from '../../harness';
-import { AGENT_LIMIT_MAX, AGENT_LIMIT_MIN } from '../../agent-limits';
+import {
+  AGENT_LIMIT_MAX,
+  AGENT_LIMIT_MIN,
+  AGENT_SILENT_AFTER_MAX,
+  AGENT_SILENT_AFTER_MIN,
+} from '../../agent-limits';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -248,6 +253,9 @@ export const agents = pgTable(
      * per minute and requests in flight. NULL = no limit, the default. */
     maxRequestsPerMinute: integer('max_requests_per_minute'),
     maxConcurrent: integer('max_concurrent'),
+    /** Minutes without an authenticated request after which the owner is alerted
+     * (add-agent-health-alerts). NULL = no alert, the default. */
+    silentAfterMinutes: integer('silent_after_minutes'),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },
@@ -266,6 +274,10 @@ export const agents = pgTable(
     check(
       'agent_max_concurrent_range',
       sql`${t.maxConcurrent} IS NULL OR ${t.maxConcurrent} BETWEEN ${sql.raw(String(AGENT_LIMIT_MIN))} AND ${sql.raw(String(AGENT_LIMIT_MAX))}`,
+    ),
+    check(
+      'agent_silent_after_minutes_range',
+      sql`${t.silentAfterMinutes} IS NULL OR ${t.silentAfterMinutes} BETWEEN ${sql.raw(String(AGENT_SILENT_AFTER_MIN))} AND ${sql.raw(String(AGENT_SILENT_AFTER_MAX))}`,
     ),
     check(
       'agent_model_listing_valid',

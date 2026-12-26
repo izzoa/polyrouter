@@ -29,6 +29,7 @@ const agent = (
   modelListing: 'all',
   maxRequestsPerMinute,
   maxConcurrent,
+  silentAfterMinutes: null,
 });
 
 interface Harness {

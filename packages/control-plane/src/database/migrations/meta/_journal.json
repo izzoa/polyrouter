@@ -435,6 +435,13 @@
       "when": 1798261078243,
       "tag": "0061_zippy_sleepwalker",
       "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1798282033003,
+      "tag": "0062_nosy_chameleon",
+      "breakpoints": true
     }
   ]
 }

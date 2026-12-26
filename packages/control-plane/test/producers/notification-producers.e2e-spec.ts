@@ -33,6 +33,9 @@ function baseCfg(over: Partial<ProducersConfig> = {}): ProducersConfig {
     failureWindowMs: 900_000,
     weeklyEnabled: false,
     weeklyCron: '0 8 * * 1',
+    agentFailureThreshold: null,
+    agentFailureWindowMs: 3_600_000,
+    agentSilentSweepMs: 0,
     ...over,
   };
 }
@@ -185,6 +188,28 @@ describe('notification producers — real infra (#15b)', () => {
     // owner B's failures are counted separately (no cross-owner leakage)
     await producers.onRequestFailed(pb);
     expect(events.filter((e) => e.scope.ownerUserId === b)).toHaveLength(0);
+  });
+
+  // add-agent-health-alerts task 3.3.
+  it('the per-agent counter is shared by two instances and never sums two agents', async () => {
+    const owner = await makeUser('agent-spike');
+    const { svc, events } = captureNotifications();
+    const config = baseCfg({ failureThreshold: 1000, agentFailureThreshold: 4 });
+    const one = new NotificationProducers(svc, redis, config);
+    const two = new NotificationProducers(svc, redis, config);
+    const principal = { kind: 'user' as const, userId: owner };
+    const [shared, a, b] = [randomUUID(), randomUUID(), randomUUID()];
+    for (let i = 0; i < 3; i += 1) {
+      await one.onRequestFailed(principal, a);
+      await two.onRequestFailed(principal, b);
+    }
+    expect(events).toHaveLength(0);
+    await Promise.all(
+      [one, two, one, two, one, two].map((p) => p.onRequestFailed(principal, shared)),
+    );
+    expect(events.map((e) => [e.type, e.scope.agentId])).toEqual([
+      ['agent_failures_spike', shared],
+    ]);
   });
 
   it('bridge_failed carries metadata only, owner-scoped, and a channel path that fails never throws into the walk', async () => {

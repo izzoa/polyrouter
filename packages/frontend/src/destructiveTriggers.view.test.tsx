@@ -49,6 +49,7 @@ const NOW = '2026-09-24T12:00:00.000Z';
 const AGENT: AgentDto = {
   maxRequestsPerMinute: null,
   maxConcurrent: null,
+  silentAfterMinutes: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',

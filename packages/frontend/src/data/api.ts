@@ -117,6 +117,8 @@ export interface AgentDto {
   /** The agent's `/v1` limits (add-agent-rate-and-concurrency-caps); null = no limit. */
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
+  /** Minutes unused before the owner is alerted (add-agent-health-alerts); null = off. */
+  silentAfterMinutes: number | null;
 }
 
 /** The pair `PUT /agents/:id/limits` replaces as a unit. */
@@ -687,6 +689,8 @@ export const EVENT_TYPES = [
   'batch_stalled',
   'bridge_failed',
   'bridge_cache_below_breakeven',
+  'agent_silent',
+  'agent_failures_spike',
   'test',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -1493,6 +1497,8 @@ export interface ApiClient {
   ): Promise<AgentDto>;
   /** Replace both of an agent's request limits (`PUT /agents/:id/limits`). */
   setAgentLimits(id: string, limits: AgentLimitsDto): Promise<AgentLimitsDto>;
+  /** Set or clear an agent's silence alert (`PUT /agents/:id/silence-alert`). */
+  setAgentSilenceAlert(id: string, afterMinutes: number | null): Promise<AgentDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
   listProviders(): Promise<ProviderDto[]>;
@@ -1738,6 +1744,11 @@ export const realClient: ApiClient = {
     http<AgentLimitsDto>(
       `${API_BASE}/agents/${encodeURIComponent(id)}/limits`,
       jsonInit('PUT', limits),
+    ),
+  setAgentSilenceAlert: (id, afterMinutes) =>
+    http<AgentDto>(
+      `${API_BASE}/agents/${encodeURIComponent(id)}/silence-alert`,
+      jsonInit('PUT', { afterMinutes }),
     ),
   rotateAgentKey: (id) =>
     http<AgentReveal>(

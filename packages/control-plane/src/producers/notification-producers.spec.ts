@@ -25,6 +25,9 @@ function make(evalResult: number | Error) {
     failureWindowMs: 900_000,
     weeklyEnabled: false,
     weeklyCron: '0 8 * * 1',
+    agentFailureThreshold: null,
+    agentFailureWindowMs: 3_600_000,
+    agentSilentSweepMs: 0,
   };
   return { producers: new NotificationProducers(notifications, redis, cfg), emit };
 }
@@ -76,6 +79,9 @@ describe('NotificationProducers.bridgeFailed (add-bridge-fallback D12)', () => {
         failureWindowMs: 900_000,
         weeklyEnabled: false,
         weeklyCron: '0 8 * * 1',
+        agentFailureThreshold: null,
+        agentFailureWindowMs: 3_600_000,
+        agentSilentSweepMs: 0,
       },
     );
 
@@ -281,6 +287,9 @@ describe('NotificationProducers.batchStalled (add-batch-inference task 4.10)', (
         failureWindowMs: 900_000,
         weeklyEnabled: false,
         weeklyCron: '0 8 * * 1',
+        agentFailureThreshold: null,
+        agentFailureWindowMs: 3_600_000,
+        agentSilentSweepMs: 0,
       },
     );
     expect(() =>
@@ -375,6 +384,9 @@ describe('NotificationProducers.bridgeCacheBelowBreakeven (add-bridge-cache-poli
           failureWindowMs: 900_000,
           weeklyEnabled: false,
           weeklyCron: '0 8 * * 1',
+          agentFailureThreshold: null,
+          agentFailureWindowMs: 3_600_000,
+          agentSilentSweepMs: 0,
         },
       );
       expect(() => producers.bridgeCacheBelowBreakeven(below)).not.toThrow();
@@ -384,5 +396,109 @@ describe('NotificationProducers.bridgeCacheBelowBreakeven (add-bridge-cache-poli
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('NotificationProducers: the per-agent failure alert (add-agent-health-alerts)', () => {
+  /** An in-memory stand-in for the counter's INCR script, per key. */
+  function build(threshold: number | null, labelOf?: () => Promise<string | null>) {
+    const counts = new Map<string, number>();
+    const evalFn = jest.fn((_lua: string, _n: number, key: string) => {
+      const n = (counts.get(key) ?? 0) + 1;
+      counts.set(key, n);
+      return Promise.resolve(n);
+    });
+    const emit = jest.fn().mockResolvedValue(undefined);
+    const labels = jest.fn(labelOf ?? (() => Promise.resolve('nightly')));
+    const producers = new NotificationProducers(
+      { emit } as unknown as NotificationService,
+      { eval: evalFn } as unknown as Redis,
+      {
+        mode: 'selfhosted',
+        allowedEndpoints: [],
+        systemSmtp: undefined,
+        failureThreshold: 100,
+        failureWindowMs: 900_000,
+        weeklyEnabled: false,
+        weeklyCron: '0 8 * * 1',
+        agentFailureThreshold: threshold,
+        agentFailureWindowMs: 3_600_000,
+        agentSilentSweepMs: 0,
+      },
+      { labelOf: labels },
+    );
+    return { producers, emit, evalFn, labels };
+  }
+  const fail = async (p: NotificationProducers, agentId: string | null, times: number) => {
+    for (let i = 0; i < times; i += 1) await p.onRequestFailed(PRINCIPAL, agentId);
+  };
+  const agentEvents = (emit: jest.Mock): NotificationEvent[] =>
+    emit.mock.calls
+      .map((c) => c[0] as NotificationEvent)
+      .filter((e) => e.type === 'agent_failures_spike');
+
+  it('alerts at the threshold, once per window', async () => {
+    const { producers, emit, labels } = build(3);
+    await fail(producers, 'a1', 2);
+    expect(emit).not.toHaveBeenCalled();
+    await fail(producers, 'a1', 3);
+    expect(agentEvents(emit)).toEqual([
+      {
+        type: 'agent_failures_spike',
+        scope: { ownerUserId: 'u1', agentId: 'a1', lifecycleId: expect.any(String) },
+        fields: { agentName: 'nightly', count: 3 },
+      },
+    ]);
+    expect(labels).toHaveBeenCalledTimes(1);
+    expect(labels).toHaveBeenCalledWith('u1', 'a1');
+  });
+
+  it('counts agents independently', async () => {
+    const { producers, emit } = build(3);
+    await fail(producers, 'a1', 2);
+    await fail(producers, 'a2', 2);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('leaves the owner-wide counter as it was', async () => {
+    const { producers, evalFn } = build(3);
+    await fail(producers, 'a1', 1);
+    expect(evalFn.mock.calls.map((c) => c[2])).toEqual([
+      expect.stringMatching(/^spike:u1:\d+$/),
+      expect.stringMatching(/^spike:agent:u1:a1:\d+$/),
+    ]);
+  });
+
+  it.each([
+    ['the threshold is unset', null, 'a1'],
+    ['there is no agent', 1, null],
+  ])('makes no per-agent call when %s', async (_name, threshold, agentId) => {
+    const { producers, emit, evalFn } = build(threshold);
+    await fail(producers, agentId, 2);
+    expect(evalFn).toHaveBeenCalledTimes(2);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('contains a Redis fault', async () => {
+    const { producers, emit, evalFn } = build(1);
+    evalFn.mockRejectedValue(new Error('redis down'));
+    await expect(producers.onRequestFailed(PRINCIPAL, 'a1')).resolves.toBeUndefined();
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('db down'))],
+    ['finds nothing', () => Promise.resolve(null)],
+    ['hangs', () => new Promise<string | null>(() => undefined)],
+  ])('names it generically when the name lookup %s', async (_name, labelOf) => {
+    const { producers, emit } = build(1, labelOf);
+    await producers.onRequestFailed(PRINCIPAL, 'a1');
+    expect(agentEvents(emit)[0]?.fields['agentName']).toBe('an agent');
+  });
+
+  it('does not wait for the emit', async () => {
+    const { producers, emit } = build(1);
+    emit.mockReturnValue(new Promise<void>(() => undefined));
+    await expect(producers.onRequestFailed(PRINCIPAL, 'a1')).resolves.toBeUndefined();
   });
 });

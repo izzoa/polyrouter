@@ -4261,6 +4261,53 @@ for (const vp of BRIDGE_WIDTHS) {
       await expect(trigger).toBeFocused();
     });
 
+    // add-agent-health-alerts: the silence select on the bridge line, preset and custom.
+    test('the Agents row’s silence alert sits inside its agent’s block beside the other controls', async ({
+      page,
+    }) => {
+      await open(page, '#/agents');
+      const groups = page.locator('.rs-agent-group');
+      await expect(groups.first()).toBeVisible();
+      const count = await groups.count();
+      for (let i = 0; i < count; i += 1) {
+        const block = await groups.nth(i).evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        });
+        const select = await groups
+          .nth(i)
+          .locator('select[aria-label^="Silence alert for "]')
+          .boundingBox();
+        expect(select, `agent ${String(i)}: the select is rendered`).not.toBeNull();
+        const own: Edges = {
+          left: select!.x,
+          top: select!.y,
+          right: select!.x + select!.width,
+          bottom: select!.y + select!.height,
+        };
+        expect(inside(own, block), `agent ${String(i)}: the select escapes its block`).toBe(true);
+        expect(select!.height, `agent ${String(i)}: the select's height`).toBeGreaterThanOrEqual(
+          24,
+        );
+        const neighbours = await page.evaluate((index) => {
+          const group = document.querySelectorAll('.rs-agent-group')[index]!;
+          return [...group.querySelectorAll('button, [role="switch"]')]
+            .map((el) => el.getBoundingClientRect())
+            .filter((r) => r.width > 0 && r.height > 0)
+            .map((r) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom }));
+        }, i);
+        for (const other of neighbours)
+          expect(overlaps(own, other), `agent ${String(i)}: the select overlaps a control`).toBe(
+            false,
+          );
+      }
+      // The fixture's second agent stores 90 minutes, which no preset is.
+      await expect(
+        page.locator('select[aria-label="Silence alert for nightly-batch"] option:checked'),
+      ).toHaveText('90 minutes');
+      await expectNoSidewaysScroll(page, 'Agents with silence alerts');
+    });
+
     test('the Routing tier header’s bridge control sits inside its card in every state', async ({
       page,
     }) => {

@@ -328,6 +328,8 @@ describe('rows, gutters and fixed widths', () => {
       'components/ModelStackChart.tsx',
       // add-model-listing-scope: the Model list control sits on the agent's bridge line.
       'pages/Agents.tsx',
+      // add-agent-health-alerts: the Silence alert select shares that line.
+      'components/AgentSilence.tsx',
     ]) {
       const src = read(f);
       const offenders = (src.match(/(?<!max-)(?:min-)?width:\s*(\d{3,})px/g) ?? []).filter((m) => {

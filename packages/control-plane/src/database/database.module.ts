@@ -22,6 +22,7 @@ import { buildPersistenceFacilities, buildPersistencePort } from './port';
 import { buildIdentityPort } from './port-identity';
 import { WEEKLY_SPEND_READER, buildWeeklySpendReader } from './weekly-spend.reader';
 import { BUDGET_READER, buildBudgetReader } from './budget.reader';
+import { AGENT_HEALTH_READER, buildAgentHealthReader } from './agent-health.reader';
 import { BUDGET_CONVERSION_PORT, buildBudgetConversionPort } from './budget-conversion.port';
 import type { DatabaseConfig } from './database.config';
 
@@ -91,6 +92,13 @@ class PoolLifecycle implements OnApplicationShutdown {
       inject: [DRIZZLE],
     },
     {
+      // Narrow cross-owner reader for the silent-agent sweep and the failure alert's
+      // owner-predicated name lookup (add-agent-health-alerts).
+      provide: AGENT_HEALTH_READER,
+      useFactory: (db: NodePgDatabase) => buildAgentHealthReader(db),
+      inject: [DRIZZLE],
+    },
+    {
       // Narrow, cross-owner port for the boot conversion of `notional` budgets to `cash`
       // (stop-pricing-subscriptions D8), beside the reader: it lists disabled budgets too
       // and writes by id, neither of which the reader or the owner-scoped repository can.
@@ -117,6 +125,7 @@ class PoolLifecycle implements OnApplicationShutdown {
     WEEKLY_SPEND_READER,
     BUDGET_READER,
     BUDGET_CONVERSION_PORT,
+    AGENT_HEALTH_READER,
   ],
 })
 export class DatabaseModule {}

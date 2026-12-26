@@ -26,6 +26,18 @@ registerConfig(
       .optional()
       .transform((v) => v === 'true'),
     NOTIFY_WEEKLY_CRON: z.string().default('0 8 * * 1'),
+    // Per-agent alerts (add-agent-health-alerts). The threshold is off when unset.
+    NOTIFY_AGENT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).optional(),
+    NOTIFY_AGENT_FAILURE_WINDOW_MS: z.coerce.number().int().min(1000).default(3_600_000),
+    // `0` disables the sweep. A blank value is refused rather than read as that `0`.
+    NOTIFY_AGENT_SILENT_SWEEP_MS: z.preprocess(
+      (v) => (v === '' ? Number.NaN : v),
+      z.coerce
+        .number()
+        .int()
+        .refine((n) => n === 0 || n >= 60_000, 'must be 0 or at least 60000')
+        .default(300_000),
+    ),
   }),
 );
 
@@ -42,6 +54,9 @@ export type ProducersRawConfig = {
   NOTIFY_FAILURE_WINDOW_MS: number;
   NOTIFY_WEEKLY_ENABLED: boolean;
   NOTIFY_WEEKLY_CRON: string;
+  NOTIFY_AGENT_FAILURE_THRESHOLD?: number;
+  NOTIFY_AGENT_FAILURE_WINDOW_MS: number;
+  NOTIFY_AGENT_SILENT_SWEEP_MS: number;
   NOTIFY_ALLOWED_ENDPOINTS?: string; // shared with #15a's notify config
 };
 
@@ -64,6 +79,11 @@ export interface ProducersConfig {
   readonly failureWindowMs: number;
   readonly weeklyEnabled: boolean;
   readonly weeklyCron: string;
+  /** Errors by one agent in a window that raise `agent_failures_spike`; null = off. */
+  readonly agentFailureThreshold: number | null;
+  readonly agentFailureWindowMs: number;
+  /** How often silent agents are looked for; 0 = never. */
+  readonly agentSilentSweepMs: number;
 }
 
 /** SMTP is usable only with a host AND a from-address. */
@@ -89,5 +109,8 @@ export function resolveProducersConfig(): ProducersConfig {
     failureWindowMs: all.NOTIFY_FAILURE_WINDOW_MS,
     weeklyEnabled: all.NOTIFY_WEEKLY_ENABLED,
     weeklyCron: all.NOTIFY_WEEKLY_CRON,
+    agentFailureThreshold: all.NOTIFY_AGENT_FAILURE_THRESHOLD ?? null,
+    agentFailureWindowMs: all.NOTIFY_AGENT_FAILURE_WINDOW_MS,
+    agentSilentSweepMs: all.NOTIFY_AGENT_SILENT_SWEEP_MS,
   };
 }

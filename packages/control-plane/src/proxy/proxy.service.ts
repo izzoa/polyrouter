@@ -539,8 +539,8 @@ export class ProxyService {
   }
 
   /** Fire-and-forget failure-spike check for a recorded chain error (#15b). */
-  private notifyFailed(principal: Principal): void {
-    void this.producers.onRequestFailed(principal);
+  private notifyFailed(principal: Principal, agentId: string | null): void {
+    void this.producers.onRequestFailed(principal, agentId);
   }
 
   /** Non-streaming: walk the fallback chain (or the cascade); return the served
@@ -629,7 +629,7 @@ export class ProxyService {
       error: recordedError(result.error),
       unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
     });
-    if (!result.callerAborted) this.notifyFailed(p.principal);
+    if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId);
     throw walkError(result, this.rt.throttleRetryAfterS);
   }
 
@@ -700,7 +700,7 @@ export class ProxyService {
         error: recordedError(result.error),
         unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
       });
-      if (!result.callerAborted) this.notifyFailed(p.principal);
+      if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId);
       throw walkError(result, this.rt.throttleRetryAfterS);
     }
     // record-commit-time D2: set on the context built right after the walker returned —
@@ -730,7 +730,7 @@ export class ProxyService {
         outputChars: o.outputChars,
         ...(o.error !== undefined ? { error: recordedError(o.error) } : {}),
       });
-      if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal);
+      if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal, p.agentId);
     });
     return result.frames;
   }
@@ -1105,7 +1105,7 @@ export class ProxyService {
       // The superseded cheap call was still billed — its ledger row must exist
       // even when every escalation member failed (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
-      if (!result.callerAborted) this.notifyFailed(p.principal); // client hang-up ≠ provider fault (A-3)
+      if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId); // client hang-up ≠ provider fault (A-3)
       throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     if (p.capture !== undefined) p.capture.buffered = result.response.content;
@@ -1383,7 +1383,7 @@ export class ProxyService {
       // The superseded cheap call was still billed — ledger it even on total
       // escalation failure (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
-      if (!result.callerAborted) this.notifyFailed(p.principal); // client hang-up ≠ provider fault (A-3)
+      if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId); // client hang-up ≠ provider fault (A-3)
       throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     const ctx: RecordingContext = {
@@ -1427,7 +1427,7 @@ export class ProxyService {
         escalationSource: source,
         ...(o.error !== undefined ? { error: recordedError(o.error) } : {}),
       });
-      if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal);
+      if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal, p.agentId);
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
     });
     return result.frames;

@@ -16,6 +16,9 @@ function cfg(systemSmtp: ProducersConfig['systemSmtp']): ProducersConfig {
     failureWindowMs: 900_000,
     weeklyEnabled: false,
     weeklyCron: '0 8 * * 1',
+    agentFailureThreshold: null,
+    agentFailureWindowMs: 3_600_000,
+    agentSilentSweepMs: 0,
   };
 }
 
@@ -47,9 +50,9 @@ describe('SystemMailer', () => {
   });
 
   it('throws a sanitized code when unconfigured (never reaches SMTP)', async () => {
-    await expect(new SystemMailer(cfg(undefined)).send({ to: 'to@x.z', subject: 's', text: 'b' })).rejects.toThrow(
-      'smtp_not_configured',
-    );
+    await expect(
+      new SystemMailer(cfg(undefined)).send({ to: 'to@x.z', subject: 's', text: 'b' }),
+    ).rejects.toThrow('smtp_not_configured');
     expect(deliverSmtpMock).not.toHaveBeenCalled();
   });
 });

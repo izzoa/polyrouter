@@ -1440,6 +1440,7 @@ export class FakeApiClient implements ApiClient {
       modelListing: 'all',
       maxRequestsPerMinute: null,
       maxConcurrent: null,
+      silentAfterMinutes: null,
     };
     this.agents = [agent, ...this.agents];
     return Promise.resolve({ ...agent, key, snippet: snippetFor(agent.harness, key) });
@@ -1471,6 +1472,19 @@ export class FakeApiClient implements ApiClient {
     if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
     this.agents = this.agents.map((a) => (a.id === id ? { ...a, ...limits } : a));
     return Promise.resolve({ ...limits });
+  }
+
+  /** When set, `setAgentSilenceAlert` rejects with this error and changes nothing. */
+  setAgentSilenceAlertFailure: ApiError | null = null;
+
+  setAgentSilenceAlert(id: string, afterMinutes: number | null): Promise<AgentDto> {
+    this.record('setAgentSilenceAlert', id, afterMinutes);
+    if (this.setAgentSilenceAlertFailure) return Promise.reject(this.setAgentSilenceAlertFailure);
+    const existing = this.agents.find((a) => a.id === id);
+    if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
+    const updated: AgentDto = { ...existing, silentAfterMinutes: afterMinutes };
+    this.agents = this.agents.map((a) => (a.id === id ? updated : a));
+    return Promise.resolve(updated);
   }
 
   rotateAgentKey(id: string): Promise<AgentReveal> {

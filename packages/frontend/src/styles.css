@@ -4134,6 +4134,19 @@ button:disabled[aria-busy='true'] {
 }
 /* The Model list control on the same line (add-model-listing-scope): its label and the shared
    segmented control, wrapping together so a narrow row never pushes past its pane. */
+/* The Silence alert select on the same line (add-agent-health-alerts), wrapping with its label.
+   It is sized by its own options and never past its pane. */
+.rs-agent-silence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.rs-agent-silence > select {
+  width: auto;
+  max-width: 100%;
+}
 .rs-agent-listing {
   display: flex;
   flex-wrap: wrap;

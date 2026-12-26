@@ -40,6 +40,8 @@ const SEVERITY: Record<EventType, ChatSeverity> = {
   batch_stalled: 'warning',
   bridge_failed: 'warning',
   bridge_cache_below_breakeven: 'warning',
+  agent_silent: 'warning',
+  agent_failures_spike: 'warning',
   test: 'info',
 };
 
@@ -65,6 +67,8 @@ const LINK_PAGE: Record<EventType, string> = {
   bridge_failed: 'requests',
   // The bridged jobs whose cache usage the alert is about are listed on the Batches page.
   bridge_cache_below_breakeven: 'batches',
+  agent_silent: 'agents',
+  agent_failures_spike: 'requests',
   test: 'settings',
 };
 

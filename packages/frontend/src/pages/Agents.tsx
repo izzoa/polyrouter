@@ -14,6 +14,7 @@ import { FigureSkeleton } from '../components/FigureSkeleton';
 import { Notice } from '../components/Notice';
 import { BridgeRecipes } from '../components/BridgeRecipes';
 import { AgentLimits } from '../components/AgentLimits';
+import { AgentSilence, SILENCE_HELP, SILENCE_HELP_ID } from '../components/AgentSilence';
 import { Toggle } from '../components/Toggle';
 import { Segmented } from '../components/Segmented';
 
@@ -264,6 +265,7 @@ export function Agents() {
                       again.
                     </span>
                   </Show>
+                  <AgentSilence agent={a} />
                   <button
                     type="button"
                     class="btn-ghost rs-agent-bridge-action"
@@ -293,6 +295,9 @@ export function Agents() {
       </div>
       <div id={LISTING_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
         {LISTING_HELP}
+      </div>
+      <div id={SILENCE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
+        {SILENCE_HELP}
       </div>
       <div class="t-caption" style="color:var(--text3);padding:0 4px">
         Per-agent request and spend figures cover the last 24 hours.

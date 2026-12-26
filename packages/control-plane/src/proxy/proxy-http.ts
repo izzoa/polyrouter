@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import type { AgentLimiter } from '../agent-limits/agent-limiter';
+import type { AgentLimits } from '../agent-limits/agent-limits.types';
 import type { AgentCalibrationAttachment } from '../auth/agent-key.guard';
 import {
   BRIDGE_BATCH_ID_HEADER,
@@ -10,7 +12,13 @@ import type { BridgeService } from '../bridge/bridge.service';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import type { ClientProtocol } from './proxy-errors';
-import { asProxyError, BridgeRequired, proxyErrorFrame } from './proxy-errors';
+import {
+  agentConcurrencyLimited,
+  agentRateLimited,
+  asProxyError,
+  BridgeRequired,
+  proxyErrorFrame,
+} from './proxy-errors';
 import type { StreamKeepaliveConfig } from './proxy.config';
 import { IdleTimer, isTerminalFrame, keepaliveFrame } from './stream-keepalive';
 import type { ProxyService, RouteAsks } from './proxy.service';
@@ -27,6 +35,9 @@ export interface ProxyHttpDeps {
    * hand-wired harnesses): no hook is passed, nothing catches a hand-off, and every request
    * behaves exactly as it did. */
   readonly bridge?: BridgeService;
+  /** Per-agent admission limits (add-agent-rate-and-concurrency-caps). Absent = a proxy
+   * assembled without them: nothing is limited. */
+  readonly limiter?: AgentLimiter;
 }
 
 const KEEPALIVE_DISABLED: StreamKeepaliveConfig = { heartbeatMs: 0, earlyCommitMs: 0 };
@@ -66,6 +77,49 @@ export async function handleInference(
 ): Promise<void> {
   // Refuse ALL new inference (streaming or not) once shutdown has begun.
   if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
+  // The agent's own limits come BEFORE the request id: a refusal writes no row, so an id would
+  // name nothing. No limit set = no limiter step and not even an await.
+  const limited = limitedAgentOf(req);
+  if (deps.limiter === undefined || limited === undefined) {
+    return dispatchInference(deps, protocol, principal, body, req, res);
+  }
+  const admission = await deps.limiter.acquire(limited.agentId, limited.limits);
+  if (admission.outcome === 'refused') {
+    throw admission.kind === 'rate'
+      ? agentRateLimited(admission.retryAfterS)
+      : agentConcurrencyLimited(admission.retryAfterS);
+  }
+  try {
+    // The await above opened two windows that did not exist: shutdown may have begun, and the
+    // client may have left. Its `close` has then already fired, so no later listener would see
+    // it and the upstream call would run for nobody.
+    if (deps.registry.isDraining()) throw deps.registry.drainingRefusal();
+    if (res.destroyed) return;
+    await dispatchInference(deps, protocol, principal, body, req, res);
+  } finally {
+    // The one release for every end path, buffered or streamed.
+    if (admission.outcome === 'admitted') admission.release();
+  }
+}
+
+/** The authenticated agent, only when it has a limit set. */
+function limitedAgentOf(req: Request): { agentId: string; limits: AgentLimits } | undefined {
+  const { agentId, agentLimits } = req as { agentId?: string; agentLimits?: AgentLimits };
+  if (agentId === undefined || agentLimits === undefined) return undefined;
+  if (agentLimits.maxRequestsPerMinute === null && agentLimits.maxConcurrent === null) {
+    return undefined;
+  }
+  return { agentId, limits: agentLimits };
+}
+
+async function dispatchInference(
+  deps: ProxyHttpDeps,
+  protocol: ClientProtocol,
+  principal: Principal,
+  body: unknown,
+  req: Request,
+  res: Response,
+): Promise<void> {
   // The row id, minted here and set at once so it is on the response before an early commit or
   // any error (add-request-id-echo-and-tag). `writeProxyError` clears no header.
   const requestId = randomUUID();

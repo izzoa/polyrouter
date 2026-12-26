@@ -24,6 +24,8 @@ import type { Agent } from './types';
 
 const NOW = '2026-11-01T12:00:00.000Z';
 const AGENT: Agent = {
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',

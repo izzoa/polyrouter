@@ -355,6 +355,19 @@ export class ProxyMetrics {
     labelNames: ['mode'] as const,
     registers: [this.registry],
   });
+  /** Per-agent admission limits (add-agent-rate-and-concurrency-caps). No agent label: that is
+   * unbounded cardinality and a tenant identifier. */
+  private readonly agentLimitRefusals = new Counter({
+    name: 'polyrouter_agent_limit_refusals_total',
+    help: 'Requests refused by a per-agent limit, by kind: rate, concurrency',
+    labelNames: ['kind'] as const,
+    registers: [this.registry],
+  });
+  private readonly agentLimitFaults = new Counter({
+    name: 'polyrouter_agent_limit_faults_total',
+    help: 'Per-agent limit checks that faulted and admitted the request',
+    registers: [this.registry],
+  });
   private readonly breakerStoreFaults = new Counter({
     name: 'polyrouter_breaker_store_faults_total',
     help: 'Shared breaker-store faults that degraded the breaker to its per-instance fallback',
@@ -435,6 +448,14 @@ export class ProxyMetrics {
   logRowsDroppedBy(n: number): void {
     if (n <= 0) return;
     this.safe(() => this.logRowsDropped.inc(n));
+  }
+
+  recordAgentLimitRefusal(kind: 'rate' | 'concurrency'): void {
+    this.safe(() => this.agentLimitRefusals.inc({ kind }));
+  }
+
+  recordAgentLimitFault(): void {
+    this.safe(() => this.agentLimitFaults.inc());
   }
 
   /** A budget check faulted and engaged its named fail mode (E6.1) — so an

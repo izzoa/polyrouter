@@ -36,6 +36,7 @@ import {
 } from '../../routing-constants';
 import { CACHE_WRITE_1H_BASES } from '../../pricing-rules';
 import { MODEL_LISTING_MODES } from '../../harness';
+import { AGENT_LIMIT_MAX, AGENT_LIMIT_MIN } from '../../agent-limits';
 
 /** Spec §5 identity/config core. Feature-owned tables (ModelPrice, RequestLog,
  * NotificationChannel, Limit) land with their owning changes, not here. */
@@ -243,6 +244,10 @@ export const agents = pgTable(
     /** What `GET /v1/models` shows this key (add-model-listing-scope): `all`, or `tiers` for
      * `auto` and the tier keys only. It hides ids; it never stops one from routing. */
     modelListing: text('model_listing').default('all').notNull(),
+    /** This agent's admission limits on `/v1` (add-agent-rate-and-concurrency-caps): requests
+     * per minute and requests in flight. NULL = no limit, the default. */
+    maxRequestsPerMinute: integer('max_requests_per_minute'),
+    maxConcurrent: integer('max_concurrent'),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },
@@ -254,6 +259,14 @@ export const agents = pgTable(
     // would be a pair with half an anchor, which effectiveThresholds inerts
     // silently; rejecting it at the database is how the tenant scope avoids
     // storing one at all.
+    check(
+      'agent_max_requests_per_minute_range',
+      sql`${t.maxRequestsPerMinute} IS NULL OR ${t.maxRequestsPerMinute} BETWEEN ${sql.raw(String(AGENT_LIMIT_MIN))} AND ${sql.raw(String(AGENT_LIMIT_MAX))}`,
+    ),
+    check(
+      'agent_max_concurrent_range',
+      sql`${t.maxConcurrent} IS NULL OR ${t.maxConcurrent} BETWEEN ${sql.raw(String(AGENT_LIMIT_MIN))} AND ${sql.raw(String(AGENT_LIMIT_MAX))}`,
+    ),
     check(
       'agent_model_listing_valid',
       sql`${t.modelListing} IN (${sql.raw(MODEL_LISTING_MODES.map((m) => `'${m}'`).join(', '))})`,

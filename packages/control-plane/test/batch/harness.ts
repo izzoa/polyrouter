@@ -86,12 +86,7 @@ import { MessagesController } from '../../src/proxy/messages.controller';
 import { ResponsesController } from '../../src/proxy/responses.controller';
 import { ModelsController } from '../../src/proxy/models.controller';
 import { ProxyExceptionFilter } from '../../src/proxy/proxy-exception.filter';
-import {
-  PROXY_ADAPTER_FACTORY,
-  PROXY_BREAKER,
-  PROXY_RUNTIME,
-  loadProxyRuntime,
-} from '../../src/proxy/proxy.config';
+import { PROXY_ADAPTER_FACTORY, PROXY_BREAKER } from '../../src/proxy/proxy.config';
 import { ROUTING_CONFIG, loadRoutingConfig } from '../../src/proxy/routing.config';
 import {
   CALIBRATION_CONFIG,
@@ -122,6 +117,8 @@ import { DatabaseModule } from '../../src/database/database.module';
 import { DatabaseMaintenanceModule } from '../../src/database/maintenance.module';
 import { SemanticModule } from '../../src/semantic/semantic.module';
 import { RedisModule } from '../../src/redis/redis.module';
+import { AgentLimitsModule } from '../../src/agent-limits/agent-limits.module';
+import { ProxyRuntimeModule } from '../../src/proxy/proxy-runtime.module';
 import { COMPOSE_HINT } from '../tenancy/harness';
 import { startStubUpstream, type StubUpstream } from '../proxy/stub-upstream';
 import { SubscriptionOauthService } from '../../src/subscription-oauth/subscription-oauth.service';
@@ -554,6 +551,12 @@ export async function createBatchHarness(
       DatabaseMaintenanceModule,
       RedisModule,
       ObservabilityModule,
+      // The ONE runtime, as production wires it: a second provider would leave a test's
+      // `app.get(PROXY_RUNTIME)` mutating an object the controllers do not read.
+      ProxyRuntimeModule,
+      // add-agent-rate-and-concurrency-caps: beside the bridge, as production wires it. It
+      // does nothing for an agent with no limit.
+      ...(opts.withBridge === true ? [AgentLimitsModule] : []),
       ...(opts.withBodyCapture === true ? [RecordingModule] : []),
     ],
     controllers: [
@@ -624,7 +627,6 @@ export async function createBatchHarness(
       BudgetCache,
       BudgetService,
       DashboardEvents,
-      { provide: PROXY_RUNTIME, useFactory: loadProxyRuntime },
       { provide: PROXY_ADAPTER_FACTORY, useValue: createProviderAdapter },
       { provide: PROXY_BREAKER, useValue: new CircuitBreaker(new InMemoryBreakerStore()) },
       { provide: ROUTING_CONFIG, useFactory: loadRoutingConfig },

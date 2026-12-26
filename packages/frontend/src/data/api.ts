@@ -114,6 +114,15 @@ export interface AgentDto {
   /** What `GET /v1/models` shows this agent's key (add-model-listing-scope); a new agent
    * starts at `all`. */
   modelListing: ModelListing;
+  /** The agent's `/v1` limits (add-agent-rate-and-concurrency-caps); null = no limit. */
+  maxRequestsPerMinute: number | null;
+  maxConcurrent: number | null;
+}
+
+/** The pair `PUT /agents/:id/limits` replaces as a unit. */
+export interface AgentLimitsDto {
+  maxRequestsPerMinute: number | null;
+  maxConcurrent: number | null;
 }
 
 /** Create/rotate carry the raw key + snippet ONCE — held transiently, never stored. */
@@ -1482,6 +1491,8 @@ export interface ApiClient {
     id: string,
     patch: { bridgeReady?: boolean; modelListing?: ModelListing },
   ): Promise<AgentDto>;
+  /** Replace both of an agent's request limits (`PUT /agents/:id/limits`). */
+  setAgentLimits(id: string, limits: AgentLimitsDto): Promise<AgentLimitsDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
   listProviders(): Promise<ProviderDto[]>;
@@ -1723,6 +1734,11 @@ export const realClient: ApiClient = {
   createAgent: (input) => http<AgentReveal>(`${API_BASE}/agents`, jsonInit('POST', input)),
   patchAgent: (id, patch) =>
     http<AgentDto>(`${API_BASE}/agents/${encodeURIComponent(id)}`, jsonInit('PATCH', patch)),
+  setAgentLimits: (id, limits) =>
+    http<AgentLimitsDto>(
+      `${API_BASE}/agents/${encodeURIComponent(id)}/limits`,
+      jsonInit('PUT', limits),
+    ),
   rotateAgentKey: (id) =>
     http<AgentReveal>(
       `${API_BASE}/agents/${encodeURIComponent(id)}/rotate-key`,

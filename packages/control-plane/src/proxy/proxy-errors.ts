@@ -520,6 +520,30 @@ export const walkError = (
   });
 };
 
+/**
+ * The agent's own requests-per-minute limit (add-agent-rate-and-concurrency-caps). Raised
+ * before any row exists and outside the provider, route and bridge taxonomies. The message
+ * names no figure and is the only thing that tells it apart for an Anthropic client.
+ */
+export const agentRateLimited = (retryAfterS: number): ProxyError =>
+  new ProxyError(
+    429,
+    'this agent has reached its request rate limit',
+    'rate_limit_error',
+    'agent_rate_limit',
+    { 'retry-after': retryAfterValue(retryAfterS) },
+  );
+
+/** The agent's own concurrent-requests limit. */
+export const agentConcurrencyLimited = (retryAfterS: number): ProxyError =>
+  new ProxyError(
+    429,
+    'this agent has reached its concurrent request limit',
+    'rate_limit_error',
+    'agent_concurrency_limit',
+    { 'retry-after': retryAfterValue(retryAfterS) },
+  );
+
 /** A bridged request's hold ended before its job finished: retry after the delay. */
 export const bridgePending = (retryAfterS: number): ProxyError =>
   bridgeOf('batch_pending', {

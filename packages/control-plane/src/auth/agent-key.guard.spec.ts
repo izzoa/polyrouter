@@ -13,6 +13,7 @@ interface Attached {
   agentId?: string;
   bridgeReady?: boolean;
   modelListing?: string;
+  agentLimits?: unknown;
   headers: Record<string, string>;
 }
 
@@ -30,6 +31,8 @@ function record(over: Partial<AgentAuthRecord> = {}, key = mintAgentKey(SECRET))
     calibrationEpoch: 0,
     bridgeReady: false,
     modelListing: 'all',
+    maxRequestsPerMinute: null,
+    maxConcurrent: null,
     ...over,
   };
   return { rec, key };
@@ -100,6 +103,15 @@ describe('AgentApiKeyGuard bridge readiness (add-batch-bridge D2)', () => {
     const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
     await run(req);
     expect(req.modelListing).toBe(seen);
+    expect(findByPrefix).toHaveBeenCalledTimes(1);
+  });
+
+  it('attaches both limits from the same record, with ONE port read', async () => {
+    const { rec, key } = record({ maxRequestsPerMinute: 30, maxConcurrent: 2 });
+    const { run, findByPrefix } = harness(rec);
+    const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
+    await run(req);
+    expect(req.agentLimits).toEqual({ maxRequestsPerMinute: 30, maxConcurrent: 2 });
     expect(findByPrefix).toHaveBeenCalledTimes(1);
   });
 

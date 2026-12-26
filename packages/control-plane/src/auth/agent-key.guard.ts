@@ -14,6 +14,7 @@ import { resolveAuthSecrets } from './auth.config';
 import { prefixOf, verifyAgentKey } from '../agents/agent-keys';
 import { TRACER_NAME } from '../observability/tracing';
 import type { AuthedRequest } from './principal.decorator';
+import type { AgentLimits } from '../agent-limits/agent-limits.types';
 
 const TOUCH_INTERVAL_MS = 60_000;
 
@@ -81,6 +82,7 @@ export class AgentApiKeyGuard implements CanActivate {
       agentCalibration?: AgentCalibrationAttachment;
       bridgeReady?: boolean;
       modelListing?: ModelListing;
+      agentLimits?: AgentLimits;
     };
     authed.agentId = record.id;
     // add-batch-bridge: the owner's "this client is set up for long waits" flag rides the
@@ -90,6 +92,11 @@ export class AgentApiKeyGuard implements CanActivate {
     authed.bridgeReady = record.bridgeReady === true;
     // add-model-listing-scope: same record, no query. Anything but `tiers` reads `all`.
     authed.modelListing = record.modelListing === 'tiers' ? 'tiers' : 'all';
+    // add-agent-rate-and-concurrency-caps: the owner's limits, again from the same record.
+    authed.agentLimits = {
+      maxRequestsPerMinute: record.maxRequestsPerMinute,
+      maxConcurrent: record.maxConcurrent,
+    };
     // add-per-agent-calibration: the pair rides the record the guard already
     // read. Attaching it here is what lets the structural router resolve the
     // three-level chain without a second query — the same argument the tenant

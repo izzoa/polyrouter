@@ -1,6 +1,7 @@
-import { Body, Controller, Inject, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Inject, Optional, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
+import { AgentLimiter } from '../agent-limits/agent-limiter';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { handleInference } from './proxy-http';
@@ -20,6 +21,7 @@ export class ResponsesController {
     private readonly svc: ProxyService,
     private readonly registry: StreamDrainRegistry,
     @Inject(PROXY_RUNTIME) private readonly rt: ProxyRuntime,
+    @Optional() private readonly limiter?: AgentLimiter,
   ) {}
 
   @Post('responses')
@@ -30,7 +32,12 @@ export class ResponsesController {
     @Res() res: Response,
   ): Promise<void> {
     return handleInference(
-      { svc: this.svc, registry: this.registry, keepalive: this.rt.streamKeepalive },
+      {
+        svc: this.svc,
+        registry: this.registry,
+        keepalive: this.rt.streamKeepalive,
+        ...(this.limiter !== undefined ? { limiter: this.limiter } : {}),
+      },
       'openai_responses',
       principal,
       body,

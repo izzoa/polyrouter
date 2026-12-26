@@ -91,6 +91,8 @@ const MODEL: ModelDto = {
   unlistedSince: null,
 };
 const AGENT: AgentDto = {
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',

@@ -4233,6 +4233,34 @@ for (const vp of BRIDGE_WIDTHS) {
       await expectNoSidewaysScroll(page, 'Agents with a recipes panel open');
     });
 
+    // add-agent-rate-and-concurrency-caps: the limits line and its editor, opened.
+    test('the Agents row’s request limits and their editor sit inside their agent’s block', async ({
+      page,
+    }) => {
+      await open(page, '#/agents');
+      const trigger = page.locator('button[aria-label^="Request limits for "]').first();
+      await trigger.click();
+      await page.waitForSelector('.rs-agent-limits-form');
+      const block = await boxOfSel(page, '.rs-agent-group');
+      const parts = await boxesIn(
+        page,
+        '.rs-agent-group',
+        '.rs-agent-limits-value, .rs-agent-limits-action, .rs-agent-limits input, .rs-agent-limits-buttons button',
+      );
+      // Two values, the trigger, two fields, Save and Cancel.
+      expect(parts).toHaveLength(7);
+      for (const [i, part] of parts.entries()) {
+        expect(inside(part, block), `part ${String(i)} escapes its agent’s block`).toBe(true);
+        for (const other of parts.slice(i + 1))
+          expect(overlaps(part, other), `part ${String(i)} overlaps another`).toBe(false);
+      }
+      await expectNoSidewaysScroll(page, 'Agents with the limits editor open');
+      // Keyboard alone: Escape closes the editor and returns focus to its trigger.
+      await page.locator('.rs-agent-limits input').first().press('Escape');
+      await expect(page.locator('.rs-agent-limits-form')).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+    });
+
     test('the Routing tier header’s bridge control sits inside its card in every state', async ({
       page,
     }) => {

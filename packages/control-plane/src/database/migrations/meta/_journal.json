@@ -428,6 +428,13 @@
       "when": 1798138743803,
       "tag": "0060_remarkable_energizer",
       "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1798261078243,
+      "tag": "0061_zippy_sleepwalker",
+      "breakpoints": true
     }
   ]
 }

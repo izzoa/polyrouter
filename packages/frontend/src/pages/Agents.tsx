@@ -13,6 +13,7 @@ import { createBusyMap } from '../components/busy';
 import { FigureSkeleton } from '../components/FigureSkeleton';
 import { Notice } from '../components/Notice';
 import { BridgeRecipes } from '../components/BridgeRecipes';
+import { AgentLimits } from '../components/AgentLimits';
 import { Toggle } from '../components/Toggle';
 import { Segmented } from '../components/Segmented';
 
@@ -274,6 +275,7 @@ export function Agents() {
                     Client recipes
                   </button>
                 </div>
+                <AgentLimits agent={a} />
                 <Show when={recipesFor() === a.id}>
                   <BridgeRecipes
                     id={`bridge-recipes-${a.id}`}

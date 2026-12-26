@@ -61,6 +61,7 @@ import {
   realClient,
   TIER_HEADER_NAME,
   type AgentDto,
+  AgentLimitsDto,
   type AnalyticsSummary,
   type ApiBillingMode,
   type ApiClient,
@@ -401,6 +402,10 @@ export interface AppState {
   /** The same two for the per-agent Model list write (add-model-listing-scope). */
   agentListingSaving: Record<string, boolean>;
   agentListingFailed: Record<string, boolean>;
+  /** The same two for the per-agent request-limits write
+   * (add-agent-rate-and-concurrency-caps). */
+  agentLimitsSaving: Record<string, boolean>;
+  agentLimitsFailed: Record<string, boolean>;
   /** Per-agent recent (24h) request count + spend, keyed by agent id — the `agent`
    * analytics breakdown, loaded on the Agents page. `agentStatsLoaded` distinguishes a
    * genuine zero (loaded, no activity) from figures not loaded yet; once set it stays set
@@ -834,6 +839,8 @@ function toAgent(a: AgentDto): Agent {
     createdAt: a.createdAt,
     bridgeReady: a.bridgeReady,
     modelListing: a.modelListing,
+    maxRequestsPerMinute: a.maxRequestsPerMinute,
+    maxConcurrent: a.maxConcurrent,
   };
 }
 
@@ -1240,6 +1247,8 @@ function initialState(): AppState {
     agentBridgeFailed: {},
     agentListingSaving: {},
     agentListingFailed: {},
+    agentLimitsSaving: {},
+    agentLimitsFailed: {},
     agentStats: {},
     agentStatsLoaded: false,
     agentStatsLoading: false,
@@ -1609,6 +1618,10 @@ export interface AppStore {
   /** Set what `GET /v1/models` shows an agent (add-model-listing-scope): optimistic, the
    * server's value wins, a failed write restores the old one. One write per agent at a time. */
   setAgentModelListing: (agent: Agent, listing: ModelListing) => Promise<void>;
+  /** Replace an agent's request limits. Not optimistic: the row shows the stored pair until
+   * the server answers. False = not saved. */
+  setAgentLimits: (agent: Agent, limits: AgentLimitsDto) => Promise<boolean>;
+  clearAgentLimitsFailure: (id: string) => void;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
   loadProviders: () => Promise<void>;
@@ -2331,6 +2344,8 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         s.agentBridgeFailed = {};
         s.agentListingSaving = {};
         s.agentListingFailed = {};
+        s.agentLimitsSaving = {};
+        s.agentLimitsFailed = {};
         // The per-agent figures are one account's data: the ONLY place `agentStatsLoaded` is
         // cleared (adopt-figure-states D5). `loadAgentStats` checks `identityGen`, so a read
         // begun as the previous account cannot commit under the next.
@@ -4723,6 +4738,26 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         if (gen === identityGen) setState('agentBridgeSaving', id, false);
       }
     },
+    setAgentLimits: async (agent, limits) => {
+      const id = agent.id;
+      if (state.agentLimitsSaving[id]) return false; // one write at a time per agent
+      const gen = identityGen;
+      setState('agentLimitsSaving', id, true);
+      setState('agentLimitsFailed', id, false);
+      try {
+        const stored = await client.setAgentLimits(id, limits);
+        if (gen !== identityGen) return false;
+        setState('agents', (a) => a.id === id, stored);
+        return true;
+      } catch {
+        if (gen !== identityGen) return false;
+        setState('agentLimitsFailed', id, true);
+        return false;
+      } finally {
+        if (gen === identityGen) setState('agentLimitsSaving', id, false);
+      }
+    },
+    clearAgentLimitsFailure: (id) => setState('agentLimitsFailed', id, false),
     setAgentModelListing: async (agent, listing) => {
       const id = agent.id;
       // One write at a time per agent, and choosing the value it already has writes nothing.

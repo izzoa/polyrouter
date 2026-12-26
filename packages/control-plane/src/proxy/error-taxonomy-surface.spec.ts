@@ -29,6 +29,8 @@ import {
   BridgeRequired,
   DETERMINISTIC_ITEM_KINDS,
   ProxyError,
+  agentConcurrencyLimited,
+  agentRateLimited,
   asProxyError,
   badRequest,
   batchExpired,
@@ -739,6 +741,46 @@ describe('the batch bridge kinds (add-batch-bridge)', () => {
     }
     expect(message(bridgeCapacity(10))).not.toBe(pending);
     expect(message(batchProviderLimit(10))).not.toBe(pending);
+  });
+
+  // add-agent-rate-and-concurrency-caps: the two admission refusals join the 429 set. Every
+  // constructor that can answer 429 is listed, so an Anthropic client can tell all of them apart.
+  describe('the per-agent limit refusals', () => {
+    const own = [agentRateLimited(10), agentConcurrencyLimited(5)];
+    const every429 = [
+      ...PROVIDER_ERROR_KINDS.map((k) => providerErrorToProxy(new ProviderError(k, 'x'))),
+      ...ROUTE_ERROR_KINDS.map((k) => routeError({ error: k, detail: 'x' })),
+      ...BRIDGE_ERROR_KINDS.map(
+        (k) =>
+          new ProxyError(
+            BRIDGE_MAP[k].status,
+            BRIDGE_MAP[k].message,
+            BRIDGE_MAP[k].type,
+            BRIDGE_MAP[k].code,
+          ),
+      ),
+      ...(Object.keys(BATCH_ERROR_MAP) as BatchErrorKind[]).map((k) => batchError(k)),
+    ].filter((e) => e.status === 429);
+
+    it.each(PROTOCOLS)('differ by message alone from each other and every 429 (%s)', (protocol) => {
+      const message = (e: ProxyError): string =>
+        (renderProxyError(e, protocol).body as { error: { message: string } }).error.message;
+      const ownMessages = own.map(message);
+      expect(new Set(ownMessages).size).toBe(2);
+      expect(every429.map(message)).toContain('upstream rate limited');
+      for (const other of every429) expect(ownMessages).not.toContain(message(other));
+      for (const m of ownMessages) expect(m).not.toMatch(/\d/);
+    });
+
+    it('carry the type, the codes, a clamped Retry-After and no x-should-retry', () => {
+      expect(own.map((e) => [e.status, e.errorType, e.code])).toEqual([
+        [429, 'rate_limit_error', 'agent_rate_limit'],
+        [429, 'rate_limit_error', 'agent_concurrency_limit'],
+      ]);
+      expect(agentRateLimited(0).headers).toEqual({ 'retry-after': '1' });
+      expect(agentRateLimited(3_600).headers).toEqual({ 'retry-after': '60' });
+      expect(agentConcurrencyLimited(5).headers).toEqual({ 'retry-after': '5' });
+    });
   });
 
   // add-batch-admission-limits D7 (batch-admission › "The three retryable 429s are told apart in

@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import type { Principal } from '@polyrouter/shared/server';
 import { AgentApiKeyGuard } from '../auth/agent-key.guard';
 import { CurrentPrincipal } from '../auth/principal.decorator';
+import { AgentLimiter } from '../agent-limits/agent-limiter';
 import { BridgeService } from '../bridge/bridge.service';
 import { handleInference } from './proxy-http';
 import { PROXY_RUNTIME, type ProxyRuntime } from './proxy.config';
@@ -20,6 +21,7 @@ export class MessagesController {
     // OPTIONAL (add-batch-bridge): absent in a proxy assembled without the bridge (the
     // hand-wired harnesses), which then behaves exactly as it always did.
     @Optional() private readonly bridge?: BridgeService,
+    @Optional() private readonly limiter?: AgentLimiter,
   ) {}
 
   @Post('messages')
@@ -35,6 +37,7 @@ export class MessagesController {
         registry: this.registry,
         keepalive: this.rt.streamKeepalive,
         ...(this.bridge !== undefined ? { bridge: this.bridge } : {}),
+        ...(this.limiter !== undefined ? { limiter: this.limiter } : {}),
       },
       'anthropic',
       principal,

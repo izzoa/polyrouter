@@ -14,6 +14,19 @@ import {
 } from './proxy-metrics';
 
 describe('ProxyMetrics (#21)', () => {
+  it('meters agent limit refusals by kind and faults, naming no agent', async () => {
+    const m = new ProxyMetrics();
+    m.recordAgentLimitRefusal('rate');
+    m.recordAgentLimitRefusal('concurrency');
+    m.recordAgentLimitFault();
+    const text = await m.metricsText();
+    expect(text).toContain('polyrouter_agent_limit_refusals_total{kind="rate"} 1');
+    expect(text).toContain('polyrouter_agent_limit_refusals_total{kind="concurrency"} 1');
+    expect(text).toContain('polyrouter_agent_limit_faults_total 1');
+    const series = text.split('\n').filter((l) => l.startsWith('polyrouter_agent_limit'));
+    expect(series.join('\n')).not.toMatch(/agent_id|agentId|owner|prefix|limit="/);
+  });
+
   it('emits the request/token/cost/upstream/breaker/drop series with bounded labels', async () => {
     const m = new ProxyMetrics();
     m.recordRequest('openai', 'structural', 'success', 0.25);

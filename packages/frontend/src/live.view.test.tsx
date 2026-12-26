@@ -56,6 +56,8 @@ function mount(store: AppStore): { host: HTMLElement; dispose: () => void } {
 }
 
 const agent = (id: string, name: string): AgentDto => ({
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady: false,
   modelListing: 'all',
   id,

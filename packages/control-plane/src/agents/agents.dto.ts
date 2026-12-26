@@ -1,10 +1,22 @@
 import {
+  AGENT_LIMIT_MAX,
+  AGENT_LIMIT_MIN,
   HARNESS_TYPES,
   MODEL_LISTING_MODES,
   type HarnessType,
   type ModelListing,
 } from '@polyrouter/shared';
-import { IsBoolean, IsIn, IsString, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import {
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+  ValidateIf,
+} from 'class-validator';
 
 export class CreateAgentDto {
   @IsString()
@@ -29,4 +41,21 @@ export class PatchAgentDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsIn(MODEL_LISTING_MODES)
   modelListing?: ModelListing;
+}
+
+/** `PUT /api/agents/:id/limits` replaces the pair as a unit (add-agent-rate-and-concurrency-
+ * caps): both fields are required, each a whole number or null (no limit). `ValidateIf` skips
+ * only an explicit null, so an absent field still fails. */
+export class PutAgentLimitsDto {
+  @ValidateIf((_, value) => value !== null)
+  @IsInt()
+  @Min(AGENT_LIMIT_MIN)
+  @Max(AGENT_LIMIT_MAX)
+  maxRequestsPerMinute!: number | null;
+
+  @ValidateIf((_, value) => value !== null)
+  @IsInt()
+  @Min(AGENT_LIMIT_MIN)
+  @Max(AGENT_LIMIT_MAX)
+  maxConcurrent!: number | null;
 }

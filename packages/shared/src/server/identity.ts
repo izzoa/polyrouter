@@ -34,6 +34,10 @@ export interface AgentAuthRecord {
   /** The stored model-listing mode (add-model-listing-scope), on the same projection. Raw text:
    * the guard reads anything but `tiers` as `all`. */
   modelListing: string;
+  /** The agent's admission limits (add-agent-rate-and-concurrency-caps), on the same
+   * projection, so the guard issues no extra query. NULL = no limit. */
+  maxRequestsPerMinute: number | null;
+  maxConcurrent: number | null;
 }
 
 export interface AgentAuthAccessor {

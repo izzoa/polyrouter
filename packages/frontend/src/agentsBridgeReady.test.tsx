@@ -26,6 +26,8 @@ const agent = (id: string, name: string, harness: string, bridgeReady = false): 
   prefix: `poly_${id}`,
   lastUsedAt: null,
   createdAt: '2026-11-01T00:00:00.000Z',
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady,
   modelListing: 'all',
 });

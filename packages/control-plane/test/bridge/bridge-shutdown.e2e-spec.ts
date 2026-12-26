@@ -7,6 +7,9 @@
 // Each case boots its own application, because each closes it: `app.close()` IS the drain, and the
 // stub, the pool and the database rows outlive it, so a second application booted on the same
 // Postgres and Redis shows what a restart finds.
+import { loadConfig } from '@polyrouter/shared';
+import { Redis } from 'ioredis';
+import { agentLimitKeys } from '../../src/agent-limits/agent-limiter';
 import { periodInfo } from '../../src/budgets/period';
 import { PROXY_RUNTIME, type ProxyRuntime } from '../../src/proxy/proxy.config';
 import { BRIDGE_RUNTIME, type BridgeRuntime } from '../../src/bridge/bridge.config';
@@ -398,6 +401,38 @@ describe('shutdown releases bridged waiters and cancels no job (add-batch-bridge
     expect(idOf(res)).toBe(a.id);
     expect(await jobsOf(h2, t)).toHaveLength(3);
   }, 90_000);
+
+  // add-agent-rate-and-concurrency-caps task 5.2 (design D9): a held bridged request occupies
+  // its agent's slot, and the drain that releases it frees the slot.
+  it.each(PROTOCOLS)(
+    'counts a held %s bridged request toward concurrency and releases it at drain',
+    async (protocol) => {
+      const b = await boot();
+      const { h } = b;
+      const t = await tenant(b, `drain-limit-${protocol}`);
+      await h.pool.query(`UPDATE agent SET max_concurrent = 1 WHERE id = $1`, [t.agentId]);
+      const tier = await addTier(h, t, { tier: 't-limit', shape: 'or', model: 'drain-limit' });
+      const key = agentLimitKeys(t.agentId).conc;
+      const redis = new Redis(loadConfig<{ REDIS_URL: string }>().REDIS_URL);
+      try {
+        const held = call(b, t, protocol, wire(protocol, tier.tier), LONG);
+        await eventually(() => h.waiters!.held === 1, 'the waiter to hold');
+        expect(await redis.zcard(key)).toBe(1);
+
+        const refused = await call(b, t, protocol, wire(protocol, tier.tier), LONG).done;
+        expect(refused.status).toBe(429);
+        expect(refused.text).toContain('this agent has reached its concurrent request limit');
+        expect(refused.headers['x-polyrouter-request-id']).toBeUndefined();
+
+        await closeApp(h);
+        expect((await held.done).status).toBe(503);
+        expect(await redis.zcard(key)).toBe(0);
+      } finally {
+        await redis.del(key);
+        await redis.quit();
+      }
+    },
+  );
 
   it('a create in flight at drain start is awaited, so its upstream id is persisted', async () => {
     const b = await boot();

@@ -109,8 +109,13 @@ const withoutLaterLedger = (row: Record<string, unknown>): Record<string, unknow
  * columns above (add-request-id-echo-and-tag). */
 const LATER_LOG_COLUMNS: readonly string[] = ['client_tag'];
 
-/** `agent` columns added after the older migrations judged below (add-model-listing-scope). */
-const LATER_AGENT_COLUMNS: readonly string[] = ['model_listing'];
+/** `agent` columns added after the older migrations judged below (add-model-listing-scope,
+ * add-agent-rate-and-concurrency-caps). */
+const LATER_AGENT_COLUMNS: readonly string[] = [
+  'model_listing',
+  'max_requests_per_minute',
+  'max_concurrent',
+];
 
 describe('migrations on boot (database-schema)', () => {
   const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
@@ -4132,7 +4137,10 @@ describe('agent.model_listing migration (database-schema, add-model-listing-scop
     ]);
     const after = await agentRows();
     expect(after.map((r) => r['model_listing'])).toEqual(['all']);
-    expect(after.map(({ model_listing: _m, ...rest }) => rest)).toEqual(before);
+    const unchanged = after.map((row) =>
+      Object.fromEntries(Object.entries(row).filter(([c]) => !LATER_AGENT_COLUMNS.includes(c))),
+    );
+    expect(unchanged).toEqual(before);
   }, 120_000);
 
   it("rejects a mode other than 'all' or 'tiers' and keeps the stored value", async () => {
@@ -4148,4 +4156,86 @@ describe('agent.model_listing migration (database-schema, add-model-listing-scop
     ).rejects.toThrow(/agent_model_listing_valid/);
     expect((await agentRows()).map((r) => r['model_listing'])).toEqual(['all']);
   }, 60_000);
+});
+
+describe('agent limit columns migration (database-schema, add-agent-rate-and-concurrency-caps)', () => {
+  const OWNER = 'u-mig-ml';
+  const MARKER = 'ADD COLUMN "max_concurrent"';
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_al_${process.pid}_${Date.now()}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('agent limits migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-ml-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const agentRows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM agent ORDER BY id`)).rows;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('is additive: existing agents read no limit and no other value changes', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-al@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES ('A-al', $1, 'a', 'h', 'poly_al', 'curl')`,
+      [OWNER],
+    );
+    const before = await agentRows();
+
+    await runMigrations(drizzle(pool));
+
+    const after = await agentRows();
+    expect(after).toEqual(
+      before.map((row) => ({ ...row, max_requests_per_minute: null, max_concurrent: null })),
+    );
+    for (const column of ['max_requests_per_minute', 'max_concurrent']) {
+      for (const value of [0, -1, 100_001]) {
+        await expect(
+          pool.query(`UPDATE agent SET ${column} = $1 WHERE id = 'A-al'`, [value]),
+        ).rejects.toThrow(/_range/);
+      }
+    }
+  }, 120_000);
 });

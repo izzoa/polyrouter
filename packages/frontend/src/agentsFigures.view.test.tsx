@@ -20,6 +20,8 @@ const flush = async (): Promise<void> => {
 };
 
 const agent = (id: string, name: string): AgentDto => ({
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady: false,
   modelListing: 'all',
   id,

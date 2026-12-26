@@ -207,6 +207,13 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the Model list choice, per agent (locked while its PATCH runs; add-model-listing-scope)',
   },
 
+  {
+    key: 'components/AgentLimits.tsx submit',
+    cls: 'busy',
+    busyLabel: 'Saving…',
+    why: 'Save limits, per agent (add-agent-rate-and-concurrency-caps)',
+  },
+
   // Batches
   {
     key: 'pages/Batches.tsx load',

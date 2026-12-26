@@ -10,6 +10,7 @@ import {
 } from '@polyrouter/data-plane';
 import { REDIS_CLIENT } from '@polyrouter/shared/server';
 import type { Redis } from 'ioredis';
+import { AgentLimitsModule } from '../agent-limits/agent-limits.module';
 import { AuthModule } from '../auth/auth.module';
 import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
 import { BudgetsModule } from '../budgets/budgets.module';
@@ -120,6 +121,9 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
     // `@Optional()` and pass its hook to the proxy. The edge points one way: the bridge never
     // imports this module.
     BridgeModule,
+    // Per-agent admission limits (add-agent-rate-and-concurrency-caps): injected `@Optional()`
+    // by the three inference controllers.
+    AgentLimitsModule,
   ],
   controllers: [
     ChatCompletionsController,

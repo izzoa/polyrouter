@@ -10,6 +10,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
 } from '@nestjs/common';
 import { connectionSnippet, type HarnessType, type ModelListing } from '@polyrouter/shared';
 import {
@@ -21,7 +22,8 @@ import {
 import { loadAuthConfig, resolveAuthSecrets } from '../auth/auth.config';
 import { CurrentPrincipal } from '../auth/principal.decorator';
 import { mintAgentKey } from './agent-keys';
-import { CreateAgentDto, PatchAgentDto } from './agents.dto';
+import type { AgentLimits } from '../agent-limits/agent-limits.types';
+import { CreateAgentDto, PatchAgentDto, PutAgentLimitsDto } from './agents.dto';
 
 interface SafeAgent {
   id: string;
@@ -35,7 +37,15 @@ interface SafeAgent {
   bridgeReady: boolean;
   /** What `/v1/models` shows this key (add-model-listing-scope). */
   modelListing: ModelListing;
+  /** The agent's `/v1` limits (add-agent-rate-and-concurrency-caps); null = none. */
+  maxRequestsPerMinute: number | null;
+  maxConcurrent: number | null;
 }
+
+const limitsOf = (a: AgentRow): AgentLimits => ({
+  maxRequestsPerMinute: a.maxRequestsPerMinute,
+  maxConcurrent: a.maxConcurrent,
+});
 
 function toSafe(a: AgentRow): SafeAgent {
   return {
@@ -47,6 +57,7 @@ function toSafe(a: AgentRow): SafeAgent {
     createdAt: a.createdAt,
     bridgeReady: a.bridgeReady,
     modelListing: a.modelListing === 'tiers' ? 'tiers' : 'all',
+    ...limitsOf(a),
   };
 }
 
@@ -109,6 +120,34 @@ export class AgentsController {
     const agent = await this.db.agents.update(principal, id, patch);
     if (!agent) throw new NotFoundException();
     return toSafe(agent);
+  }
+
+  @Get(':id/limits')
+  @Header('Cache-Control', 'no-store')
+  async limits(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+  ): Promise<AgentLimits> {
+    const agent = await this.db.agents.findById(principal, id);
+    if (!agent) throw new NotFoundException();
+    return limitsOf(agent);
+  }
+
+  /** Replace both limits. Its own sub-resource, so `PATCH`'s allow-list is untouched. Takes
+   * effect on the agent's next request: the guard reads the row every time. */
+  @Put(':id/limits')
+  @Header('Cache-Control', 'no-store')
+  async setLimits(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+    @Body() dto: PutAgentLimitsDto,
+  ): Promise<AgentLimits> {
+    const agent = await this.db.agents.update(principal, id, {
+      maxRequestsPerMinute: dto.maxRequestsPerMinute,
+      maxConcurrent: dto.maxConcurrent,
+    });
+    if (!agent) throw new NotFoundException();
+    return limitsOf(agent);
   }
 
   @Post(':id/rotate-key')

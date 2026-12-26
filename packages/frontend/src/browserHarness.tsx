@@ -203,6 +203,8 @@ const AGENTS: AgentDto[] = [
   {
     bridgeReady: false,
     modelListing: 'all',
+    maxRequestsPerMinute: null,
+    maxConcurrent: null,
     id: 'a1',
     name: 'claude-code-production-worker',
     harness: 'claude-code',
@@ -213,6 +215,8 @@ const AGENTS: AgentDto[] = [
   {
     bridgeReady: false,
     modelListing: 'all',
+    maxRequestsPerMinute: 30,
+    maxConcurrent: 2,
     id: 'a2',
     name: 'nightly-batch',
     harness: 'custom',
@@ -2034,6 +2038,8 @@ if (params.get('live') === 'crowd') {
     createdAt: '2026-08-01T09:00:00.000Z',
     bridgeReady: false,
     modelListing: 'all' as const,
+    maxRequestsPerMinute: null,
+    maxConcurrent: null,
   }));
   client.agents = [...client.agents, ...live];
   const providers = ['openrouter', 'anthropic', 'openai', 'a-very-long-provider-label'];

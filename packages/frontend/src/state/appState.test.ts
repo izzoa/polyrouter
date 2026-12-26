@@ -203,6 +203,8 @@ afterEach(() => {
 describe('auth bootstrap & gate', () => {
   it('me 200 → ready and loads the realized slices', async () => {
     const agent: AgentDto = {
+      maxRequestsPerMinute: null,
+      maxConcurrent: null,
       bridgeReady: false,
       modelListing: 'all',
       id: 'a1',
@@ -351,6 +353,8 @@ describe('an agent’s model list (add-model-listing-scope)', () => {
     prefix: 'poly_abcd',
     lastUsedAt: null,
     createdAt: '2026-07-15T00:00:00.000Z',
+    maxRequestsPerMinute: null,
+    maxConcurrent: null,
     bridgeReady: true,
     modelListing: 'all',
   };
@@ -2845,6 +2849,8 @@ describe('destructive methods report to the shared dialog (adopt-red-destructive
   });
 
   const D_AGENT: AgentDto = {
+    maxRequestsPerMinute: null,
+    maxConcurrent: null,
     bridgeReady: false,
     modelListing: 'all',
     id: 'a1',

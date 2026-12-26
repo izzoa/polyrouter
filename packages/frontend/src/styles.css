@@ -4089,6 +4089,49 @@ button:disabled[aria-busy='true'] {
 .rs-agent-bridge-action {
   margin-left: auto;
 }
+/* The agent's request limits (add-agent-rate-and-concurrency-caps): one wrapping line under the
+   bridge line, holding the stored pair and, opened, the editor on a line of its own. Outside the
+   row's grid, so the seven columns are untouched. */
+.rs-agent-limits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 0 16px 12px;
+  min-width: 0;
+}
+.rs-agent-limits-value {
+  color: var(--text2);
+}
+.rs-agent-limits-action {
+  margin-left: auto;
+}
+.rs-agent-limits-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+  flex-basis: 100%;
+  min-width: 0;
+}
+.rs-agent-limits-field {
+  flex: 0 1 240px;
+  min-width: 0;
+}
+.rs-agent-limits-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rs-agent-limits-buttons::before {
+  flex-basis: 100%;
+  margin-bottom: -4px;
+}
+.rs-agent-limits-failed {
+  flex-basis: 100%;
+  color: var(--red-text);
+}
 /* The Model list control on the same line (add-model-listing-scope): its label and the shared
    segmented control, wrapping together so a narrow row never pushes past its pane. */
 .rs-agent-listing {

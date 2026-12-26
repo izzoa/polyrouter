@@ -96,6 +96,8 @@ const MODEL: ModelDto = {
   unlistedSince: null,
 };
 const AGENT: AgentDto = {
+  maxRequestsPerMinute: null,
+  maxConcurrent: null,
   bridgeReady: false,
   modelListing: 'all',
   id: 'a1',
@@ -487,6 +489,17 @@ const SCENARIOS: Record<string, Scenario> = {
     page: 'agents',
     find: (h) => byLabel(h.host, 'Rotate key'),
     settled: 'rest',
+  },
+  'components/AgentLimits.tsx submit': {
+    page: 'agents',
+    prepare: async (h) => {
+      h.host
+        .querySelector<HTMLButtonElement>('button[aria-label="Request limits for claude-code"]')!
+        .click();
+      await flush();
+    },
+    find: (h) => byLabel(within(h, '.rs-agent-limits'), 'Save limits'),
+    settled: 'gone',
   },
   'pages/Providers.tsx props.onSave#1': {
     page: 'providers',

@@ -151,6 +151,26 @@ when you name it in `model`, and `GET /v1/models/<id>` still returns it. The sam
 [Tier aliases](./routing.md#tier-aliases) are listed after the tier keys in the full list. The short
 list leaves them out, and they still work.
 
+### Request limits
+
+An agent can be given a cap on requests per minute, on concurrent requests, or both, each from 1 to 100000. Set them on the **Agents** page (**Request limits** on the agent's row), or with
+`PUT /api/agents/<agent-id>/limits` and
+`{ "maxRequestsPerMinute": 30, "maxConcurrent": 2 }` (send both fields; `null` means no limit). That
+API needs your dashboard session, not an agent key. New agents have no limits.
+
+The caps apply to `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, with or without the
+`/tier/<key>` base URL. A request over a cap is refused before any provider is called, with HTTP
+`429` of type `rate_limit_error` in your client's own error shape:
+
+| Cap                 | Message                                               | Code (OpenAI shape)       | `Retry-After`                                                        |
+| ------------------- | ----------------------------------------------------- | ------------------------- | -------------------------------------------------------------------- |
+| Requests per minute | `this agent has reached its request rate limit`       | `agent_rate_limit`        | Seconds left in the 60-second window (1 to 60)                       |
+| Concurrent requests | `this agent has reached its concurrent request limit` | `agent_concurrency_limit` | `PROXY_THROTTLE_RETRY_AFTER_S` (5 by default), and at least 1 second |
+
+A refused request uses up neither cap. It is not recorded in **Requests** and carries no
+`x-polyrouter-request-id`. A request waiting on the batch bridge holds its concurrency slot until
+it is answered. If Redis is unavailable, requests are let through.
+
 ### Limits in the model list
 
 Many agent clients size their requests from `/v1/models`. Entries there state what polyrouter

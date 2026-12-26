@@ -27,6 +27,7 @@ import type {
   IssuedInviteDto,
   RegistrationSettingsDto,
   AgentDto,
+  AgentLimitsDto,
   AgentReveal,
   AnalyticsRangeParams,
   AnalyticsSummary,
@@ -1437,6 +1438,8 @@ export class FakeApiClient implements ApiClient {
       createdAt: NOW,
       bridgeReady: false,
       modelListing: 'all',
+      maxRequestsPerMinute: null,
+      maxConcurrent: null,
     };
     this.agents = [agent, ...this.agents];
     return Promise.resolve({ ...agent, key, snippet: snippetFor(agent.harness, key) });
@@ -1456,6 +1459,18 @@ export class FakeApiClient implements ApiClient {
     const updated: AgentDto = { ...existing, ...patch };
     this.agents = this.agents.map((a) => (a.id === id ? updated : a));
     return Promise.resolve(updated);
+  }
+
+  /** When set, `setAgentLimits` rejects with this error and changes nothing. */
+  setAgentLimitsFailure: ApiError | null = null;
+
+  setAgentLimits(id: string, limits: AgentLimitsDto): Promise<AgentLimitsDto> {
+    this.record('setAgentLimits', id, limits);
+    if (this.setAgentLimitsFailure) return Promise.reject(this.setAgentLimitsFailure);
+    const existing = this.agents.find((a) => a.id === id);
+    if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
+    this.agents = this.agents.map((a) => (a.id === id ? { ...a, ...limits } : a));
+    return Promise.resolve({ ...limits });
   }
 
   rotateAgentKey(id: string): Promise<AgentReveal> {

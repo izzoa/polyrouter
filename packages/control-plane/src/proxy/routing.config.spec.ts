@@ -4,6 +4,8 @@ import {
   effectiveThresholds,
   parseStructuralWeights,
   parseWorkloadThresholds,
+  autoLayerCapability,
+  effectiveAutoLayers,
   type RoutingEnv,
 } from './routing.config';
 
@@ -240,5 +242,35 @@ describe('workload thresholds + revision (add-workload-telemetry 3.1)', () => {
       codeShare: 1,
       codeMinChars: 0,
     });
+  });
+});
+
+describe('the sticky hold settings (add-sticky-auto-routing)', () => {
+  it('defaults to available, one hour, 100 ms; off is the kill switch', () => {
+    expect(buildRoutingConfig(base).sticky).toEqual({
+      available: true,
+      ttlSeconds: 3_600,
+      timeoutMs: 100,
+    });
+    expect(buildRoutingConfig({ ...base, ROUTING_AUTO_STICKY: 'off' }).sticky.available).toBe(
+      false,
+    );
+  });
+
+  it('is effective only for a preference of exactly true with structural on', () => {
+    const cap = autoLayerCapability(buildRoutingConfig(base));
+    const pref = { structuralEnabled: true, cascadeEnabled: true };
+    expect(effectiveAutoLayers(cap, null).sticky).toBe(false);
+    expect(effectiveAutoLayers(cap, pref).sticky).toBe(false);
+    expect(effectiveAutoLayers(cap, { ...pref, stickyEnabled: true }).sticky).toBe(true);
+    expect(
+      effectiveAutoLayers(cap, { ...pref, structuralEnabled: false, stickyEnabled: true }).sticky,
+    ).toBe(false);
+    expect(
+      effectiveAutoLayers({ ...cap, sticky: false }, { ...pref, stickyEnabled: true }).sticky,
+    ).toBe(false);
+    expect(
+      effectiveAutoLayers({ ...cap, structural: false }, { ...pref, stickyEnabled: true }).sticky,
+    ).toBe(false);
   });
 });

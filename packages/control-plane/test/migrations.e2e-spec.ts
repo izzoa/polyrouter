@@ -4408,3 +4408,83 @@ describe('agent default tier migration (database-schema, add-agent-default-tier)
     await expect(runMigrations(drizzle(pool))).resolves.toBeUndefined();
   }, 120_000);
 });
+
+describe('sticky switch migration (database-schema, add-sticky-auto-routing)', () => {
+  const OWNER = 'u-mig-st';
+  const MARKER = 'ADD COLUMN "sticky_enabled"';
+  const databaseUrl = loadConfig<{ DATABASE_URL: string }>().DATABASE_URL;
+  const dbName = `polyrouter_mig_st_${process.pid}_${Date.now()}`;
+  let admin: Pool;
+  let pool: Pool;
+  let partialDir: string;
+
+  /** The migrations folder truncated just before this change's migration. */
+  function partialFolder(): string {
+    const full = resolveMigrationsFolder();
+    const journal = JSON.parse(readFileSync(join(full, 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    const at = journal.entries.findIndex((e) =>
+      readFileSync(join(full, `${e.tag}.sql`), 'utf8').includes(MARKER),
+    );
+    if (at < 0) throw new Error('sticky switch migration not found in the journal');
+    const dir = mkdtempSync(join(tmpdir(), 'polyrouter-mig-st-'));
+    mkdirSync(join(dir, 'meta'));
+    writeFileSync(
+      join(dir, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, at) }),
+    );
+    for (const e of journal.entries.slice(0, at)) {
+      writeFileSync(join(dir, `${e.tag}.sql`), readFileSync(join(full, `${e.tag}.sql`)));
+    }
+    return dir;
+  }
+
+  const rows = async (): Promise<Record<string, unknown>[]> =>
+    (await pool.query(`SELECT * FROM routing_settings ORDER BY id`)).rows;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: adminUrl(databaseUrl), max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } catch (error) {
+      throw new Error(`${COMPOSE_HINT}\n(${(error as Error).message})`);
+    }
+    pool = new Pool({ connectionString: adminUrl(databaseUrl, dbName), max: 2 });
+    pool.on('error', () => undefined);
+    partialDir = partialFolder();
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+    if (partialDir !== undefined) rmSync(partialDir, { recursive: true, force: true });
+  });
+
+  it('is additive: existing preferences read the switch off, with no CHECK tying it to L1', async () => {
+    await migrate(drizzle(pool), { migrationsFolder: partialDir });
+    await pool.query(
+      `INSERT INTO "user" (id, name, email) VALUES ($1, 'mig', 'mig-st@example.test')`,
+      [OWNER],
+    );
+    await pool.query(
+      `INSERT INTO routing_settings (id, owner_user_id, structural_enabled, cascade_enabled)
+       VALUES ('rs-st', $1, true, false)`,
+      [OWNER],
+    );
+    const before = await rows();
+
+    await runMigrations(drizzle(pool));
+
+    expect(await rows()).toEqual(before.map((row) => ({ ...row, sticky_enabled: false })));
+    // A build rolled back to before this column can still turn structural off.
+    await pool.query(`UPDATE routing_settings SET sticky_enabled = true`);
+    await expect(
+      pool.query(
+        `UPDATE routing_settings SET structural_enabled = false, semantic_enabled = false`,
+      ),
+    ).resolves.toBeDefined();
+    await expect(runMigrations(drizzle(pool))).resolves.toBeUndefined();
+  }, 120_000);
+});

@@ -20,6 +20,7 @@ import {
   InMemoryBreakerStore,
   createProviderAdapter,
 } from '@polyrouter/data-plane';
+import { ProxyMetrics } from '../../src/observability/proxy-metrics';
 import { startStubUpstream } from '../proxy/stub-upstream';
 import request from 'supertest';
 import type { App } from 'supertest/types';
@@ -392,6 +393,17 @@ describe('/metrics e2e', () => {
     const text = (await request(server).get('/metrics')).text;
     expect(text).toMatch(/polyrouter_breaker_opens_total\{provider="tripper"\} 1/);
     expect(text).toMatch(/polyrouter_breaker_state\{provider="tripper"\} 2/);
+  });
+
+  it('exposes the sticky routing series with its one label (add-sticky-auto-routing)', async () => {
+    const series = async (): Promise<string[]> =>
+      (await request(server).get('/metrics')).text
+        .split('\n')
+        .filter((l) => l.startsWith('polyrouter_sticky_routing_total{'));
+    // No hold is effective here, so nothing has been raised.
+    expect(await series()).toEqual([]);
+    app.get(ProxyMetrics).recordStickyRouting('hit');
+    expect(await series()).toEqual(['polyrouter_sticky_routing_total{outcome="hit"} 1']);
   });
 
   it('hides the endpoint entirely when METRICS_ENABLED=false', async () => {

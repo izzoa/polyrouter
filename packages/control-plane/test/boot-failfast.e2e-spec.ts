@@ -162,6 +162,30 @@ describe('fail-fast boot (app-config)', () => {
     expect(stderr).not.toContain('polyrouter listening');
   });
 
+  // add-sticky-auto-routing: the hold's three knobs, in the routing schema.
+  it.each([
+    ['ROUTING_AUTO_STICKY', 'maybe-424242'],
+    ['ROUTING_AUTO_STICKY_TTL_SECONDS', '30'],
+    ['ROUTING_AUTO_STICKY_TTL_SECONDS', 'abc-424242'],
+    ['ROUTING_AUTO_STICKY_TIMEOUT_MS', '0'],
+    ['ROUTING_AUTO_STICKY_TIMEOUT_MS', '5000'],
+  ])(
+    'fails before binding for %s=%s',
+    async (variable, value) => {
+      const { code, stderr } = await runFixture({
+        PATH: process.env['PATH'],
+        TEST_REQUIRED_TOKEN: 'present',
+        [variable]: value,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toContain('Invalid configuration');
+      expect(stderr).toContain(variable);
+      // A short number can occur in any stderr text, so only distinctive values are searched.
+      if (value.length > 4) expect(stderr).not.toContain(value);
+    },
+    30_000,
+  );
+
   it('accepts boot configuration without client version overrides', async () => {
     const { code, stderr } = await runFixture(
       { PATH: process.env['PATH'], TEST_REQUIRED_TOKEN: 'present' },

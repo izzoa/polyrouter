@@ -605,6 +605,9 @@ const semanticFixture =
           semanticAvailable: true,
           semanticLearning: true,
           semanticLearningAvailable: true,
+          sticky: false,
+          stickyAvailable: true,
+          stickyFlagEnabled: true,
           calibration: DEFAULT_CALIBRATION,
         },
         semanticLearningStatus: {
@@ -767,6 +770,40 @@ if (params.get('path') === '1') {
         }
       : r,
   );
+}
+
+// Held-row fixture (add-sticky-auto-routing), opt-in via `?held=1`: the newest row is a turn a
+// sticky hold routed, so it records the `sticky` layer and no classifier verdict. `?held=off`
+// instead draws the Routing page's sticky switch as unavailable (the instance kill switch).
+if (params.get('held') === '1') {
+  client.requestRows = client.requestRows.map((r, i) =>
+    i === 0
+      ? {
+          ...r,
+          decisionLayer: 'sticky',
+          routingReason: 'sticky: held tier:heavy (set by structural)',
+          tierAssigned: 'heavy',
+          escalated: false,
+          escalationSource: null,
+          qualitySignal: null,
+          routingHeaderName: null,
+          routingHeaderValue: null,
+          clientTag: null,
+          semanticBand: null,
+          semanticSource: null,
+          workloadClass: null,
+          workloadSource: null,
+        }
+      : r,
+  );
+}
+if (params.get('held') === 'off') {
+  client.autoLayers = {
+    ...client.autoLayers,
+    sticky: false,
+    stickyAvailable: false,
+    stickyFlagEnabled: false,
+  };
 }
 
 // Not-billed fixture (zero-cost-unbilled-errors), opt-in via `?unbilled=1` so the default

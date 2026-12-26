@@ -782,6 +782,12 @@ export interface AutoLayers {
   semanticLearningAvailable: boolean;
   structuralAvailable: boolean;
   cascadeAvailable: boolean;
+  /** The sticky hold (add-sticky-auto-routing): effective, allowed by the instance (kill
+   * switch ∧ structural), and the kill-switch half alone. Optional: an older server omits all
+   * three, and the dashboard then renders no switch. */
+  sticky?: boolean;
+  stickyAvailable?: boolean;
+  stickyFlagEnabled?: boolean;
   /** Threshold-calibration state (add-auto-threshold-calibration): the pair
    * is null when uncalibrated OR inert; effective always reflects what the
    * router actually uses. */
@@ -1564,6 +1570,7 @@ export interface ApiClient {
     semantic?: boolean;
     semanticLearning?: boolean;
     calibration?: boolean;
+    sticky?: boolean;
   }): Promise<AutoLayers>;
   calibrationRevert(): Promise<AutoLayers>;
   /** Per-agent revert (add-per-agent-calibration). Same idempotent contract as

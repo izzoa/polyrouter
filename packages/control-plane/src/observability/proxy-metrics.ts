@@ -109,6 +109,22 @@ export const REASONING_EFFORT_OUTCOMES = [
 ] as const;
 export type ReasoningEffortOutcome = (typeof REASONING_EFFORT_OUTCOMES)[number];
 
+/** What the sticky hold did for one request or pin write (add-sticky-auto-routing): the ONLY
+ * label of `polyrouter_sticky_routing_total`, a closed set, so no tenant, agent, tier, model or
+ * digest can ride it. */
+export const STICKY_ROUTING_OUTCOMES = [
+  'hit',
+  'miss',
+  'first_turn',
+  'no_key',
+  'vision_bypass',
+  'unresolvable',
+  'fault',
+  'pinned',
+  'pin_fault',
+] as const;
+export type StickyRoutingOutcome = (typeof STICKY_ROUTING_OUTCOMES)[number];
+
 /**
  * The proxy's Prometheus registry (#21, spec §3.2.6). One registry PER Nest app
  * (never prom-client's global default — Jest builds many apps per process, and a
@@ -328,6 +344,12 @@ export class ProxyMetrics {
     labelNames: ['outcome'] as const,
     registers: [this.registry],
   });
+  private readonly stickyRouting = new Counter({
+    name: 'polyrouter_sticky_routing_total',
+    help: 'Sticky auto-routing outcomes, only for tenants with the hold effective',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
   /** One per upstream attempt whose request carried a reasoning effort (add-reasoning-effort-mapping):
    * what the mapping did with it. The only label is `outcome`, from a closed list; an attempt with
    * no effort moves nothing. */
@@ -515,6 +537,11 @@ export class ProxyMetrics {
   /** One decision of the bridge cache policy (add-bridge-cache-policy D15). */
   recordBridgeCachePolicy(outcome: BridgeCachePolicyOutcome): void {
     this.safe(() => this.bridgeCachePolicy.inc({ outcome }));
+  }
+
+  /** One outcome of the sticky hold or of its pin write (add-sticky-auto-routing). */
+  recordStickyRouting(outcome: StickyRoutingOutcome): void {
+    this.safe(() => this.stickyRouting.inc({ outcome }));
   }
 
   /** One upstream attempt whose request carried a reasoning effort. */

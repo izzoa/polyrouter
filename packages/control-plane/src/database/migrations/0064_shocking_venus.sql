@@ -1,0 +1,1 @@
+ALTER TABLE "routing_settings" ADD COLUMN "sticky_enabled" boolean DEFAULT false NOT NULL;

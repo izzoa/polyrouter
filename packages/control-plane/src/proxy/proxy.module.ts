@@ -35,7 +35,7 @@ import { ModelsController } from './models.controller';
 import { ProxyExceptionFilter } from './proxy-exception.filter';
 import { ResponsesController } from './responses.controller';
 import { PROXY_ADAPTER_FACTORY, PROXY_BREAKER } from './proxy.config';
-import { ROUTING_CONFIG, loadRoutingConfig } from './routing.config';
+import { ROUTING_CONFIG, loadRoutingConfig, type RoutingConfig } from './routing.config';
 import {
   CALIBRATION_RAILS,
   loadCalibrationConfig,
@@ -49,6 +49,7 @@ import { ProxyRuntimeModule } from './proxy-runtime.module';
 import { StreamDrainModule } from './stream-drain.module';
 import { StructuralBaselineStore } from './structural/structural-baseline.store';
 import { StructuralRouter } from './structural/structural-router';
+import { StickyRoutingStore } from './sticky/sticky-routing.store';
 import { WorkloadRouter } from './workload/workload-router';
 import { CascadeRouter } from './cascade/cascade-router';
 
@@ -153,6 +154,17 @@ export const PROXY_BREAKER_PROVIDER: Provider = {
         const { auth, base } = loadAuthConfig();
         const { apiKeyHmacSecret } = resolveAuthSecrets(auth, base);
         return new StructuralBaselineStore(redis, apiKeyHmacSecret);
+      },
+    },
+    {
+      // Sticky auto routing (add-sticky-auto-routing): the same fail-fast construction, keyed
+      // from the same secret under its own label.
+      provide: StickyRoutingStore,
+      inject: [REDIS_CLIENT, ROUTING_CONFIG],
+      useFactory: (redis: Redis, routing: RoutingConfig): StickyRoutingStore => {
+        const { auth, base } = loadAuthConfig();
+        const { apiKeyHmacSecret } = resolveAuthSecrets(auth, base);
+        return new StickyRoutingStore(redis, apiKeyHmacSecret, routing.sticky);
       },
     },
     PROXY_BREAKER_PROVIDER,

@@ -517,6 +517,7 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the Pipeline failure notice’s Retry: the retry clears the failure it sits in',
   },
   { key: 'pages/Routing.tsx app.toggleAutoLayer', cls: 'switch', why: 'a Layers cell switch' },
+  { key: 'pages/Routing.tsx app.toggleSticky', cls: 'switch', why: 'the sticky routing switch' },
   {
     key: 'pages/Routing.tsx app.commitTierOrder',
     cls: 'not-a-button',

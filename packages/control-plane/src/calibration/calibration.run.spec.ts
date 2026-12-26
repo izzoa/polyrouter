@@ -26,6 +26,7 @@ const uncalibrated = (over: Partial<RoutingSettingsValue> = {}): RoutingSettings
   structuralEnabled: true,
   cascadeEnabled: true,
   semanticEnabled: true,
+  stickyEnabled: false,
   semanticLearningEnabled: false,
   semanticLearningEpoch: 0,
   semanticLearningGeneration: 0,

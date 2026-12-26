@@ -274,7 +274,7 @@ describe('filterToRequestParams', () => {
     // add-agent-default-tier: the owner's pin is a Layer-0 choice, never automatic routing.
     expect(filterToRequestParams('auto').decisionLayers).not.toContain('agent');
     expect(filterToRequestParams('auto')).toEqual({
-      decisionLayers: ['structural', 'workload', 'semantic', 'cascade'],
+      decisionLayers: ['structural', 'workload', 'semantic', 'cascade', 'sticky'],
     });
     expect(filterToRequestParams('fallback')).toEqual({ status: 'fallback' });
     expect(filterToRequestParams('escalated')).toEqual({ escalated: true });

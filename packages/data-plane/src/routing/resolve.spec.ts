@@ -1377,6 +1377,7 @@ describe('DECISION_LAYERS', () => {
       'workload',
       'path',
       'agent',
+      'sticky',
     ]);
   });
 });
@@ -1857,5 +1858,22 @@ describe('resolveRoute — agent default tier (add-agent-default-tier)', () => {
 
   it('is a listed decision layer', () => {
     expect(DECISION_LAYERS).toContain('agent');
+  });
+});
+
+describe("resolveTarget under the 'sticky' layer (add-sticky-auto-routing)", () => {
+  it('yields the same chain a band would', () => {
+    const band = resolveTarget(snap(), 'tier:fast', 'structural', 'r');
+    const held = resolveTarget(snap(), 'tier:fast', 'sticky', 'r');
+    expect(held).toEqual({ ...band, decisionLayer: 'sticky' });
+  });
+
+  it.each(['tier:gone', 'model:gone'])('returns a typed error for %s', (target) => {
+    expect(resolveTarget(snap(), target, 'sticky', 'r')).toHaveProperty('error');
+  });
+
+  it('returns a typed error for an emptied chain', () => {
+    const empty = snap({ entriesByTierId: new Map() });
+    expect(resolveTarget(empty, 'tier:fast', 'sticky', 'r')).toHaveProperty('error');
   });
 });

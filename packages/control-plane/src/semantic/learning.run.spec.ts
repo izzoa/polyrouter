@@ -120,6 +120,7 @@ function tenant(owner: string, epoch = 0, generation = 0): SemanticLearningSweep
       structuralEnabled: true,
       cascadeEnabled: true,
       semanticEnabled: true,
+      stickyEnabled: false,
       semanticLearningEnabled: true,
       semanticLearningEpoch: epoch,
       semanticLearningGeneration: generation,

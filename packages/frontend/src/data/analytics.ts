@@ -136,7 +136,8 @@ export function filterToRequestParams(filter: RequestFilter): RequestFilterParam
       // L2-routed requests carry decision_layer='semantic' — include it or the
       // Auto filter silently drops them (clink change-4 Med-5). Workload-routed
       // requests carry 'workload' (add-workload-routing) — same rule.
-      return { decisionLayers: ['structural', 'workload', 'semantic', 'cascade'] };
+      // A held turn (add-sticky-auto-routing) is smart-routed traffic too.
+      return { decisionLayers: ['structural', 'workload', 'semantic', 'cascade', 'sticky'] };
     case 'fallback':
       return { status: 'fallback' };
     case 'escalated':

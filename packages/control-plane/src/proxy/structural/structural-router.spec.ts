@@ -30,6 +30,7 @@ function cfg(over?: Partial<RoutingConfig>): RoutingConfig {
       thresholds: DEFAULT_WORKLOAD_THRESHOLDS,
       revision: workloadRevision(DEFAULT_WORKLOAD_THRESHOLDS),
     },
+    sticky: { available: true, ttlSeconds: 3_600, timeoutMs: 100 },
     ...over,
   };
 }

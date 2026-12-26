@@ -140,6 +140,22 @@ function BatchChip() {
   );
 }
 
+/** The held mark (add-sticky-auto-routing): decorative, beside the word `sticky`. */
+function HeldMark(props: { layer: string }) {
+  return (
+    <Show when={props.layer === 'sticky'}>
+      {' '}
+      <Icon name="pin" size={11} />
+    </Show>
+  );
+}
+
+/** A held row's title is its recorded reason, which names the target and the layer that set
+ * it. It is shown as written, never parsed. */
+function heldTitle(r: { decisionLayer: string; routingReason: string }): string | undefined {
+  return r.decisionLayer === 'sticky' ? r.routingReason : undefined;
+}
+
 /** The escalated mark: a decorative glyph and the word that carries the state. Before this the
  * arrow was the ONLY difference between an escalated request and a normal one, and it was
  * unlabelled — so escalation was invisible to assistive technology entirely. */
@@ -348,8 +364,9 @@ export function RequestRow(props: { r: RequestRow }) {
             </Cell>
             <Cell label="Decided by">
               <span>
-                <span class="chip" style={LAYER_CHIP_STYLE}>
+                <span class="chip" style={LAYER_CHIP_STYLE} title={heldTitle(props.r)}>
                   {props.r.decisionLayer}
+                  <HeldMark layer={props.r.decisionLayer} />
                   <Show when={props.r.escalated}>
                     {' '}
                     <EscalatedMark />

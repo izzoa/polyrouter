@@ -25,7 +25,9 @@ export interface LayerRow {
 export type LayerSwitchState =
   { kind: 'loading' } | { kind: 'unavailable'; hint: string } | { kind: 'on' } | { kind: 'off' };
 
-export function layerSwitchState(row: LayerRow): LayerSwitchState {
+export function layerSwitchState(
+  row: Pick<LayerRow, 'on' | 'available' | 'unavailableHint' | 'loading'>,
+): LayerSwitchState {
   if (row.loading) return { kind: 'loading' };
   if (!row.available) return { kind: 'unavailable', hint: row.unavailableHint };
   return { kind: row.on ? 'on' : 'off' };
@@ -116,4 +118,23 @@ export function structuralLayers(al: AutoLayers | null): LayerRow[] {
       loading,
     },
   ];
+}
+
+/** The sticky switch (add-sticky-auto-routing), or null when there is none to draw: the view
+ * has not loaded, or the server predates it. It is not a layer, so it is not one of the rows
+ * above. The unavailable hint names only the missing half. */
+export function stickyRow(
+  al: AutoLayers | null,
+): Pick<LayerRow, 'on' | 'available' | 'unavailableHint' | 'loading'> | null {
+  if (al === null || al.stickyAvailable === undefined) return null;
+  const missing = [
+    ...(al.stickyFlagEnabled === false ? ['ROUTING_AUTO_STICKY=off'] : []),
+    ...(al.structuralAvailable ? [] : ['ROUTING_AUTO_LAYERS']),
+  ];
+  return {
+    on: al.sticky ?? false,
+    available: al.stickyAvailable,
+    unavailableHint: `off instance-wide (${missing.join(' and ')})`,
+    loading: false,
+  };
 }

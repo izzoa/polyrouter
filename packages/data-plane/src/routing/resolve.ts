@@ -133,7 +133,9 @@ export type DecisionLayer =
   | 'semantic'
   | 'workload'
   | 'path'
-  | 'agent';
+  | 'agent'
+  /** A per-conversation hold on an earlier `auto` decision (add-sticky-auto-routing). */
+  | 'sticky';
 
 /** The complete decision-layer value list (add-semantic-routing): the one
  * source the analytics `layer` filter validates against per-element. */
@@ -147,6 +149,7 @@ export const DECISION_LAYERS: readonly DecisionLayer[] = [
   'workload',
   'path',
   'agent',
+  'sticky',
 ];
 
 /** One member of a fallback chain (#12). */

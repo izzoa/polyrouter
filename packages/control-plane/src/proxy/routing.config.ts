@@ -42,6 +42,11 @@ registerConfig(
     ROUTING_WORKLOAD_THRESHOLDS: z.string().optional(),
     ROUTING_CASCADE_QUALITY_THRESHOLD: z.coerce.number().gt(0).max(1).default(0.5),
     ROUTING_CASCADE_CHEAP_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+    // add-sticky-auto-routing: `off` is the instance kill switch; unset means `on`, which only
+    // makes the hold AVAILABLE (each tenant still switches it on in the dashboard).
+    ROUTING_AUTO_STICKY: z.enum(['off', 'on']).default('on'),
+    ROUTING_AUTO_STICKY_TTL_SECONDS: z.coerce.number().int().min(60).max(86_400).default(3_600),
+    ROUTING_AUTO_STICKY_TIMEOUT_MS: z.coerce.number().int().min(10).max(1_000).default(100),
   }),
 );
 
@@ -54,7 +59,18 @@ export type RoutingEnv = {
   ROUTING_WORKLOAD_THRESHOLDS?: string;
   ROUTING_CASCADE_QUALITY_THRESHOLD: number;
   ROUTING_CASCADE_CHEAP_TIMEOUT_MS: number;
+  ROUTING_AUTO_STICKY?: 'off' | 'on';
+  ROUTING_AUTO_STICKY_TTL_SECONDS?: number;
+  ROUTING_AUTO_STICKY_TIMEOUT_MS?: number;
 };
+
+/** The sticky hold's instance settings (add-sticky-auto-routing). */
+export interface StickyConfig {
+  /** False only when `ROUTING_AUTO_STICKY=off` (the kill switch). */
+  readonly available: boolean;
+  readonly ttlSeconds: number;
+  readonly timeoutMs: number;
+}
 
 export interface StructuralConfig {
   readonly high: number;
@@ -91,6 +107,7 @@ export interface RoutingConfig {
   readonly structural: StructuralConfig;
   readonly cascade: CascadeConfig;
   readonly workload: WorkloadConfig;
+  readonly sticky: StickyConfig;
 }
 
 /** Parse + validate the optional workload-threshold override
@@ -257,6 +274,11 @@ export function buildRoutingConfig(env: RoutingEnv): RoutingConfig {
       thresholds: workloadThresholds,
       revision: workloadRevision(workloadThresholds),
     },
+    sticky: {
+      available: env.ROUTING_AUTO_STICKY !== 'off',
+      ttlSeconds: env.ROUTING_AUTO_STICKY_TTL_SECONDS ?? 3_600,
+      timeoutMs: env.ROUTING_AUTO_STICKY_TIMEOUT_MS ?? 100,
+    },
   };
 }
 
@@ -277,9 +299,17 @@ export function autoLayerCapability(
    * capability ∧ this — a separate flag so the dashboard never conflates the
    * band classifier with the workload source. */
   semanticWorkloadReady = false,
-): { structural: boolean; cascade: boolean; semantic: boolean; semanticWorkload: boolean } {
+): {
+  structural: boolean;
+  cascade: boolean;
+  semantic: boolean;
+  semanticWorkload: boolean;
+  sticky: boolean;
+} {
   const semantic = cfg.autoLayers.has('semantic') && semanticClassifierReady;
   return {
+    // add-sticky-auto-routing: the kill-switch half alone; structural is applied below.
+    sticky: cfg.sticky.available,
     structural: cfg.autoLayers.has('structural'),
     cascade: cfg.cascade.enabled,
     semantic,
@@ -402,17 +432,33 @@ export function resolveThresholds(
  * Shared by the dashboard's `AutoLayersService` and the proxy's per-request read so
  * the two can never drift. `structuralAvailable`/`cascadeAvailable` come from `cap`. */
 export function effectiveAutoLayers(
-  cap: { structural: boolean; cascade: boolean; semantic: boolean; semanticWorkload?: boolean },
+  cap: {
+    structural: boolean;
+    cascade: boolean;
+    semantic: boolean;
+    semanticWorkload?: boolean;
+    sticky?: boolean;
+  },
   pref: {
     structuralEnabled: boolean;
     cascadeEnabled: boolean;
     semanticEnabled?: boolean;
+    stickyEnabled?: boolean;
   } | null,
-): { structural: boolean; cascade: boolean; semantic: boolean; semanticWorkload: boolean } {
+): {
+  structural: boolean;
+  cascade: boolean;
+  semantic: boolean;
+  semanticWorkload: boolean;
+  sticky: boolean;
+} {
+  const structural = cap.structural && (pref?.structuralEnabled ?? true);
   const semantic = cap.semantic && (pref?.semanticEnabled ?? true);
   return {
     semantic,
-    structural: cap.structural && (pref?.structuralEnabled ?? true),
+    structural,
+    // add-sticky-auto-routing: unlike the layers, an ABSENT preference means off.
+    sticky: (cap.sticky ?? false) && structural && pref?.stickyEnabled === true,
     cascade: cap.cascade && (pref?.cascadeEnabled ?? true),
     // The workload source rides the SAME tenant preference as Layer 2 (no new
     // toggle — add-semantic-workloads D5): semantic off disables both uses.

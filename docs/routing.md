@@ -170,6 +170,44 @@ contributes no evidence to the optional learning loop. Everything degrades: a mi
 model, a classifier fault, or a saturated embedder leaves the request on the ordinary
 `auto` path — never an error.
 
+## Sticky auto routing
+
+An agent's tool loop sends the same conversation many times. With `auto`, each turn is
+classified on its own, so a loop can move from one model to another mid-conversation and lose
+the provider's prompt cache. **Sticky routing** keeps a conversation on the target that served
+it.
+
+Turn it on per tenant under **Routing → Auto routing → Setup → Conversations**. It is off by
+default and needs no compose edit. It needs L1 (structural) routing: switching it on switches L1
+on, and switching L1 off switches it off. The change applies from the next request.
+`ROUTING_AUTO_STICKY=off` disables it for the whole instance, and the switch then shows as
+unavailable.
+
+**What is held.** Only `auto` requests. An explicit model, a tier, the tier header, a `/tier/...`
+base URL and an agent's default tier are never affected.
+
+- The first turn (no assistant message yet) is routed as usual and pins what served it.
+- Later turns go straight to the pinned target. They are recorded with the decision layer
+  `sticky` and run no classifier, baseline update, embedding, workload rule or cascade, so they
+  record no verdicts and do not count in the auto-routing figures.
+- A turn that fails or is cancelled pins nothing.
+- A request carrying an image anywhere bypasses the hold.
+- A pin whose tier or model can no longer serve is replaced by the next turn that does.
+- A pin lasts `ROUTING_AUTO_STICKY_TTL_SECONDS` (default one hour) from when it was written.
+- If Redis is down or slow, requests are routed as usual.
+
+**How a conversation is identified.** Send `x-polyrouter-session` (1-128 characters from
+`A-Za-z0-9._:-`) to name it yourself. Without it, the text of the first user message is used, so
+two conversations of one agent with the same opening share a pin, and a harness that rewrites
+the opening (for example when it compacts history) starts a new one.
+
+**Privacy.** Only a keyed HMAC digest of the header value or opening text is stored, in Redis,
+for at most the TTL. Neither the text nor the digest reaches Postgres, logs or metrics. The
+bundled Compose file gives Redis a data volume, so the digest can reach disk for that long.
+
+**Metric.** `polyrouter_sticky_routing_total{outcome}` counts `hit`, `miss`, `first_turn`,
+`no_key`, `vision_bypass`, `unresolvable`, `fault`, `pinned` and `pin_fault`.
+
 ## Reasoning effort
 
 A client states how hard a model should think with OpenAI Chat's `reasoning_effort` (or an

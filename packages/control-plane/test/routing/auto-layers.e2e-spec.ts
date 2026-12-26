@@ -131,6 +131,9 @@ describe('auto-layers endpoint e2e', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: CAL,
     });
   });
@@ -154,6 +157,9 @@ describe('auto-layers endpoint e2e', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: CAL,
     });
     // Persisted — a later GET returns the same.
@@ -175,6 +181,9 @@ describe('auto-layers endpoint e2e', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: CAL,
     });
     expect((await asA('put', URL).send({ structural: true, cascade: false })).body).toEqual({
@@ -191,6 +200,9 @@ describe('auto-layers endpoint e2e', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: CAL,
     });
   });
@@ -216,6 +228,29 @@ describe('auto-layers endpoint e2e', () => {
     await asB('put', URL).send({ structural: true, cascade: true });
     expect((await asB('get', URL)).body).toMatchObject({ structural: true, cascade: true });
     expect((await asA('get', URL)).body).toMatchObject({ structural: false, cascade: false });
+  });
+
+  it('round-trips the sticky switch: preserved when omitted, dependent on structural', async () => {
+    const put = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const res = await asA('put', URL).send(body);
+      expect(res.status).toBe(200);
+      return res.body as Record<string, unknown>;
+    };
+    // Turning it on with structural off turns structural on.
+    expect(await put({ structural: false, cascade: false, sticky: true })).toMatchObject({
+      sticky: true,
+      structural: true,
+    });
+    expect(await put({ structural: true, cascade: true })).toMatchObject({ sticky: true });
+    // Another tenant is unaffected.
+    expect((await asB('get', URL)).body).toMatchObject({ sticky: false });
+    // Turning L1 off clears it in the same write, and it stays off.
+    expect(await put({ structural: false, cascade: false })).toMatchObject({ sticky: false });
+    expect(await put({ structural: true, cascade: false })).toMatchObject({ sticky: false });
+    for (const sticky of ['yes', 1, null]) {
+      const res = await asA('put', URL).send({ structural: true, cascade: false, sticky });
+      expect(res.status).toBe(400);
+    }
   });
 
   it('the DB CHECK rejects a stored cascade-on / structural-off row (migration backstop)', async () => {

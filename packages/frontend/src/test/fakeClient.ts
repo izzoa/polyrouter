@@ -1086,6 +1086,7 @@ export class FakeApiClient implements ApiClient {
     semantic?: boolean;
     semanticLearning?: boolean;
     calibration?: boolean;
+    sticky?: boolean;
   }>[] = [];
 
   // When `gateReads` is set, config GET reads snapshot state at call time and then
@@ -1195,6 +1196,9 @@ export class FakeApiClient implements ApiClient {
       semanticWorkload: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: { ...DEFAULT_CALIBRATION },
     };
     this.calibrationEvents = opts.calibrationEvents ?? [];
@@ -2190,11 +2194,23 @@ export class FakeApiClient implements ApiClient {
     semantic?: boolean;
     semanticLearning?: boolean;
     calibration?: boolean;
+    sticky?: boolean;
   }): AutoLayers {
     // Mirror the server: cascade implies structural; effective = available × pref;
     // an OMITTED semantic/semanticLearning/calibration flag preserves the stored one.
-    const structuralEnabled = input.structural || input.cascade;
+    const structuralEnabled = input.structural || input.cascade || (input.sticky ?? false);
+    const prior = this.autoLayers;
     this.autoLayers = {
+      // The sticky fields exist only on a server that has them (add-sticky-auto-routing);
+      // omission preserves the preference, and structural off clears it.
+      ...(prior.stickyAvailable !== undefined
+        ? {
+            stickyAvailable: prior.stickyAvailable,
+            stickyFlagEnabled: prior.stickyFlagEnabled ?? true,
+            sticky:
+              prior.stickyAvailable && structuralEnabled && (input.sticky ?? prior.sticky ?? false),
+          }
+        : {}),
       structuralAvailable: this.autoLayers.structuralAvailable,
       cascadeAvailable: this.autoLayers.cascadeAvailable,
       semanticAvailable: this.autoLayers.semanticAvailable,
@@ -2397,6 +2413,7 @@ export class FakeApiClient implements ApiClient {
     semantic?: boolean;
     semanticLearning?: boolean;
     calibration?: boolean;
+    sticky?: boolean;
   }): Promise<AutoLayers> {
     this.record('setAutoLayers', input);
     if (!this.deferAutoLayers) return Promise.resolve(this.applyAutoLayers(input));

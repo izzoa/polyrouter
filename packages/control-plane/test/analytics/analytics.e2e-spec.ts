@@ -2811,6 +2811,34 @@ describe('analytics API (#17)', () => {
         ];
       }
     });
+
+    // add-sticky-auto-routing: a held row carries no verdict, so it is its own decision layer in
+    // the listing and invisible to every auto figure.
+    it('listing: layer=sticky filters held rows; bands, exits, mix and calibration ignore them', async () => {
+      const range = { from: new Date(RANGE.from), to: new Date(RANGE.to) };
+      const args = { high: 0.6, low: 0.3, edgeWidth: 0.2, epoch: 0 };
+      const read = async (): Promise<string> =>
+        JSON.stringify({
+          auto: (await q('auto', X, { ...RANGE, bucket: 'day' })).body as unknown,
+          calibration: await port.analytics.calibrationStats(userPrincipal(X), range, args),
+        });
+      const before = await read();
+      const held = [
+        await seedLog(X, { agentId: xa, cost: 1, at: DAY1, layer: 'sticky' }),
+        await seedLog(X, { agentId: xa, cost: 2, at: DAY1, layer: 'sticky' }),
+      ];
+      try {
+        expect(await read()).toBe(before);
+        const res = await q('requests', X, { ...RANGE, layer: 'sticky', limit: 50 });
+        expect(res.status).toBe(200);
+        expect((res.body.rows as { id: string }[]).map((r) => r.id).sort()).toEqual(
+          [...held].sort(),
+        );
+        expect((await q('requests', X, { ...RANGE, layer: 'stickyx' })).status).toBe(400);
+      } finally {
+        await pool.query(`DELETE FROM request_log WHERE id = ANY($1)`, [held]);
+      }
+    });
   });
 
   describe('workload telemetry (add-workload-telemetry)', () => {

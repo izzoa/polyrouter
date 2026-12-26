@@ -1797,6 +1797,8 @@ export interface AppStore {
   cleanWorkloadShadowed: (cls: WorkloadClass) => Promise<void>;
   retryRulesReconcile: () => Promise<void>;
   toggleAutoLayer: (layer: 'structural' | 'cascade' | 'semantic') => Promise<void>;
+  /** Flip the sticky hold (add-sticky-auto-routing); inert where the instance disallows it. */
+  toggleSticky: () => Promise<void>;
   // limits (#20)
   loadLimits: () => Promise<void>;
   loadBudgetProgress: (force?: boolean) => Promise<void>;
@@ -2197,6 +2199,7 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     cascade: boolean;
     semantic?: boolean;
     semanticLearning?: boolean;
+    sticky?: boolean;
   } | null = null;
   let autoLayersInFlight = false;
   let autoLayersConfirmed: AutoLayers | null = null;
@@ -2549,7 +2552,9 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
           }
         }),
       );
-      autoLayersConfirmed = autoLayers;
+      // A COPY: the store merges optimistic writes into the object it was given, which would
+      // otherwise rewrite the value a failed save rolls back to.
+      autoLayersConfirmed = { ...autoLayers };
     } catch (e) {
       if (routingSeq === seq) setState('routingError', err(e));
     } finally {
@@ -2700,9 +2705,24 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
     cascade: boolean;
     semantic?: boolean;
     semanticLearning?: boolean;
+    sticky?: boolean;
   }): void => {
     bumpRouting(); // an auto-layer mutation is starting — invalidate in-flight loads
-    autoLayersDesired = desired;
+    // A write not yet sent is replaced by the newer one. Carry forward what the newer one
+    // omits (add-sticky-auto-routing): a queued sticky flip (cleared by structural off, as
+    // the server would), and, under a sticky write, a queued layer or learning choice.
+    const pending = autoLayersDesired;
+    const merged = { ...desired };
+    if (merged.sticky === undefined && pending?.sticky !== undefined) {
+      merged.sticky = merged.structural && pending.sticky;
+    }
+    if (merged.semantic === undefined && pending?.semantic !== undefined) {
+      merged.semantic = pending.semantic;
+      if (pending.semanticLearning !== undefined) {
+        merged.semanticLearning = pending.semanticLearning;
+      }
+    }
+    autoLayersDesired = merged;
     if (!autoLayersInFlight) void drainAutoLayers();
   };
 
@@ -5983,8 +6003,25 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
         if (semantic) structural = true; // enabling semantic forces structural (mirrors the server)
       }
       // Optimistic update + serialized write (rapid toggles send the latest state).
-      setState('autoLayers', { ...cur, structural, cascade, semantic });
+      setState('autoLayers', {
+        ...cur,
+        structural,
+        cascade,
+        semantic,
+        // The hold depends on structural (add-sticky-auto-routing).
+        ...(!structural && cur.sticky !== undefined ? { sticky: false } : {}),
+      });
       scheduleAutoLayers({ structural, cascade, semantic });
+      return Promise.resolve();
+    },
+    toggleSticky: () => {
+      const cur = state.autoLayers;
+      if (!cur || cur.stickyAvailable !== true) return Promise.resolve();
+      const sticky = !(cur.sticky ?? false);
+      const structural = sticky || cur.structural; // enabling forces structural, as the server does
+      setState('autoLayers', { ...cur, sticky, structural });
+      // `semantic` is omitted, so the stored L2 preference is preserved.
+      scheduleAutoLayers({ structural, cascade: cur.cascade, sticky });
       return Promise.resolve();
     },
     setCalibration: async (on) => {

@@ -33,6 +33,7 @@ import type { RuleDto, TierDto, TierEntryDto } from '../data/api';
 import {
   layerSwitchState,
   semanticWorkloadMissingHalf,
+  stickyRow,
   structuralLayers,
   type LayerRow,
 } from '../data/autoLayerHints';
@@ -1483,8 +1484,8 @@ const LAYER_STAGE: Record<LayerRow['id'], string> = {
 /**
  * The SETUP panel (split-auto-routing-readout-setup D1, D7): every automatic-routing
  * control, rendered from routing state alone — it never waits on the aggregation and shows
- * no range-scoped figure. Its Layers cells hold the tab's only three switches; the Pipeline
- * reads out what they did.
+ * no range-scoped figure. Its Layers cells hold the three layer switches, the Conversations cell
+ * below them the sticky hold's; the Pipeline reads out what they did.
  */
 function SetupPanel(props: {
   structural: boolean;
@@ -1549,6 +1550,7 @@ function SetupPanel(props: {
           </Index>
         </div>
       </div>
+      <StickyCell onStranded={props.onStranded} />
       {/* The Targets matrix: where the Confident band row points. It renders from routing
           state alone, so it never waits on the aggregation — only on the capability. The
           guard returns focus to the tab control when the capability goes away under a user
@@ -1662,6 +1664,74 @@ function LayerCell(props: { row: LayerRow; entry: LayerEntry | null; onStranded:
         )}
       </Show>
     </div>
+  );
+}
+
+/** The sticky hold's switch (add-sticky-auto-routing D10), in its own group below the Layers
+ * cells: it is not a layer. Drawn like a layer cell; absent for a server without the fields. */
+function StickyCell(props: { onStranded: () => void }) {
+  const app = useApp();
+  const row = () => stickyRow(app.state.autoLayers);
+  return (
+    <Show when={row()}>
+      {(r) => {
+        const sw = () => layerSwitchState(r());
+        const hint = (): string | null => {
+          const v = sw();
+          return v.kind === 'unavailable' ? v.hint : null;
+        };
+        return (
+          <FocusGuard onStranded={props.onStranded} style="display:contents">
+            <div class="ar-sub-title" id="ar-sticky-title">
+              Conversations
+            </div>
+            <div class="ar-hold" role="group" aria-labelledby="ar-sticky-title">
+              <div class="ar-layer" data-testid="sticky-cell">
+                <div class="ar-layer-head">
+                  <div class="ar-layer-name">
+                    <div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px">
+                      <span style="font:500 0.8125rem/1.25rem 'Geist',sans-serif;color:var(--text)">
+                        Sticky routing
+                      </span>{' '}
+                      <span data-testid="sticky-state" class="t-dense" style="color:var(--text2)">
+                        {sw().kind === 'unavailable' ? 'Unavailable' : r().on ? 'On' : 'Off'}
+                      </span>
+                    </div>
+                    <div class="mono t-caption" style="color:var(--text3)">
+                      per conversation
+                    </div>
+                  </div>
+                  <Toggle
+                    on={r().on}
+                    unavailable={!r().available}
+                    label="Toggle sticky routing"
+                    describedBy={hint() ? 'ar-sticky-desc ar-sticky-hint' : 'ar-sticky-desc'}
+                    onToggle={() => void app.toggleSticky()}
+                  />
+                </div>
+                <div id="ar-sticky-desc" class="t-caption" style="color:var(--text3)">
+                  Later turns of an auto conversation stay on the target that served its first turn,
+                  so prompt caches are kept; they skip classification and cascade. Turning L1 off
+                  switches this off.
+                </div>
+                <Show when={hint()}>
+                  {(h) => (
+                    <div
+                      id="ar-sticky-hint"
+                      class="mono"
+                      data-testid="sticky-hint"
+                      style="font:400 0.6875rem/1rem 'Geist Mono',monospace;color:var(--text3)"
+                    >
+                      {h()}
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </div>
+          </FocusGuard>
+        );
+      }}
+    </Show>
   );
 }
 

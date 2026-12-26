@@ -1014,6 +1014,7 @@ const SETTINGS_VALUE_COLUMNS = {
   calibratedAnchorLow: routingSettings.calibratedAnchorLow,
   calibrationEpoch: routingSettings.calibrationEpoch,
   membershipGeneration: routingSettings.membershipGeneration,
+  stickyEnabled: routingSettings.stickyEnabled,
 };
 
 /** Per-tenant auto-layer preference (#20) + threshold calibration
@@ -1045,6 +1046,8 @@ function createRoutingSettingsAccessor(db: Db): RoutingSettingsAccessor {
             // defaults OFF — never inherited (add-semantic-learning).
             semanticEnabled: value.semanticEnabled ?? value.structuralEnabled,
             semanticLearningEnabled: value.semanticLearningEnabled ?? false,
+            // The sticky hold is opt-in: never inherited (add-sticky-auto-routing).
+            stickyEnabled: value.stickyEnabled ?? false,
             ...(value.calibrationEnabled !== undefined
               ? { calibrationEnabled: value.calibrationEnabled }
               : {}),
@@ -1076,6 +1079,11 @@ function createRoutingSettingsAccessor(db: Db): RoutingSettingsAccessor {
                       ? sql`${value.semanticEnabled}`
                       : sql`(${routingSettings.semanticEnabled} AND ${value.structuralEnabled})`
                   }`,
+            // Same dependency-down shape as semantic (add-sticky-auto-routing).
+            stickyEnabled:
+              value.stickyEnabled !== undefined
+                ? value.stickyEnabled
+                : sql`${routingSettings.stickyEnabled} AND ${value.structuralEnabled}`,
             // Omission preserves; the quad/epoch are NEVER touched here.
             ...(value.calibrationEnabled !== undefined
               ? { calibrationEnabled: value.calibrationEnabled }

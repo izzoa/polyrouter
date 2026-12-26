@@ -1479,6 +1479,8 @@ export interface RoutingSettingsValue {
    * so a sweep cannot commit a move computed from evidence that has since
    * changed hands. */
   membershipGeneration: number;
+  /** The sticky hold's switch (add-sticky-auto-routing); false unless the tenant set it. */
+  stickyEnabled: boolean;
 }
 
 /** The upsert input: layer flags required (the existing PUT contract);
@@ -1496,6 +1498,9 @@ export interface RoutingSettingsUpsert {
    * learning in the same atomic upsert (dependency-down; add-semantic-learning). */
   semanticLearningEnabled?: boolean;
   calibrationEnabled?: boolean;
+  /** Optional: omission PRESERVES the stored value — except `structuralEnabled:false`, which
+   * also clears it in the same atomic upsert (add-sticky-auto-routing). */
+  stickyEnabled?: boolean;
 }
 
 /** The calibrated quad as written by the calibrator (all four together). */

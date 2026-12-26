@@ -5511,6 +5511,10 @@ button:disabled[aria-busy='true'] {
   container-name: rs-layers;
   padding: 0 16px 16px;
 }
+/* The sticky hold's cell (add-sticky-auto-routing): the Layers cells' box, alone in its group. */
+.ar-hold {
+  padding: 0 16px 16px;
+}
 .ar-layers {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

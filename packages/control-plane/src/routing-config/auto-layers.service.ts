@@ -35,6 +35,12 @@ export interface AutoLayersView {
   semantic: boolean;
   structuralAvailable: boolean;
   cascadeAvailable: boolean;
+  /** add-sticky-auto-routing: the effective hold (kill switch ∧ structural ∧ the tenant's
+   * switch), whether the instance allows it (kill switch ∧ structural), and the kill-switch
+   * half alone, so the UI can name the missing half. */
+  sticky: boolean;
+  stickyAvailable: boolean;
+  stickyFlagEnabled: boolean;
   /** add-semantic-routing: flag ∧ the WHOLE classifier ready (embedder +
    * centroids). false = the honest "off instance-wide" affordance. */
   semanticAvailable: boolean;
@@ -230,7 +236,9 @@ export class AutoLayersService {
     // (mirrors the DB checks + the boot implication rules). semantic and
     // calibration are optional — omission preserves (the atomic dependency-
     // down normalization lives in the upsert; add-semantic-routing D7).
-    const structuralEnabled = dto.structural || dto.cascade || (dto.semantic ?? false);
+    // The sticky hold needs structural too, and follows semantic (add-sticky-auto-routing).
+    const structuralEnabled =
+      dto.structural || dto.cascade || (dto.semantic ?? false) || (dto.sticky ?? false);
     const saved = await this.db.routingSettings.upsert(principal, {
       structuralEnabled,
       cascadeEnabled: dto.cascade,
@@ -240,6 +248,7 @@ export class AutoLayersService {
         ? { semanticLearningEnabled: dto.semanticLearning }
         : {}),
       ...(dto.calibration !== undefined ? { calibrationEnabled: dto.calibration } : {}),
+      ...(dto.sticky !== undefined ? { stickyEnabled: dto.sticky } : {}),
     });
     return this.effective(saved);
   }
@@ -333,6 +342,8 @@ export class AutoLayersService {
       ...layers,
       structuralAvailable: cap.structural,
       cascadeAvailable: cap.cascade,
+      stickyAvailable: cap.sticky && cap.structural,
+      stickyFlagEnabled: cap.sticky,
       semanticAvailable: cap.semantic,
       semanticWorkloadAvailable: cap.semanticWorkload,
       // The two halves come from the SAME boot-resolved singletons the

@@ -1,5 +1,14 @@
 import { Type } from 'class-transformer';
-import { IsBoolean, IsInt, IsNotEmpty, IsOptional, IsString, Max, Min } from 'class-validator';
+import {
+  IsBoolean,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+  ValidateIf,
+} from 'class-validator';
 
 /** The tenant's auto-layer preference (#20) — a full replacement of the layer
  * flags. `cascade → structural` and `semantic → structural` are normalized in
@@ -27,6 +36,12 @@ export class AutoLayersDto {
   @IsOptional()
   @IsBoolean()
   calibration?: boolean;
+
+  /** The sticky hold (add-sticky-auto-routing) — OPTIONAL, default OFF; omission preserves.
+   * `null` is refused rather than read as omitted: the column is NOT NULL. */
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsBoolean()
+  sticky?: boolean;
 }
 
 /** History pagination (add-auto-threshold-calibration): default 20, cap 100,

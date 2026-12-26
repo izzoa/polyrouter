@@ -28,6 +28,7 @@ function pref(v: {
   structuralEnabled: boolean;
   cascadeEnabled: boolean;
   semanticEnabled?: boolean;
+  stickyEnabled?: boolean;
 }): RoutingSettingsValue {
   return {
     structuralEnabled: v.structuralEnabled,
@@ -43,6 +44,7 @@ function pref(v: {
     calibratedAnchorLow: null,
     calibrationEpoch: 0,
     membershipGeneration: 0,
+    stickyEnabled: v.stickyEnabled ?? false,
   };
 }
 
@@ -114,6 +116,7 @@ describe('autoLayerCapability', () => {
       cascade: true,
       semantic: false,
       semanticWorkload: false,
+      sticky: true,
     });
   });
   it('reports structural-only when only structural is enabled', () => {
@@ -122,6 +125,7 @@ describe('autoLayerCapability', () => {
       cascade: false,
       semantic: false,
       semanticWorkload: false,
+      sticky: true,
     });
   });
   it('reports neither when no smart layers are enabled', () => {
@@ -130,6 +134,7 @@ describe('autoLayerCapability', () => {
       cascade: false,
       semantic: false,
       semanticWorkload: false,
+      sticky: true,
     });
   });
 });
@@ -211,6 +216,9 @@ describe('AutoLayersService.get — effective = capability × preference', () =>
         semanticClassifierReady: false,
         semanticLearning: false,
         semanticLearningAvailable: false,
+        sticky: false,
+        stickyAvailable: autoLayerCapability(cfg(c.layers)).structural,
+        stickyFlagEnabled: true,
         calibration: UNCAL_VIEW,
       });
     });
@@ -244,6 +252,9 @@ describe('AutoLayersService.set — normalizes cascade → structural', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: UNCAL_VIEW,
     });
   });
@@ -288,6 +299,9 @@ describe('AutoLayersService.set — normalizes cascade → structural', () => {
       semanticClassifierReady: false,
       semanticLearning: false,
       semanticLearningAvailable: false,
+      sticky: false,
+      stickyAvailable: true,
+      stickyFlagEnabled: true,
       calibration: UNCAL_VIEW,
     });
   });
@@ -458,5 +472,58 @@ describe('AutoLayersService reflects a recovered classifier', () => {
       jest.useRealTimers();
       jest.restoreAllMocks();
     }
+  });
+});
+
+describe('the sticky switch (add-sticky-auto-routing)', () => {
+  const service = (
+    layers: string,
+    opts: Parameters<typeof fakePort>[0],
+    env: Record<string, string> = {},
+  ): AutoLayersService =>
+    new AutoLayersService(
+      fakePort(opts),
+      {
+        ...cfg(layers),
+        ...(env['kill'] ? { sticky: { ...cfg(layers).sticky, available: false } } : {}),
+      },
+      RAILS,
+      CAL_CFG,
+      SEMANTIC_OFF,
+      runtimeWith(false),
+    );
+
+  it('writes the preference and forces structural on; omission writes neither', async () => {
+    let stored: RoutingSettingsValue | undefined;
+    const svc = service('structural', { onUpsert: (v) => (stored = v) });
+    await svc.set(principal, { structural: false, cascade: false, sticky: true });
+    expect(stored).toEqual({ structuralEnabled: true, cascadeEnabled: false, stickyEnabled: true });
+    await svc.set(principal, { structural: false, cascade: false });
+    expect(stored).toEqual({ structuralEnabled: false, cascadeEnabled: false });
+  });
+
+  it('is effective only with the switch on, structural on and no kill switch', async () => {
+    const on = pref({ structuralEnabled: true, cascadeEnabled: true, stickyEnabled: true });
+    await expect(service('structural', { get: on }).get(principal)).resolves.toMatchObject({
+      sticky: true,
+      stickyAvailable: true,
+    });
+    await expect(service('structural', { get: null }).get(principal)).resolves.toMatchObject({
+      sticky: false,
+      stickyAvailable: true,
+    });
+    await expect(
+      service('structural', { get: on }, { kill: '1' }).get(principal),
+    ).resolves.toMatchObject({ sticky: false, stickyAvailable: false, stickyFlagEnabled: false });
+    await expect(service('', { get: on }).get(principal)).resolves.toMatchObject({
+      sticky: false,
+      stickyAvailable: false,
+      stickyFlagEnabled: true,
+    });
+    await expect(
+      service('structural', {
+        get: pref({ structuralEnabled: false, cascadeEnabled: false, stickyEnabled: true }),
+      }).get(principal),
+    ).resolves.toMatchObject({ sticky: false, stickyAvailable: true });
   });
 });

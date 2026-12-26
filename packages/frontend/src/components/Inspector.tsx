@@ -691,7 +691,21 @@ export function Inspector() {
                   <div class="kv-box" data-testid="inspector-decision">
                     <div style="display:flex;justify-content:space-between;gap:16px">
                       <span style="color:var(--text3)">decision layer</span>
-                      <span style="color:var(--text)">{view().decisionLayer}</span>
+                      {/* A held row (add-sticky-auto-routing) carries a mark, and its recorded
+                          reason as the title: it names the target and who set it. Every other
+                          row draws exactly as before. */}
+                      <Show
+                        when={view().decisionLayer === 'sticky'}
+                        fallback={<span style="color:var(--text)">{view().decisionLayer}</span>}
+                      >
+                        <span
+                          style="color:var(--text)"
+                          data-testid="inspector-held"
+                          title={view().routingReason}
+                        >
+                          <Icon name="pin" size={11} /> {view().decisionLayer}
+                        </span>
+                      </Show>
                     </div>
                     <div style="display:flex;justify-content:space-between;gap:16px">
                       <span style="color:var(--text3);flex:none">routing reason</span>

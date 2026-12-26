@@ -25,6 +25,7 @@ function cfg(over?: Partial<RoutingConfig['cascade']>): RoutingConfig {
       thresholds: DEFAULT_WORKLOAD_THRESHOLDS,
       revision: workloadRevision(DEFAULT_WORKLOAD_THRESHOLDS),
     },
+    sticky: { available: true, ttlSeconds: 3_600, timeoutMs: 100 },
   };
 }
 

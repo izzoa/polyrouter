@@ -41,6 +41,7 @@ import {
   planDeliverability,
   replayBufferedStream,
   resolveRoute,
+  resolveTarget,
   tierAskResolves,
   runBufferedChain,
   probePatienceOf,
@@ -148,6 +149,8 @@ import { observeAdapter } from '../observability/observe-adapter';
 import { TRACER_NAME } from '../observability/tracing';
 import { loadRoutingSnapshot } from './routing-snapshot';
 import { StructuralRouter } from './structural/structural-router';
+import { SESSION_HEADER } from './sticky/conversation-key';
+import { StickyRoutingStore } from './sticky/sticky-routing.store';
 import { CascadeRouter, type CascadePlan } from './cascade/cascade-router';
 import { SemanticRouter, type SemanticVerdict } from '../semantic/semantic-router';
 import { WorkloadRouter } from './workload/workload-router';
@@ -278,7 +281,17 @@ interface CheapServed {
   readonly servedIndex: number;
 }
 
+/** The pin this request writes once served (add-sticky-auto-routing D4). The key is a keyed
+ * digest: it never leaves this object except into Redis. */
+interface StickyIntent {
+  readonly key: string;
+  /** `SET` for a first turn or a dead pin; `SET NX` for a mid-conversation miss. */
+  readonly overwrite: boolean;
+}
+
 interface Prepared {
+  /** Absent for a held request and whenever the hold did not engage. */
+  stickyIntent?: StickyIntent;
   client: ProtocolAdapter;
   /** Row id pre-allocated at admission (add-inflight-requests): shared by the
    * served request_log row and the in-flight registry entry. */
@@ -430,6 +443,9 @@ export class ProxyService {
     // harness that assembles the proxy without it) ⇒ no presence is published and
     // NOTHING else changes — the feature is strictly additive (invariant 1).
     @Optional() private readonly inflight?: InflightRegistry,
+    // OPTIONAL and LAST (add-sticky-auto-routing): the hold's Redis pins. Absent = exactly
+    // the behaviour without the hold.
+    @Optional() private readonly sticky?: StickyRoutingStore,
   ) {
     this.key = rt.key;
     this.mode = rt.mode;
@@ -618,11 +634,13 @@ export class ProxyService {
     const endedMs = legEndedMs(p.startedAt); // record-route-legs D4: at the walker's return
     if (result.ok) {
       if (p.capture !== undefined) p.capture.buffered = result.response.content;
+      const status = result.failures.length > 0 ? 'fallback' : 'success';
       this.recorder.record(this.servedContext(p, result, endedMs), {
-        status: result.failures.length > 0 ? 'fallback' : 'success',
+        status,
         ...(result.response.usage !== undefined ? { providerUsage: result.response.usage } : {}),
         outputChars: countOutputChars(result.response.content),
       });
+      this.holdOnServed(p, p.meta[result.servedIndex]!, status);
       return result.wire;
     }
     this.recorder.record(this.failedContext(p, result, endedMs), {
@@ -715,23 +733,25 @@ export class ProxyService {
     p.onFirstToken?.(result.committedAt);
     const fellBack = result.failures.length > 0;
     void result.outcome.then((o) => {
+      // Post-commit precedence: a committed stream that later fails is `error` — but a
+      // CLIENT disconnect is `cancelled`, decided from the outcome's causal
+      // `callerAborted` (captured at teardown), not a mutable signal that a late
+      // disconnect during drain could flip on a genuine provider failure (A-3).
+      const status =
+        o.status === 'error'
+          ? o.callerAborted
+            ? 'cancelled'
+            : 'error'
+          : fellBack
+            ? 'fallback'
+            : 'success';
       this.recorder.record(ctx, {
-        // Post-commit precedence: a committed stream that later fails is `error` — but a
-        // CLIENT disconnect is `cancelled`, decided from the outcome's causal
-        // `callerAborted` (captured at teardown), not a mutable signal that a late
-        // disconnect during drain could flip on a genuine provider failure (A-3).
-        status:
-          o.status === 'error'
-            ? o.callerAborted
-              ? 'cancelled'
-              : 'error'
-            : fellBack
-              ? 'fallback'
-              : 'success',
+        status,
         providerUsage: o.usage,
         outputChars: o.outputChars,
         ...(o.error !== undefined ? { error: recordedError(o.error) } : {}),
       });
+      this.holdOnServed(p, p.meta[result.servedIndex]!, status);
       if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal, p.agentId);
     });
     return result.frames;
@@ -928,6 +948,11 @@ export class ProxyService {
             escalated: false,
             qualitySignal: score,
           },
+        );
+        this.holdOnServed(
+          p,
+          c.cheap.meta[cheap.servedIndex]!,
+          cheap.failures.length > 0 ? 'fallback' : 'success',
         );
         return cheap.wire;
       }
@@ -1140,6 +1165,11 @@ export class ProxyService {
         escalationSource: source,
       },
     );
+    this.holdOnServed(
+      p,
+      c.escalation.meta[result.servedIndex]!,
+      result.failures.length > 0 ? 'fallback' : 'success',
+    );
     if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
     return result.wire;
   }
@@ -1197,26 +1227,28 @@ export class ProxyService {
             routeLegsOf([this.cheapLegFacts(p, c, cheap, cheapEndedMs)]),
           );
           const fellBack = cheap.failures.length > 0;
-          void replay.outcome.then((o) =>
+          void replay.outcome.then((o) => {
+            // A client disconnect during replay is `cancelled`, not a provider fault
+            // (the cheap answer was valid); causal `callerAborted` from the outcome (A-3).
+            const status =
+              o.status === 'error'
+                ? o.callerAborted
+                  ? 'cancelled'
+                  : 'error'
+                : fellBack
+                  ? 'fallback'
+                  : 'success';
             this.recorder.record(ctx, {
-              // A client disconnect during replay is `cancelled`, not a provider fault
-              // (the cheap answer was valid); causal `callerAborted` from the outcome (A-3).
-              status:
-                o.status === 'error'
-                  ? o.callerAborted
-                    ? 'cancelled'
-                    : 'error'
-                  : fellBack
-                    ? 'fallback'
-                    : 'success',
+              status,
               ...(cheap.response.usage !== undefined
                 ? { providerUsage: cheap.response.usage }
                 : {}),
               outputChars: countOutputChars(cheap.response.content),
               escalated: false,
               qualitySignal: score,
-            }),
-          );
+            });
+            this.holdOnServed(p, c.cheap.meta[cheap.servedIndex]!, status);
+          });
           return replay.frames;
         }
         // replay materialization failed before any byte → safe to escalate.
@@ -1415,17 +1447,18 @@ export class ProxyService {
     p.onFirstToken?.(result.committedAt);
     const fellBack = result.failures.length > 0;
     void result.outcome.then((o) => {
+      // A CLIENT disconnect is `cancelled`, not a provider fault — from the outcome's
+      // causal `callerAborted`, robust to a late disconnect during drain (A-3).
+      const status =
+        o.status === 'error'
+          ? o.callerAborted
+            ? 'cancelled'
+            : 'error'
+          : fellBack
+            ? 'fallback'
+            : 'success';
       const requestId = this.recorder.record(ctx, {
-        // A CLIENT disconnect is `cancelled`, not a provider fault — from the outcome's
-        // causal `callerAborted`, robust to a late disconnect during drain (A-3).
-        status:
-          o.status === 'error'
-            ? o.callerAborted
-              ? 'cancelled'
-              : 'error'
-            : fellBack
-              ? 'fallback'
-              : 'success',
+        status,
         providerUsage: o.usage,
         outputChars: o.outputChars,
         escalated: true,
@@ -1433,6 +1466,7 @@ export class ProxyService {
         escalationSource: source,
         ...(o.error !== undefined ? { error: recordedError(o.error) } : {}),
       });
+      this.holdOnServed(p, c.escalation.meta[result.servedIndex]!, status);
       if (o.status === 'error' && !o.callerAborted) this.notifyFailed(p.principal, p.agentId);
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
     });
@@ -1510,6 +1544,7 @@ export class ProxyService {
     cascade: boolean;
     semantic: boolean;
     semanticWorkload: boolean;
+    sticky: boolean;
     settings: RoutingSettingsValue | null;
   }> {
     // Capability = the boot flags masked by the WHOLE classifier readiness for
@@ -1522,7 +1557,7 @@ export class ProxyService {
     );
     // Cascade/semantic imply structural, so structural off instance-wide leaves
     // nothing for a preference to gate — skip the read entirely.
-    if (!cap.structural) return { ...cap, settings: null };
+    if (!cap.structural) return { ...cap, sticky: false, settings: null };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const pref = await Promise.race([
@@ -1540,7 +1575,8 @@ export class ProxyService {
       // read (add-auto-threshold-calibration — zero additional hot-path I/O).
       return { ...computeEffectiveLayers(cap, pref), settings: pref };
     } catch {
-      return { ...cap, settings: null };
+      // The layers degrade to the capability; the opt-in hold degrades to OFF.
+      return { ...cap, sticky: false, settings: null };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -1757,6 +1793,7 @@ export class ProxyService {
     // Auto routing (#13/#14) refines an `auto` request that fell through to the
     // default tier; explicit models and header tiers already won in Layer 0.
     let cascadePlan: CascadePlan | null = null;
+    let stickyIntent: StickyIntent | undefined;
     let structuralVerdict: StructuralVerdict | undefined;
     let structuralEpoch: number | undefined;
     // WHICH scope's pair decided the band (add-per-agent-calibration). Paired
@@ -1775,7 +1812,16 @@ export class ProxyService {
       // capability masked by the tenant's preference. A disabled layer is
       // skipped; the Layer-0 default then stands (invariant 1).
       const layers = await this.effectiveAutoLayers(principal);
-      if (layers.structural) {
+      // Sticky hold (add-sticky-auto-routing D1): ahead of classification, so a held turn
+      // runs no classifier, baseline observation, embed, workload stage or cascade plan.
+      const hold =
+        layers.sticky && this.sticky !== undefined
+          ? await this.holdFor(this.sticky, principal, agentId, ir, headers, snapshot)
+          : {};
+      stickyIntent = hold.intent;
+      if (hold.decision !== undefined) {
+        decision = hold.decision; // decision_layer 'sticky'
+      } else if (layers.structural) {
         // Calibrated thresholds through the THREE-LEVEL chain (instance ->
         // tenant -> agent; add-per-agent-calibration). The tenant pair comes
         // from the SAME settings read as the layer gates; the agent pair rides
@@ -2118,10 +2164,92 @@ export class ProxyService {
       requestChars,
       principal,
       agentId,
+      ...(stickyIntent !== undefined ? { stickyIntent } : {}),
       ...(cascade !== undefined ? { cascade } : {}),
       ...(capacity !== undefined ? { capacity } : {}),
       ...(capture !== undefined ? { capture } : {}),
     };
+  }
+
+  /**
+   * The sticky hold for one `auto` request (add-sticky-auto-routing). A `decision` means the
+   * conversation's pin routes it; an `intent` means it routes as usual and pins what serves it.
+   * Never throws (invariant 1): every doubt is ordinary auto routing.
+   */
+  private async holdFor(
+    store: StickyRoutingStore,
+    principal: Principal,
+    agentId: string | null,
+    ir: NormalizedRequest,
+    headers: NodeJS.Dict<string | string[]>,
+    snapshot: RoutingSnapshot,
+  ): Promise<{ decision?: RouteDecision; intent?: StickyIntent }> {
+    try {
+      // A pin could name a text-only tier, so an image anywhere bypasses the hold (D5).
+      if (capabilityDemandOf(ir).includes('vision')) {
+        this.metrics.recordStickyRouting('vision_bypass');
+        return {};
+      }
+      const key = store.keyFor({
+        owner: principal.kind === 'user' ? principal.userId : principal.orgId,
+        agent: agentId,
+        header: normalizeHeaders(headers)[SESSION_HEADER],
+        messages: ir.messages,
+      });
+      if (key === null) {
+        this.metrics.recordStickyRouting('no_key');
+        return {};
+      }
+      if (!ir.messages.some((m) => m.role === 'assistant')) {
+        this.metrics.recordStickyRouting('first_turn');
+        return { intent: { key, overwrite: true } };
+      }
+      const read = await store.get(key);
+      if (read.kind === 'fault') {
+        this.metrics.recordStickyRouting('fault');
+        return {};
+      }
+      if (read.kind === 'miss') {
+        this.metrics.recordStickyRouting('miss');
+        return { intent: { key, overwrite: false } };
+      }
+      if (read.kind === 'hit') {
+        const { target, layer } = read.pin;
+        const held = resolveTarget(
+          snapshot,
+          target,
+          'sticky',
+          `sticky: held ${target} (set by ${layer})`,
+        );
+        if (!isRouteError(held)) {
+          this.metrics.recordStickyRouting('hit');
+          return { decision: held };
+        }
+      }
+      // A dead pin is REPLACED by what serves this request: an NX write would keep it.
+      this.metrics.recordStickyRouting('unresolvable');
+      return { intent: { key, overwrite: true } };
+    } catch {
+      this.metrics.recordStickyRouting('fault');
+      return {};
+    }
+  }
+
+  /** Pin the target that served (add-sticky-auto-routing D4): called from EVERY success record
+   * site. Fire-and-forget; a row that did not end `success`/`fallback` pins nothing. */
+  private holdOnServed(p: Prepared, served: AttemptMeta, status: RecordOutcome['status']): void {
+    const intent = p.stickyIntent;
+    if (this.sticky === undefined || intent === undefined) return;
+    if (status !== 'success' && status !== 'fallback') return;
+    const target = served.tierKey !== null ? `tier:${served.tierKey}` : `model:${served.modelId}`;
+    const layer = p.cascade !== undefined ? 'cascade' : p.decision.decisionLayer;
+    void this.sticky
+      .put(intent.key, { target, layer }, { overwrite: intent.overwrite })
+      .catch(() => 'fault' as const)
+      .then((written) => {
+        if (written === 'written') this.metrics.recordStickyRouting('pinned');
+        else if (written === 'fault') this.metrics.recordStickyRouting('pin_fault');
+      });
   }
 
   /** Resolve a decision's chain into lazy attempts + recording meta (owner-scoped

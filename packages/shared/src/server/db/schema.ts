@@ -1271,6 +1271,10 @@ export const routingSettings = pgTable(
      * tenant move computed from a now-promoted agent's rows and demote that
      * agent one sweep after it earned its pair. */
     membershipGeneration: integer('membership_generation').default(0).notNull(),
+    /** The sticky hold's tenant switch (add-sticky-auto-routing; default OFF, opt-in). No CHECK
+     * ties it to `structural_enabled`: the upsert normalizes that, so a build rolled back to
+     * before this column can still turn structural off. */
+    stickyEnabled: boolean('sticky_enabled').default(false).notNull(),
     createdAt: createdAt(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },

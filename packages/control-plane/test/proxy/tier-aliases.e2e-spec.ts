@@ -121,6 +121,27 @@ describe('tier aliases e2e', () => {
       expect(upstreamModel()).toBe('oai-gpt-4o');
     });
 
+    it('resolves an alias on /v1/responses as it does on the other routes', async () => {
+      for (const [alias, upstream, tierAssigned] of [
+        ['shopping', 'gpt-plain', 'heavy'],
+        ['coding', 'oai-gpt-4o', null],
+      ] as const) {
+        await clearRows();
+        const res = await request(server)
+          .post('/v1/responses')
+          .set('Authorization', `Bearer ${A.key}`)
+          .send({ model: alias, input: 'hi' });
+        expect(res.status).toBe(200);
+        expect(upstreamModel()).toBe(upstream);
+        const [row] = await rows(1);
+        expect(row).toMatchObject({
+          decisionLayer: 'explicit',
+          tierAssigned,
+          routingReason: `explicit alias ${alias}`,
+        });
+      }
+    });
+
     it('wins over a tier path pin, which still serves what it names', async () => {
       for (const pin of ['heavy', 'no-such-tier']) {
         const res = await request(server)

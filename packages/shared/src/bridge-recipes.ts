@@ -270,10 +270,10 @@ export const BRIDGE_CLIENT_CONTRACT: BridgeClientContract = {
   ],
 };
 
-/** Codex speaks `/v1/responses`, which polyrouter does not serve, so it cannot reach a tier at
- * all, bridged or not. Said in the panel for every agent. */
+/** Codex speaks `/v1/responses`, which polyrouter serves but never through the bridge: a tier
+ * reserved for batch is refused there. Said in the panel for every agent. */
 export const BRIDGE_CODEX_NOTE =
-  'Codex cannot use the bridge. It needs a /v1/responses endpoint, which polyrouter does not serve yet.';
+  'Codex cannot use the bridge. polyrouter serves /v1/responses, but not through the bridge: a tier reserved for batch answers 400 batch_reserved_tier there.';
 
 /** What the bridge records about a provider whose batch API takes text only (add-batch-bridge,
  * design D20 and the P5 probe): the Routing page's confirm dialog states it before a tier is

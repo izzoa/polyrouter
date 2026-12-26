@@ -1,5 +1,429 @@
 # @polyrouter/control-plane
 
+## 0.32.0
+
+### Minor Changes
+
+- 272fd13: An agent can be pinned to a default tier, on the Agents page or with
+  `PUT /api/agents/:id/default-tier`.
+
+  - Requests for `auto` or no model go to that tier with no automatic routing, recorded with the
+    decision layer `agent`. Anything the client names still wins, and a pin never starts a batch
+    request.
+  - The agent's `/v1/models` `auto` limits are the pinned tier's.
+  - One additive migration; existing agents are unchanged.
+
+- 1bb2365: Two per-agent alerts for unattended jobs: `agent_silent` when an agent with a silence threshold
+  sends no authenticated request for that long, and `agent_failures_spike` when one agent's request
+  errors reach a threshold.
+
+  - Set the silence threshold on the Agents page or `PUT /api/agents/:id/silence-alert`.
+  - Both are off by default, and channels must subscribe to the new event types. One additive
+    migration.
+  - New optional settings: `NOTIFY_AGENT_FAILURE_THRESHOLD` (unset),
+    `NOTIFY_AGENT_FAILURE_WINDOW_MS` (3600000) and `NOTIFY_AGENT_SILENT_SWEEP_MS` (300000; `0`
+    disables).
+
+- ce27d00: An agent can be capped on requests per minute and on concurrent requests, from the Agents page or
+  `PUT /api/agents/:id/limits`. A request over a cap is refused with a `429` carrying `Retry-After`,
+  before any provider is called, on chat, messages and Responses including the `/tier/<key>` base URL.
+
+  - Both caps are off by default; one additive migration.
+  - The caps fail open: if Redis is unavailable, requests are let through.
+  - New optional settings: `AGENT_LIMITS_REDIS_TIMEOUT_MS` (50) and `AGENT_LIMITS_LEASE_MS` (60000).
+
+- e65084b: OpenAI batch input files now expire and are deleted once their job is over, provider rate-limit refusals at the batch seam are counted, and an admission gate refuses new batch work a provider would refuse
+
+  **What OpenAI keeps.** OpenAI is the one batch provider that stores a job's prompt as a file. polyrouter now bounds what it keeps, for `/v1/batches` jobs and bridged jobs alike. An uploaded input file expires 48 hours after it is created (`BATCH_OPENAI_INPUT_EXPIRES_S`, default `172800`). It is deleted when OpenAI rejects the create that used it, and within seconds of the poller recording its job as over (completed, failed, expired or cancelled), after the job is settled and any waiting bridged request has been woken (`BATCH_OPENAI_DELETE_INPUT_FILE`, on by default and turned off only by the word `false`). A create that ended with no answer (a timeout, a network fault or an abort) deletes nothing, because the batch may exist and use the file, and the expiry bounds it. A bridged job's OpenAI result file expires 48 hours after it is written (`BRIDGE_OPENAI_OUTPUT_EXPIRES_S`, default `172800`) instead of OpenAI's 30-day default, and boot fails, naming the variable, if the value is below the longer of the claim windows and the turn total plus an hour (90900 seconds at the defaults), so no answer a claim can still give is lost. A `/v1/batches` result keeps the 30-day default. `0` sends no expiry for either file and restores OpenAI's default. polyrouter never deletes an output or error file, and it does not delete what Anthropic or OpenRouter keep of a job.
+
+  **A failed delete changes nothing.** Each delete is bounded by `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS` (default `5000`, 500 to 30000). One that fails or outruns it leaves the job, its cost and its reservation untouched, sends no notification, logs only the job id and the error class, and leaves the file to its expiry. The one delete after a rejected create runs before that create's error is returned, which adds at most that bound and changes nothing else about it.
+
+  **What the retention settings leave unchanged.** No response body, header, status or error changes, no recorded row or price changes, polyrouter stores nothing new, and there is no migration. These settings change what OpenAI keeps, not what polyrouter stores.
+
+  **Metrics.** `polyrouter_batch_provider_refusals_total{provider,op}` counts each batch call (`submit`, `status`, `results`, `cancel` or `list`) a provider refuses with a rate-limit answer. It counts any cause, a monthly spend cap or a billing quota included, so it cannot tell a capacity limit from a spend cap; for a bridged request, the stated reason on its `request_log` row does. `polyrouter_batch_upstream_cleanup_total{provider,outcome}` counts each terminal job's cleanup as `deleted`, `already_gone`, `failed` or `skipped`. Neither carries an id, and neither feeds a synchronous request series. See "Batch upstream retention" in `docs/self-hosting.md` and "Observability" and "Privacy" in `docs/batch-bridge.md`.
+
+  **Not yet verified.** The form fields that carry the two expiries and the response of the file delete follow OpenAI's published reference and are tested against a local stub, but they have not been run against a live OpenAI account. A delete of a file OpenAI no longer has is read as already gone when OpenAI answers `404` or `410`.
+
+  **Admission.** A new gate counts the batch work polyrouter starts at each provider, in Redis, and refuses new work itself, before any job exists, when it would take a provider past a limit. One gate serves a new bridged request, a bridged fallback hop and `POST /v1/batches`, at the same point: after the work is priced and before its job row, claim, budget reservation and upstream create. A refusal is `429 batch_provider_limit` (`rate_limit_error`) with a fixed message that names no provider, model, tier or figure, a `Retry-After` of 1 to 60 seconds and `x-should-retry: true`, in the caller's own protocol. It is free: no job, claim, reservation, `request_log` row or provider call exists afterwards, and it never counts toward `BRIDGE_MAX_RESUBMITS`. It carries no `x-polyrouter-batch-id`, except on a refused fallback hop, where the turn stays due for its hop and the retry tries it again; a limit never makes the bridge skip to another entry or end the turn, so the model that serves and its price never change because of a cap. A retry that attaches to an open job, a redelivered result, a status poll, a result read, a cancel, a list and a synchronous request are never gated. The only change a `/v1/batches` caller can see is this one new `429`.
+
+  **What it limits, and the settings.** OpenAI creates per hour and, off by default, queued input tokens per model; Anthropic requests per minute across its batch endpoints and requests queued; and, off by default, OpenRouter requests per minute, concurrent batches and requests queued. A limit applies per provider row, not per credential. Eleven optional settings are new, each validated at boot with an error that names the variable and never its value: `BATCH_ADMISSION_ENABLED` (`true`; only the word `false` turns the gate off), `BATCH_ADMISSION_RETRY_AFTER_S` (`10`), `BATCH_ADMISSION_REDIS_TIMEOUT_MS` (`1000`), `BATCH_ADMISSION_HEAL_INTERVAL_MS` (`60000`) and seven caps: `BATCH_ADMISSION_OPENAI_CREATES_PER_HOUR` (`1800`), `BATCH_ADMISSION_OPENAI_QUEUED_INPUT_TOKENS` (`0`), `BATCH_ADMISSION_ANTHROPIC_REQUESTS_PER_MINUTE` (`900`), `BATCH_ADMISSION_ANTHROPIC_QUEUED_REQUESTS` (`180000`) and `BATCH_ADMISSION_OPENROUTER_REQUESTS_PER_MINUTE`, `BATCH_ADMISSION_OPENROUTER_CONCURRENT_BATCHES` and `BATCH_ADMISSION_OPENROUTER_QUEUED_REQUESTS` (each `0`). A cap of `0` turns its limit off. A default cap exists only where the provider's documentation states a figure that holds for every account, at 90 percent of it (OpenAI's 2000 creates an hour, and Anthropic's Start tier, 1000 requests a minute and 200000 queued); every limit a provider does not publish defaults to `0`, and the documentation says where to read its value, the provider's console or the `error.message` of its own `429`. Anthropic's request default is the Start tier, so an organization on Build or Scale raises it.
+
+  **It fails open.** The gate is an optimization in front of the provider's own limit, never a replacement for it. If Redis cannot answer, the request is admitted exactly as it was without the gate, counted as `unavailable`, with one warning in 30 seconds that names the error class only, and no setting makes it fail closed. For Anthropic, every status, results, list and cancel call is also counted against its request limit, but never gated, delayed or refused, and the count is never awaited. A heal reconciles the queue and concurrency counts with the unfinished job rows on the bridged poll lane every `BATCH_ADMISSION_HEAL_INTERVAL_MS`, so a missed release lasts at most one interval plus a 60-second grace. The counters are Redis keys under `batch:adm:` that hold ids and integers and each have a lifetime, and never the request digest.
+
+  **Admission metrics.** `polyrouter_batch_admission_total{provider,outcome}` (`admitted`, `refused` or `unavailable`), `polyrouter_batch_admission_refusals_total{provider,dimension}` (the first limit that could not admit: `creates`, `requests`, `concurrent_jobs`, `queued_requests` or `queued_tokens`) and `polyrouter_batch_admission_used{provider,dimension}`, a gauge the heal sets to what the counters held, summed over owners, so an alert can fire before refusals begin. A bridged refusal counts as `capacity` in `polyrouter_bridge_requests_total` and never as `refused`. No admission series carries an id, key or digest. See "Provider admission limits" in `docs/self-hosting.md` and "Errors and headers", "Observability" and "Privacy" in `docs/batch-bridge.md`.
+
+  **Admission is not yet verified against a live provider.** That Anthropic counts a status poll toward its request limit is inferred from its documentation, which says the limit covers all batch endpoints, and has not been run against a live account; if polls do not count, the gate over-counts and refuses a little early. Anthropic's Evaluation-tier limits, OpenAI's queued-token figures and every OpenRouter limit are unpublished, so those caps are off until you set them.
+
+  **Upgrade notes.**
+
+  - No migration runs, and no stored or recorded value changes.
+  - Four optional settings are new, each validated at boot with an error that names the variable and never its value: `BATCH_OPENAI_DELETE_INPUT_FILE` (`true`), `BATCH_OPENAI_INPUT_EXPIRES_S` (`172800`), `BRIDGE_OPENAI_OUTPUT_EXPIRES_S` (`172800`) and `BATCH_UPSTREAM_CLEANUP_TIMEOUT_MS` (`5000`). The repo's `docker-compose.yml` does not forward them; add the key to its app service's `environment:` to pass one through (a bare `BATCH_OPENAI_INPUT_EXPIRES_S:` line).
+  - From the first boot every new OpenAI upload carries the 48-hour expiry, a bridged create carries the output expiry, and a job that finishes after the upgrade has its input file deleted. A job that was already over is not revisited, so its files keep OpenAI's default. Set `BATCH_OPENAI_DELETE_INPUT_FILE=false` and the two expiries to `0` to keep OpenAI's own behaviour.
+  - Rolling back: nothing to run. An older image sends no expiry and deletes nothing, and the files of jobs it handles keep OpenAI's 30-day default.
+  - The admission gate runs no migration and changes no stored or recorded value. Eleven optional settings are new (above); the repo's `docker-compose.yml` does not forward them either, so add the key to its app service's `environment:` to pass one through (a bare `BATCH_ADMISSION_ENABLED:` line). Until you do, a value in `.env` is ignored on a checkout or installer install.
+  - **The gate is on from the first boot, with the defaults, so a deployment near them may see new refusals.** One that sends OpenAI more than 1800 batch creates an hour, or keeps more than 900 requests a minute or 180000 queued requests at Anthropic, may now get `429 batch_provider_limit` with a `Retry-After` where it used to reach the provider and be refused there. That includes an Anthropic account on Build or Scale, whose real limits are higher, until you raise the two Anthropic caps (90 percent of its tier's figures: 1800 and 270000 on Build, 3600 and 450000 on Scale). A job already running is added to the counts by the first heal, and until then the gate under-counts. Set `BATCH_ADMISSION_ENABLED=false` to remove the gate and keep the behaviour of the previous release.
+  - Rolling back past the gate: nothing to run. An older image has no gate and ignores the keys, which expire by themselves, a rate window's within its length plus a minute and a queue's within 72 hours.
+
+- 60e18a9: An interactive agent can be served by a provider's batch API: the opt-in batch bridge
+
+  Opt a batch-only tier in, and a request that names it is served as one real provider batch job, billed at the batch rate. The agent waits for the result and gets a normal answer in its own protocol, streamed or not, and every retry, re-send, reconnect and deploy reaches the same paid job instead of buying another. A turn takes minutes to hours, so the bridge is for unattended agents. Nothing changes for a deployment, tier or agent that does not opt in.
+
+  **Opt-in per tier.** A tier gains `interactiveMode`: `refuse` (the default for every tier, today's `400 batch_reserved_tier`) or `bridge`. `PATCH /api/routing/tiers/:id` accepts `bridge` only for a tier other than `default` whose stored chain is not empty, is wholly reserved for batch, and whose first reserved entry's provider has a batch API; each unmet condition is a 422 that names it. Turning it off is always accepted. A tier cannot be created already bridged. A tier stored as `bridge` that later gains an unreserved entry is inert for new work, shows as inactive on the Routing page, and still re-attaches an open job.
+
+  **The model-field trigger.** Only a `/v1/chat/completions` or `/v1/messages` request sent with an agent key whose `model` field is the tier's key (or a tier alias for it, added in this same release) is bridged. The `x-polyrouter-tier` header, a header or default rule, the `default` tier, `auto`, and a band, workload or cascade target never bridge and behave exactly as before, and a tier key that is also the id of one of the owner's models resolves as the model.
+
+  **The bridge-ready gate.** Agents gain `bridgeReady` (default false), set from the Agents page or `PATCH /api/agents/:id` with `{ "bridgeReady": true }`. A new bridged request from an agent that is not ready is refused at once with `400 bridge_client_unconfigured`, before any job, reservation or upstream call. A job an agent already started is never withheld when its switch is turned off: re-attach and delivery are not gated.
+
+  **One paid job per request.** The job row is the claim. A request is identified by a keyed HMAC-SHA256 digest of the client's wire body, scoped by owner, agent, tier and protocol, under a partial unique index, so a retry, a streaming and a non-streaming re-send, a reconnect and a deploy cut all attach to one job. A finished result is re-read from the provider at each delivery and rendered exactly like a synchronous answer, and one delivered within `BRIDGE_REDELIVERY_GRACE_MS` is redelivered. A deterministic failure is redelivered with `x-should-retry: false` rather than resubmitted, a transient one closes its claim so the next retry is new, capped work, and `x-polyrouter-bridge-fresh` asks for a deliberate repeat. Resubmission, open jobs per agent, held connections and concurrent identical calls are capped.
+
+  **Hold contracts per client.** A request that is not streaming, and a stream from Claude Code or one that declares a hold below 60 seconds, is held with nothing sent for at most `BRIDGE_NONSTREAM_HOLD_MS` (50 seconds by default) and then answered `429 batch_pending` with `Retry-After` and `x-should-retry: true`. Any other stream sends `200` and SSE headers at the early commit and then comment keepalives until the result, a client disconnect or a deploy. `x-polyrouter-bridge-hold` declares how long a client holds an attempt.
+
+  **New errors and headers.** Five error kinds, each distinguishable in both the OpenAI and Anthropic envelopes by status and fixed message: `batch_pending` (429), `bridge_capacity` (429), `batch_failed` (502), `batch_expired` (504) and `bridge_client_unconfigured` (400). Kinds `/v1/batches` already has (`batch_not_supported`, `batch_item_invalid`, `batch_unbounded`, `batch_results_expired`) join the `/v1` mapping in the bridge's own words. `x-polyrouter-batch-id` names the caller's own job on every answer given while the attempt is bound to one; `x-polyrouter-bridge-hold` and `x-polyrouter-bridge-fresh` are request headers.
+
+  **Dashboard.** The Routing tier card gains the bridge control, with a confirm dialog that states the terms before anything is saved: the wait, the retry behaviour, the bridge-ready requirement, which entry serves, OpenRouter's text-only limit, each entry's batch-rate status, the break-even cache-read share, the per-turn reservation and the body-capture exclusion. The Agents page gains the bridge-ready switch beside the client recipes. A bridged job on the Batches page carries a Bridged marker and a plain-language cancel confirmation. Turning a tier's bridge off, and deleting the tier, report how many bridged jobs are still open (`openBridgedJobs`), because deleting a tier ends re-attach for its open jobs. The `/api/batches` job read gains `origin`, `claimOpen` and `upstreamIdWithheld`.
+
+  **Metrics.** `polyrouter_bridge_requests_total{outcome}`, `polyrouter_bridge_open_jobs`, `polyrouter_bridge_turnaround_seconds{provider}` and `polyrouter_bridge_undelivered_total{provider}`, plus a `bridge.hold` span. None carries an id, key, tier or digest.
+
+  **Recipes.** `docs/batch-bridge.md` documents the client settings for Claude Code, the OpenAI and Anthropic SDKs, LangChain and the Vercel AI SDK, and the Agents page shows the same recipes from one shared source. They are marked pending probe verification: the live probes that confirm them have not run yet. Codex cannot use the bridge. polyrouter serves `/v1/responses`, but not through the bridge: a tier reserved for batch answers `400 batch_reserved_tier` there.
+
+  **Recording and spend.** Each bridged request is recorded once, as one `request_log` row at the batch price snapshot, however many attempts reached it; an attempt a client abandons records nothing, and a bridged request is never body-captured. A bridged turn is pre-authorized through its job's reservation under a `block` budget, and a re-attach neither checks the budget nor reserves again.
+
+  **Upgrade notes.**
+
+  - One migration runs on boot (`0051_living_sir_ram`): new nullable or defaulted columns, indexes and CHECK constraints, no backfill. It adds `tier.interactive_mode` and `tier.bridge_drain_until`, `agent.bridge_ready`, and `batch_job.origin`, `bridge_key`, `bridge_slot`, `requested_max_tokens`, `bridge_delivered_at`, `bridge_closed_at` and `bridge_echo_unverified`, under four CHECK constraints and six indexes. Every existing tier is `refuse`, every existing agent is not bridge-ready and every existing job is a `/v1/batches` job, so nothing is bridged until an owner opts a tier in and marks an agent ready.
+  - Twelve optional settings size and bound the bridge, each validated at boot with an error that names the variable and never its value: `BRIDGE_NONSTREAM_HOLD_MS`, `BRIDGE_RETRY_AFTER_S`, `BRIDGE_WAKE_POLL_MS`, `BRIDGE_REDELIVERY_GRACE_MS`, `BRIDGE_CLAIM_TTL_MS`, `BRIDGE_SUBMISSION_UNKNOWN_MS`, `BRIDGE_RESUBMIT_WINDOW_MS`, `BRIDGE_MAX_RESUBMITS`, `BRIDGE_MAX_OPEN_PER_AGENT`, `BRIDGE_MAX_HELD`, `BRIDGE_IDENTICAL_SLOTS` and `BATCH_BRIDGE_POLL_INTERVAL_MS`. Defaults, bounds and purpose are in `docs/self-hosting.md`.
+  - **Invariant 8 is amended.** The keyed HMAC digest on a bridged `batch_job` row (`bridge_key`) is the first durable prompt-derived value polyrouter stores. It is set to NULL `BRIDGE_RESUBMIT_WINDOW_MS` after its claim closes, so it lives about 75 minutes after delivery and at most about two days from submission, and it never appears in a log line, metric label, error, API response or Postgres error detail. It remains in WAL, replicas and backups under your retention, and Postgres `log_statement`, `log_min_duration_statement` and `auto_explain` record bind parameters, the digest included, when you turn them on (all three are off by default). The same change reads invariant 12 so: a bridged request still waiting for its result carries no model output, so a deploy releases it at once with a retryable answer instead of draining it, and its job is never cancelled.
+  - `polyrouter_batch_active` now counts only `/v1/batches` jobs; bridged jobs are in `polyrouter_bridge_open_jobs`.
+  - A deploy releases a bridged request still waiting for its result with `503`, `Retry-After: PROXY_DRAIN_RETRY_AFTER_S` and `x-should-retry: true`, or with one error frame inside a stream that had already started. The job keeps running and the client's retry attaches to it.
+  - Rollback: an older image ignores the new columns, and opted-in tiers get the older `batch_reserved_tier` refusal. Before downgrading, fail non-terminal rows whose `bridge_echo_unverified` is true, because an older image would settle, and honour an owner's cancel on, a job whose provider batch was never confirmed to be ours; the SQL is in `docs/self-hosting.md`. Digests stay until a newer image's sweep runs again, or until you run `UPDATE batch_job SET bridge_key = NULL`.
+
+- 3157269: Cached batch items, 1-hour cache writes and OpenAI cache writes are priced from the catalog, and failed batch items are no longer billed
+
+  Every batch item that read or wrote the prompt cache recorded `cost = null`, a 1-hour cache write was priced as a 5-minute one, an OpenAI cache write was priced as plain input, and every failed batch item was recorded billed at its per-item input estimate. All four are fixed, and the catalog carries the rates that make it possible.
+
+  **Catalog.** The price catalog gains four nullable rates, all read from LiteLLM's catalog (the bundled snapshot and the live refresh): the synchronous 1-hour cache write and the batch cache-read, cache-write and 1-hour cache-write rates. A batch cache rate is kept only beside a batch pair. The catalog curates and computes nothing from a multiplier. The one rate no source publishes today, Anthropic's batch 1-hour write rate, is priced by Anthropic's documented rule (see the bridge cache policy entry). The four rates take part in change detection, so a refresh that adds one appends a version. The bundled snapshot is re-vendored and its version bumped: it adds `claude-sonnet-5-5` (priced for batch at $1/$5 with a $0.05 batch cache read and a $1.25 batch cache write), `gpt-6.2-sol` and `gemini/gemini-4-neon`, and refreshes `claude-sonnet-4-5`. `/api/pricing` reads carry four more rate fields, null when unknown, and `POST /api/pricing/:modelKey/override` bodies accept them as optional fields: `cacheWrite1hPricePer1m`, `batchCacheReadPricePer1m`, `batchCacheWritePricePer1m` and `batchCacheWrite1hPricePer1m`.
+
+  **Snapshots and the ceiling.** A batch-mode price snapshot takes its pair and its batch cache rates from one source (the exact row, else the native-family row, else the aggregator twin's listed rates), and a synchronous rate never stands in for a batch one. Snapshots carry the 1-hour write rate, and a batch job snapshots it at submission and settles from that snapshot. A batch's spend ceiling prices the pre-authorized input at the larger of the batch input rate and the batch cache-write rate. OpenRouter's per-token `input_cache_read` and `input_cache_write` are parsed by `listModels` and stored by Sync models beside the listed price, cleared when the provider stops listing them; they feed the listed-price fallback only and never reach the catalog.
+
+  **Cost.** A 1-hour cache write is priced at the 1-hour rate, and one with no known rate makes the cost null, never understated. `request_log` and `request_attempt` gain `cache_write_1h_tokens` and `cache_write_1h_price_snapshot`, so the unknown is attributable from the stored row. A cache write reported by an OpenAI-protocol upstream is priced at the snapshot's own write rate when it has one (GPT-5.6 and later), and at the snapshot's input rate when it has none (OpenAI's published "no additional cache-write charge"), so it never turns a cost null for want of a write rate. An Anthropic-protocol write with no write rate stays null.
+
+  **Usage and request translation.** Anthropic's `cache_creation.ephemeral_1h_input_tokens` is carried as a 1-hour subset of the cache-write count, and OpenAI's `prompt_tokens_details.cache_write_tokens` as the cache-write count, subtracted from fresh input (floored at zero). Both are emitted back on their own protocol: OpenAI-protocol clients served by an Anthropic upstream now also see `prompt_tokens_details.cache_write_tokens`, and Anthropic clients see `usage.cache_creation` when the upstream reported it. Both are additive and appear only when the upstream reported them. A request-level `cache_control` (Anthropic automatic caching) now reaches an Anthropic upstream and a batch item instead of being dropped, and is dropped, as documented, when the request crosses to the OpenAI protocol.
+
+  **Failed batch items.** A failed item whose result positively reports the failure and which reported no usage (an Anthropic `errored` result, a non-2xx item response, an error-file line or an error entry) is recorded not billed: `billed = false`, `cost = 0`, its estimate and its snapshot kept, and it meters zero against budgets. An item the provider answered 2xx whose body could not be read, and a result line in no recognised shape, stay billed at the per-item estimate.
+
+  **Upgrade.** One additive migration runs on boot, with no backfill; recorded costs are never recomputed, and a batch submitted before the upgrade keeps its own snapshot. Run Refresh now after upgrading to pick the new rates up at once instead of at the next daily pull. A manual price override replaces the whole price set and stops refreshes for its model, so an operator who overrode a model's batch pair before this release (for example Claude Sonnet 5.5's) gets none of the new batch cache rates for it and should re-submit the override with the full set, batch cache rates included. `docs/self-hosting.md` lists the values.
+
+- 5565aeb: The circuit breaker's trip threshold, fixed at 5 consecutive failures until now, is configurable.
+
+  - Set `PROXY_BREAKER_THRESHOLD` (1 to 100), or, as a self-host admin, save a value under
+    Settings. The saved setting wins over the variable, and Reset returns to the variable or 5.
+  - A saved change applies on every instance within 30 seconds, without a restart.
+
+  Upgrade note: one additive migration. With nothing set, behaviour is unchanged.
+
+- 382d57b: A bridged tier can ask for a one-hour Anthropic prompt cache, and bridged cache use is metered
+
+  **The setting.** A tier gains `bridgeCacheTtl`, `keep` (the default) or `1h`, set on its Routing card (**Cache lifetime**, with a confirmation for 1 hour) or with `PATCH /api/routing/tiers/:id`. On `1h`, a bridged request sent to an Anthropic entry has `ttl: "1h"` set on the cache markers the client already sent, and only when every marker is plain. A request with a `ttl: "5m"` marker, with a marker polyrouter cannot read, or with no marker is sent unchanged, and no marker is ever added. The synchronous path and `/v1/batches` items are never rewritten. Not every five-minute choice can be seen: Claude Code 2.1.333 sends no `ttl` under `FORCE_PROMPT_CACHING_5M` or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` (observed against a local stub), so a tier that must stay at five minutes stays on `keep`.
+
+  **The 1-hour write rate.** `1h` is accepted only when every reserved entry that takes a lifetime resolves a batch 1-hour write rate. No source publishes Anthropic's, so polyrouter prices it by Anthropic's documented rule, 2 x the model's batch input rate, for the Anthropic family only. It is a documented rule, not a published price, and has not yet been compared with a billed amount. It is labelled `documented_rule`, stored with the rule's page URL on the job and on every ledger row, never recomputed, and always beaten by a sourced figure or an operator override. It is the one rate polyrouter computes rather than reads. If no rate resolves when an item is submitted, the item keeps the client's own lifetimes.
+
+  **Refused at once.** A bridged request whose cache layout the provider would reject (more than 4 breakpoints, a longer lifetime after a shorter one, or a request-level lifetime that differs from the last block's) and that no reserved entry can serve now gets `400 batch_item_invalid`, with its own fixed message, instead of failing hours later. This applies whatever the tier's setting.
+
+  **A larger reservation.** An item sent to Anthropic with a 1-hour marker, a `/v1/batches` item included, now reserves its input at the 1-hour write rate: twice the batch input rate unless the model's price states another figure.
+
+  **Whether it pays off.** Per-agent counters kept for seven days, `GET /api/bridge/cache-stats?days=1..7`, `polyrouter_bridge_cache_policy_total{outcome}`, `polyrouter_bridge_cache_tokens_total{kind}`, and a new notification, `bridge_cache_below_breakeven` (**Batch caching not paying off**), sent at most once a day per agent, entry and lifetime when the cache-read share is below break-even. A channel receives it only once subscribed to it.
+
+  **Optional settings.** `BRIDGE_ANTHROPIC_BETA` (empty by default) puts an `anthropic-beta` header on the create of a bridged job that carries a 1-hour marker, and `BRIDGE_OPENAI_CACHE_KEY` (`off` by default) adds a per-owner pseudonymous `prompt_cache_key` to bridged OpenAI items. Whether a batch needs a beta value, and whether it honours the key, have not been verified against a live provider. A client's own `anthropic-beta` and `prompt_cache_key` are still never forwarded.
+
+  **Reads.** A model's effective prices in the dashboard API gain `cacheWrite1hPricePer1m` and `cacheWrite1hBasis`, and the batch price help says when the 1-hour figure comes from the documented rule. See "Cache lifetime" in `docs/batch-bridge.md`.
+
+  **Upgrade notes.**
+
+  - One migration runs on boot (`0053_white_lester`): `tier.bridge_cache_ttl` (default `keep`), a nullable `batch_job.cache_ttl`, and a nullable `cache_write_1h_basis` / `cache_write_1h_basis_url` pair on `batch_job`, `request_log` and `request_attempt`, under five CHECK constraints, with no index and no backfill. Every tier starts on `keep`.
+  - Four optional settings, validated at boot: `BRIDGE_CACHE_ALERT_ENABLED` (`true`), `BRIDGE_CACHE_ALERT_MIN_TURNS` (`20`), `BRIDGE_ANTHROPIC_BETA` (empty) and `BRIDGE_OPENAI_CACHE_KEY` (`off`). The repo's `docker-compose.yml` does not forward them; add the key to pass one through.
+  - No request's cache lifetime changes until a tier is set to `1h`. The layout refusal, the larger reservation, the documented-rule price and the counters apply from the first boot.
+  - A `/v1/batches` Anthropic item that writes the cache at one hour is now priced by the documented rule, where the model's batch input rate is known, instead of recording an unknown cost. Earlier rows keep what they recorded.
+  - A manual price override replaces the model's whole price row and freezes it against refreshes, so restate every rate you want to keep when you use one to set a batch price or a 1-hour figure.
+  - Rolling back: an older image ignores the new columns, a tier stored `1h` behaves as `keep`, no recorded cost changes, and the new Redis counters expire within seven days.
+
+- e65084b: A bridged request can keep its own cache lifetimes on a one-hour tier
+
+  **The header.** A bridged request that carries `x-polyrouter-cache-ttl: keep` is sent to Anthropic with its cache markers exactly as the client wrote them, even on a tier set to `1h`. This is how one agent stays on five minutes without moving its whole tier to `keep`: Claude Code with `FORCE_PROMPT_CACHING_5M` or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` sends markers with no `ttl`, which read exactly like its default, so a `1h` tier upgraded them. The one value that means anything is `keep`, in any case and with surrounding spaces ignored. Every other value, an empty one and a repeated header are ignored, and the request is never refused, warned about or logged for it.
+
+  **What it does and does not do.** It only leaves the markers the client sent as they are. It never adds, lengthens or shortens one, so a client's own `ttl: "1h"` stays `1h`, and it can only lower paid work. A request whose cache layout the provider would reject is still refused. It is read only when a bridged claim or a fallback hop is submitted to an Anthropic entry of a tier set to `1h`, once per attempt, and each attempt is judged by the request that submits it. It changes nothing on a `keep` tier, for an OpenAI or OpenRouter entry, on `POST /v1/batches`, on the synchronous path, or for a retry that attaches or a result that is redelivered. A request kept this way reserves as the markers it carries imply: at the 5-minute write rate, and at the 1-hour rate only when the client wrote `ttl: "1h"` itself. It is not part of a request's identity, so a retry that adds or drops it attaches to the open job, and the job keeps the lifetimes it was submitted with. Its value is stored, logged, labelled and echoed nowhere.
+
+  **Measuring it.** `polyrouter_bridge_cache_policy_total{outcome}` gains the label `kept_by_request`, counted once per attempt. A job's recorded `cache_ttl` still states what its item carried (`5m` for markers with no `ttl`), and no column records why.
+
+  **In Claude Code.** The Claude Code recipe on the Agents page gains one note: add `x-polyrouter-cache-ttl: keep` on its own line of `ANTHROPIC_CUSTOM_HEADERS`, which is one variable, so the recipe's hold line stays. The default recipe does not send the header: a tier set to `1h` is the owner's agreement to the upgrade for agents that send plain markers, and the header is the agent's own opt-out. `docs/batch-bridge.md` gains "The request header" under "Cache lifetime", and its table of what Claude Code sends now says a five-minute setting is upgraded unless the header is sent.
+
+  **Checked locally.** Claude Code 2.1.334, run against a local capture stub with a fake key and no provider call, sent both lines of a two-line `ANTHROPIC_CUSTOM_HEADERS` on every request of a one-shot run, a tool turn, a subagent, an interactive session and `/compact`, set from a settings file and from the shell, with the value as written. Other versions were not captured.
+
+  **Upgrade notes.**
+
+  - No migration, no new setting, and no change for a request that does not carry the header.
+  - Nothing changes for an agent until it sends the header. A header that an intermediary strips, or a mistyped value, silently leaves the 1-hour upgrade on, which writes a cold cache entry at twice the base input price instead of 1.25 times and reserves more of a `block` budget; a `kept_by_request` count of zero from an agent set up this way shows that it is not arriving.
+  - `ANTHROPIC_CUSTOM_HEADERS` is one variable. If you already use it, add the line to the value you have.
+
+- 0a60818: The Batches page shows what the batch bridge holds, how long it waits and what it costs against a labelled estimate
+
+  **The operating view.** Above the batch table, for the All and Bridged filters, the page gains three surfaces. **Held for agents** counts the bridged jobs running, the ones finished and waiting to be collected, and the requests between two entries of a tier, with the age of the oldest running job and a ceiling labelled _reserved, not spent_. **Wait by entry** gives the p50, p90 and longest turnaround of completed turns per entry, as polyrouter observed them, with no percentile below 10 turns, and counts the jobs still open, failed, expired or cut at their deadline. **Cost and a synchronous estimate** shows the recorded batch cost beside the same tokens priced at synchronous rates, marked as an estimate, with the turns that could not be compared and why, and under it **Charged for answers no agent received**. The card states no difference, ratio or percentage. A figure older than 45 seconds, or whose refresh failed, says `as of 14:02 · stale`, and a first read that failed says it could not load, never that nothing is held.
+
+  **The estimate.** Settlement stores it once, from the synchronous rates snapshotted when the job was submitted, and it is never recomputed against current prices. It never reaches the cost ledger, a budget, a limit or a metric. A job submitted before this release has no snapshot and reads "not compared".
+
+  **Finding jobs.** An origin filter (All, Bridged, API) is applied by the server, so a match beyond the newest 50 jobs is found, and the header count follows it. A terminal bridged job whose answer never reached an agent carries **Never delivered** under its **Bridged** marker, and an earlier attempt of a turn that moved to its next entry reads **Superseded by the next entry**. A bridged job's cost cell and failure line now state what was charged: for a job that ended without a completed item they show what the ledger charged, with "charged at an estimate" when the amount is one, instead of `$0.0000` and "nothing charged".
+
+  **Requests and the inspector.** A live batch row on the Requests page and the Overview carries **Bridged** where its job is bridged, and no column moves. A bridged request's inspector shows a `bridged` chip beside its mode, a **held** line (how long the job ran, with its submission and finish times, and the attempt for a later one), a **delivery** line (`delivered 14:42`, `waiting to be collected` or `never delivered`), and a batch job node and a delivery node in its route trace. A job that ended with no result words its outcome in a sentence and says what was charged, for five outcomes: a submission that was lost, one that could not be resolved, a provider removed while the job ran, an expiry, and a job polyrouter cancelled at its deadline. The recorded kind stays beside it.
+
+  **Claude Code.** `claude_code` is a new agent harness. Its snippet is the `env` block for `~/.claude/settings.json` (the origin without `/v1`, and the key as `ANTHROPIC_AUTH_TOKEN`) and names no model: whether Claude Code accepts a tier key as its model is not yet verified. The key-reveal dialog and onboarding step 1 gain a **Copy snippet** control, for a Claude Code agent a line saying where the snippet is saved and that the key never goes in a project's own file, and a collapsed **Use this agent with the batch bridge** section holding the recipe for that agent's harness. It never marks the agent bridge-ready. An existing agent keeps its harness, and `PATCH /api/agents/:id` changes no harness.
+
+  **API.** `GET /api/analytics/bridge/held` and `GET /api/analytics/bridge/summary` are new, session-plane and owner-scoped, and carry no digest and no body. `GET /api/batches` takes `origin=api|bridge` (an unknown value is a `400`). A batch job's view gains `deliveredAt` and `costEstimated`, each request row gains `bridge` (null for a synchronous request and a `/v1/batches` item), and `batch.updated` carries `origin`. The dashboard's figures are tested against the real database; the turnaround against a provider's own console figure, and the Claude Code settings against the real client, are pending probe verification. See "The Batches page" in `docs/self-hosting.md`, "Watching the bridge" in `docs/batch-bridge.md` and `docs/connect-an-agent.md`.
+
+  **Upgrade notes.**
+
+  - One migration runs on boot (`0054_spooky_speed_demon`): seven nullable `batch_job` columns (the synchronous rate snapshot, its source and the stored estimate), three CHECK constraints and the index `batch_job_owner_terminal_submitted_idx`, which serves the Batches page's job list. There is no backfill, so jobs submitted before it read "not compared" and keep the cost they were settled at.
+  - No request path, header, error, notification or setting changes.
+  - Rolling back: an older image ignores the new columns, so there is nothing to run. Jobs it submits or settles carry no estimate and read "not compared" after you upgrade again.
+
+- 2449b01: A bridged request now falls back across the tier's batch-reserved entries
+
+  A batch-bridged request that fails or gets stuck is now tried on the tier's next batch-reserved entry, in position order, one job at a time. Each hop is a full-price new single-item batch job at that entry's own batch rate, with a cold cache, and never a synchronous call. `/v1/batches` is unchanged: a batch still goes only to the first reserved entry. The first job goes to the first entry that can serve the request, so an image request passes over a text-only batch API instead of being refused, and a request no entry can serve is refused at once with the first entry's own refusal. An entry whose provider setup is broken (no base URL, no credential, or a refused address) is passed over too; a host that does not resolve is not, and answers `503`.
+
+  **Which failures walk.** An attempt that ends with no result is followed by the next entry unless the failure describes the request: `bad_request`, `content_policy`, `policy_block` and `oversized_response` end the turn. So do the owner's cancel, a budget refusing the next job, and a failed check at the hop, which is admitted like new work (batches enabled, the agent still bridge-ready, the tier still bridged and wholly reserved, enough of the turn's time left, and an entry that can serve).
+
+  **A hop needs a waiting request.** polyrouter stores no request body, so only a request still attached to the turn can start the next job. A held stream does it as soon as an attempt ends, with nothing sent to the client for the hop. With no request waiting, nothing is submitted or spent, and the client's next attempt performs the due hop.
+
+  **Deadlines.** A tier gains "cancel an attempt after" (`bridgeAttemptDeadlineMs`, default 3 hours, from 10 minutes to 24 hours and no more than the turn's total), and the whole turn is bounded by `BRIDGE_TURN_TOTAL_MS` (24 hours), which the last attempt runs until. polyrouter cancels at the deadline and waits for the provider's own final state, so a slow cancel delays the turn and never buys a second job at once. A result that beats the cancel is delivered. An attempt cut with no result records the new batch kind `bridge_deadline`, not billed, and a turn that ends on one answers `504 batch_expired`. How fast each provider cancels, what it bills for a cancelled item, and whether each client stays attached across a hop are not yet probe-verified.
+
+  **One record per turn.** A turn is one `request_log` row, the final attempt's, with the earlier attempts in its failure trail. An earlier attempt the provider may have billed is a separate ledger row at its own price snapshot, written when the turn ends. Each job reserves its own budget ceiling and releases it when it ends.
+
+  **A new notification.** `bridge_failed` ("Batch-bridged request failed") is sent when a turn ends with no result and not by its owner's cancel, with the tier, the numbers of attempts and reserved entries, a fixed reason (`exhausted`, `deadline`, `terminal`, `budget`, `gated` or `unattended`), the last failure kind and the turn id, at most once an hour per agent and tier. A channel receives it only once subscribed to it.
+
+  **Dashboard and API.** The bridge dialog gains the per-attempt deadline field and states the walk, with its worst-case wait, in place of saying that only the first reserved entry serves. The card of a tier stored as `bridge` shows the deadline and edits it in place, and while the bridge is active a later reserved row reads as a bridge fallback. Tier reads carry `bridgeAttemptDeadlineMs` and a read-only `bridgeTurnTotalMs`. A bridged job in the `/api/batches` read gains `turnId`, `attempt`, `entryPosition`, `deadlineAt` and `hopDueAt`, and `?turnId=` lists a turn's attempts.
+
+  **Metrics.** `polyrouter_bridge_hops_total{trigger}`, `polyrouter_bridge_attempt_deadlines_total{provider}`, `polyrouter_bridge_turns_total{outcome}` and `polyrouter_bridge_hop_wait_seconds`, plus a `bridge.hop` span. None carries an id, tier, model or digest.
+
+  **Upgrade notes.**
+
+  - One migration runs on boot (`0052_complex_hellfire_club`): five nullable `batch_job` columns (`bridge_turn_id`, `bridge_attempt`, `bridge_entry_position`, `bridge_deadline_at`, `bridge_hop_due_at`), `tier.bridge_attempt_deadline_ms` (default 3 hours), four indexes, two widened CHECK constraints, a new one (`tier_bridge_attempt_deadline_range`), and an idempotent backfill that records each existing bridged row as a turn of one attempt.
+  - A bridged request whose first reserved entry fails is now retried on the next reserved entry at that entry's price. A tier with one reserved entry still makes one attempt.
+  - Two new optional settings, each validated at boot with an error that names the variable and never its value: `BRIDGE_TURN_TOTAL_MS` (default `86400000`, 3600000 to 259200000) and `BRIDGE_HOP_MIN_REMAINING_MS` (default `900000`, 60000 up to the total). Details are in `docs/self-hosting.md`.
+  - `x-polyrouter-batch-id` now names the turn's first job, on every answer, and does not change when the turn falls back.
+  - Rollback: an older image ignores the new columns and ends a turn it finds mid-walk at its current attempt.
+
+- 3347981: A Live page shows what is in flight right now, as one timeline row per agent
+
+  **The page.** Observe gains **Live** (`#/live`). Its one focal figure is the number of requests in flight, with waiting (no first token yet), streaming, slow (over 15 seconds) and peak beside it. Below, a step chart of the count sits over a swimlane timeline: one row per agent (or per provider or model, from a control), one bar per request, hatched while a stream waits for its first token and solid after, with the phase or outcome written on the bar. The window is 30 seconds, 60 seconds or 3 minutes.
+
+  **It cannot overflow.** The page shows five rows and `+ 5 more` reveals five more, `Show all` everything and `Show fewer` returns to five. `Showing 5 of 12 active agents` and `7 in flight in hidden agents` stay on screen, and the in-flight figure always counts every request. A row draws at most two to six lanes of bars, and the rest become a one-line `+34 running, not drawn` density strip that still counts them. The rows scroll in a 460px box under a pinned chart, so the page never grows with the number of requests or clients. The rows hold still while the pointer or keyboard focus is on them, or while Pause is on, and a `Paused · N new` pill counts what arrived.
+
+  **A request panel.** Activating a bar opens a panel (docked at 1440px and wider, the drawer below, a bottom sheet on a phone) with what is known while it runs: its phase in words, the time to its first token, and `Priced when it settles`. No cost, tokens or trace exist yet, so none is shown. Once it settles the panel offers the Request Inspector.
+
+  **What changed on the server.** The in-flight read gains `agentId`, `stream`, `firstTokenAt` and a derived `phase` on each item and an approximate `total` beside it, set when the first token commits (one extra `inflight.updated`). It stores only these ids and times in Redis, as before, and nothing about a prompt. There is no migration and no new setting.
+
+  **Upgrade notes.**
+
+  - No migration runs, and no stored or recorded value changes.
+  - The read's new fields are additive. A request already running when an older server was replaced shows with no agent (`Unattributed`).
+
+- c2c95f8: An agent key can list just `auto` and your tier keys, for platforms that build their model picker
+  from `GET /v1/models` and cannot cope with every id.
+
+  - Set **Model list** to **Tiers only** on the Agents page, or `PATCH /api/agents/:id` with
+    `{ "modelListing": "tiers" }`. The default is `all`, which lists what it did before.
+  - `GET /v1/models?scope=tiers` shortens the list for one call. `scope` can only narrow.
+  - This is visibility, not authorization: a hidden id still routes and `GET /v1/models/{id}` still
+    returns it.
+
+  Upgrade note: one additive migration.
+
+- a33f563: The Overview's chart card can show cumulative spend or tokens by model, stacked, with the three largest models and an Other
+
+  **The view.** The Requests card on the Overview gains a `requests | by model` control (a group named **Chart view**). `requests` stays the default and draws exactly what it drew before. `by model` replaces the plot and its heading with cumulative usage over the selected range, drawn as stacked lines with tinted bands: the three largest models by the metric, then **Other** for the rest, with the largest at the baseline. The metric follows the Spend by model card's spend and tokens control, and flipping it or the range reads again and shows a loading skeleton, never the earlier figures under the new heading. A text key under the plot names every series with its final value, and a caption states the total and the cut (`top 3 of N models, the rest as Other`, or `all N models`). A model with no usage in the range is not drawn, and a range with nothing to draw says so instead of drawing flat lines. The choice lasts the session and is not stored, and the figures are read only while `by model` is shown, inside the Overview's existing refresh, so the default view makes the requests it made before. Each series' end value equals its row on the Spend by model card, and the series plus Other equal the summary.
+
+  **API.** `GET /api/analytics/timeseries/by-model` is new, session-plane, read-only and owner-scoped. It takes `from` and `to` (as the other analytics reads), `bucket` (`hour`, `day`, `week` or `month`; default `day`), `metric` (`spend` or `tokens`; default `spend`, and `requests` is a `400`) and `limit` (1 to 3; default 3). It returns the ranked series with per-bucket points (sparse and never cumulative; the chart accumulates them), a whole-range `total` for each, and one folded `other`. It ranks and counts exactly as the `model` breakdown does, through one shared aggregation, so the two cannot drift. `/api/analytics/timeseries`, `/api/analytics/breakdown` and the summary are unchanged, and there is no migration.
+
+  **A scoped categorical palette.** The design lock now reads `single-accent +categorical`, scoped to a chart's data series and their key swatches: three hues (sky, violet, pink) and a neutral for Other, in both themes, each with a 10% band tint. A model keeps its colour for the session, and the by-model chart spends no indigo and is never its view's focal measure. `STYLESEED.md`, `DESIGN.md` and the stylesheet change together, and a test fails when the lock, the stylesheet or the design documents disagree.
+
+- a778bae: A client's reasoning effort now follows the request to the provider that serves it.
+
+  - A ChatGPT-subscription model now receives the effort (`reasoning: { effort }`); it used to be
+    dropped. A value the model does not accept becomes the closest one it does: `none` and `minimal`
+    become the lowest level (`low` when the model's levels are unknown), `ultra` and `persistent`
+    the highest.
+  - Across vendors the effort is mapped or clamped when the target model's levels are known, else
+    dropped as before. An Anthropic target
+    receives `output_config.effort`; this follows Anthropic's documentation and has not been tested
+    against the live API.
+  - An OpenRouter-style `reasoning: { effort }` on OpenAI Chat input is now read. A `null`, empty or
+    object `reasoning_effort` is no longer forwarded.
+  - Levels come from your own setting (Providers page, or `PATCH /api/models/:id` with
+    `reasoningEfforts`), then a bundled table, else unknown.
+  - New metric `polyrouter_reasoning_effort_total{outcome}`.
+
+  Upgrade note: one additive migration (`model.owner_reasoning_efforts`, nullable, no backfill).
+  Requests with no effort are byte-identical. Higher effort on a ChatGPT model now spends more of the
+  plan's quota.
+
+- 0152ac2: Every `/v1/chat/completions`, `/v1/messages` and `/v1/responses` response now carries
+  `x-polyrouter-request-id`, and an optional `x-polyrouter-tag` request header is recorded on the
+  request's row. The request listing returns `clientTag` and filters by `clientTag` or `requestId`.
+  A custom header rule keyed on `x-polyrouter-tag` is now refused, and one already stored no
+  longer matches. One additive migration.
+- 06f3774: A stateless `POST /v1/responses` endpoint serves clients that speak the OpenAI Responses wire.
+
+  - Text, images, function tools and streaming work with any provider, using the same agent keys,
+    routing, fallbacks, budgets and cost records as Chat Completions.
+  - Nothing is stored, and every answer says `store: false`. `previous_response_id`, `conversation`,
+    `prompt`, `store: true`, `background: true`, non-function tools, `item_reference`, file and audio
+    input, images by `file_id` and a non-text `text.format` are refused with a 400
+    `unsupported_parameter`. Reasoning is not returned or replayed.
+  - The batch bridge does not serve this endpoint.
+
+  Upgrade note: no migration and no new setting.
+
+- ce96b47: A `429` or `503` that ends a request because its chain is rate limited, unavailable, circuit-open
+  or plan-paused now carries `Retry-After` in whole seconds (1 to 60) on `/v1/chat/completions`,
+  `/v1/messages` and `/v1/responses`. The value comes from polyrouter's own breaker and plan-pause
+  state, never from the provider. `PROXY_THROTTLE_RETRY_AFTER_S` (default `5`) is the delay used
+  when polyrouter has no remaining time of its own; `0` turns the header off.
+- fc7e96f: Sticky auto routing: an opt-in per-tenant switch on the Routing page holds a conversation's
+  `auto` turns on the target that served it (decision layer `sticky`). `ROUTING_AUTO_STICKY=off`
+  disables it instance-wide; `ROUTING_AUTO_STICKY_TTL_SECONDS` and
+  `ROUTING_AUTO_STICKY_TIMEOUT_MS` tune the Redis pins. One additive migration.
+- 498bf59: The value of an `x-polyrouter-tier` header rule now works as a model name. With a rule that sends
+  `shopping` to a tier or a model, `"model": "shopping"` reaches it, on chat, messages, Responses,
+  batches and the batch bridge, and `GET /v1/models` lists it.
+
+  - A model id or a tier key of the same name still wins, so nothing that worked before changes.
+  - Aliases carry no limits or price in the list, and a **Tiers only** list leaves them out.
+  - No migration and no new setting.
+
+- b80b5c7: `/v1/models` now states limits for tier keys and `auto` (a floor over the models they can use,
+  absent when any is unknown) and an output limit for known models, under OpenRouter-style,
+  LiteLLM-style and Anthropic names. A model with no catalog row is now described by its provider's
+  own listing, marked `capabilities_estimated`.
+- 667a1d6: A tier can be pinned in the base URL, for clients that can set a URL and a key but no header.
+
+  - `https://<host>/tier/<key>/v1` (OpenAI) and `https://<host>/tier/<key>` (Anthropic) serve chat
+    completions, messages, responses and models, asking for tier `<key>` as `x-polyrouter-tier`
+    does. A named model still wins.
+  - An unknown tier in the path is a 404 `tier_not_found`; it never falls back to default routing.
+  - Pinned requests record the new decision layer `path`, which the Requests page lists under
+    Explicit and the listing's `layer` filter accepts.
+
+  Upgrade note: no migration and no new setting.
+
+- e65084b: A system message inside an Anthropic conversation now keeps its role, its place and its cache marker, and an unknown role is refused
+
+  **The bug.** An Anthropic-protocol request can carry a message with `role: "system"` inside `messages`. Claude Code 2.1.333 sends one on its default requests: the last entry of `messages`, one text block that carries a cache marker (observed against a local capture stub). On later turns Claude Code 2.1.334, run the same way, kept the entry second in the conversation as plain string content, its marker moved to the last user message. Other versions were not captured. polyrouter's translator sent that entry upstream as an `assistant` turn, so the request ended with an assistant turn, which Anthropic documents as a prefill and a `400` on a model that accepts the role, or the entry sat beside an assistant turn that Anthropic combines with it. To an OpenAI Chat upstream it became a `user` message. The synchronous path, a bridged item and a `POST /v1/batches` item all serialize through the same code, so all three were affected. What Anthropic does with the old or the new request has not yet been tried against a live provider (pending probe verification).
+
+  **The fix.** The entry is carried in place with its text and its marker: `role: "system"` to an Anthropic upstream, as a block array so the marker keeps its position (a tool call, its result and the system entry after it keep that order), a `system` message to an OpenAI Chat upstream (its text only, because a cache marker has no wire there and is dropped, as every marker is), and a `developer` item to the Responses protocol (whether the live ChatGPT backend accepts it has not been checked). It is never a `user` message. On a `1h` bridge tier its marker is upgraded with the others, and the markers' count and order do not change. An entry with nothing polyrouter can carry (empty, effort-only or tool-only) is left out, never sent empty.
+
+  **What is still dropped.** A turn-scoped `clear_at`, a message-level `output_config` and `tool_addition` and `tool_removal` blocks are still not forwarded, as before; the bug had hidden them. The text and its marker are kept, and polyrouter forwards no client `anthropic-beta` header. Claude Code 2.1.334 put a message-level `output_config` (an `effort` directive) on that entry in every request of a local capture run, so that directive is dropped on each of its default requests, while the request-level `output_config` is still forwarded. An OpenAI-protocol client's `system` and `developer` messages are still merged into the system prompt wherever they sit, so the position of a late one is not kept for such a client.
+
+  **An unknown role is refused.** A message whose role is none of `user`, `assistant` and `system` used to go upstream as an `assistant` turn. On `/v1/messages`, a bridged request included, it is now the generic `400` for an invalid request body, before any job exists. In a `POST /v1/batches` item it is `batch_item_invalid`, naming the item. The role is never echoed. The OpenAI protocol's handling of an unknown role is unchanged.
+
+  **Upgrade notes.**
+
+  - A model that does not support a system message inside the conversation is documented to answer the provider's own `400` to such a request, where the old code turned the entry into assistant text and the request sometimes went through (pending probe verification). polyrouter keeps no model list; a fallback chain walks that `400` like any `bad_request`. Placement (the entry cannot come first, must follow a `user` turn and cannot sit between a tool call and its result) is the provider's rule, and polyrouter does not check it.
+  - No migration, no new setting and no recorded value changes. A bridged request's claim key is a function of the body the client sent and not of the serialization, so no key changes and a retry sent after the upgrade still attaches to its open job.
+  - See "A system message inside the conversation" under "Cache lifetime" in `docs/batch-bridge.md`.
+
+- 7a026d0: The draining refusal tells clients when to retry, and an image bound for OpenRouter's text-only batch API is refused at submission
+
+  Two small, deliberate behaviour changes land with a set of internal seams that change no response.
+
+  **The draining 503 carries a retry hint.** While the server is shutting down, every `/v1` request it refuses (every inference endpoint, streaming or not, and a batch results read) keeps its protocol-shaped `503 server is shutting down` body and now also carries `Retry-After: 60` and `x-should-retry: true`. Before, a client refused during a deploy got a bare 503 with no hint, and could retry into a socket that was about to close and fail its turn. The delay is the new `PROXY_DRAIN_RETRY_AFTER_S`: whole seconds, default `60`, validated at boot to 1 through 60 (boot fails naming the variable, and never echoing its value, otherwise). 60 is the ceiling because it is the largest delay common SDKs and Claude Code honour; lower it if your container restarts faster. The drain itself is unchanged: new inference is refused, open streams get the same fixed 15 s, and this change adds neither header to any other error (other entries in this release do, for throttled and admission-refused requests). The variable is listed in `docs/self-hosting.md` beside the drain note.
+
+  **An image bound for OpenRouter's batch API is refused up front.** OpenRouter's batch API accepts text only, and each batch adapter now declares that. A `POST /v1/batches` item with image content bound for it, whether a user-message image (embedded data or a URL), one inside a tool result, or one in the system prompt, is now refused with `400 batch_item_invalid`, in the endpoint's envelope. The message names the first offending item's `custom_id` and the fixed rule `contains image content, which the resolved provider's batch API does not accept (text only)`, and no job row, spend reservation or upstream call is made. Before, such a batch was written as a job and reserved spend before it reached OpenRouter. Anthropic and OpenAI batches, which accept images, and OpenRouter batches that carry only text, tool definitions, tool calls and text tool results, are unaffected.
+
+  This change alters nothing else: no other response, recorded row or migration, and no new dependency. The rest of it is internal groundwork that the batch bridge in this release builds on: one shared ordering of a tier's batch-reserved entries, a drain registry in a module of its own with a drain-start hook, optional response headers on `/v1` errors, and a one-item batch submission.
+
+- 1cee992: Subscription traffic is no longer priced: it records $0 and reads included, a custom endpoint can be flat-rate or free, and notional budgets become cash budgets
+
+  **The rule.** A request served by a `subscription`-kind provider (the Claude and ChatGPT sign-ins, the OpenCode Go, MiniMax, Kimi and Z.ai key presets, and Other subscription) now records cost `0` against five zero unit prices, with the new price source `included`, whatever its usage or cache tokens. It is never an API-equivalent figure, never read from the price catalog or a listed price, and never `NULL`. The rule is in the shared resolver, so the recorded cost, the dashboard price and `/v1/models` cannot disagree, and a subscription's batch price is unknown. A key pasted into Other subscription records `0` whatever it actually bills (its connect form says so), and the paid overflow of a plan (Claude usage credits, the OpenCode Go balance) is recorded at `0` too, so it is not in spend, cash budgets or the weekly summary.
+
+  **A custom endpoint's billing.** A `custom` provider gains `billingMode` (`provider.billing_mode`), one setting for every model it has, including those a later sync adds: `per_token` (the default, today's behaviour), `flat_rate`, which records exactly like a plan (`included`), and `free`, which records a labelled zero (price source `provider`) and reads `$0 free`. A model's own price or Free tick still wins, the batch and bridge paths never read the setting, and any other kind refuses a mode other than `per_token` (`422`). Set it with the Billing control on the provider's card and edit form, or with `billingMode` on `POST /api/providers` and `PATCH /api/providers/:id`. Choose `flat_rate` only if the plan does not bill per token: a metered endpoint marked flat-rate records `0`.
+
+  **What reads the price.** The two model endpoints carry the plan price in their own existing shapes — no field is added or renamed. On `GET /v1/models` a plan model (a subscription provider's, or a flat-rate custom provider's) carries `pricing.input_per_1m: 0`, `pricing.output_per_1m: 0`, `pricing.is_free: false`, `pricing.source: "included"` and `pricing.estimated: false`; a model on a `free`-billed provider carries the same zeros with `pricing.is_free: true` and `pricing.source: "provider"`. On `GET /api/models` the same model carries `effectivePrice.inputPricePer1m: 0`, `effectivePrice.outputPricePer1m: 0`, `effectivePrice.isFree: false`, `effectivePrice.source: "included"` and `effectivePrice.estimated: false`, with `batchEffectivePrice: null`; a `free`-billed provider's model carries `effectivePrice.isFree: true` and `effectivePrice.source: "provider"`. An unknown price is unchanged on each: `pricing` is **absent** on `/v1/models` and `effectivePrice` is **`null`** on `/api/models`. `?isFree` does not match `included`. Analytics gains the additive `includedRequests`, and `freeRequests` no longer counts those rows, so the request mix still partitions. The Auto-performance savings figure is unavailable (null, never zero) when the `auto_high` target is a plan model, and a cascade row whose cheap leg was served on a plan is left out of the saving and counted in "n of m were costable".
+
+  **History is not rewritten.** There is no backfill and no recompute: a row recorded before the upgrade keeps its catalog snapshot and its API-equivalent cost, and keeps counting in `subscriptionSpend`, so a range that straddles the upgrade shows old amounts beside new zeros. `subscriptionSpend` stays on the API for that history but stops growing, and the Costs "served on subscription" cell and the Overview subscription dollar line are removed; the "N on subscription plans" counts remain.
+
+  **Notional budgets become cash budgets.** On boot every budget that meters `notional`, enabled or not, is converted to `cash`, after its current period's cash counter is seeded. A `block` budget that earlier subscription value was holding stops being blocked, and an `alert` budget that watched subscription use no longer fires on it. A budget whose seed fails stays `notional` and is retried on the next boot. The dashboard offers money spent alone; the API still accepts `meteringBasis: "notional"` (deprecated) and stores it as `cash`; the enum value, the column and its default are unchanged. Saving a budget the conversion has not reached converts it **only when you choose Money spent** — the form sends no basis otherwise, so an unrelated edit of its amount leaves the basis alone. A budget still on `notional` says in its alert and block text that it also counts subscription usage recorded at API rates before subscriptions stopped being priced; a `cash` budget's notices say it counts money spent.
+
+  **The words.** The painted word `unpriced` becomes `unknown` everywhere it is shown (`· 4 unknown`, "unknown — cost not tracked"), `$0 free` is kept, and `included` is a new bare word that is never green and never `$0`. The budget card's `Money spent · cash + unknown` becomes `cash + unclassified`. The wire names (`unpricedRequests`, `unpricedAttempts`, `unpricedRows`, `unknownSpend`, `subscriptionSpend`, `subscriptionPricedRequests`) are unchanged.
+
+  **The bridge's break-even advice.** The batch bridge's break-even cache-read share compares a batch turn against the cost of the same input read wholly from cache on a live call. A live call that is included with a plan has no per-token price to compare against, so the break-even does not apply to an entry whose synchronous price resolves to `included` (a subscription provider, or a custom one set to flat-rate): the `bridge_cache_below_breakeven` alert is not sent for it (it no longer reports "never" at the minimum turn count), and the confirm dialog says the break-even does not apply instead of a percentage or "never". An entry priced per token, one on a free-billed provider and one on a local provider are unchanged.
+
+  **Upgrade notes.**
+
+  - One migration runs on boot: `provider.billing_mode`, `text NOT NULL DEFAULT 'per_token'`, no CHECK and no backfill. Every existing provider reads `per_token`, so nothing about a custom endpoint changes until its owner chooses a mode.
+  - There is no throttle for subscription use besides the provider's own quota. The plan-usage windows stay display only, and a plan-window alert is a proposed follow-up.
+  - The API-equivalent value of plan use is no longer recorded for new rows; a "plan value" figure is a separate follow-up.
+  - `polyrouter_cost_microusd_total` stops growing for subscription providers.
+  - A subscription model's public price changes from the catalog figure to `0` / `included`.
+  - The weekly spend summary still sums every cost with no subscription filter, so the first week after the upgrade includes earlier subscription value.
+  - Rolling back to the previous image is safe: it reads `cash` budgets, `included` rows and the extra column as inert, and prices plan traffic from the catalog again. Converted budgets are not restored to `notional`.
+
+- 3552e9e: Self-host administrators can opt in to tracking the latest Codex and Claude Code releases from
+  the npm registry. Settings shows the effective versions and their sources. Pinned mode is the
+  default. Operators can set either version explicitly or disable registry resolution entirely.
+
+  The bundled Codex version is now `0.177.4`, so syncing a ChatGPT subscription can list newer
+  models offered by the account. The bundled Claude Code version for enabled Kimi and Z.ai
+  client identities is now `2.1.346`.
+
+### Patch Changes
+
+- 05995d9: A tier reserved wholly for batch is refused by name, and the Routing page says so
+
+  A tier whose every entry is reserved for batch could not serve a synchronous request, but the refusal said the tier "has no models configured", which the Routing page, showing the entries, contradicted. Such a request is now refused as `batch_reserved_tier`: HTTP 400, type `invalid_request_error`, code `batch_reserved_tier`, message `the resolved routing tier is reserved for batch requests; submit them through POST /v1/batches`. It is the same on every path that reaches the tier: the `model` field, `x-polyrouter-tier`, a header rule, a default rule, or the seeded `default` tier, which refuses an `auto` request too, before automatic routing runs. The message never names the tier. The Anthropic envelope renders no `code`, so it tells the refusal apart from `empty_tier` by that message alone. The status and type are unchanged, which is what SDK retry logic branches on. Only the wholly reserved case moves off `empty_tier` (its old message was `the resolved routing tier has no models configured`); a tier with no entries, and one that mixes reserved entries with an unreserved entry that cannot serve, keep `empty_tier`. If you match on that code for a wholly reserved tier, match `batch_reserved_tier` too. As before, a refused request is not recorded: it leaves no request row.
+
+  The Routing page's Tiers & headers card marks such a tier with a Batch only chip and a line saying interactive requests are refused and naming the entry a batch uses. It adds a caution, announced to assistive technology, when the proxy reaches that tier on its own: the `default` tier while no `default` rule exists, or the target of the effective `default` rule or of the effective `header` rule for its header and value; a shadowed rule is not named. A Header rules row that is that effective rule says `tier is batch only — matching requests are refused`. Every reserved row after the lowest-position one says it is not used, because interactive requests skip it and a batch goes only to the first. The Auto routing Targets matrix and the Pipeline no longer call a band or workload target on a wholly reserved tier usable: it reads `(batch only)`, never `(empty)`, with its own cell state and the same fall-through to the default decision. Automatic routing already behaved that way; only the page's description changes.
+
+- cef786b: A refused provider base URL now says why, on self-hosted installs
+
+  Adding, editing, testing or syncing a provider, and connecting a key preset, used to answer every refused address with `base_url failed SSRF validation`. Under `MODE=selfhosted` the message now continues with the reason: the host could not be looked up (with the resolver's code, such as `EAI_AGAIN` or `ENOTFOUND`), the host resolves to a non-public address (with that address), or plain `http` was used where only a local loopback provider may use it. Any signed-in dashboard user on the instance can see the address or code. Under `MODE=cloud` the message is unchanged. Which URLs are accepted does not change.
+
+- 5e09f8f: OpenRouter batch jobs no longer fail on its short post-create lag, and a cancel OpenRouter refuses is reported as such
+
+  OpenRouter answers `404` for a batch it has just accepted for about four seconds, and a status read in that gap used to read as proof that the job never ran: a healthy bridged or `/v1/batches` job ended `submit_lost` (and a bridged turn with a fallback entry hopped onto a second paid job while the first kept running). A batch provider now declares how long a job it has just accepted may be invisible by id (OpenRouter 60 seconds, OpenAI and Anthropic none), and until the job's submission plus the create timeout plus that lag the poller treats a `404` as "not visible yet": the job stays as it was, reserved and polled, with no terminal write and no hop. After that a `404` means what it did. A job that really was lost therefore fails after about three minutes instead of at its first poll.
+
+  OpenRouter can have batch cancellation turned off for an organization, answering a cancel `403`. That was read as a model permission: the agent-key route said "upstream denied permission for this model or region", the dashboard route answered a bare `500`, and a recorded or deadline cancel set the job `cancelling` and was re-sent every poll. A refused cancel now leaves the job as it was (never `cancelling`, no `bridge_deadline`, no hop), is not re-sent for 15 minutes, and a bridged attempt whose deadline cancel is refused keeps running to the provider's own end, is charged for what it completes, and is the turn's answer. An owner's refused cancel records nothing and answers `403` with type `permission_error` and the new code `batch_cancel_refused` on `/v1` (the Anthropic envelope shows the same status and message, and no code), and `409` on the dashboard route, with a fixed message that names no provider. The bridge dialog and `docs/batch-bridge.md` now say that a deadline cannot cut an OpenRouter attempt where the organization has turned cancellation off. No setting, schema or migration changes.
+
+- Updated dependencies [272fd13]
+- Updated dependencies [1bb2365]
+- Updated dependencies [ce27d00]
+- Updated dependencies [e65084b]
+- Updated dependencies [60e18a9]
+- Updated dependencies [3157269]
+- Updated dependencies [5565aeb]
+- Updated dependencies [382d57b]
+- Updated dependencies [e65084b]
+- Updated dependencies [0a60818]
+- Updated dependencies [2449b01]
+- Updated dependencies [3347981]
+- Updated dependencies [c2c95f8]
+- Updated dependencies [a33f563]
+- Updated dependencies [a778bae]
+- Updated dependencies [0152ac2]
+- Updated dependencies [06f3774]
+- Updated dependencies [ce96b47]
+- Updated dependencies [fc7e96f]
+- Updated dependencies [498bf59]
+- Updated dependencies [b80b5c7]
+- Updated dependencies [667a1d6]
+- Updated dependencies [05995d9]
+- Updated dependencies [cef786b]
+- Updated dependencies [5e09f8f]
+- Updated dependencies [7b1bbf6]
+- Updated dependencies [e65084b]
+- Updated dependencies [7a026d0]
+- Updated dependencies [1cee992]
+- Updated dependencies [3552e9e]
+  - @polyrouter/shared@0.27.0
+  - @polyrouter/data-plane@0.20.0
+
 ## 0.31.0
 
 ### Minor Changes

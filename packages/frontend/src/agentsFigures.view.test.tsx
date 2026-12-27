@@ -105,7 +105,7 @@ async function openAgents(fake: FakeApiClient): Promise<Harness> {
 
 /** One agent row's two figure cells, as rendered. */
 function figures(h: Harness, name: string): { requests: HTMLElement; spend: HTMLElement } {
-  const r = [...h.host.querySelectorAll<HTMLElement>('.rs-agent-row')].find((e) =>
+  const r = [...h.host.querySelectorAll<HTMLElement>('li.rs-agent-summary-grid')].find((e) =>
     e.textContent?.includes(name),
   );
   if (!r) throw new Error(`no row for ${name}`);
@@ -122,7 +122,7 @@ const value = (cell: HTMLElement): string =>
     .join('')
     .trim();
 
-const panel = (h: Harness): HTMLElement => h.host.querySelector<HTMLElement>('.rs-table-agents')!;
+const panel = (h: Harness): HTMLElement => h.host.querySelector<HTMLElement>('.rs-agents-summary')!;
 const notice = (h: Harness): HTMLElement | null =>
   [...h.host.querySelectorAll<HTMLElement>('.notice')].find((n) =>
     n.textContent?.includes('Agent activity'),

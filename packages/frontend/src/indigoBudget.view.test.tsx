@@ -284,11 +284,7 @@ describe('every data series declares its role (task 7.3)', () => {
       h.store.setRoutingSection('auto');
       await flush();
       await flush();
-      // Every stage detail open: the band chart lives in the Classify stage's detail.
-      for (const ex of h.host.querySelectorAll<HTMLButtonElement>(
-        'button.ar-expander[aria-expanded="false"]',
-      ))
-        ex.click();
+      h.host.querySelector<HTMLButtonElement>('button[aria-label="Classify details"]')!.click();
       await flush();
       // One measure, repeated per stage.
       expect(focalMeasures(h.host)).toEqual(['pipeline']);

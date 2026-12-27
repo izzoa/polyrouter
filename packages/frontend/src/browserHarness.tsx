@@ -943,6 +943,32 @@ if (params.get('trace') === 'cascade') {
     {
       ...head,
       id: 'trace-cascade',
+      ...(params.get('thinking') === '1'
+        ? {
+            routeLegs: [
+              { leg: 'cheap' as const, end: 'gate_failed' as const, endedMs: 812, servedIndex: 2 },
+              {
+                leg: 'escalation' as const,
+                end: 'served' as const,
+                endedMs: 2_430,
+                servedIndex: 1,
+              },
+            ],
+            thinkingTrace: {
+              requested: { effort: 'high' as const, budgetTokens: Number.MAX_SAFE_INTEGER },
+              attempts: [
+                { leg: 'cheap' as const, index: 2, sent: {} },
+                {
+                  leg: 'escalation' as const,
+                  index: 1,
+                  sent: { effort: 'medium' as const },
+                  mapping: 'clamped' as const,
+                  reasoningTokens: 0,
+                },
+              ],
+            },
+          }
+        : {}),
       createdAt: new Date(Date.parse(head.createdAt) + 7000).toISOString(),
       agentLabel: TRACE_AGENT,
       providerLabel: TRACE_PROVIDER,

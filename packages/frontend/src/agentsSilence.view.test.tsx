@@ -71,11 +71,16 @@ async function openAgents(fake: FakeApiClient): Promise<Harness> {
 }
 
 function group(h: Harness, name: string): HTMLElement {
-  const g = [...h.host.querySelectorAll<HTMLElement>('.rs-agent-group')].find((e) =>
-    e.querySelector('.rs-agent-row .cell-id')?.textContent?.includes(name),
+  if (h.host.querySelector('#agent-settings-heading')?.textContent !== name) {
+    h.host.querySelector<HTMLButtonElement>(`button[aria-label="Settings for ${name}"]`)?.click();
+  }
+  const settings = h.host.querySelector<HTMLElement>(
+    'aside[aria-labelledby="agent-settings-heading"]',
   );
-  if (!g) throw new Error(`no agent group for ${name}`);
-  return g;
+  if (settings?.querySelector('#agent-settings-heading')?.textContent !== name) {
+    throw new Error(`no settings for ${name}`);
+  }
+  return settings;
 }
 
 const select = (h: Harness, name: string): HTMLSelectElement =>

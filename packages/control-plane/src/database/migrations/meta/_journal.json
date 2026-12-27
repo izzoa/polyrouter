@@ -456,6 +456,20 @@
       "when": 1798306318448,
       "tag": "0064_shocking_venus",
       "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1798372931120,
+      "tag": "0065_pink_darkstar",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1798385847082,
+      "tag": "0066_shocking_thunderbolt_ross",
+      "breakpoints": true
     }
   ]
 }

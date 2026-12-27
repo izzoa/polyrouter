@@ -3,6 +3,8 @@ import {
   AGENT_LIMIT_MIN,
   AGENT_SILENT_AFTER_MAX,
   AGENT_SILENT_AFTER_MIN,
+  AUTO_THINKING_EFFORTS,
+  type AutoThinkingEffort,
   HARNESS_TYPES,
   MODEL_LISTING_MODES,
   TIER_KEY_PATTERN,
@@ -82,4 +84,10 @@ export class PutAgentDefaultTierDto {
   @IsString()
   @Matches(TIER_KEY_PATTERN, { message: 'tierKey must be a lowercase slug (1–64 chars) or null' })
   tierKey!: string | null;
+}
+
+export class PutAgentAutoThinkingEffortDto {
+  @ValidateIf((_, value) => value !== null)
+  @IsIn(AUTO_THINKING_EFFORTS)
+  effort!: AutoThinkingEffort | null;
 }

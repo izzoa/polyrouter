@@ -13,7 +13,12 @@ import {
   Put,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { connectionSnippet, type HarnessType, type ModelListing } from '@polyrouter/shared';
+import {
+  connectionSnippet,
+  type AutoThinkingEffort,
+  type HarnessType,
+  type ModelListing,
+} from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
   type AgentRow,
@@ -28,6 +33,7 @@ import {
   CreateAgentDto,
   PatchAgentDto,
   PutAgentDefaultTierDto,
+  PutAgentAutoThinkingEffortDto,
   PutAgentLimitsDto,
   SilenceAlertDto,
 } from './agents.dto';
@@ -51,6 +57,7 @@ interface SafeAgent {
   silentAfterMinutes: number | null;
   /** The tier key this agent is pinned to (add-agent-default-tier); null = routing defaults. */
   defaultTierKey: string | null;
+  autoThinkingEffort: AutoThinkingEffort | null;
 }
 
 const limitsOf = (a: AgentRow): AgentLimits => ({
@@ -71,6 +78,7 @@ function toSafe(a: AgentRow): SafeAgent {
     ...limitsOf(a),
     silentAfterMinutes: a.silentAfterMinutes,
     defaultTierKey: a.defaultTierKey,
+    autoThinkingEffort: a.autoThinkingEffort,
   };
 }
 
@@ -196,6 +204,18 @@ export class AgentsController {
       }
     }
     const agent = await this.db.agents.update(principal, id, { defaultTierKey: dto.tierKey });
+    if (!agent) throw new NotFoundException();
+    return toSafe(agent);
+  }
+
+  @Put(':id/auto-thinking-effort')
+  @Header('Cache-Control', 'no-store')
+  async setAutoThinkingEffort(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id') id: string,
+    @Body() dto: PutAgentAutoThinkingEffortDto,
+  ): Promise<SafeAgent> {
+    const agent = await this.db.agents.update(principal, id, { autoThinkingEffort: dto.effort });
     if (!agent) throw new NotFoundException();
     return toSafe(agent);
   }

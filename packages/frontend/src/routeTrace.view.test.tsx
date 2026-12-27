@@ -257,6 +257,89 @@ async function openRow(rowId: string): Promise<HTMLElement> {
   return drawer;
 }
 
+describe('thinking settings in the inspector', () => {
+  it('labels client and sent settings on the correct fallback nodes with body capture off', async () => {
+    const fallback: RequestRow = {
+      ...ROWS.fallback,
+      hasBodies: false,
+      routeLegs: [{ leg: 'primary', end: 'served', servedIndex: 2, endedMs: 400 }],
+      thinkingTrace: {
+        requested: { effort: 'high' },
+        attempts: [
+          { leg: 'primary', index: 0, sent: {}, mapping: 'dropped_unknown' },
+          {
+            leg: 'primary',
+            index: 2,
+            sent: { effort: 'medium' },
+            mapping: 'clamped',
+            reasoningTokens: 0,
+          },
+        ],
+      },
+    };
+    h = await mount([fallback]);
+    const drawer = await open('fallback');
+    expect(drawer.querySelector('[data-testid="inspector-thinking-requested"]')?.textContent).toBe(
+      'high effort',
+    );
+    const [failed, skipped] = items(drawer).filter((node) => node.dataset['kind'] === 'attempt');
+    expect(failed?.textContent).toContain('Provider default');
+    expect(skipped?.querySelector('[data-testid="rt-thinking"]')).toBeNull();
+    const outcome = items(drawer).find((node) => node.dataset['kind'] === 'outcome');
+    expect(outcome?.textContent).toContain('medium effort · clamped');
+    expect(outcome?.textContent).toContain('0 reasoning tokens');
+    expect(failed?.textContent).not.toContain('reasoning tokens');
+  });
+
+  it('separates cascade legs whose member indexes repeat', async () => {
+    const cascade: RequestRow = {
+      ...ROWS.cascade,
+      routeLegs: [
+        { leg: 'cheap', end: 'gate_failed', servedIndex: 1, endedMs: 50 },
+        { leg: 'escalation', end: 'served', servedIndex: 1, endedMs: 100 },
+      ],
+      thinkingTrace: {
+        requested: {},
+        attempts: [
+          { leg: 'cheap', index: 0, sent: { effort: 'low' } },
+          { leg: 'cheap', index: 1, sent: { effort: 'minimal' } },
+          {
+            leg: 'escalation',
+            index: 0,
+            sent: {},
+            policy: { source: 'agent', effort: 'high', disposition: 'unsupported_target' },
+          },
+          {
+            leg: 'escalation',
+            index: 1,
+            sent: { effort: 'high' },
+            policy: { source: 'agent', effort: 'high', disposition: 'applied' },
+          },
+        ],
+      },
+    };
+    h = await mount([cascade, ROWS.success]);
+    const drawer = await open('cascade');
+    expect(drawer.querySelector('[data-testid="inspector-thinking-requested"]')?.textContent).toBe(
+      'Not specified',
+    );
+    expect(
+      Array.from(drawer.querySelectorAll('[data-testid="rt-thinking"]'), (node) =>
+        node.textContent?.trim(),
+      ),
+    ).toEqual([
+      'Thinking sent · low effort',
+      'Thinking sent · minimal effort',
+      'Thinking sent · Provider default · Agent’s high setting skipped · target unsupported',
+      'Thinking sent · high effort · Agent setting',
+    ]);
+    const legacy = await open('success');
+    expect(legacy.querySelector('[data-testid="inspector-thinking-requested"]')?.textContent).toBe(
+      'Not recorded',
+    );
+  });
+});
+
 const trace = (drawer: HTMLElement): HTMLOListElement => {
   const ol = drawer.querySelector<HTMLOListElement>('ol.rt');
   if (ol === null) throw new Error('no route trace');
@@ -1170,7 +1253,7 @@ function legacyCorpus(): RequestRow[] {
 }
 
 describe('a row without a route record renders exactly as before (record-route-legs 7.2)', () => {
-  it('every legacy row draws the same trace and Decision section, byte for byte', async () => {
+  it('legacy rows keep the trace and existing Decision markup, with a Not recorded thinking row', async () => {
     const corpus = legacyCorpus();
     const got: Record<string, LegacyRender> = {};
     // Twenty rows a mount: the Requests page loads 25 a page, and `select` reads loaded rows.
@@ -1179,9 +1262,14 @@ describe('a row without a route record renders exactly as before (record-route-l
       h = await mount(corpus.slice(i, i + 20));
       for (const r of corpus.slice(i, i + 20)) {
         const drawer = await openRow(r.id);
-        const html = ['route-trace', 'inspector-decision']
-          .map((id) => drawer.querySelector(`[data-testid="${id}"]`)?.outerHTML ?? '')
-          .join('\n');
+        const decision = drawer
+          .querySelector('[data-testid="inspector-decision"]')
+          ?.cloneNode(true) as HTMLElement;
+        const thinking = decision.querySelector('[data-testid="inspector-thinking-requested"]');
+        expect(thinking?.textContent).toBe('Not recorded');
+        thinking?.parentElement?.remove();
+        const traceHtml = drawer.querySelector('[data-testid="route-trace"]')?.outerHTML ?? '';
+        const html = [traceHtml, decision.outerHTML].join('\n');
         got[r.id] = {
           texts: texts(drawer),
           sha256: createHash('sha256').update(html).digest('hex'),

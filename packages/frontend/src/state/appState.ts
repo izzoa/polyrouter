@@ -850,6 +850,7 @@ function toAgent(a: AgentDto): Agent {
     modelListing: a.modelListing,
     silentAfterMinutes: a.silentAfterMinutes,
     defaultTierKey: a.defaultTierKey,
+    autoThinkingEffort: a.autoThinkingEffort ?? null,
     maxRequestsPerMinute: a.maxRequestsPerMinute,
     maxConcurrent: a.maxConcurrent,
   };
@@ -1644,6 +1645,10 @@ export interface AppStore {
   loadAgentTiers: () => Promise<void>;
   /** Pin an agent to a tier, or clear the pin: optimistic, the server's value wins, a failed
    * write restores the old one and keeps the choice for Retry. One write per agent at a time. */
+  setAgentAutoThinkingEffort: (
+    agent: Agent,
+    effort: import('@polyrouter/shared').AutoThinkingEffort | null,
+  ) => Promise<boolean>;
   setAgentDefaultTier: (agent: Agent, tierKey: string | null) => Promise<void>;
   deleteAgent: (agent: Agent, call?: DestructiveCall) => Promise<void>;
   // providers (realized)
@@ -4893,6 +4898,23 @@ export function createAppStore(client: ApiClient = realClient): AppStore {
       }
     },
     loadAgentTiers,
+    setAgentAutoThinkingEffort: async (agent, effort) => {
+      const gen = identityGen;
+      try {
+        const updated = await client.setAgentAutoThinkingEffort(agent.id, effort);
+        if (gen !== identityGen) return false;
+        setState(
+          'agents',
+          (a) => a.id === agent.id,
+          'autoThinkingEffort',
+          updated.autoThinkingEffort ?? null,
+        );
+        return true;
+      } catch (error) {
+        if (gen === identityGen) sayFailure(err(error));
+        return false;
+      }
+    },
     setAgentDefaultTier: async (agent, tierKey) => {
       const id = agent.id;
       if (state.agentDefaultTierSaving[id]) return;

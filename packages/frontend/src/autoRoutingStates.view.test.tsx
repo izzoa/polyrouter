@@ -20,7 +20,15 @@ import {
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import { DEFAULT_AUTO_PERF, FakeApiClient } from './test/fakeClient';
-import { cellText, expandStage, openAutoTab, targetsCell, targetsRow } from './test/routingTabs';
+import {
+  cellText,
+  expandStage,
+  openAutoTab,
+  openAutoView,
+  targetPicker,
+  targetsCell,
+  targetsRow,
+} from './test/routingTabs';
 import { labelText } from './test/labelText';
 
 const flush = async (): Promise<void> => {
@@ -86,6 +94,7 @@ const figureKinds = (h: Harness): string[] =>
   );
 const squash = (t: string | null | undefined): string => (t ?? '').replace(/\s+/g, ' ').trim();
 const targets = (h: Harness): HTMLElement => {
+  openAutoView(h.host, 'Targets');
   const el = h.host.querySelector<HTMLElement>('#auto-targets');
   if (!el) throw new Error('the Targets area is not rendered');
   return el;
@@ -101,6 +110,7 @@ const expectMatrixFigureFree = (h: Harness): void => {
   expect(m.querySelectorAll('.fig-skel')).toHaveLength(0);
   expect(m.textContent).not.toContain('unroutable in the selected');
   expect(m.textContent).not.toContain('Detected');
+  openAutoView(h.host, 'Pipeline');
 };
 /** A Pipeline notice, read the way `notices.view.test.tsx` reads the page notices: its tone,
  * role, status-word title (in the Section role), body and actions. */
@@ -124,8 +134,10 @@ const expectNoDashFigure = (h: Harness): void => {
 };
 /** A configuration write must still go through in this state. */
 const flipCascade = async (h: Harness): Promise<void> => {
+  openAutoView(h.host, 'Layers');
   h.host.querySelector<HTMLButtonElement>('[aria-label="Toggle L3 · Cascade"]')!.click();
   await flush();
+  openAutoView(h.host, 'Pipeline');
 };
 
 describe('loading: placeholders while the range has no data, configuration operable', () => {
@@ -170,7 +182,9 @@ describe('loading: placeholders while the range has no data, configuration opera
         .filter((t) => t?.startsWith('Loading')),
     ).toEqual(['Loading Classify figures']);
     // No placeholder anywhere on the Auto routing tab is named by the bare word.
-    const tab = [q(h.host, 'auto-pipeline'), q(h.host, 'auto-setup')];
+    const pipe = q(h.host, 'auto-pipeline');
+    openAutoView(h.host, 'Layers');
+    const tab = [pipe, q(h.host, 'auto-setup')];
     expect(tab).not.toContain(null);
     const bare = tab.flatMap((el) =>
       [...el!.querySelectorAll('.sr-only')].filter((e) => e.textContent?.trim() === 'Loading'),
@@ -180,7 +194,7 @@ describe('loading: placeholders while the range has no data, configuration opera
     // …while the configuration is already there: its tuning entry, in Setup.
     expect(q(h.host, 'tuning-entry')?.dataset['tuning']).toBe('calibration');
     // The targets never wait, and carry no figure that could.
-    expect(targets(h).querySelector<HTMLSelectElement>('select')?.disabled).toBe(false);
+    expect(targetPicker(h.host, 'Strong target for any request').disabled).toBe(false);
     expectMatrixFigureFree(h);
     // Status-now phrases render from routing state alone.
     expect(
@@ -202,7 +216,7 @@ describe('loading: placeholders while the range has no data, configuration opera
     expect(figureKinds(h)).toEqual(Array<string>(6).fill('count'));
     expect(cellText(q(h.host, 'stage-figure'))).toMatch(/^40 evaluated/);
     expect(h.host.querySelectorAll('[data-testid="stage-bar"]')).toHaveLength(5);
-    expect(q(classify, 'ap-band-verdicts')).not.toBeNull();
+    expect(q(await expandStage(h.host, 'Classify'), 'ap-band-verdicts')).not.toBeNull();
     // Loaded, the matrix still shows no count — the unroutable one is the Pipeline's.
     expectMatrixFigureFree(h);
     expect(q(h.host, 'band-alert')?.textContent).toContain(
@@ -295,7 +309,8 @@ describe('failure: a notice and a Retry, and no figure from an earlier load', ()
     expectMatrixFigureFree(h);
     // The alert is a figure too: absent, never stale.
     expect(q(h.host, 'band-alert')).toBeNull();
-    // Configuration never waited on the aggregation, and does not now.
+    // Configuration is available independently of aggregation.
+    openAutoView(h.host, 'Layers');
     expect(q(h.host, 'tuning-entry')?.dataset['tuning']).toBe('calibration');
     await flipCascade(h);
     expect(fake.calls).toContain('setAutoLayers');
@@ -303,9 +318,9 @@ describe('failure: a notice and a Retry, and no figure from an earlier load', ()
     // Retry refetches for the selected range, and the figures return.
     const fetches = fake.calls.filter((c) => c === 'autoPerformance').length;
     fake.analyticsFailure = null;
-    const retry = [...notice.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent?.trim() === 'Retry',
-    )!;
+    const retry = [
+      ...q(h.host, 'auto-load-error')!.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((b) => b.textContent?.trim() === 'Retry')!;
     retry.focus();
     retry.click();
     await flush();
@@ -317,7 +332,7 @@ describe('failure: a notice and a Retry, and no figure from an earlier load', ()
     expect(document.activeElement).toBe(q(h.host, 'auto-pipeline'));
     expect(figureKinds(h)).toEqual(Array<string>(6).fill('count'));
     expect(h.host.querySelectorAll('[data-testid="stage-bar"]')).toHaveLength(5);
-    expect(q(h.host, 'ap-band-verdicts')).not.toBeNull();
+    expect(q(await expandStage(h.host, 'Classify'), 'ap-band-verdicts')).not.toBeNull();
     expectMatrixFigureFree(h);
     expect(q(h.host, 'band-alert')).not.toBeNull();
   });
@@ -625,6 +640,7 @@ describe('Setup never waits on figures (split-auto-routing-readout-setup 3.1)', 
     h = await mount(fake);
     await openAutoTab(h.host);
     expect(figureKinds(h)).toEqual(Array<string>(6).fill('placeholder'));
+    openAutoView(h.host, 'Layers');
     expect(layerSwitches(h.host)).toHaveLength(3);
     expect(q(h.host, 'auto-setup')?.querySelector('.fig-skel')).toBeNull();
     await flipCascade(h);
@@ -639,6 +655,7 @@ describe('Setup never waits on figures (split-auto-routing-readout-setup 3.1)', 
     pending[0]!.reject(new ApiError(503, 'unavailable', 'boom'));
     await flush();
     expect(q(h.host, 'auto-load-error')).not.toBeNull();
+    openAutoView(h.host, 'Layers');
     expect(layerSwitches(h.host)).toHaveLength(3);
     // The available layers stay live (the default fake's L2 is unavailable instance-wide).
     for (const label of ['Toggle L1 · Structural', 'Toggle L3 · Cascade'])

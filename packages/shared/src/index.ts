@@ -194,3 +194,16 @@ export {
   AGENT_SILENT_AFTER_MIN,
   AGENT_SILENT_AFTER_MAX,
 } from './agent-limits';
+export {
+  AUTO_THINKING_EFFORTS,
+  type AutoThinkingEffort,
+  MAX_THINKING_ATTEMPTS,
+  readThinkingControl,
+  sanitizeThinkingTrace,
+  type ThinkingAttemptSnapshot,
+  type ThinkingControlSnapshot,
+  type ThinkingMappingOutcome,
+  type ThinkingPolicySnapshot,
+  type ThinkingTrace,
+  type ThinkingWire,
+} from './thinking-trace';

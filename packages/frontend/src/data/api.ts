@@ -12,6 +12,7 @@ import type {
   ModelStackMetric,
   ModelStackView,
   RouteLeg,
+  ThinkingTrace,
   RuleMatchType,
   TierBridgeCacheTtl,
   TierInteractiveMode,
@@ -121,6 +122,7 @@ export interface AgentDto {
   silentAfterMinutes: number | null;
   /** The tier key this agent is pinned to (add-agent-default-tier); null = routing defaults. */
   defaultTierKey: string | null;
+  autoThinkingEffort?: import('@polyrouter/shared').AutoThinkingEffort | null;
 }
 
 /** The pair `PUT /agents/:id/limits` replaces as a unit. */
@@ -1128,6 +1130,7 @@ export interface RequestRow {
    * and on every row recorded before the column; the route trace then draws what it drew
    * before. */
   routeLegs: RouteLeg[] | null;
+  thinkingTrace?: ThinkingTrace | null;
   /** The commit time (record-commit-time): whole milliseconds from the request's start to the
    * instant the proxy committed to the member that served it — that member's first successful
    * upstream event — verbatim from `request_log.committed_ms`, never past `durationMs`. Present on
@@ -1508,6 +1511,10 @@ export interface ApiClient {
   /** Set or clear an agent's silence alert (`PUT /agents/:id/silence-alert`). */
   setAgentSilenceAlert(id: string, afterMinutes: number | null): Promise<AgentDto>;
   /** Pin an agent to a tier, or clear the pin (`PUT /agents/:id/default-tier`). */
+  setAgentAutoThinkingEffort(
+    id: string,
+    effort: import('@polyrouter/shared').AutoThinkingEffort | null,
+  ): Promise<AgentDto>;
   setAgentDefaultTier(id: string, tierKey: string | null): Promise<AgentDto>;
   rotateAgentKey(id: string): Promise<AgentReveal>;
   deleteAgent(id: string): Promise<{ deleted: boolean }>;
@@ -1760,6 +1767,11 @@ export const realClient: ApiClient = {
     http<AgentDto>(
       `${API_BASE}/agents/${encodeURIComponent(id)}/silence-alert`,
       jsonInit('PUT', { afterMinutes }),
+    ),
+  setAgentAutoThinkingEffort: (id, effort) =>
+    http<AgentDto>(
+      `${API_BASE}/agents/${encodeURIComponent(id)}/auto-thinking-effort`,
+      jsonInit('PUT', { effort }),
     ),
   setAgentDefaultTier: (id, tierKey) =>
     http<AgentDto>(

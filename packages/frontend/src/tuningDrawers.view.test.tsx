@@ -14,7 +14,14 @@ import type { AutoLayers, SemanticLearningStatus } from './data/api';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import { DEFAULT_CALIBRATION, FakeApiClient } from './test/fakeClient';
-import { openAutoTab, openTuning, tuningDrawerOrNull, tuningEntry } from './test/routingTabs';
+import {
+  EXPANDABLE_STAGES,
+  expandStage,
+  openAutoTab,
+  openTuning,
+  tuningDrawerOrNull,
+  tuningEntry,
+} from './test/routingTabs';
 
 const flush = async (): Promise<void> => {
   for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
@@ -179,15 +186,11 @@ describe('tuning drawers: entries and the drawer contract', () => {
 
   it('no stage detail holds a switch or a target picker any more', async () => {
     h = await mount();
-    for (const name of ['Classify', 'Workload claim', 'Semantic', 'Cascade', 'Default']) {
-      h.host.querySelector<HTMLButtonElement>(`button[aria-label="${name} details"]`)?.click();
-    }
-    await flush();
-    const details = [...h.host.querySelectorAll<HTMLElement>('[data-testid="stage-detail"]')];
-    expect(details).toHaveLength(5);
-    for (const d of details) {
-      expect(d.querySelector('.toggle')).toBeNull();
-      expect(d.querySelector('select')).toBeNull();
+    for (const name of EXPANDABLE_STAGES) {
+      const detail = await expandStage(h.host, name);
+      expect(h.host.querySelectorAll('[data-testid="stage-detail"]')).toHaveLength(1);
+      expect(detail.querySelector('.toggle')).toBeNull();
+      expect(detail.querySelector('select')).toBeNull();
     }
   });
 

@@ -1,6 +1,7 @@
 // `POST /v1/responses` e2e (add-responses-endpoint tasks 5.2-5.8): real Postgres, the real
 // agent-key guard and recording pipeline, the stub upstream for the Chat and Anthropic wires,
 // and an injected transport for the OAuth-only `openai_responses` provider.
+import { randomUUID } from 'node:crypto';
 import { APP_FILTER } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
@@ -8,6 +9,8 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { loadConfig } from '@polyrouter/shared';
 import {
   PERSISTENCE_PORT,
+  encryptSecret,
+  serializePlainCredential,
   userPrincipal,
   type PersistencePort,
   type Principal,
@@ -102,6 +105,9 @@ function responsesUpstreamSse(): string {
   return events.map((e) => `event: ${String(e['type'])}\ndata: ${JSON.stringify(e)}\n\n`).join('');
 }
 
+const lunaWire: Record<string, unknown>[] = [];
+let rejectLuna = false;
+
 const adapterFactory = (config: ProviderConfig, deps: AdapterDeps = {}) =>
   config.protocol === 'openai_responses'
     ? createProviderAdapter(config, {
@@ -118,7 +124,38 @@ const adapterFactory = (config: ProviderConfig, deps: AdapterDeps = {}) =>
           );
         },
       })
-    : createProviderAdapter(config, deps);
+    : config.baseUrl === 'https://api.openai.com/v1'
+      ? createProviderAdapter(config, {
+          ...deps,
+          httpClient: (_url: string, init: HttpInit) => {
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            lunaWire.push(body);
+            if (rejectLuna) {
+              return Promise.resolve(
+                Response.json({ error: { message: 'fixture unavailable' } }, { status: 503 }),
+              );
+            }
+            return Promise.resolve(
+              Response.json({
+                id: 'chatcmpl-luna-test',
+                model: 'gpt-6-luna',
+                choices: [
+                  {
+                    index: 0,
+                    message: { role: 'assistant', content: 'Done' },
+                    finish_reason: 'stop',
+                  },
+                ],
+                usage: {
+                  prompt_tokens: 3,
+                  completion_tokens: 4,
+                  completion_tokens_details: { reasoning_tokens: 2 },
+                },
+              }),
+            );
+          },
+        })
+      : createProviderAdapter(config, deps);
 
 interface Tenant {
   principal: Principal;
@@ -325,9 +362,9 @@ describe('POST /v1/responses e2e', () => {
       ],
     }).compile();
     app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false });
-    // The production `/v1` parsers and their protocol-shaped body errors, with a small limit.
-    mountBodyParsing((app as NestExpressApplication).getHttpAdapter().getInstance(), BODY_LIMIT);
+    // Match production ordering so the tier path is rewritten before the `/v1` parsers.
     configureApp(app as NestExpressApplication, { NODE_ENV: 'test' }, 'http://localhost:3000');
+    mountBodyParsing((app as NestExpressApplication).getHttpAdapter().getInstance(), BODY_LIMIT);
     await app.init();
     server = app.getHttpServer();
     port = app.get<PersistencePort>(PERSISTENCE_PORT);
@@ -465,6 +502,19 @@ describe('POST /v1/responses e2e', () => {
     for (const control of ['reasoning_effort', 'reasoning', 'thinking', 'output_config']) {
       expect(lastSent()).not.toHaveProperty(control);
     }
+    const logged = await rows();
+    expect(
+      logged.find((r) => r.id === res.headers['x-polyrouter-request-id'])?.thinkingTrace,
+    ).toEqual({
+      requested: { effort: 'high' },
+      attempts: [{ leg: 'primary', index: 0, sent: { effort: 'high' }, mapping: 'passed' }],
+    });
+    expect(
+      logged.find((r) => r.id === ant.headers['x-polyrouter-request-id'])?.thinkingTrace,
+    ).toEqual({
+      requested: { effort: 'high' },
+      attempts: [{ leg: 'primary', index: 0, sent: {}, mapping: 'dropped_unknown' }],
+    });
   });
 
   it('answers a buffered request from an openai_responses provider', async () => {
@@ -681,6 +731,155 @@ describe('POST /v1/responses e2e', () => {
     expect((await lastRow(B)).modelId).toBe(B.models['oai-withusage']);
     expect(await rows(A)).toHaveLength(0);
   });
+
+  it('adds effort only for the opted-in agent and persists the policy with body capture off', async () => {
+    await clearRows();
+    const provider = await port.providers.insert(A.principal, {
+      name: 'native-luna',
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      encryptedCredentials: encryptSecret(
+        serializePlainCredential('synthetic-luna-key'),
+        'c'.repeat(64),
+      ),
+    });
+    const model = (await port.models.createForProvider(A.principal, provider.id, {
+      externalModelId: 'gpt-6-luna',
+    }))!;
+    const tier = (await port.tiers.list(A.principal)).find((row) => row.key === 'default')!;
+    const update = (effort: string | null, pin: string | null = null) =>
+      pool.query(
+        `UPDATE agent SET auto_thinking_effort = $2, default_tier_key = $3
+         WHERE owner_user_id = $1 AND name = 'agent'`,
+        [A.userId, effort, pin],
+      );
+    const comparison = mintAgentKey(HMAC);
+    await pool.query(
+      `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
+       VALUES (gen_random_uuid(), $1, 'comparison', $2, $3, 'curl')`,
+      [A.userId, comparison.hash, comparison.prefix],
+    );
+    const requestIds: string[] = [];
+    const send = async (
+      key: string,
+      modelName: string,
+      params: Record<string, unknown>,
+      expectedEffort?: string,
+      headers: Record<string, string> = {},
+      path = '/v1/chat/completions',
+    ) => {
+      const res = await post(
+        path,
+        key,
+        {
+          model: modelName,
+          messages: [{ role: 'user', content: PROMPT }],
+          ...params,
+        },
+        headers,
+      );
+      expect({ model: modelName, status: res.status }).toEqual({ model: modelName, status: 200 });
+      expect(lunaWire.at(-1)?.['reasoning_effort']).toBe(expectedEffort);
+      requestIds.push(String(res.headers['x-polyrouter-request-id']));
+    };
+    const forceRule = await port.routingRules.insert(A.principal, {
+      matchType: 'header',
+      headerName: 'x-polyrouter-tier',
+      headerValue: 'luna-explicit',
+      target: 'tier:default',
+      priority: 0,
+    });
+    try {
+      await port.routingEntries.replaceForTier(A.principal, tier.id, [model.id]);
+      await update('medium');
+      await send(A.key, 'auto', {}, 'medium');
+      const defaultBody = { ...lunaWire.at(-1) };
+      delete defaultBody['reasoning_effort'];
+      await send(comparison.key, 'auto', {});
+      expect(lunaWire.at(-1)).toEqual(defaultBody);
+      await pool.query("UPDATE agent SET auto_thinking_effort = 'high' WHERE api_key_prefix = $1", [
+        comparison.prefix,
+      ]);
+      await send(comparison.key, 'auto', {}, 'high');
+      await send(A.key, 'auto', { reasoning_effort: 'none' }, 'none');
+      await send(A.key, 'auto', { temperature: 0.5 });
+      await send(A.key, model.externalModelId, {});
+      await send(A.key, 'auto', {}, undefined, { 'x-polyrouter-tier': 'luna-explicit' });
+      await send(A.key, 'auto', {}, undefined, {}, '/tier/default/v1/chat/completions');
+      await update('medium', 'default');
+      await send(A.key, 'auto', {});
+      await update(null);
+      await send(A.key, 'auto', {});
+
+      const all = await rows(A, 10);
+      const snapshots = requestIds.map(
+        (id) => all.find((row) => row.id === id)?.thinkingTrace?.attempts[0],
+      );
+      expect(snapshots.map((attempt) => attempt?.policy?.disposition)).toEqual([
+        'applied',
+        undefined,
+        'applied',
+        'client_precedence',
+        'incompatible_request',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+      expect(snapshots[0]).toMatchObject({
+        sent: { effort: 'medium' },
+        policy: { source: 'agent', effort: 'medium' },
+        reasoningTokens: 2,
+      });
+      expect(JSON.stringify(snapshots)).not.toContain(PROMPT);
+
+      const sessionRequest = randomUUID();
+      await app
+        .get(ProxyService)
+        .completion(
+          A.principal,
+          'openai',
+          { model: 'auto', messages: [{ role: 'user', content: PROMPT }] },
+          {},
+          null,
+          new AbortController().signal,
+          null,
+          undefined,
+          { autoThinkingEffort: 'high' },
+          sessionRequest,
+        );
+      expect(lunaWire.at(-1)).toEqual(defaultBody);
+      const session = (await rows(A, 11)).find((row) => row.id === sessionRequest);
+      expect(session).toMatchObject({ agentId: null });
+      expect(session?.thinkingTrace?.attempts[0]?.policy).toBeUndefined();
+
+      await update('low');
+      await port.routingEntries.replaceForTier(A.principal, tier.id, [
+        model.id,
+        A.models['gpt-4o']!,
+      ]);
+      rejectLuna = true;
+      await send(A.key, 'auto', {}, 'low');
+      expect(lastSent()).not.toHaveProperty('reasoning_effort');
+      const fallback = (await rows(A, 12)).find((row) => row.id === requestIds.at(-1));
+      expect(fallback?.thinkingTrace?.attempts).toMatchObject([
+        { leg: 'primary', index: 0, sent: { effort: 'low' }, policy: { disposition: 'applied' } },
+        { leg: 'primary', index: 1, sent: {}, policy: { disposition: 'unsupported_target' } },
+      ]);
+    } finally {
+      rejectLuna = false;
+      await port.routingRules.remove(A.principal, forceRule.id);
+      await pool.query('DELETE FROM agent WHERE owner_user_id = $1 AND api_key_prefix = $2', [
+        A.userId,
+        comparison.prefix,
+      ]);
+      await update(null);
+      await port.routingEntries.replaceForTier(A.principal, tier.id, [A.models['gpt-4o']!]);
+      await clearRows();
+    }
+  }, 120_000);
 
   // --- 5.7 recording and cost ---
 

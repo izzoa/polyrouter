@@ -472,7 +472,6 @@ describe('table query containers', () => {
     for (const name of [
       'rs-requests',
       'rs-batches',
-      'rs-agents',
       'rs-users',
       'rs-targets',
       'rs-pipeline',
@@ -501,7 +500,6 @@ describe('table query containers', () => {
       ['table-fit-batches', 'rs-batches'],
       ['table-fit-batches-2', 'rs-batches'],
       ['table-stack', 'rs-batches'],
-      ['table-fit-agents', 'rs-agents'],
       ['table-fit-users', 'rs-users'],
       ['table-fit-targets', 'rs-targets'],
       ['pipeline-fit` (two-line)', 'rs-pipeline'],

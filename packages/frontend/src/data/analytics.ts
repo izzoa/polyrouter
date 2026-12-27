@@ -1,4 +1,11 @@
 import type { RequestFilter, RequestMode, SpendDatum } from '../types';
+import type {
+  RouteLegName,
+  ThinkingAttemptSnapshot,
+  ThinkingControlSnapshot,
+  ThinkingPolicySnapshot,
+  ThinkingMappingOutcome,
+} from '@polyrouter/shared';
 import {
   labelOf,
   totalCostMicros,
@@ -230,6 +237,7 @@ export interface InspectorView {
   recordedProvider: string | null;
   decisionLayer: string;
   routingReason: string;
+  thinkingRequested: string;
   /** The matched routing header rendered as `name: value` (built-in) or the bare
    * name (custom rule — value never recorded); null hides the row entirely
    * (legacy + non-header layers). Gated on the NAME: a stray value without a
@@ -390,6 +398,7 @@ export type RouteTraceLeg = 'cheap leg' | 'escalation';
  * parts are drawn. */
 interface RouteTraceNodeBase {
   readonly text: string;
+  readonly thinking?: ThinkingAttemptSnapshot;
 }
 
 /** Where the request came from: the agent label, or `(no agent)`, never the raw id. */
@@ -636,6 +645,67 @@ const joinDot = (parts: readonly (string | null)[]): string =>
 /** A recorded integer in the dashboard's integer grouping (the price receipt's token counts'):
  * `4,096`, `100,000`. */
 const grouped = (n: number): string => n.toLocaleString();
+
+const THINKING_MAPPING_LABEL: Record<ThinkingMappingOutcome, string | null> = {
+  passed: null,
+  mapped: 'mapped',
+  clamped: 'clamped',
+  dropped_unknown: 'support unknown',
+  dropped_unmappable: 'could not map',
+};
+
+function thinkingControlText(control: ThinkingControlSnapshot, absent: string): string {
+  const detail = joinDot([
+    control.effort === undefined ? null : `${control.effort} effort`,
+    control.mode ?? null,
+    control.enabled === undefined ? null : control.enabled ? 'enabled' : 'disabled',
+    control.budgetTokens === undefined ? null : `${grouped(control.budgetTokens)} token budget`,
+    control.exclude === undefined ? null : control.exclude ? 'output hidden' : 'output included',
+    control.unrecognized ? 'unrecognized setting' : null,
+  ]);
+  return detail || absent;
+}
+
+const POLICY_DISPOSITION_LABEL: Record<ThinkingPolicySnapshot['disposition'], string> = {
+  applied: 'Agent setting',
+  client_precedence: 'client control',
+  unsupported_target: 'target unsupported',
+  incompatible_request: 'request options unsupported',
+};
+
+export function thinkingSentText(attempt: ThinkingAttemptSnapshot): string {
+  const policy = attempt.policy;
+  return joinDot([
+    thinkingControlText(attempt.sent, 'Provider default'),
+    attempt.mapping === undefined ? null : THINKING_MAPPING_LABEL[attempt.mapping],
+    policy === undefined
+      ? null
+      : policy.disposition === 'applied'
+        ? POLICY_DISPOSITION_LABEL.applied
+        : `Agent’s ${policy.effort} setting skipped · ${POLICY_DISPOSITION_LABEL[policy.disposition]}`,
+  ]);
+}
+
+function withThinking<T extends RouteTraceNode>(
+  r: RequestRow,
+  node: T,
+  leg: RouteLegName | undefined,
+  index: number | undefined,
+): T {
+  const thinking = r.thinkingTrace?.attempts.find((a) => a.leg === leg && a.index === index);
+  if (thinking === undefined || node.emphasis === 'skipped') return node;
+  return {
+    ...node,
+    thinking,
+    text: joinDot([
+      node.text,
+      `Thinking sent · ${thinkingSentText(thinking)}`,
+      thinking.reasoningTokens === undefined
+        ? null
+        : `${grouped(thinking.reasoningTokens)} reasoning tokens`,
+    ]),
+  };
+}
 
 /** `output cap <cap> < <ask> asked`, or `output cap <cap>` when the leg recorded no ask. The `<`
  * compares two token counts; joined as words so it never reads as the retired spaced
@@ -911,19 +981,29 @@ function supersededNode(
   attemptParts: readonly FigurePart[],
 ): RouteTraceSupersededNode | null {
   if (!r.escalated) return null;
-  if (r.escalationSource !== 'quality_gate' && r.attemptCostMicros <= 0) return null;
+  const cheap = recordedLeg(r, 'cheap');
+  const replayTraced =
+    cheap?.end === 'replay_failed' &&
+    r.thinkingTrace?.attempts.some((a) => a.leg === 'cheap' && a.index === cheap.servedIndex);
+  if (r.escalationSource !== 'quality_gate' && r.attemptCostMicros <= 0 && !replayTraced)
+    return null;
   const quality =
     r.escalationSource === 'quality_gate' && r.qualitySignal !== null
       ? `q=${r.qualitySignal.toFixed(2)}`
       : null;
   const cost = r.attemptCostMicros > 0 ? attemptParts : null;
-  return {
-    kind: 'superseded',
-    emphasis: 'neutral',
-    quality,
-    costParts: cost,
-    text: joinDot([SUPERSEDED_LABEL, quality, cost === null ? null : partsText(cost)]),
-  };
+  return withThinking(
+    r,
+    {
+      kind: 'superseded',
+      emphasis: 'neutral',
+      quality,
+      costParts: cost,
+      text: joinDot([SUPERSEDED_LABEL, quality, cost === null ? null : partsText(cost)]),
+    },
+    'cheap',
+    cheap?.servedIndex,
+  );
 }
 
 /** The provider an unlit outcome names (flag RF-1, option 1): `providerLabel ?? providerId`,
@@ -1168,8 +1248,10 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
   // keeps its whole array in stored order and a superseded node follows the decision.
   const boundary = entries.findLastIndex((a) => a.leg === 'cheap') + 1;
   // record-route-legs design D7: each entry reads its leg's record for a clamp at its index.
-  const toNode = (a: AttemptFailureEntry): RouteTraceAttemptNode =>
-    attemptNode(a, recordedLeg(r, entryLeg(a)));
+  const toNode = (a: AttemptFailureEntry): RouteTraceAttemptNode => {
+    const leg = entryLeg(a);
+    return withThinking(r, attemptNode(a, recordedLeg(r, leg)), leg, a.index);
+  };
   const cheapEntries = entries.slice(0, boundary).map(toNode);
   const laterEntries = entries.slice(boundary).map(toNode);
   const superseded = supersededNode(r, attemptParts);
@@ -1182,8 +1264,10 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
   /** A leg's sent stopper as its last node, when the record names one to draw (design D7). */
   const stopper = (leg: RouteLeg | undefined): RouteTraceNode[] => {
     const node = stopperNode(leg, entries);
-    return node === null ? [] : [node];
+    return node === null ? [] : [withThinking(r, node, leg?.leg, leg?.stopped?.index)];
   };
+  const final = finalLeg(r);
+  const outcome = () => withThinking(r, outcomeNode(r), final?.leg, final?.servedIndex);
   // add-bridge-dashboard D11: a bridged request records no route legs. Its recorded attempts, in
   // stored order and never mapped onto legs, then the job that served or ended it, then its
   // delivery. Known from the row's `bridge` facts alone, never from its reason text.
@@ -1208,7 +1292,7 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
       ...supersededNodes,
       ...laterEntries,
       ...stopper(primary),
-      outcomeNode(r),
+      outcome(),
     ];
   }
   // add-route-trace-cascade-legs design D3: a `cheap leg` row, the cheap half and the
@@ -1235,7 +1319,7 @@ function buildRouteTrace(r: RequestRow, attemptParts: readonly FigurePart[]): Ro
     ...(escalation ? [escalationRow(r), ...deferralNodes(escalated)] : []),
     ...laterEntries,
     ...(escalation ? stopper(escalated) : []),
-    outcomeNode(r),
+    outcome(),
   ];
 }
 
@@ -1566,6 +1650,10 @@ export function toInspectorView(r: RequestRow): InspectorView {
     recordedProvider: outcomeNode(r).provider === null ? (r.providerLabel ?? r.providerId) : null,
     decisionLayer: r.decisionLayer,
     routingReason: r.routingReason,
+    thinkingRequested:
+      r.thinkingTrace == null
+        ? 'Not recorded'
+        : thinkingControlText(r.thinkingTrace.requested, 'Not specified'),
     matchedHeader:
       r.routingHeaderName === null
         ? null

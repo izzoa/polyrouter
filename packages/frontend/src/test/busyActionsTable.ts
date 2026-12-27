@@ -191,7 +191,12 @@ export const BUSY_ACTIONS: readonly BusyRow[] = [
     why: 'the activity failure notice’s Retry: the load clears the failure it sits in',
   },
   {
-    key: 'pages/Agents.tsx app.rotateKey',
+    key: 'pages/Agents.tsx effortBusy.run',
+    cls: 'not-a-button',
+    why: 'the selected agent’s auto thinking effort select change',
+  },
+  {
+    key: 'pages/Agents.tsx rotating.run',
     cls: 'busy',
     busyLabel: 'Rotating…',
     why: 'Rotate key, per agent',

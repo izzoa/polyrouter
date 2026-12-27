@@ -18,6 +18,7 @@
  * A glyph-only control (the header rule's `×`) carries its progressive label in its
  * accessible name: its glyph, and so its width, never changes.
  */
+import { openAutoView } from './test/routingTabs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render } from 'solid-js/web';
@@ -487,7 +488,7 @@ const SCENARIOS: Record<string, Scenario> = {
     find: (h) => byLabel(within(h, '.modal-card'), 'Add channel'),
     settled: 'gone',
   },
-  'pages/Agents.tsx app.rotateKey': {
+  'pages/Agents.tsx rotating.run': {
     page: 'agents',
     find: (h) => byLabel(h.host, 'Rotate key'),
     settled: 'rest',
@@ -652,6 +653,7 @@ const SCENARIOS: Record<string, Scenario> = {
     prepare: async (h) => {
       h.store.setRoutingSection('auto');
       await flush();
+      openAutoView(h.host, 'Targets');
       h.store.setState('bt', 'unverified', true);
       await flush();
     },
@@ -677,6 +679,7 @@ const SCENARIOS: Record<string, Scenario> = {
     prepare: async (h) => {
       h.store.setRoutingSection('auto');
       await flush();
+      openAutoView(h.host, 'Targets');
     },
     find: (h) => byLabel(h.host, 'Clear'),
     settled: 'gone',
@@ -710,6 +713,7 @@ const SCENARIOS: Record<string, Scenario> = {
     prepare: async (h) => {
       h.store.setRoutingSection('auto');
       await flush();
+      openAutoView(h.host, 'Targets');
     },
     find: (h) => byLabel(h.host, 'clean up'),
     settled: 'gone',

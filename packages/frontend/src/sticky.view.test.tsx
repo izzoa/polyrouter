@@ -8,7 +8,7 @@ import { stickyRow } from './data/autoLayerHints';
 import { createAppStore, type AppStore } from './state/appState';
 import { AppProvider } from './state/context';
 import { FakeApiClient } from './test/fakeClient';
-import { openAutoTab } from './test/routingTabs';
+import { openAutoTab, openAutoView } from './test/routingTabs';
 
 const flush = async (): Promise<void> => {
   for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
@@ -44,7 +44,10 @@ async function mount(
     .find((e) => e.textContent?.trim() === page)
     ?.click();
   await flush();
-  if (page === 'Routing') await openAutoTab(host);
+  if (page === 'Routing') {
+    await openAutoTab(host);
+    openAutoView(host, 'Layers');
+  }
   return { host, store };
 }
 

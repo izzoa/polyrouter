@@ -35,6 +35,7 @@ function record(over: Partial<AgentAuthRecord> = {}, key = mintAgentKey(SECRET))
     maxRequestsPerMinute: null,
     maxConcurrent: null,
     defaultTierKey: null,
+    autoThinkingEffort: null,
     ...over,
   };
   return { rec, key };
@@ -105,6 +106,15 @@ describe('AgentApiKeyGuard bridge readiness (add-batch-bridge D2)', () => {
     const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
     await run(req);
     expect(req.modelListing).toBe(seen);
+    expect(findByPrefix).toHaveBeenCalledTimes(1);
+  });
+
+  it('attaches auto thinking effort from the same lookup', async () => {
+    const { rec, key } = record({ autoThinkingEffort: 'medium' });
+    const { run, findByPrefix } = harness(rec);
+    const req: Attached = { headers: { authorization: `Bearer ${key.key}` } };
+    await run(req);
+    expect(req).toHaveProperty('autoThinkingEffort', 'medium');
     expect(findByPrefix).toHaveBeenCalledTimes(1);
   });
 

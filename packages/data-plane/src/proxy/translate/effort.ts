@@ -19,6 +19,7 @@
  * Mapping always starts from the ORIGINAL request and the target leg's OWN levels, so the legs
  * of a chain are independent. `thinking` is never a source.
  */
+import type { ThinkingMappingOutcome } from '@polyrouter/shared';
 import type { NormalizedRequest } from './ir';
 
 /** The neutral scale, lowest to highest. A value off this scale is never guessed across vendors. */
@@ -29,8 +30,7 @@ export type EffortLevel = (typeof EFFORT_SCALE)[number];
 export type EffortFamily = 'openai' | 'anthropic';
 
 /** The five outcomes of the `polyrouter_reasoning_effort_total` counter. */
-export type EffortOutcome =
-  'passed' | 'mapped' | 'clamped' | 'dropped_unknown' | 'dropped_unmappable';
+export type EffortOutcome = ThinkingMappingOutcome;
 
 export interface EffortRetag {
   /** The IR to serialize for this leg (the input, by reference, when nothing changed). */

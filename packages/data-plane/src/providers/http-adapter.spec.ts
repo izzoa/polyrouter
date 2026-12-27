@@ -91,6 +91,43 @@ const OAI_CHAT = {
   choices: [{ index: 0, message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }],
 };
 
+describe('thinking trace at the outbound wire boundary', () => {
+  const withEffort: NormalizedRequest = {
+    ...request,
+    reasoning: { protocol: 'openai', effort: 'high' },
+  };
+
+  it('observes Chat effort and leaves the on-wire body identical', async () => {
+    const { client, calls } = recordingClient(() => jsonResponse(OAI_CHAT));
+    const adapter = createOpenaiProviderAdapter(oaiConfig(), { httpClient: client });
+    const onThinkingSent = jest.fn();
+    await adapter.chat(withEffort);
+    await adapter.chat(withEffort, { onThinkingSent });
+    const body = calls[1]?.init.body;
+    expect(body).toBe(calls[0]?.init.body);
+    if (typeof body !== 'string') throw new Error('expected a JSON request body');
+    expect(JSON.parse(body)).toMatchObject({ reasoning_effort: 'high' });
+    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'high' });
+  });
+
+  it('observes the Messages stream after discarding a foreign effort', async () => {
+    const { client, calls } = recordingClient(() => sseResponse(ANT_STREAM));
+    const adapter = createAnthropicProviderAdapter(antConfig(), { httpClient: client });
+    const onThinkingSent = jest.fn();
+    for await (const _event of adapter.chatStream(withEffort)) {
+      /* drain */
+    }
+    for await (const _event of adapter.chatStream(withEffort, { onThinkingSent })) {
+      /* drain */
+    }
+    const body = calls[1]?.init.body;
+    expect(body).toBe(calls[0]?.init.body);
+    if (typeof body !== 'string') throw new Error('expected a JSON request body');
+    expect(JSON.parse(body)).not.toHaveProperty('thinking');
+    expect(onThinkingSent).toHaveBeenCalledWith({});
+  });
+});
+
 function usageProbe(): { seen: PlanUsageObservation[]; ctx: CallContext } {
   const seen: PlanUsageObservation[] = [];
   return { seen, ctx: { onPlanUsage: (o) => seen.push(o) } };
@@ -461,7 +498,12 @@ describe('Responses adapter buffered facade forwards onPlanUsage', () => {
       { httpClient: client },
     );
     const probe = usageProbe();
-    await adapter.chat(request, probe.ctx);
+    const onThinkingSent = jest.fn();
+    await adapter.chat(
+      { ...request, reasoning: { protocol: 'openai', effort: 'medium' } },
+      { ...probe.ctx, onThinkingSent },
+    );
+    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' });
     expect(probe.seen).toHaveLength(1);
     expect(probe.seen[0]!.windows.map((w) => [w.span, w.usedPercent])).toEqual([
       ['5h', 13],

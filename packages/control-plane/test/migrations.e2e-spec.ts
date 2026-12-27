@@ -96,6 +96,7 @@ const LATER_LEDGER_COLUMNS = [
   ...CACHE_1H_COLUMNS,
   ...CACHE_POLICY_COLUMNS.request_log,
   'client_tag', // request_log only
+  'thinking_trace', // request_log only
 ];
 
 /** A row without the columns `LATER_LEDGER_COLUMNS` names, for "this migration touched no
@@ -107,7 +108,7 @@ const withoutLaterLedger = (row: Record<string, unknown>): Record<string, unknow
 
 /** `request_log` columns added after the older migrations judged below, beyond the ledger
  * columns above (add-request-id-echo-and-tag). */
-const LATER_LOG_COLUMNS: readonly string[] = ['client_tag'];
+const LATER_LOG_COLUMNS: readonly string[] = ['client_tag', 'thinking_trace'];
 
 /** `agent` columns added after the older migrations judged below (add-model-listing-scope,
  * add-agent-rate-and-concurrency-caps). */
@@ -117,6 +118,7 @@ const LATER_AGENT_COLUMNS: readonly string[] = [
   'max_concurrent',
   'silent_after_minutes',
   'default_tier_key',
+  'auto_thinking_effort',
 ];
 
 describe('migrations on boot (database-schema)', () => {
@@ -1802,7 +1804,16 @@ describe('request_log.client_tag migration (database-schema, add-request-id-echo
       [COLUMN],
     );
     expect(col.rows).toEqual([{ data_type: 'text', is_nullable: 'YES', column_default: null }]);
-    expect(await columnsOf('request_log')).toEqual([...logColsBefore, COLUMN].sort());
+    expect((await columnsOf('request_log')).filter((name) => name !== 'thinking_trace')).toEqual(
+      [...logColsBefore, COLUMN].sort(),
+    );
+    const traceColumn = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+       WHERE table_name = 'request_log' AND column_name = 'thinking_trace'`,
+    );
+    expect(traceColumn.rows).toEqual([
+      { data_type: 'jsonb', is_nullable: 'YES', column_default: null },
+    ]);
     const checks = await pool.query<{ def: string }>(
       `SELECT pg_get_constraintdef(c.oid) AS def FROM pg_constraint c
        JOIN pg_class t ON t.oid = c.conrelid
@@ -1815,8 +1826,13 @@ describe('request_log.client_tag migration (database-schema, add-request-id-echo
     expect(indexes.rows.filter((r) => r.indexdef.includes(COLUMN))).toEqual([]);
 
     const logAfter = await rowsOf('request_log');
-    for (const r of logAfter) expect(r[COLUMN]).toBeNull();
-    expect(logAfter.map(({ [COLUMN]: _tag, ...rest }) => rest)).toEqual(logBefore);
+    for (const r of logAfter) {
+      expect(r[COLUMN]).toBeNull();
+      expect(r['thinking_trace']).toBeNull();
+    }
+    expect(logAfter.map(({ [COLUMN]: _tag, thinking_trace: _thinking, ...rest }) => rest)).toEqual(
+      logBefore,
+    );
     expect(await columnsOf('request_attempt')).toEqual(attemptColsBefore);
     expect(await columnsOf('batch_job')).toEqual(jobColsBefore);
   }, 120_000);
@@ -4237,6 +4253,7 @@ describe('agent limit columns migration (database-schema, add-agent-rate-and-con
         // Added by a later migration, which `runMigrations` also applies.
         silent_after_minutes: null,
         default_tier_key: null,
+        auto_thinking_effort: null,
       })),
     );
     for (const column of ['max_requests_per_minute', 'max_concurrent']) {
@@ -4320,7 +4337,12 @@ describe('agent silence threshold migration (database-schema, add-agent-health-a
 
     expect(await agentRows()).toEqual(
       // `default_tier_key` is added by a later migration, which `runMigrations` also applies.
-      before.map((row) => ({ ...row, silent_after_minutes: null, default_tier_key: null })),
+      before.map((row) => ({
+        ...row,
+        silent_after_minutes: null,
+        default_tier_key: null,
+        auto_thinking_effort: null,
+      })),
     );
     const set = (value: number | null): Promise<unknown> =>
       pool.query(`UPDATE agent SET silent_after_minutes = $1 WHERE id = 'A-sa'`, [value]);
@@ -4399,7 +4421,9 @@ describe('agent default tier migration (database-schema, add-agent-default-tier)
 
     await runMigrations(drizzle(pool));
 
-    expect(await agentRows()).toEqual(before.map((row) => ({ ...row, default_tier_key: null })));
+    expect(await agentRows()).toEqual(
+      before.map((row) => ({ ...row, default_tier_key: null, auto_thinking_effort: null })),
+    );
     // No foreign key: a key naming no tier is storable.
     for (const value of ['heavy', null]) {
       await pool.query(`UPDATE agent SET default_tier_key = $1 WHERE id = 'A-dt'`, [value]);

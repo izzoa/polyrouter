@@ -71,11 +71,16 @@ async function openAgents(fake: FakeApiClient): Promise<Harness> {
 }
 
 function group(h: Harness, name: string): HTMLElement {
-  const g = [...h.host.querySelectorAll<HTMLElement>('.rs-agent-group')].find((e) =>
-    e.querySelector('.rs-agent-row .cell-id')?.textContent?.includes(name),
+  if (h.host.querySelector('#agent-settings-heading')?.textContent !== name) {
+    h.host.querySelector<HTMLButtonElement>(`button[aria-label="Settings for ${name}"]`)?.click();
+  }
+  const settings = h.host.querySelector<HTMLElement>(
+    'aside[aria-labelledby="agent-settings-heading"]',
   );
-  if (!g) throw new Error(`no agent group for ${name}`);
-  return g;
+  if (settings?.querySelector('#agent-settings-heading')?.textContent !== name) {
+    throw new Error(`no settings for ${name}`);
+  }
+  return settings;
 }
 
 const select = (h: Harness, name: string): HTMLSelectElement =>
@@ -119,9 +124,8 @@ describe('the Agents page sets each agent’s default tier', () => {
     expect(shown(h, 'beta')).toBe('heavy');
     const help = select(h, 'alpha').getAttribute('aria-describedby')!;
     expect(h.host.querySelector(`#${help}`)?.textContent).toContain('never starts a batch request');
-    // on the bridge line, adding no column to the measured grid
-    expect(select(h, 'alpha').closest('.rs-agent-bridge')).not.toBeNull();
-    expect(group(h, 'alpha').querySelectorAll('.rs-agent-row .rs-cell-label')).toHaveLength(7);
+    expect(select(h, 'alpha').closest('section[aria-label="Routing"]')).not.toBeNull();
+    expect(h.host.querySelector('.rs-agents-summary select')).toBeNull();
   });
 
   it('sets and clears the pin, still there after a reload', async () => {
@@ -232,5 +236,36 @@ describe('the Agents page sets each agent’s default tier', () => {
     await choose(h, 'alpha', 'default');
     expect(calls).toBe(1);
     expect(shown(h, 'alpha')).toBe('heavy');
+  });
+});
+
+describe('auto thinking effort', () => {
+  const effort = (h: Harness, name: string) =>
+    group(h, name).querySelector<HTMLSelectElement>(
+      `select[aria-label="Auto thinking effort for ${name}"]`,
+    )!;
+
+  it('saves, reloads and clears settings independently for two agents', async () => {
+    const fake = seeded(agent('a1', 'alpha'), agent('a2', 'beta'));
+    let h = await openAgents(fake);
+    const update = async (name: string, value: string) => {
+      const input = effort(h, name);
+      input.value = value;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      await flush();
+      expect(effort(h, name).value).toBe(value);
+    };
+
+    expect(effort(h, 'alpha').value).toBe('');
+    await update('alpha', 'medium');
+    expect(effort(h, 'beta').value).toBe('');
+    await update('beta', 'high');
+    h = await openAgents(fake);
+    expect(effort(h, 'alpha').value).toBe('medium');
+    expect(effort(h, 'beta').value).toBe('high');
+    await update('alpha', '');
+    h = await openAgents(fake);
+    expect(effort(h, 'alpha').value).toBe('');
+    expect(effort(h, 'beta').value).toBe('high');
   });
 });

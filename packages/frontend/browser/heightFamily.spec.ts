@@ -210,7 +210,7 @@ async function store(page: Page, fn: string, ...args: unknown[]): Promise<void> 
 }
 
 /** Every page, and every state of a page the family must hold in: Routing's two tabs (each
- * mounts only when shown) with every stage detail open and both tuning drawers, the
+ * mounts only when shown) with each stage detail, the Targets editor and both tuning drawers, the
  * providers page with a provider card, and Limits with budget cards. Yields a label per
  * state with the page already in it. */
 async function* pageStates(page: Page): AsyncGenerator<string> {
@@ -250,10 +250,24 @@ async function* pageStates(page: Page): AsyncGenerator<string> {
     yield `routing${query}/tiers`;
     await store(page, 'setRoutingSection', 'auto');
     await page.waitForSelector('[data-testid="pipeline-stage"]');
-    const closed = page.locator('button.ar-expander[aria-expanded="false"]');
-    for (let i = 0; i < 8 && (await closed.count()) > 0; i += 1) await closed.first().click();
-    await expect(closed).toHaveCount(0);
-    yield `routing${query}/auto`;
+    yield `routing${query}/Pipeline`;
+    const stages = page.locator('button.ar-expander');
+    await expect(stages).toHaveCount(5);
+    for (const stage of await stages.all()) {
+      await stage.click();
+      await expect(page.getByTestId('stage-detail')).toBeVisible();
+      yield `routing${query}/stage evidence`;
+      const back = page.getByRole('button', { name: 'Back to pipeline' });
+      if (await back.isVisible()) await back.click();
+    }
+    await page
+      .getByRole('group', { name: 'Auto routing views' })
+      .getByRole('button', { name: 'Targets' })
+      .click();
+    await page.getByRole('button', { name: 'Edit targets for Code' }).click();
+    yield `routing${query}/Targets editor`;
+    await page.getByRole('button', { name: 'Layers', exact: true }).click();
+    yield `routing${query}/Layers`;
     if (query !== '?semantic=1') continue;
     for (const drawer of ['calibration', 'learning'] as const) {
       await page.locator(`[data-testid="tuning-entry"][data-tuning="${drawer}"]`).click();

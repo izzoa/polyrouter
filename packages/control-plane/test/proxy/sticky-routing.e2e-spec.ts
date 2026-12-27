@@ -452,6 +452,29 @@ describe('sticky auto routing e2e', () => {
 
   // ── 6.1: the tool loop ───────────────────────────────────────────────────
 
+  it('rechecks the current agent effort on a held turn, with the same target', async () => {
+    await setSticky(A, true);
+    const first = await send(A, turn('auto-policy', 1));
+    await pool.query("UPDATE agent SET auto_thinking_effort = 'high' WHERE owner_user_id = $1", [
+      A.userId,
+    ]);
+    try {
+      const held = await send(A, later('auto-policy'));
+      expect(held).toMatchObject({ decisionLayer: 'sticky', modelId: first.modelId });
+      expect(
+        (await port.requestLogs.list(A.principal))[0]?.thinkingTrace?.attempts[0]?.policy,
+      ).toEqual({
+        source: 'agent',
+        effort: 'high',
+        disposition: 'unsupported_target',
+      });
+    } finally {
+      await pool.query('UPDATE agent SET auto_thinking_effort = null WHERE owner_user_id = $1', [
+        A.userId,
+      ]);
+    }
+  });
+
   it('serves an 8-turn tool loop from one tier, the later rows sticky with no verdicts', async () => {
     const rows = await loop(A, 'on');
     expect(new Set(rows.map((r) => r.modelId)).size).toBe(1);

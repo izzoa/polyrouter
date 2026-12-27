@@ -228,17 +228,18 @@ describe('the decision-layer chip is one neutral chip for every layer', () => {
   });
 });
 
-describe('tables without a detail surface keep every field and action inline', () => {
+describe('agent summaries and semantic table labels', () => {
   it('keeps the Agents row actions operable', async () => {
-    // Agents has no row detail surface, so "no field lost" is not enough — the actions
-    // have to survive too, and creating a detail surface is out of scope for this phase.
     const h = await mount();
     try {
       h.store.go('agents');
       await flush();
-      const row = h.host.querySelector<HTMLElement>('.rs-agent-row');
-      expect(row, 'no agent row rendered').not.toBeNull();
-      const actions = [...(row?.querySelectorAll('button') ?? [])].map((b) => labelText(b));
+      h.host.querySelector<HTMLButtonElement>('button[aria-label^="Settings for "]')!.click();
+      const settings = h.host.querySelector<HTMLElement>(
+        'aside[aria-labelledby="agent-settings-heading"]',
+      );
+      expect(settings).not.toBeNull();
+      const actions = [...settings!.querySelectorAll('button')].map((b) => labelText(b));
       expect(actions).toContain('Rotate key');
       expect(actions.some((a) => a?.includes('Delete'))).toBe(true);
     } finally {
@@ -251,14 +252,14 @@ describe('tables without a detail surface keep every field and action inline', (
     try {
       h.store.go('agents');
       await flush();
-      const row = h.host.querySelector<HTMLElement>('.rs-agent-row');
-      const labels = [...(row?.querySelectorAll('.rs-cell-label') ?? [])];
-      expect(labels.length).toBe(7);
-      // NOT aria-hidden, unlike the request row's. That row is a single <button> whose
-      // accessible name must not change; an agent row is a plain div with no button name
-      // to protect and no <thead> association, so hiding the labels would leave every
-      // value unnamed at both widths for no benefit.
-      expect(labels.every((l) => l.getAttribute('aria-hidden') === null)).toBe(true);
+      const row = h.host.querySelector<HTMLElement>('.rs-selection-rows li');
+      expect(row).not.toBeNull();
+      expect(
+        [...row!.querySelectorAll('.cell-figure')].map((figure) =>
+          figure.getAttribute('aria-label'),
+        ),
+      ).toEqual(['Requests in the last 24 hours', 'Spend in the last 24 hours']);
+      expect(row!.querySelector('button')?.getAttribute('aria-label')).toMatch(/^Settings for /);
     } finally {
       h.dispose();
     }
@@ -293,12 +294,10 @@ describe('table stylesheet contract', () => {
   });
 
   it('scopes the two column templates by container class so they cannot be shared', () => {
-    // The RequestTable and Agents constants were both called GRID and were NOT the same
-    // template — 9 columns vs 7. Scoping keeps `.table-head` a shared class regardless.
     // add-batch-inference D17: the tracks are `minmax(0, …)` so one unshrinkable
     // cell cannot widen its track and shift every other column.
     expect(css).toMatch(/\.rs-table-requests \.table-head[\s\S]{0,600}66px minmax\(0, 1\.5fr\)/);
-    expect(css).toMatch(/\.rs-table-agents \.table-head[\s\S]{0,120}1\.3fr 1fr/);
+    expect(css).toMatch(/\.rs-agent-summary-grid\s*\{[^}]+grid-template-columns/);
   });
 
   it('drives every stacked reflow from a container query at its measured threshold', () => {
@@ -307,7 +306,6 @@ describe('table stylesheet contract', () => {
     // stack width (add-docked-inspector task 6.2), its one-line fit asserted separately below.
     for (const prelude of [
       '@container rs-requests (width < 640px)',
-      '@container rs-agents (max-width: 740px)',
       '@container rs-users (max-width: 660px)',
     ]) {
       expect(css, `no container query ${prelude}`).toContain(prelude);

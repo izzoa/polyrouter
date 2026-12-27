@@ -148,6 +148,57 @@ function makeWriter(overrides: {
   };
 }
 
+describe('thinking metadata persistence', () => {
+  it.each([true, false])(
+    'stores safe fields and preserves cost when usageEstimated is %s',
+    async (estimated) => {
+      const { writer, insertMany } = makeWriter({});
+      const usage = { inputTokens: 100, outputTokens: 50, estimated };
+      const thinkingTrace: unknown = {
+        requested: { enabled: false, effort: 'arbitrary text', budgetTokens: 0, secret: 'drop' },
+        attempts: [
+          {
+            leg: 'primary',
+            index: 0,
+            sent: { effort: 'medium', payload: 'drop' },
+            mapping: 'clamped',
+            reasoningTokens: 0,
+          },
+          { leg: 'primary', index: 0, sent: { effort: 'high' } },
+          { leg: 'personally identifying text', index: 0, sent: {} },
+        ],
+      };
+      writer.enqueue(
+        draft({ usage, thinkingTrace: thinkingTrace as RequestLogDraft['thinkingTrace'] & object }),
+      );
+      writer.enqueue(draft({ usage }));
+      await writer.flush();
+      const [, rows] = insertMany.mock.calls[0] as [Principal, Record<string, unknown>[]];
+      expect(rows[0]).toMatchObject({
+        thinkingTrace: {
+          requested: { enabled: false, budgetTokens: 0 },
+          attempts: [
+            {
+              leg: 'primary',
+              index: 0,
+              sent: { effort: 'medium' },
+              mapping: 'clamped',
+              reasoningTokens: 0,
+            },
+          ],
+        },
+        cost: computeCost(usage, snapshot(), 'openai_compatible'),
+        inputTokens: 100,
+        outputTokens: 50,
+        usageEstimated: estimated,
+        priceVersionId: 'v1',
+      });
+      expect(JSON.stringify(rows[0]?.['thinkingTrace'])).not.toMatch(/arbitrary|drop|identifying/);
+      expect(rows[1]).toHaveProperty('thinkingTrace', null);
+    },
+  );
+});
+
 describe('LogWriter', () => {
   it('resolves price + cost and inserts on flush', async () => {
     const { writer, insertMany, resolveForModel } = makeWriter({});

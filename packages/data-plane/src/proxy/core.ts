@@ -6,6 +6,7 @@
  * `StreamOutcome`/response so the control plane can record tokens without
  * buffering the body. No HTTP, no DB, no Nest.
  */
+import type { ThinkingControlSnapshot, ThinkingPolicySnapshot } from '@polyrouter/shared';
 import { SsrfError } from '@polyrouter/shared/server';
 import {
   mergePartialUsage,
@@ -539,6 +540,17 @@ async function* replay(
  * and so the builder can widen the adapter bounds when admission reports a
  * half-open probe (probe patience, add-fallback-attempt-detail). */
 export interface ChainAttempt {
+  readonly onThinkingSent?: (
+    sent: ThinkingControlSnapshot,
+    mapping?: EffortOutcome,
+    policy?: ThinkingPolicySnapshot,
+  ) => void;
+  readonly autoThinking?: (request: NormalizedRequest) => {
+    ir: NormalizedRequest;
+    policy: ThinkingPolicySnapshot;
+  };
+  readonly onThinkingUsage?: (tokens: number) => void;
+  readonly onThinkingNotSent?: () => void;
   readonly providerId: string;
   readonly externalModelId: string;
   readonly buildAdapter: (admission?: BreakerAdmission) => Promise<ProviderAdapter>;
@@ -595,20 +607,54 @@ export interface ChainAttempt {
  * which is exception-safe (a metrics fault never reaches a request). Called only after the member
  * was admitted and its adapter built, so a circuit-open or plan-cooldown skip is neither mapped nor
  * counted. */
-function dispatchRequest(request: NormalizedRequest, attempt: ChainAttempt): NormalizedRequest {
+function dispatchRequest(
+  request: NormalizedRequest,
+  attempt: ChainAttempt,
+): { ir: NormalizedRequest; onThinkingSent?: (sent: ThinkingControlSnapshot) => void } {
   const effort = attempt.effort;
-  if (effort === undefined) return request;
-  const mapped = retagReasoningEffort(request, effort.family, effort.levels, {
-    fitSameFamily: effort.fitSameFamily === true,
-  });
-  if (mapped.outcome !== undefined && effort.onOutcome !== undefined) {
+  const mapped =
+    effort === undefined
+      ? { ir: request }
+      : retagReasoningEffort(request, effort.family, effort.levels, {
+          fitSameFamily: effort.fitSameFamily === true,
+        });
+  if (mapped.outcome !== undefined) {
     try {
-      effort.onOutcome(mapped.outcome);
+      effort?.onOutcome?.(mapped.outcome);
     } catch {
       // observability never throws into a request
     }
   }
-  return mapped.ir;
+  const policy = attempt.autoThinking?.(mapped.ir);
+  const ir = policy?.ir ?? mapped.ir;
+  const observe = attempt.onThinkingSent;
+  return observe === undefined
+    ? { ir }
+    : {
+        ir,
+        onThinkingSent: (sent) => {
+          if (policy === undefined) observe(sent, mapped.outcome);
+          else observe(sent, mapped.outcome, policy.policy);
+        },
+      };
+}
+
+function observeThinkingUsage(attempt: ChainAttempt, tokens: number | undefined): void {
+  if (tokens === undefined || !Number.isSafeInteger(tokens) || tokens < 0) return;
+  try {
+    attempt.onThinkingUsage?.(tokens);
+  } catch {
+    // Trace collection is best effort.
+  }
+}
+
+function clearUnsentThinking(attempt: ChainAttempt, billing: AttemptBilling): void {
+  if (billing !== 'not_sent') return;
+  try {
+    attempt.onThinkingNotSent?.();
+  } catch {
+    // Trace collection is best effort.
+  }
 }
 
 /** Whether a provider could have billed one chain attempt (zero-cost-unbilled-
@@ -1005,11 +1051,15 @@ export async function runBufferedChain(
             // A signal that fired during admission or build means the member was never
             // sent: the adapter's own entry check throws before any request leaves.
             snap.sent = !signal.aborted;
-            return await adapter.chat(dispatchRequest(req, attempt), {
+            const { ir, ...thinkingHook } = dispatchRequest(req, attempt);
+            const reply = await adapter.chat(ir, {
               signal,
               onBytes: admission.renewOnActivity,
+              ...thinkingHook,
               ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),
             });
+            observeThinkingUsage(attempt, reply.usage?.reasoningTokens);
+            return reply;
           } catch (callErr) {
             snapshotRejection(snap, signal, ctx.isCallerAbort);
             throw callErr;
@@ -1038,6 +1088,7 @@ export async function runBufferedChain(
       // (zero-cost-unbilled-errors): a non-retryable stop never enters `failures`, so
       // it rides the result as `terminalBilling`.
       const billing = attemptBilling(err, mapped);
+      clearUnsentThinking(attempt, billing);
       const recorded = attempt.planCooldown
         ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
         : null;
@@ -1228,6 +1279,7 @@ export async function openStreamChain(
     // Billing evidence from the RAW error, before it is flattened (zero-cost-
     // unbilled-errors) — see the buffered walker.
     const billing = attemptBilling(result.error, mapped);
+    clearUnsentThinking(attempt, billing);
     const recorded = attempt.planCooldown
       ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
       : null;
@@ -1321,11 +1373,23 @@ async function* buildThenStream(
   try {
     const adapter = await attempt.buildAdapter(admission);
     snap.sent = !signal.aborted;
-    yield* adapter.chatStream(dispatchRequest(request, attempt), {
+    const { ir, ...thinkingHook } = dispatchRequest(request, attempt);
+    const stream = adapter.chatStream(ir, {
       signal,
       onBytes,
+      ...thinkingHook,
       ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),
     });
+    if (attempt.onThinkingUsage === undefined) {
+      yield* stream;
+      return;
+    }
+    for await (const event of stream) {
+      if (event.type === 'message_start' || event.type === 'message_delta') {
+        observeThinkingUsage(attempt, event.usage?.reasoningTokens);
+      }
+      yield event;
+    }
   } catch (err) {
     onReject();
     throw err;

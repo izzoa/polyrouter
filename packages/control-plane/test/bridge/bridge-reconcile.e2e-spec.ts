@@ -183,6 +183,7 @@ describe('bridged reconciliation (add-batch-bridge tasks 6.2 to 6.4)', () => {
         status: 'success',
         priceMode: 'batch',
         usageEstimated: false,
+        thinkingTrace: null,
       });
     });
 

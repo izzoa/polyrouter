@@ -1,0 +1,2 @@
+ALTER TABLE "agent" ADD COLUMN "auto_thinking_effort" text;--> statement-breakpoint
+ALTER TABLE "agent" ADD CONSTRAINT "agent_auto_thinking_effort_check" CHECK ("agent"."auto_thinking_effort" in ('low', 'medium', 'high'));

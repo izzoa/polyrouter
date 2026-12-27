@@ -155,6 +155,7 @@ export function buildIdentityPort(root: NodePgDatabase): IdentityPort {
             maxRequestsPerMinute: agents.maxRequestsPerMinute,
             maxConcurrent: agents.maxConcurrent,
             defaultTierKey: agents.defaultTierKey,
+            autoThinkingEffort: agents.autoThinkingEffort,
           })
           .from(agents)
           .innerJoin(users, eq(users.id, agents.ownerUserId))

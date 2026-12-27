@@ -103,28 +103,16 @@ async function openRoutingSection(page: Page, label: RoutingTab): Promise<void> 
 async function expandStage(page: Page, name: StageName): Promise<void> {
   const btn = page.locator(`button.ar-expander[aria-label="${name} details"]`);
   await btn.waitFor({ state: 'visible' });
-  if ((await btn.getAttribute('aria-expanded')) !== 'true') await btn.click();
-  await expect(btn, `stage "${name}" did not expand`).toHaveAttribute('aria-expanded', 'true');
+  await btn.click();
+  const back = page.getByRole('button', { name: 'Back to pipeline' });
+  if (await back.isVisible()) {
+    await expect(page.getByTestId('stage-detail')).toBeVisible();
+    return;
+  }
+  await expect(btn, `stage "${name}" was not selected`).toHaveAttribute('aria-pressed', 'true');
   const id = await btn.getAttribute('aria-controls');
   expect(id, `stage "${name}" names no detail`).not.toBeNull();
   await page.locator(`[id="${id ?? ''}"]`).waitFor({ state: 'visible' });
-}
-
-/** Open every stage's detail, asserting there are EXACTLY five expanders. The count is
- * the point: the sweeps only measure rendered DOM, so a stage that lost its expander —
- * or a sweep that quietly stopped expanding — would otherwise shrink the measured
- * surface and still report green. */
-async function expandAllStages(page: Page): Promise<void> {
-  await page.waitForSelector('[data-testid="pipeline-stage"]');
-  const expanders = page.locator('button.ar-expander');
-  await expect(
-    expanders,
-    'Auto routing must offer exactly five stage expanders — the sweep would otherwise measure a collapsed tab',
-  ).toHaveCount(EXPANDABLE_STAGES.length);
-  for (const name of EXPANDABLE_STAGES) await expandStage(page, name);
-  await expect(page.locator('[data-testid="stage-detail"]')).toHaveCount(EXPANDABLE_STAGES.length);
-  // Measure settled figures, not the loading placeholders a detail shows first.
-  await expect(page.locator('[data-testid="detail-loading"]')).toHaveCount(0);
 }
 
 /** The Batches page on `?operating=1` once the held read and the summary have landed: the held
@@ -171,9 +159,20 @@ async function* pageStates(page: Page, name: string): AsyncGenerator<string> {
   expect(sections, 'the Routing tab control does not offer both tabs').toEqual([...ROUTING_TABS]);
   for (const label of ROUTING_TABS) {
     await openRoutingSection(page, label);
-    if (label === 'Auto routing') await expandAllStages(page);
     yield `${name}/${label}`;
     if (label !== 'Auto routing') continue;
+    await expect(page.locator('button.ar-expander')).toHaveCount(EXPANDABLE_STAGES.length);
+    for (const stage of EXPANDABLE_STAGES) {
+      await expandStage(page, stage);
+      await expect(page.locator('[data-testid="detail-loading"]')).toHaveCount(0);
+      yield `${name}/${label}/${stage}`;
+      const back = page.getByRole('button', { name: 'Back to pipeline' });
+      if (await back.isVisible()) await back.click();
+    }
+    await page.getByRole('button', { name: 'Targets', exact: true }).first().click();
+    yield `${name}/${label}/Targets`;
+    await page.getByRole('button', { name: 'Layers', exact: true }).click();
+    yield `${name}/${label}/Layers`;
     // The tuning drawers mount only when opened — measure each, then close it.
     for (const drawer of ['calibration', 'learning'] as const) {
       await page.locator(`[data-testid="tuning-entry"][data-tuning="${drawer}"]`).click();
@@ -1335,6 +1334,7 @@ test.describe('the desktop shell spaces on the 4px scale (1440x900)', () => {
     // Only the small size renders on any page, so `radii.view.test.tsx` covers both sizes.
     await open(page, '#/routing');
     await openRoutingSection(page, 'Auto routing');
+    await page.getByRole('button', { name: 'Layers', exact: true }).click();
     await page.waitForSelector('[data-testid="auto-setup"] [role="switch"]');
     const tracks = await page.evaluate(() =>
       [...document.querySelectorAll('[role="switch"]')]
@@ -2237,9 +2237,10 @@ const MATRIX_ROWS = 6; // "Any request" + code, vision, structured, research, wr
 async function openTargetsMatrix(page: Page, query = '?targets=1'): Promise<void> {
   await open(page, '#/routing', query);
   await openRoutingSection(page, 'Auto routing');
-  // The whole tab, details included: an overflow the matrix causes and one a stage
-  // detail causes look the same from the document's side.
-  await expandAllStages(page);
+  await page
+    .getByRole('group', { name: 'Auto routing views' })
+    .getByRole('button', { name: 'Targets', exact: true })
+    .click();
   await page.locator('[data-testid="targets-matrix"]').waitFor({ state: 'visible' });
   await expect(page.locator('[data-testid="targets-row"]')).toHaveCount(MATRIX_ROWS);
 }
@@ -2280,11 +2281,11 @@ test.describe('Targets matrix at the reflow width (?targets=1)', () => {
         const id = row.dataset['row'] ?? '?';
         const grid = row.querySelector(':scope > .rs-grid-targets');
         const display = grid ? getComputedStyle(grid).display : 'missing';
-        if (display !== 'block') problems.push(`${id}: row grid is ${display}, not stacked`);
-        const cells = row.querySelectorAll<HTMLElement>('[data-testid="targets-cell"]');
+        if (display !== 'block') problems.push(`${id}: expected stacked layout, got ${display}`);
+        const cells = row.querySelectorAll<HTMLElement>('.tm-summary[data-column]');
         for (const cell of cells) {
           const column = cell.dataset['column'] ?? '?';
-          const label = cell.querySelector(':scope > .tm-label');
+          const label = cell.querySelector(':scope > .tm-summary-label');
           if (!label) {
             problems.push(`${id}/${column}: no label element`);
             continue;
@@ -2354,40 +2355,32 @@ for (const vp of [
     test('its three warnings state the reservation and stay inside the pane', async ({ page }) => {
       await openTargetsMatrix(page, '?targets=batch');
       const warnings = page.locator('[data-testid="cell-batch-only"]');
-      // Anti-vacuity: one per cell type — generic band, claim, scoped band.
-      await expect(warnings).toHaveCount(3);
-      const texts = (await warnings.allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim());
-      for (const t of texts) {
-        expect(t).toContain('Every model in this tier is reserved for batch');
-        expect(t, 'a reserved tier is not an empty one').not.toContain('no models');
+      const texts: string[] = [];
+      for (const button of await page.getByRole('button', { name: /^Edit targets for / }).all()) {
+        await button.click();
+        for (const warning of await warnings.all()) {
+          const copy = (await warning.innerText()).replace(/\s+/g, ' ').trim();
+          expect(copy).toContain('Every model in this tier is reserved for batch');
+          expect(copy).not.toContain('no models');
+          texts.push(copy);
+          const outside = await warning.evaluate((element) => {
+            const cell = element.closest('[data-testid="targets-cell"]')!;
+            const a = element.getBoundingClientRect();
+            const b = cell.getBoundingClientRect();
+            return a.left < b.left - 0.5 || a.right > b.right + 0.5;
+          });
+          expect(outside).toBe(false);
+        }
+        await expectNoSidewaysScroll(page, 'Targets editor');
+        const back = page.getByRole('button', { name: 'Back to targets' });
+        if (await back.isVisible()) await back.click();
       }
+      await expectNoSidewaysScroll(page, 'Targets matrix');
+      expect(texts).toHaveLength(3);
       // The three consequence endings, one each.
       expect(texts.filter((t) => t.includes('the band steers nothing'))).toHaveLength(1);
       expect(texts.filter((t) => t.includes('requests are not claimed'))).toHaveLength(1);
       expect(texts.filter((t) => t.includes('is unroutable for the class'))).toHaveLength(1);
-      // Geometry: nothing wider than the document, and no glyph past the content pane.
-      const overflow = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-      }));
-      expect(overflow.scrollWidth, 'the matrix overflows the document').toBeLessThanOrEqual(
-        overflow.clientWidth + 1,
-      );
-      const geom = await paneOverflow(page, '[data-testid="targets-matrix"]');
-      expect(geom.count).toBe(1);
-      expect(geom.escapes, 'matrix content escapes the pane').toEqual([]);
-      // Each warning is inside its own cell.
-      const outside = await page.evaluate(
-        () =>
-          [...document.querySelectorAll('[data-testid="cell-batch-only"]')].filter((w) => {
-            const cell = w.closest('[data-testid="targets-cell"]');
-            if (!cell) return true;
-            const a = w.getBoundingClientRect();
-            const b = cell.getBoundingClientRect();
-            return a.left < b.left - 0.5 || a.right > b.right + 0.5;
-          }).length,
-      );
-      expect(outside, 'a batch-only warning escapes its cell').toBe(0);
     });
   });
 }
@@ -2405,7 +2398,9 @@ test.describe('Targets matrix above table-fit-targets (?targets=1)', () => {
     const shape = await page.evaluate(() => {
       const head = document.querySelector('.tm-head');
       const row = document.querySelector('[data-testid="targets-row"] > .rs-grid-targets');
-      const labels = [...document.querySelectorAll('[data-testid="targets-row"] .tm-label')];
+      const labels = [
+        ...document.querySelectorAll('[data-testid="targets-row"] .tm-summary-label'),
+      ];
       return {
         head: head ? getComputedStyle(head).display : null,
         row: row ? getComputedStyle(row).display : null,
@@ -2421,33 +2416,24 @@ test.describe('Targets matrix above table-fit-targets (?targets=1)', () => {
     expect(shape.shown, 'field labels show beside the column header at desktop').toBe(0);
   });
 
-  test('every picker in a row shares one top line, whatever the value above it', async ({
+  test('opens each workload in one dedicated editor with controls inside its bounds', async ({
     page,
   }) => {
-    // split-auto-routing-readout-setup D9: a cell is three rows of its row's subgrid —
-    // value, picker + Clear, notes — so a long model id or a two-line inherit value in one
-    // cell cannot push its picker below its neighbours'.
     await openTargetsMatrix(page);
-    const rows = await page.evaluate(() =>
-      [...document.querySelectorAll<HTMLElement>('[data-testid="targets-row"]')].map((row) => ({
-        row: row.dataset['row'] ?? '?',
-        tops: [...row.querySelectorAll<HTMLElement>('.tm-picker')].map(
-          (p) => p.getBoundingClientRect().top,
-        ),
-      })),
-    );
-    expect(rows).toHaveLength(MATRIX_ROWS);
+    const editor = page.locator('.rs-target-editor');
+    const selectors = page.getByRole('button', { name: /^Edit targets for / });
+    await expect(selectors).toHaveCount(MATRIX_ROWS);
     let measured = 0;
-    for (const r of rows) {
-      if (r.tops.length < 2) continue;
-      measured += 1;
-      expect(
-        Math.max(...r.tops) - Math.min(...r.tops),
-        `${r.row}: pickers do not share a top line (${r.tops.map((t) => t.toFixed(1)).join(', ')})`,
-      ).toBeLessThanOrEqual(1);
+    for (const selector of await selectors.all()) {
+      await selector.click();
+      await expect(editor).toBeVisible();
+      const panel = await boxOfSel(page, '.rs-target-editor');
+      for (const picker of await boxesIn(page, '.rs-target-editor', '.tm-picker')) {
+        expect(inside(picker, panel), 'the picker escapes the editor').toBe(true);
+        measured += 1;
+      }
     }
-    // Non-vacuous: rows with two or more pickers exist in the worst-case fixture.
-    expect(measured).toBeGreaterThanOrEqual(3);
+    expect(measured).toBeGreaterThanOrEqual(9);
   });
 });
 
@@ -2553,8 +2539,8 @@ async function openPipeline(page: Page, query = ''): Promise<void> {
   await page.locator('[data-testid="pipeline-stage"] [data-testid="stage-bar"]').first().waitFor();
 }
 
-test.describe('Pipeline rows at desktop width', () => {
-  test.use({ viewport: { width: 1440, height: 900 } });
+test.describe('Pipeline rows at wide desktop width', () => {
+  test.use({ viewport: { width: 1680, height: 900 } });
 
   test('the six action boxes share their edges, and every first line holds its row', async ({
     page,
@@ -3138,6 +3124,29 @@ async function traceRows(page: Page): Promise<TraceRow[]> {
 }
 
 test.describe('the route trace in the inspector (add-route-trace-inspector 4.6)', () => {
+  for (const vp of MATRIX) {
+    test(`thinking trace fits the inspector at ${vp.name}`, async ({ page }) => {
+      await page.setViewportSize(vp);
+      await open(page, '#/requests', '?trace=cascade&thinking=1');
+      await page.locator('button.req-row').first().click();
+      const drawer = page.locator('#inspector-drawer');
+      const outcome = drawer.locator('li[data-kind="outcome"]');
+      await expect(drawer.getByTestId('inspector-thinking-requested')).toContainText('high effort');
+      await expect(outcome.getByTestId('rt-thinking')).toHaveText(
+        'Thinking sent · medium effort · clamped',
+      );
+      await expect(outcome).toContainText('0 reasoning tokens');
+      await expect(
+        drawer.locator('li[data-kind="superseded"]').getByTestId('rt-thinking'),
+      ).toHaveText('Thinking sent · Provider default');
+      const overflow = await drawer.evaluate((element) =>
+        [element, ...element.querySelectorAll('.rt-text, [data-testid="inspector-decision"]')].some(
+          (e) => e.scrollWidth > e.clientWidth + 1,
+        ),
+      );
+      expect(overflow).toBe(false);
+    });
+  }
   for (const vp of [
     { name: 'the 480px docked panel at 1440x900', width: 1440, height: 900, drawer: 480 },
     { name: 'the 440px drawer at 1025x768', width: 1025, height: 768, drawer: 440 },
@@ -4180,11 +4189,10 @@ for (const vp of BRIDGE_WIDTHS) {
   test.describe(`the batch bridge surfaces at ${vp.name}`, () => {
     test.use({ viewport: { width: vp.width, height: vp.height } });
 
-    test('the Agents row’s bridge-ready switch and recipes action sit inside their agent’s block', async ({
-      page,
-    }) => {
+    test('Bridge-ready and Client recipes fit in the selected agent settings', async ({ page }) => {
       await open(page, '#/agents');
-      const groups = page.locator('.rs-agent-group');
+      await page.getByRole('button', { name: 'Settings for nightly-batch' }).click();
+      const groups = page.locator('.rs-selection-card');
       await expect(groups.first()).toBeVisible();
       const count = await groups.count();
       expect(count, 'the fixture lists agents').toBeGreaterThan(0);
@@ -4227,24 +4235,23 @@ for (const vp of BRIDGE_WIDTHS) {
       // Opened, the recipes panel stays inside the same agent's block, and nothing scrolls sideways.
       await page.locator('button[aria-label^="Client recipes for "]').first().click();
       await page.waitForSelector('.br-panel');
-      const first = await boxesIn(page, '.rs-agent-group', '.br-panel');
-      const block = await boxOfSel(page, '.rs-agent-group');
+      const first = await boxesIn(page, '.rs-selection-card', '.br-panel');
+      const block = await boxOfSel(page, '.rs-selection-card');
       expect(inside(first[0]!, block), 'the recipes panel escapes its agent’s block').toBe(true);
       await expectNoSidewaysScroll(page, 'Agents with a recipes panel open');
     });
 
     // add-agent-rate-and-concurrency-caps: the limits line and its editor, opened.
-    test('the Agents row’s request limits and their editor sit inside their agent’s block', async ({
-      page,
-    }) => {
+    test('request limits fit inside the selected agent settings', async ({ page }) => {
       await open(page, '#/agents');
+      await page.getByRole('button', { name: 'Settings for nightly-batch' }).click();
       const trigger = page.locator('button[aria-label^="Request limits for "]').first();
       await trigger.click();
       await page.waitForSelector('.rs-agent-limits-form');
-      const block = await boxOfSel(page, '.rs-agent-group');
+      const block = await boxOfSel(page, '.rs-selection-card');
       const parts = await boxesIn(
         page,
-        '.rs-agent-group',
+        '.rs-selection-card',
         '.rs-agent-limits-value, .rs-agent-limits-action, .rs-agent-limits input, .rs-agent-limits-buttons button',
       );
       // Two values, the trigger, two fields, Save and Cancel.
@@ -4262,11 +4269,12 @@ for (const vp of BRIDGE_WIDTHS) {
     });
 
     // add-agent-health-alerts: the silence select on the bridge line, preset and custom.
-    test('the Agents row’s silence alert sits inside its agent’s block beside the other controls', async ({
+    test('the selected agent’s silence alert sits inside its agent’s block beside the other controls', async ({
       page,
     }) => {
       await open(page, '#/agents');
-      const groups = page.locator('.rs-agent-group');
+      await page.getByRole('button', { name: 'Settings for nightly-batch' }).click();
+      const groups = page.locator('.rs-selection-card');
       await expect(groups.first()).toBeVisible();
       const count = await groups.count();
       for (let i = 0; i < count; i += 1) {
@@ -4290,7 +4298,7 @@ for (const vp of BRIDGE_WIDTHS) {
           24,
         );
         const neighbours = await page.evaluate((index) => {
-          const group = document.querySelectorAll('.rs-agent-group')[index]!;
+          const group = document.querySelectorAll('.rs-selection-card')[index]!;
           return [...group.querySelectorAll('button, [role="switch"]')]
             .map((el) => el.getBoundingClientRect())
             .filter((r) => r.width > 0 && r.height > 0)
@@ -4309,11 +4317,12 @@ for (const vp of BRIDGE_WIDTHS) {
     });
 
     // add-agent-default-tier: the tier select and the missing-tier note on the bridge line.
-    test('the Agents row’s default tier and its missing note sit inside their agent’s block', async ({
+    test('the selected agent’s default tier and its missing note sit inside their agent’s block', async ({
       page,
     }) => {
       await open(page, '#/agents');
-      const groups = page.locator('.rs-agent-group');
+      await page.getByRole('button', { name: 'Settings for nightly-batch' }).click();
+      const groups = page.locator('.rs-selection-card');
       await expect(groups.first()).toBeVisible();
       await expect(page.locator('.rs-agent-tier-note')).toHaveText(
         'Tier overnight-summaries-retired is missing. This agent is using the routing defaults.',

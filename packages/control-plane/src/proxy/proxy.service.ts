@@ -4,8 +4,10 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   ATTEMPT_FAILURES_MAX,
+  readThinkingControl,
   ROUTE_CAPABILITIES,
   type AttemptFailureEntry,
+  type AutoThinkingEffort,
   type ModelListing,
   type RouteCapability,
   type RouteClamp,
@@ -14,6 +16,12 @@ import {
   type RouteLegEnd,
   type RouteLegName,
 } from '@polyrouter/shared';
+import { ThinkingTraceCollector } from './thinking-trace';
+import {
+  autoThinkingFor,
+  hasClientThinkingControl,
+  type AgentThinkingPolicy,
+} from './auto-thinking';
 import {
   AUTO_ALIAS,
   PERSISTENCE_PORT,
@@ -313,6 +321,7 @@ interface Prepared {
   onFirstToken?: (at: number) => void;
   protocol: ClientProtocol;
   routed: NormalizedRequest;
+  thinking: ThinkingTraceCollector;
   /** The request's declared machine-parseable-output flag, captured ONCE at
    * preparation — before any upstream call — so the cascade gate's demand can
    * never drift with a shared nested reference (harden-cascade-quality-gate). */
@@ -392,6 +401,7 @@ export interface RouteAsks {
   readonly pinnedTier?: string;
   /** The calling agent's default tier key (add-agent-default-tier). */
   readonly agentDefaultTier?: string;
+  readonly autoThinkingEffort?: AutoThinkingEffort;
 }
 
 /**
@@ -1751,6 +1761,7 @@ export class ProxyService {
         throw badRequest('n>1 is not supported; the router returns a single choice');
       }
     }
+    const requestedThinking = readThinkingControl(protocol, wireBody);
     const client = getAdapter(protocol);
     let ir: NormalizedRequest;
     try {
@@ -1807,7 +1818,13 @@ export class ProxyService {
     let workloadVerdict: WorkloadVerdict | undefined;
     let learningGate: LearningGate = DISABLED_LEARNING_GATE;
     let learningEvidence: Float32Array | null = null;
-    if (ir.model === AUTO_ALIAS && decision.decisionLayer === 'default') {
+    const genuineAuto = ir.model === AUTO_ALIAS && decision.decisionLayer === 'default';
+    const configuredEffort = routeAsks?.autoThinkingEffort;
+    const thinkingPolicy =
+      genuineAuto && agentId !== null && configuredEffort !== undefined
+        ? { effort: configuredEffort, clientControls: hasClientThinkingControl(requestedThinking) }
+        : undefined;
+    if (genuineAuto) {
       // Per-tenant opt-out (#20): the effective layers are the instance
       // capability masked by the tenant's preference. A disabled layer is
       // skipped; the Layer-0 default then stands (invariant 1).
@@ -2014,13 +2031,34 @@ export class ProxyService {
     }
 
     const capsRef: CapsRef = { current: new Map() };
-    let primary = await this.buildBundle(principal, decision, models, signal, capsRef);
+    let primary = await this.buildBundle(
+      principal,
+      decision,
+      models,
+      signal,
+      capsRef,
+      thinkingPolicy,
+    );
 
     let cascadeRaw: { cheap: Bundle; strong: Bundle } | null = null;
     if (cascadePlan !== null) {
       cascadeRaw = {
-        cheap: await this.buildBundle(principal, cascadePlan.cheap, models, signal, capsRef),
-        strong: await this.buildBundle(principal, cascadePlan.strong, models, signal, capsRef),
+        cheap: await this.buildBundle(
+          principal,
+          cascadePlan.cheap,
+          models,
+          signal,
+          capsRef,
+          thinkingPolicy,
+        ),
+        strong: await this.buildBundle(
+          principal,
+          cascadePlan.strong,
+          models,
+          signal,
+          capsRef,
+          thinkingPolicy,
+        ),
       };
     }
 
@@ -2142,12 +2180,25 @@ export class ProxyService {
       };
     }
 
+    const thinking = new ThinkingTraceCollector(requestedThinking);
+    if (cascade !== undefined) {
+      cascade = {
+        ...cascade,
+        cheap: { ...cascade.cheap, attempts: thinking.wrap('cheap', cascade.cheap.attempts) },
+        escalation: {
+          ...cascade.escalation,
+          attempts: thinking.wrap('escalation', cascade.escalation.attempts),
+        },
+      };
+    }
+
     return {
       client,
       requestId,
       ...(clientTag !== null ? { clientTag } : {}),
       protocol,
       routed: ir, // the model is retargeted per-attempt inside the walker
+      thinking,
       structuredDemand: declaredStructuredOutput(ir),
       ...(structuralVerdict !== undefined ? { structuralVerdict } : {}),
       ...(structuralEpoch !== undefined ? { structuralEpoch } : {}),
@@ -2157,7 +2208,8 @@ export class ProxyService {
       learningGate,
       learningEvidence,
       created: Math.floor(Date.now() / 1000),
-      attempts: primary.attempts,
+      attempts:
+        cascade === undefined ? thinking.wrap('primary', primary.attempts) : primary.attempts,
       meta: primary.meta,
       decision,
       startedAt,
@@ -2260,6 +2312,7 @@ export class ProxyService {
     models: ModelRow[],
     signal: AbortSignal,
     capsRef: CapsRef,
+    thinkingPolicy?: AgentThinkingPolicy,
   ): Promise<Bundle> {
     const attempts: ChainAttempt[] = [];
     const meta: AttemptMeta[] = [];
@@ -2309,6 +2362,7 @@ export class ProxyService {
       // build, read by its settle hook — so two members of one provider (or two
       // concurrent requests) never share an incarnation guard.
       const health: AttemptHealthState = {};
+      const reasoningLevels = resolveModelReasoningLevels(model, provider)?.levels;
       attempts.push({
         providerId: t.providerId,
         externalModelId: t.externalModelId,
@@ -2357,9 +2411,21 @@ export class ProxyService {
         // add-reasoning-effort-mapping: THIS member's wire family (from its provider's protocol)
         // and resolved effort levels, both read from rows already loaded (no query, invariant 9).
         // The walker maps the request's effort per dispatched attempt and reports each outcome.
+        ...(thinkingPolicy !== undefined
+          ? {
+              autoThinking: autoThinkingFor(thinkingPolicy, {
+                baseUrl: provider.baseUrl,
+                protocol: provider.protocol,
+                kind: provider.kind,
+                maxTokensSpelling: provider.maxTokensSpelling,
+                model: model.externalModelId,
+                levels: reasoningLevels,
+              }),
+            }
+          : {}),
         effort: {
           family: effortFamilyOf(provider.protocol),
-          levels: resolveModelReasoningLevels(model, provider)?.levels ?? null,
+          levels: reasoningLevels ?? null,
           fitSameFamily: effortFitsSameFamily(provider.protocol),
           onOutcome: (outcome) => this.metrics.recordReasoningEffort(outcome),
         },
@@ -2466,6 +2532,7 @@ export class ProxyService {
     const trailEntries = attemptTrailEntries([{ failures, meta: p.meta }], terminalError);
     return {
       ...(trailEntries.length > 0 ? { attemptFailures: trailEntries } : {}),
+      thinkingTrace: p.thinking.snapshot,
       routeLegs: routeLegsOf([
         { leg: 'primary', walk, meta: p.meta, capacity: p.capacity?.primary, endedMs },
       ]),
@@ -2560,6 +2627,7 @@ export class ProxyService {
   private metaContext(p: Prepared, m: AttemptMeta, reason: string): RecordingContext {
     return {
       principal: p.principal,
+      thinkingTrace: p.thinking.snapshot,
       requestId: p.requestId,
       ...(p.onSettle !== undefined ? { onSettle: p.onSettle } : {}),
       agentId: p.agentId,

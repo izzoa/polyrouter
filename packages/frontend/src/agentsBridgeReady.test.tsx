@@ -78,11 +78,16 @@ async function openAgents(fake: FakeApiClient): Promise<Harness> {
 
 /** One agent's whole block: its row, its bridge line and, opened, its recipes panel. */
 function group(h: Harness, name: string): HTMLElement {
-  const g = [...h.host.querySelectorAll<HTMLElement>('.rs-agent-group')].find((e) =>
-    e.querySelector('.rs-agent-row .cell-id')?.textContent?.includes(name),
+  if (h.host.querySelector('#agent-settings-heading')?.textContent !== name) {
+    h.host.querySelector<HTMLButtonElement>(`button[aria-label="Settings for ${name}"]`)?.click();
+  }
+  const settings = h.host.querySelector<HTMLElement>(
+    'aside[aria-labelledby="agent-settings-heading"]',
   );
-  if (!g) throw new Error(`no agent group for ${name}`);
-  return g;
+  if (settings?.querySelector('#agent-settings-heading')?.textContent !== name) {
+    throw new Error(`no settings for ${name}`);
+  }
+  return settings;
 }
 const switchOf = (h: Harness, name: string): HTMLElement =>
   group(h, name).querySelector<HTMLElement>('[role="switch"]')!;
@@ -149,9 +154,7 @@ describe('the bridge-ready switch', () => {
       agents: [agent('a1', 'alpha', 'openai_sdk'), agent('a2', 'bravo', 'curl')],
     });
     const h = await openAgents(fake);
-    const names = [switchOf(h, 'alpha'), switchOf(h, 'bravo')].map((s) =>
-      s.getAttribute('aria-label'),
-    );
+    const names = ['alpha', 'bravo'].map((name) => switchOf(h, name).getAttribute('aria-label'));
     expect(names[0]).toContain('alpha');
     expect(names[1]).toContain('bravo');
     expect(new Set(names).size).toBe(2);
@@ -234,15 +237,15 @@ describe('the bridge-ready switch', () => {
     expect(sw.getAttribute('aria-checked')).toBe('true');
   });
 
-  it('keeps the switch and the recipes action inside the agent’s own row block', async () => {
+  it('keeps the switch and the recipes action inside the selected agent’s connection settings', async () => {
     const fake = new FakeApiClient({ agents: [agent('a1', 'sdk-agent', 'openai_sdk')] });
     const h = await openAgents(fake);
     const g = group(h, 'sdk-agent');
-    // The bridge line is part of the agent's block, so it stacks with the row below `narrow`
-    // and never lands outside it; the seven measured columns are untouched.
-    expect(g.querySelector('.rs-agent-bridge [role="switch"]')).not.toBeNull();
-    expect(g.querySelector('.rs-agent-bridge button.btn-ghost')).not.toBeNull();
-    expect(g.querySelectorAll('.rs-agent-row .rs-cell-label')).toHaveLength(7);
+    expect(g.querySelector('section[aria-label="Connection"] [role="switch"]')).not.toBeNull();
+    expect(
+      g.querySelector('section[aria-label="Connection"] button[aria-label^="Client recipes"]'),
+    ).not.toBeNull();
+    expect(h.host.querySelector('.rs-agents-summary [role="switch"]')).toBeNull();
   });
 });
 
@@ -366,8 +369,9 @@ describe('the client recipes panel', () => {
     await press(recipesButton(h, 'alpha'));
     expect(panelOf(h, 'alpha')).not.toBeNull();
     await press(recipesButton(h, 'bravo'));
-    expect(panelOf(h, 'alpha')).toBeNull();
     expect(panelOf(h, 'bravo')).not.toBeNull();
+    expect(h.host.querySelectorAll('[data-testid="bridge-recipes"]')).toHaveLength(1);
+    expect(panelOf(h, 'alpha')).toBeNull();
     expect(recipesButton(h, 'alpha').getAttribute('aria-expanded')).toBe('false');
   });
 

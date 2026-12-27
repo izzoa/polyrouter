@@ -473,7 +473,7 @@ The Setup card sits below the groups until setup is complete. Overline labels na
 - **Centering:** a toggle, chip or icon inside a taller row is centered in it (`align-self: center`), never baseline-aligned.
 - **One row, one height:** controls that share a row share a height, so mix only one height class per row.
 
-**Tables.** Requests, Batches, Agents and Users share one table spec:
+**Tables.** Requests, Batches and Users share one table spec:
 - **Rows:** at least 32px tall, with a Soft Hairline between rows and 16px inline cell padding.
 - **Head row:** 32px, using the Overline role.
 - **Alignment:** figures are right-aligned with tabular figures. Text and identifiers are left-aligned.
@@ -487,10 +487,12 @@ The Setup card sits below the groups until setup is complete. Overline labels na
 
 Below the locked `narrow` threshold (768px viewport), the nav collapses to a 56px icon rail with each label available as the control's name and tooltip. Page grids drop to one column, the gutter becomes 16px, and card padding becomes 12px. That is the only spacing change; controls also grow to 44px and input text to 16px. Wide tables and composite surfaces reflow by **container** width, not viewport width. Container thresholds, re-measured whenever text or control sizes change:
 - Requests moves its P3 fields to a second line at 980px and its P2 fields at 640px (its one-line and two-line fits); Batches does so at 1000px and 700px. Both become stacked records only below 640px.
-- Agents reflows at 740px and Users at 660px.
-- The Targets matrix reflows at 900px.
+- Users reflows at 660px.
+- The Targets summary reflows at 560px of its container.
 - The Pipeline reflows at 820px (two-line rows) and again at 540px (phone records).
 - Layers cells stack at 480px.
+
+**Management panels.** Agents and Auto routing share a list with a right-hand detail panel above 1100px. Below that width, the selected agent, stage or workload opens in a detail view with Back and focus restoration. Agent summaries keep 24-hour requests and spend at every width. Below 600px, Last used moves into the detail view. Configuration appears once for the selected agent or workload.
 - The subscription picker shows its plan list and the chosen plan's detail as two steps below a 660px card.
 
 **Docked inspector.** On the Requests page, at viewports of 1440px and wider, the inspector docks as a 480px panel at the right edge (see Request Inspector), and the page grid gives up that width. The Overview card's inspector stays modal at every width. A request list shows its P1 columns while docked, so the table never falls into stacked records just because the inspector is open. The page and the docked panel count as one view for The Indigo Budget Rule.

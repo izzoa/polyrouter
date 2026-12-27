@@ -29,6 +29,7 @@ import {
   expandAllStages,
   expandStage,
   openAutoTab,
+  openAutoView,
   openTab,
   openTuning,
   stageExpander,
@@ -416,7 +417,7 @@ describe('dashboard shell (auth-gated)', () => {
       const strong = targetsCell(host, 'any', 'strong');
       expect(labelText(strong)).toContain('$0 free');
       expect(parts(strong).filter(([t]) => t === 'free' || t === '$0')).toEqual(FREE);
-      const optionTexts = [...targetsMatrix(host).querySelectorAll('select option')].map(
+      const optionTexts = [...strong.querySelectorAll('select option')].map(
         (o) => o.textContent ?? '',
       );
       expect(optionTexts).toContain('pick-model · $0 free');
@@ -448,6 +449,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       // The hint is in the Classify layer's cell in Setup, beside its unavailable switch.
       const classify = host.querySelector<HTMLElement>(
         '[data-testid="auto-layers"] [data-layer="structural"]',
@@ -490,6 +492,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       // Honest available copy — no "cloud tier" contradiction survives. The layer's
       // description is its Layers cell's, always visible — never a stage detail's.
       const cell = host.querySelector<HTMLElement>(
@@ -501,6 +504,7 @@ describe('dashboard shell (auth-gated)', () => {
       const detail = await expandStage(host, 'Semantic');
       expect(detail.textContent).not.toContain('Embedding classifier over the ambiguous slice');
       expect(host.textContent).not.toContain('cloud tier');
+      openAutoView(host, 'Layers');
       const sw = host.querySelector<HTMLButtonElement>('[aria-label="Toggle L2 · Semantic"]');
       expect(sw).not.toBeNull();
       expect(sw?.getAttribute('aria-disabled')).not.toBe('true');
@@ -549,12 +553,14 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       // The affordance explains its own absence and names both enabling envs.
       expect(offInstanceHint(host)).toBe(
         'off instance-wide — optional module; needs SEMANTIC_MODEL_PATH (or the -semantic image) + semantic in ROUTING_AUTO_LAYERS',
       );
       // No inert-control contradiction (the deleted stub) remains anywhere.
       expect(host.textContent).not.toContain('cloud tier');
+      openAutoView(host, 'Layers');
       const sw = host.querySelector<HTMLButtonElement>('[aria-label="Toggle L2 · Semantic"]');
       expect(sw).not.toBeNull();
       expect(sw?.getAttribute('aria-disabled')).toBe('true');
@@ -590,6 +596,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const hint = offInstanceHint(host);
       expect(hint).toBe('off instance-wide — model loaded; add semantic to ROUTING_AUTO_LAYERS');
       // Never points at the half that is already satisfied.
@@ -623,6 +630,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const hint = offInstanceHint(host);
       expect(hint).toBe(
         'off instance-wide — no ready model; check SEMANTIC_MODEL_PATH + boot logs, or run the -semantic image',
@@ -662,6 +670,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const hint = offInstanceHint(host);
       expect(hint).toContain('centroids did not build');
       expect(hint).toContain('boot log');
@@ -698,6 +707,7 @@ describe('dashboard shell (auth-gated)', () => {
       clickByText(host, '.nav-item span', 'Routing');
       await flush();
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const hint = offInstanceHint(host);
       expect(hint).toContain('centroids did not build');
       expect(hint).toContain('ROUTING_AUTO_LAYERS');
@@ -1094,7 +1104,7 @@ describe('dashboard shell (auth-gated)', () => {
         'writing',
       ]);
       for (const r of rows.slice(1)) {
-        const label = r.querySelector('[data-column="claim"] .tm-label')!.textContent;
+        const label = r.querySelector('[data-column="claim"] .tm-summary-label')!.textContent;
         expect(label?.trim()).toBe('Claim');
       }
       // Effective (priority 5) shown with chain preview; duplicate disclosed. The routed
@@ -1151,14 +1161,15 @@ describe('dashboard shell (auth-gated)', () => {
       ]);
       expect(store.state.rules.filter((r) => r.workloadClass === 'research')).toHaveLength(2); // reserved rows untouched
       // Setting vision via the picker creates an auto_workload rule carrying the class.
-      visionSelect.value = 'tier:default';
-      visionSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      const visionPicker = targetPicker(host, 'Claim target for vision');
+      visionPicker.value = 'tier:default';
+      visionPicker.dispatchEvent(new Event('change', { bubbles: true }));
       await flush();
       expect(store.state.rules.find((r) => r.workloadClass === 'vision')).toMatchObject({
         matchType: 'auto_workload',
         target: 'tier:default',
       });
-      expect(visionSelect.value).toBe('');
+      expect(visionPicker.value).toBe('');
       expect(claimCell('vision').textContent).toContain('uses the Layer-0 default chain');
       // Clear removes the vision rule again.
       buttonByText(claimCell('vision'), 'Clear')!.click();
@@ -1565,11 +1576,11 @@ describe('dashboard shell (auth-gated)', () => {
         '[data-testid="cell-nonroutable"]',
       );
       expect(note?.textContent).toBe('batch-only — cannot serve; use ext-m1');
-      expect(targetsMatrix(host).querySelectorAll('[data-testid="cell-nonroutable"]')).toHaveLength(
-        1,
-      );
+      expect(
+        host.querySelectorAll('.rs-target-editor [data-testid="cell-nonroutable"]'),
+      ).toHaveLength(1);
       const notices = () =>
-        targetsMatrix(host).querySelectorAll<HTMLElement>('[data-testid="targets-unverified"]');
+        host.querySelectorAll<HTMLElement>('[data-testid="targets-unverified"]');
       expect(notices()).toHaveLength(0);
 
       // A band write could not be verified: the Strong and Cheap columns pause, in EVERY
@@ -2272,9 +2283,12 @@ describe('dashboard shell (auth-gated)', () => {
       expect(err!.textContent).toContain('bad scoped target');
       // Exactly ONE rendering of the message in the whole matrix — the Any request Cheap
       // cell, and every other class's Cheap cell, are clean.
-      const matrix = targetsMatrix(host);
+      const matrix = host.querySelector('.rs-target-editor')!;
       expect(matrix.textContent.split('bad scoped target').length - 1).toBe(1);
       expect(matrix.querySelectorAll('[data-testid="cell-error"]')).toHaveLength(1);
+      expect(
+        targetsCell(host, 'any', 'cheap').querySelector('[data-testid="cell-error"]'),
+      ).toBeNull();
     } finally {
       dispose();
     }
@@ -2601,8 +2615,11 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await openTab(host, 'Auto routing');
       expect(pressed(host)).toEqual(['Auto routing']);
       expect(host.querySelector('[data-testid="auto-pipeline"]')).not.toBeNull();
-      expect(matrixOrNull(host)).not.toBeNull();
+      expect(matrixOrNull(host)).toBeNull();
+      openAutoView(host, 'Layers');
       expect(host.querySelector('[data-testid="auto-setup"]')).not.toBeNull();
+      openAutoView(host, 'Targets');
+      expect(matrixOrNull(host)).not.toBeNull();
       // The Layer-0 content left with its tab.
       expect(host.textContent).not.toContain('New tier key');
       expect(host.textContent).not.toContain('Header rules');
@@ -2633,6 +2650,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await openRouting(host);
       expect(labels(host)).toEqual(['Tiers & headers', 'Auto routing']);
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       expect(pressed(host)).toEqual(['Auto routing']);
       // The layers still render, each explaining its own absence…
       expect(host.querySelector('[aria-label="Toggle L1 · Structural"]')).not.toBeNull();
@@ -2657,17 +2675,17 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await openTab(host, 'Auto routing');
       // A Targets matrix picker — content gated on the structural capability. Focus it,
       // as a keyboard user working there would.
-      const picker = host.querySelector<HTMLSelectElement>('.rs-page select');
+      const picker = targetPicker(host, 'Strong target for any request');
       expect(picker).not.toBeNull();
-      expect(targetsMatrix(host).contains(picker)).toBe(true);
-      picker!.focus();
+      expect(picker.closest('.rs-target-editor')).not.toBeNull();
+      picker.focus();
       expect(document.activeElement).toBe(picker);
 
       // The capability goes away underneath the user (a re-poll of auto-layers): the
       // focused picker leaves the DOM, which would otherwise drop focus to <body>.
       store.setState('autoLayers', 'structuralAvailable', false);
       await flush();
-      expect(picker!.isConnected).toBe(false);
+      expect(picker.isConnected).toBe(false);
       const focused = document.activeElement as HTMLElement;
       expect(focused).not.toBe(document.body);
       expect(labelText(focused)).toBe('Auto routing');
@@ -2850,17 +2868,20 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await flush();
       await openRouting(host);
       await openTab(host, 'Auto routing');
-      // Stages start collapsed (a tab switch resets them), so open all five each time.
-      await expandAllStages(host);
-      const auto = panels(host);
-      // Non-vacuous: the comparison below is over the real cards, in the tab's order —
-      // self-calibration moved into a drawer opened from Setup, not out of the tab.
-      expect(auto).toEqual(['Pipeline', 'Setup']);
-      const blocks = (): string[] =>
-        [...host.querySelectorAll<HTMLElement>('[data-testid="stage-detail"] [data-testid]')].map(
-          (e) => e.dataset['testid'] ?? '',
-        );
-      const before = blocks();
+      const blocks = async (): Promise<string[]> => {
+        const ids: string[] = [];
+        for (const name of EXPANDABLE_STAGES) {
+          const details = await expandStage(host, name);
+          ids.push(
+            ...[...details.querySelectorAll<HTMLElement>('[data-testid]')].map(
+              (el) => el.dataset['testid'] ?? '',
+            ),
+          );
+        }
+        return ids;
+      };
+      expect(panels(host)).toEqual(['Pipeline']);
+      const before = await blocks();
       expect(before).toEqual(
         expect.arrayContaining(['ap-band-verdicts', 'calibration-evidence', 'workload-mix']),
       );
@@ -2868,10 +2889,8 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
         await openTab(host, 'Tiers & headers');
         await openTab(host, 'Auto routing');
       }
-      expect(stageExpander(host, 'Classify').getAttribute('aria-expanded')).toBe('false');
-      await expandAllStages(host);
-      expect(panels(host)).toEqual(auto);
-      expect(blocks()).toEqual(before);
+      expect(panels(host)).toEqual(['Pipeline']);
+      expect(await blocks()).toEqual(before);
       // The unroutable count is the Pipeline's, never a matrix cell's.
       expect(targetsMatrix(host).textContent).not.toContain('unroutable in the selected');
     } finally {
@@ -2925,11 +2944,13 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
         null,
         null,
       ]);
+      openAutoView(host, 'Layers');
       expect(
         [...host.querySelectorAll('[data-testid="auto-layers"] [role="switch"]')].map((s) =>
           s.getAttribute('aria-label'),
         ),
       ).toEqual(['Toggle L1 · Structural', 'Toggle L2 · Semantic', 'Toggle L3 · Cascade']);
+      openAutoView(host, 'Pipeline');
       expect(rows[0]!.textContent).toContain('L1 · Structural');
       expect(rows[3]!.textContent).toContain('L2 · Semantic');
       expect(rows[4]!.textContent).toContain('L3 · Cascade');
@@ -2996,6 +3017,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await flush();
       await openRouting(host);
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const all = [...host.querySelectorAll<HTMLElement>('.rs-page [role="switch"]')];
       expect(all).toHaveLength(3);
       const layers = host.querySelector<HTMLElement>('[data-testid="auto-layers"]')!;
@@ -3028,6 +3050,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await flush();
       await openRouting(host);
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       const cell = host.querySelector<HTMLElement>(
         '[data-testid="auto-layers"] [data-layer="semantic"]',
       )!;
@@ -3047,15 +3070,15 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
     }
   });
 
-  it('the Targets matrix sits in Setup with three columns and two focus anchors (split-auto-routing-readout-setup 3.4)', async () => {
+  it('the Targets view has a workload summary with three columns and two focus anchors (split-auto-routing-readout-setup 3.4)', async () => {
     const { host, dispose } = mount(createAppStore(tabsFake()));
     try {
       await flush();
       await openRouting(host);
       await openTab(host, 'Auto routing');
       const matrix = targetsMatrix(host);
-      expect(host.querySelector('[data-testid="auto-setup"]')!.contains(matrix)).toBe(true);
-      expect(host.querySelector('[data-testid="auto-pipeline"]')!.contains(matrix)).toBe(false);
+      expect(host.querySelector('[data-testid="auto-setup"]')).toBeNull();
+      expect(host.querySelector('[data-testid="auto-pipeline"]')).toBeNull();
       // Three target columns, named with what they take; no Detected column.
       const head = [...matrix.querySelectorAll<HTMLElement>('.tm-head > div')].map((d) =>
         squash(d.textContent),
@@ -3067,7 +3090,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
         'Cheap · confident low',
       ]);
       for (const r of matrix.querySelectorAll('[data-testid="targets-row"]'))
-        expect(r.querySelectorAll('[data-testid="targets-cell"]')).toHaveLength(3);
+        expect(r.querySelectorAll('.tm-summary')).toHaveLength(3);
       // The Any request Strong and Cheap cell wrappers are the landing spots — focusable
       // by script only, and named — and no other cell is one.
       for (const col of ['strong', 'cheap'] as const) {
@@ -3078,7 +3101,9 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
           `${col === 'strong' ? 'Strong' : 'Cheap'} column, Any request row`,
         );
       }
-      expect(matrix.querySelectorAll('[data-testid="targets-cell"][id]')).toHaveLength(2);
+      expect(
+        host.querySelectorAll('.rs-target-editor [data-testid="targets-cell"][id]'),
+      ).toHaveLength(2);
       // A cell's three rows are separate elements, so the subgrid can align them.
       const cell = targetsCell(host, 'code', 'strong');
       expect(cell.querySelector('.tm-value')).not.toBeNull();
@@ -3160,12 +3185,14 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       await flush();
       await openRouting(host);
       await openTab(host, 'Auto routing');
+      openAutoView(host, 'Layers');
       expect(store.state.autoLayers).toBeNull();
       expect(host.querySelectorAll('[data-testid="switch-loading"]')).toHaveLength(3);
       expect(host.querySelector('[data-testid="auto-pipeline"] [role="switch"]')).toBeNull();
       expect(host.textContent).not.toContain('off instance-wide');
       expect(host.querySelectorAll('[data-testid="layer-hint"]')).toHaveLength(0);
       // Each names its stage's status, never the bare word (adopt-figure-states 3.1, D5).
+      openAutoView(host, 'Pipeline');
       const names: Record<string, string> = {
         classify: 'Classify',
         workload: 'Workload claim',
@@ -3209,6 +3236,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       picker.dispatchEvent(new Event('change', { bubbles: true }));
       await flush();
       expect(fake.calls).toContain('createRule');
+      openAutoView(host, 'Pipeline');
       for (const id of ['workload', 'band', 'cascade']) {
         const status = stageRow(host, id).querySelector<HTMLElement>(
           '[data-testid="stage-status-now"]',
@@ -3408,6 +3436,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
         tuningDrawerOrNull(host, name)!.querySelector<HTMLButtonElement>('.drawer-close')!.click();
         await flush();
       }
+      openAutoView(host, 'Pipeline');
       // The bars draw it from a class: five tracks, one fill each.
       expect(host.querySelectorAll('[data-testid="stage-bar"] .ar-bar-fill')).toHaveLength(5);
     } finally {
@@ -3415,7 +3444,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
     }
   });
 
-  it('each expander is a real button toggling aria-expanded, and expanding writes nothing', async () => {
+  it('each stage button selects the shared evidence panel without writing', async () => {
     const fake = tabsFake();
     const { host, dispose } = mount(createAppStore(fake));
     try {
@@ -3426,27 +3455,25 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       // Exactly five expanders: every stage but Confident band, which points at the
       // Targets area instead.
       expect(
-        host.querySelectorAll('[data-testid="auto-pipeline"] button[aria-expanded]'),
+        host.querySelectorAll('[data-testid="auto-pipeline"] button.ar-expander[aria-pressed]'),
       ).toHaveLength(5);
       const band = stageRow(host, 'band');
-      expect(band.querySelector('button[aria-expanded]')).toBeNull();
+      expect(band.querySelector('button[aria-pressed]')).toBeNull();
       expect(band.querySelector('button')?.textContent?.trim()).toBe('Targets');
       for (const name of EXPANDABLE_STAGES) {
         const btn = stageExpander(host, name);
         expect(btn.tagName).toBe('BUTTON');
         expect(btn.getAttribute('type')).toBe('button');
-        expect(btn.getAttribute('aria-expanded'), `${name} starts collapsed`).toBe('false');
         btn.click();
         await flush();
-        expect(btn.getAttribute('aria-expanded')).toBe('true');
+        expect(btn.getAttribute('aria-pressed')).toBe('true');
         const id = btn.getAttribute('aria-controls')!;
         const region = host.querySelector<HTMLElement>(`[id="${id}"]`);
-        expect(region?.getAttribute('role')).toBe('region');
-        expect(region?.getAttribute('aria-label')).toBe(`${name} details`);
-        btn.click();
-        await flush();
-        expect(btn.getAttribute('aria-expanded')).toBe('false');
-        expect(host.querySelector(`[id="${id}"]`)).toBeNull();
+        expect(region?.querySelector('h2')?.textContent).toBe(name);
+        expect(host.querySelectorAll('[data-testid="stage-detail"]')).toHaveLength(1);
+        expect(
+          host.querySelectorAll('[data-testid="auto-pipeline"] .ar-expander[aria-pressed="true"]'),
+        ).toHaveLength(1);
       }
       expect(writesOf(fake)).toEqual(before);
     } finally {
@@ -3502,6 +3529,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       expect(landed.querySelector('select')).toBe(
         targetPicker(host, 'Strong target for any request'),
       );
+      openAutoView(host, 'Pipeline');
       // The note's cross-reference is a real control naming its tab — and focus follows.
       const link = [
         ...host.querySelectorAll<HTMLButtonElement>('[data-testid="layer0-note"] button'),
@@ -3536,6 +3564,7 @@ describe('Routing tabs (redesign-auto-routing-pipeline)', () => {
       const focused = document.activeElement as HTMLElement;
       expect(labelText(focused)).toBe('Auto routing');
       expect(focused.closest('[data-testid="routing-sections"]')).not.toBeNull();
+      openAutoView(host, 'Pipeline');
       // The rows stay as a readout — only what needs the capability went.
       expect(stageRows(host)).toHaveLength(6);
       expect(host.querySelector('[data-testid="stage-detail"]')).toBeNull();

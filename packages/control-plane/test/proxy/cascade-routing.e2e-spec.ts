@@ -756,6 +756,58 @@ describe('cascade routing e2e', () => {
   // stop-pricing-subscriptions task 1.5 (design D3; `request-logging` "a cascade attempt prices from its
   // own provider"): the superseded cheap leg is its own provider call, so its ledger row carries ITS
   // kind and ITS zero while the served parent, on a metered `api_key` provider, keeps a real cost.
+  it('checks auto effort separately for the cheap and escalation legs', async () => {
+    const provider = await port.providers.insert(principal, {
+      name: 'policy-native-luna',
+      kind: 'api_key',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      encryptedCredentials: encryptSecret(serializePlainCredential(PLAIN_KEY), 'c'.repeat(64)),
+    });
+    const native = (await port.models.createForProvider(principal, provider.id, {
+      externalModelId: 'gpt-6-luna',
+    }))!;
+    const tier = await port.tiers.insert(principal, { key: 'policy-strong' });
+    await port.routingEntries.replaceForTier(principal, tier.id, [native.id]);
+    await pool.query("UPDATE agent SET auto_thinking_effort = 'medium' WHERE owner_user_id = $1", [
+      userId,
+    ]);
+    await setBand('auto_low', 'cheap-bad');
+    await setBand('auto_high', tier.key);
+    try {
+      const res = await send('auto-thinking-cascade');
+      expect(res.status).toBe(200);
+      const row = await port.requestLogs.findById(
+        principal,
+        String(res.headers['x-polyrouter-request-id']),
+      );
+      expect(row).toMatchObject({
+        escalated: true,
+        modelId: native.id,
+        thinkingTrace: {
+          attempts: [
+            {
+              leg: 'cheap',
+              policy: { source: 'agent', effort: 'medium', disposition: 'unsupported_target' },
+              sent: {},
+            },
+            {
+              leg: 'escalation',
+              policy: { source: 'agent', effort: 'medium', disposition: 'incompatible_request' },
+              sent: {},
+            },
+          ],
+        },
+      });
+    } finally {
+      await pool.query('UPDATE agent SET auto_thinking_effort = null WHERE owner_user_id = $1', [
+        userId,
+      ]);
+      await setBand('auto_low', 'cheap-bad');
+      await setBand('auto_high', 'premium');
+    }
+  });
+
   describe('a plan-served cheap leg escalating to a metered api_key provider', () => {
     const ZERO = {
       inputPriceSnapshot: 0,
@@ -1453,8 +1505,28 @@ describe('cascade routing e2e', () => {
           { matchType: 'auto_high', cls: 'code', target: 'tier:premium' },
         ],
         async () => {
-          const res = await sendWith('sysScopedCheapGood', codeBody('sysScopedCheapGood'));
-          expect(res.status).toBe(200);
+          await pool.query(
+            "UPDATE agent SET auto_thinking_effort = 'low' WHERE owner_user_id = $1",
+            [userId],
+          );
+          try {
+            const res = await sendWith('sysScopedCheapGood', codeBody('sysScopedCheapGood'));
+            expect(res.status).toBe(200);
+            const traced = await port.requestLogs.findById(
+              principal,
+              String(res.headers['x-polyrouter-request-id']),
+            );
+            expect(traced?.thinkingTrace?.attempts[0]?.policy).toEqual({
+              source: 'agent',
+              effort: 'low',
+              disposition: 'unsupported_target',
+            });
+          } finally {
+            await pool.query(
+              'UPDATE agent SET auto_thinking_effort = null WHERE owner_user_id = $1',
+              [userId],
+            );
+          }
           const row = await log();
           expect(row.decisionLayer).toBe('cascade');
           expect(row.modelId).toBe(modelId['cheapGood']); // the SCOPED cheap leg

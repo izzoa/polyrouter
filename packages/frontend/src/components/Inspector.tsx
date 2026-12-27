@@ -23,6 +23,7 @@ import {
   QUALITY_GATE_PASSED,
   SUBMITTED,
   SUPERSEDED_LABEL,
+  thinkingSentText,
   toInspectorView,
   type ReceiptTokenRow,
   type RouteTraceNode,
@@ -674,6 +675,21 @@ export function Inspector() {
                           <span class="rt-dot" aria-hidden="true" />
                           <div class="rt-text">
                             <TraceNodeText node={n} />
+                            <Show when={n.thinking} keyed>
+                              {(thinking) => (
+                                <>
+                                  <span class="rt-meta rt-sub" data-testid="rt-thinking">
+                                    Thinking sent · {thinkingSentText(thinking)}
+                                  </span>
+                                  <Show when={thinking.reasoningTokens !== undefined}>
+                                    <span class="rt-meta rt-sub">
+                                      {fig(thinking.reasoningTokens?.toLocaleString() ?? '')}{' '}
+                                      reasoning tokens
+                                    </span>
+                                  </Show>
+                                </>
+                              )}
+                            </Show>
                           </div>
                         </li>
                       )}
@@ -710,6 +726,16 @@ export function Inspector() {
                     <div style="display:flex;justify-content:space-between;gap:16px">
                       <span style="color:var(--text3);flex:none">routing reason</span>
                       <span style="color:var(--text);text-align:right">{view().routingReason}</span>
+                    </div>
+                    <div style="display:flex;justify-content:space-between;gap:16px">
+                      <span style="color:var(--text3)">Thinking requested</span>
+                      <span
+                        style="color:var(--text);text-align:right;overflow-wrap:anywhere;min-width:0"
+                        class="figure"
+                        data-testid="inspector-thinking-requested"
+                      >
+                        {view().thinkingRequested}
+                      </span>
                     </div>
                     {/* The served tier (design D7): it rode the old provider chip, which the
                         trace replaced. It follows `tier_assigned` alone, never the header gate

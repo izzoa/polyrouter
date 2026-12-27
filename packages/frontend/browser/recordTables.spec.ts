@@ -98,17 +98,6 @@ const TABLES: readonly Table[] = [
     identifiers: ['Model', 'Provider', 'Tier'],
   },
   {
-    name: 'agents',
-    url: '/browser-harness.html#/agents',
-    container: '.rs-table-agents',
-    query: 'rs-agents',
-    rows: '.rs-table-agents .rs-agent-row',
-    cells: ':scope > div',
-    head: '.rs-table-agents .table-head',
-    figures: ['Requests · 24h', 'Spend · 24h'],
-    identifiers: ['Agent', 'Key'],
-  },
-  {
     name: 'users',
     url: '/browser-harness.html#/users',
     container: '.rs-table-users',

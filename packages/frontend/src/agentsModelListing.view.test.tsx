@@ -72,11 +72,16 @@ async function openAgents(fake: FakeApiClient): Promise<Harness> {
 }
 
 function group(h: Harness, name: string): HTMLElement {
-  const g = [...h.host.querySelectorAll<HTMLElement>('.rs-agent-group')].find((e) =>
-    e.querySelector('.rs-agent-row .cell-id')?.textContent?.includes(name),
+  if (h.host.querySelector('#agent-settings-heading')?.textContent !== name) {
+    h.host.querySelector<HTMLButtonElement>(`button[aria-label="Settings for ${name}"]`)?.click();
+  }
+  const settings = h.host.querySelector<HTMLElement>(
+    'aside[aria-labelledby="agent-settings-heading"]',
   );
-  if (!g) throw new Error(`no agent group for ${name}`);
-  return g;
+  if (settings?.querySelector('#agent-settings-heading')?.textContent !== name) {
+    throw new Error(`no settings for ${name}`);
+  }
+  return settings;
 }
 const control = (h: Harness, name: string): HTMLElement =>
   group(h, name).querySelector<HTMLElement>(`[role="group"][aria-label="Model list for ${name}"]`)!;
@@ -102,8 +107,8 @@ describe('the Model list control', () => {
       /hides model ids from that agent’s list without stopping it from using them/,
     );
     // On the line under the row, never an eighth cell of the measured grid.
-    expect(control(h, 'alpha').closest('.rs-agent-bridge')).not.toBeNull();
-    expect(group(h, 'alpha').querySelectorAll('.rs-agent-row .rs-cell-label')).toHaveLength(7);
+    expect(control(h, 'alpha').closest('section[aria-label="Routing"]')).not.toBeNull();
+    expect(h.host.querySelector('.rs-agents-summary select')).toBeNull();
   });
 
   it('sends one PATCH carrying only modelListing, and touches nothing else', async () => {

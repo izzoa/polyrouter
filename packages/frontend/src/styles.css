@@ -3967,9 +3967,6 @@ button:disabled[aria-busy='true'] {
 .rs-table-batches {
   container-name: rs-batches;
 }
-.rs-table-agents {
-  container-name: rs-agents;
-}
 .rs-table-users {
   container-name: rs-users;
 }
@@ -4051,47 +4048,13 @@ button:disabled[aria-busy='true'] {
   border-radius: 4px;
   background: var(--accent);
 }
-.rs-table-agents .table-head,
-.rs-table-agents .rs-agent-row {
-  grid-template-columns: 1.3fr 1fr 1.2fr 0.9fr 0.8fr 0.9fr 1.2fr;
-}
-.rs-agent-row {
-  display: grid;
-  min-height: 32px;
-  gap: 0 16px;
-  padding: 12px 16px;
-}
-/* An agent is its row plus the bridge line (and, opened, the recipes panel) under it, so the
-   hairline between agents belongs to the group: on the row it would cut the bridge line off
-   from the agent it describes. The row itself stays the seven-column grid measured for
-   `table-fit-agents`. */
-.rs-agent-group {
-  border-bottom: 1px solid var(--border2);
-}
-/* The batch-bridge readiness switch and the recipes action (add-batch-bridge), one wrapping
-   line under the row's cells. Declared here, not inline, so the stacked layout below can
-   reach it. `margin-left: auto` keeps the action at the end of the line while it fits and
-   lets it drop to its own line, still inside the row, when it does not. */
-.rs-agent-bridge {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  padding: 0 16px 12px;
-  min-width: 0;
-}
 .rs-agent-bridge-field {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
-.rs-agent-bridge-action {
-  margin-left: auto;
-}
-/* The agent's request limits (add-agent-rate-and-concurrency-caps): one wrapping line under the
-   bridge line, holding the stored pair and, opened, the editor on a line of its own. Outside the
-   row's grid, so the seven columns are untouched. */
+/* Values and edit controls can reflow within the agent settings panel. */
 .rs-agent-limits {
   display: flex;
   flex-wrap: wrap;
@@ -4173,13 +4136,6 @@ button:disabled[aria-busy='true'] {
   color: var(--amber-text);
 }
 .rs-agent-tier-failed {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  min-width: 0;
-}
-.rs-agent-listing {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -4362,14 +4318,6 @@ button:disabled[aria-busy='true'] {
   margin-top: 4px;
   padding-left: 12px;
   gap: 4px;
-}
-
-/* The Actions cell's alignment lives here for the same reason — inline it would defeat
-   the stacked card's label/value row. */
-.rs-agent-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
 }
 
 /* The per-cell wrapper contributes NO box at desktop: `display: contents` makes the inner
@@ -4834,7 +4782,6 @@ button:disabled[aria-busy='true'] {
    * token only when it has to, and prefers word boundaries — so an email splits at its
    * hyphen and a name does not split at all. */
   .rs-cell > *,
-  .rs-agent-row > div > *,
   .rs-table-users td > * {
     flex: 0 1 auto;
     min-width: min-content;
@@ -4842,7 +4789,6 @@ button:disabled[aria-busy='true'] {
     overflow-wrap: break-word;
   }
   .rs-cell > .rs-cell-label,
-  .rs-agent-row > div > .rs-cell-label,
   .rs-table-users td > .rs-cell-label {
     flex: none;
     min-width: 0;
@@ -4903,92 +4849,6 @@ button:disabled[aria-busy='true'] {
      record. Hide any cell whose only child is the label. */
   .rs-batch-row .rs-cell:not(:has(> :not(.rs-cell-label))) {
     display: none;
-  }
-}
-
-/* `table-fit-agents` (STYLESEED.md § Responsive): 740px. Measured as requests is: the 0.8fr
-   track drops under 60px at 734px of content. The bare `fr` tracks keep their content minimum,
-   so the one-line Actions cell (its stacked busy labels) holds 149px and the rest shrink. */
-@container rs-agents (max-width: 740px) {
-  /* Stacked, an identifier has a line of its own: it wraps again instead of being cut. */
-  .cell-id {
-    overflow: visible;
-    text-overflow: clip;
-    white-space: normal;
-  }
-
-  .table-head {
-    display: none;
-  }
-  .rs-agent-row {
-    display: block;
-    padding: 12px 16px;
-  }
-  .rs-agent-row > div,
-  .rs-agent-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    justify-content: space-between;
-    align-items: baseline;
-    padding: 4px 0;
-  }
-  .rs-cell-label {
-    display: block;
-    flex: none;
-    font:
-      500 0.6875rem/1rem 'Geist',
-      sans-serif;
-    color: var(--text3);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-  /* Long values take their OWN LINE; short ones stay beside their label.
-   *
-   * `flex-wrap` plus an auto basis floored at `min-content` is what discriminates: a value
-   * whose natural width does not fit beside the label wraps to a full-width line, while
-   * "pending" or a date stays inline where it reads better. A fixed percentage cannot tell
-   * those apart — it would either wrap everything or nothing.
-   *
-   * `break-word`, NOT `anywhere`: `anywhere` breaks at any character, which rendered a
-   * display name as "Alexandr / a / Hartman / n". `break-word` breaks a long unbroken
-   * token only when it has to, and prefers word boundaries — so an email splits at its
-   * hyphen and a name does not split at all. */
-  .rs-cell > *,
-  .rs-agent-row > div > *,
-  .rs-table-users td > * {
-    flex: 0 1 auto;
-    min-width: min-content;
-    max-width: 100%;
-    overflow-wrap: break-word;
-  }
-  .rs-cell > .rs-cell-label,
-  .rs-agent-row > div > .rs-cell-label,
-  .rs-table-users td > .rs-cell-label {
-    flex: none;
-    min-width: 0;
-  }
-  /* Stacked, the agent's settings are one field per line, label at the start and control at the
-     end like the figures above them, instead of wrapping wherever each happens to fit. */
-  .rs-agent-bridge {
-    flex-direction: column;
-    /* a wrapping column sizes its line to the widest field, past the card's edge */
-    flex-wrap: nowrap;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .rs-agent-bridge-field {
-    flex-direction: row-reverse;
-    justify-content: space-between;
-  }
-  .rs-agent-tier,
-  .rs-agent-listing,
-  .rs-agent-silence {
-    justify-content: space-between;
-  }
-  .rs-agent-bridge-action {
-    margin-left: 0;
-    align-self: flex-end;
   }
 }
 
@@ -5073,7 +4933,6 @@ button:disabled[aria-busy='true'] {
    * token only when it has to, and prefers word boundaries — so an email splits at its
    * hyphen and a name does not split at all. */
   .rs-cell > *,
-  .rs-agent-row > div > *,
   .rs-table-users td > * {
     flex: 0 1 auto;
     min-width: min-content;
@@ -5081,7 +4940,6 @@ button:disabled[aria-busy='true'] {
     overflow-wrap: break-word;
   }
   .rs-cell > .rs-cell-label,
-  .rs-agent-row > div > .rs-cell-label,
   .rs-table-users td > .rs-cell-label {
     flex: none;
     min-width: 0;
@@ -5314,9 +5172,7 @@ button:disabled[aria-busy='true'] {
 .ar-expander svg {
   transition: transform 0.12s;
 }
-.ar-expander[aria-expanded='true'] svg {
-  transform: rotate(180deg);
-}
+
 /* A row's field labels: real text for assistive tech at every width — the column header
    is aria-hidden — and shown inline in the phone layout, which has no header. */
 .ar-fieldlabel {
@@ -5703,17 +5559,17 @@ button:disabled[aria-busy='true'] {
   border: 0;
 }
 
-/* `table-fit-targets` (STYLESEED.md § Responsive): 900px of container content box, measured
-   the way `table-fit-requests` was — headless Chromium, real stylesheet and fonts, the
-   harness's `?targets=1` worst case, the viewport swept 1600 → 700px in 4px steps with this
-   query disabled. Re-measured for split-auto-routing-readout-setup, when the Detected column
-   left the grid (882px), and again for adopt-design-tokens-v2 on its 16px column gaps and
-   inset: at 891px of content (4px sweep: 890) the pickers (their 220px `.tm-picker` cap)
-   overflow their 219px tracks in all three target columns at once. Text never sets the limit — model
-   ids and provider labels break at their hyphens. Rounded up as the other table-fit values
-   were, so the matrix reflows before it fails, never after. Below it each row becomes a
-   stacked record, every field under its own real label. */
-@container rs-targets (max-width: 900px) {
+/* The summary grid contains text only. At narrower widths each workload has
+   three labelled values; its editor uses the same stacked controls at every width. */
+@container rs-targets (max-width: 560px) {
+  .tm-summary {
+    display: grid;
+    grid-template-columns: 4rem minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+  .tm-summary > :nth-child(n + 3) {
+    grid-column: 2;
+  }
   .rs-grid-targets {
     display: block;
   }
@@ -6401,4 +6257,274 @@ button:disabled[aria-busy='true'] {
 .rs-live-board[data-rail='true'] .rs-live-lanes,
 .rs-live-board[data-rail='true'] .rs-live-density {
   grid-column: 2;
+}
+
+/* Lists and their selected details share the same compact dashboard surface. */
+.rs-selection-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(20rem, 24.5rem);
+  gap: 16px;
+  align-items: start;
+}
+.rs-selection-list,
+.rs-selection-detail {
+  min-width: 0;
+}
+.rs-selection-card {
+  overflow: clip;
+}
+.rs-selection-section {
+  padding: 12px 16px;
+  min-width: 0;
+}
+.rs-selection-section + .rs-selection-section {
+  border-top: 1px solid var(--border);
+}
+.rs-selection-section > * {
+  margin-block: 0 8px;
+}
+.rs-selection-section > :last-child {
+  margin-bottom: 0;
+}
+.rs-selection-title {
+  font:
+    600 0.9375rem/1.25rem 'Geist',
+    sans-serif;
+  overflow-wrap: anywhere;
+}
+.rs-selection-help,
+.rs-selection-note,
+.rs-selection-muted {
+  color: var(--text3);
+}
+.rs-selection-help,
+.rs-selection-error {
+  font-size: 0.75rem;
+  line-height: 1rem;
+}
+.rs-selection-error {
+  color: var(--red-text);
+}
+.rs-selection-note {
+  padding: 12px 16px;
+}
+.rs-selection-header {
+  color: var(--text3);
+  background: var(--bg);
+  font-size: 0.6875rem;
+  font-weight: 550;
+}
+.rs-selection-rows {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.rs-selection-rows li {
+  border-top: 1px solid var(--border);
+}
+.rs-selection-current {
+  background: var(--chip);
+}
+.rs-selection-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+}
+.rs-agent-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(5rem, 0.56fr) minmax(4rem, 0.48fr) minmax(
+      4.5rem,
+      0.48fr
+    ) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 0.75rem;
+}
+.rs-agent-summary-grid:not(.rs-selection-header) {
+  min-height: 56px;
+}
+.rs-summary-identity {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.rs-summary-identity strong {
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.rs-summary-identity > span,
+.rs-summary-last {
+  color: var(--text3);
+}
+.rs-selection-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+}
+.rs-selection-field > select {
+  max-width: 100%;
+}
+.rs-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rs-selection-back {
+  display: none;
+}
+.rs-agents-summary .rs-selection-header {
+  grid-template-columns: minmax(0, 1fr) minmax(5rem, 0.56fr) minmax(4rem, 0.48fr) minmax(
+      4.5rem,
+      0.48fr
+    ) 32px;
+}
+@media (max-width: 1100px) {
+  .rs-selection-layout {
+    display: block;
+  }
+  .rs-selection-layout .rs-selection-detail {
+    display: none;
+  }
+  .rs-selection-layout.rs-selection-open .rs-selection-list {
+    display: none;
+  }
+  .rs-selection-layout.rs-selection-open .rs-selection-detail {
+    display: block;
+  }
+  .rs-selection-back {
+    display: inline-flex;
+    margin-bottom: 12px;
+  }
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .rs-selection-chevron {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .rs-agents-summary .rs-selection-header {
+    grid-template-columns: minmax(0, 1fr) minmax(5rem, 0.56fr) minmax(4rem, 0.48fr) minmax(
+        4.5rem,
+        0.48fr
+      ) 44px;
+  }
+}
+@media (max-width: 600px) {
+  .rs-agent-summary-grid,
+  .rs-agents-summary .rs-selection-header {
+    grid-template-columns: minmax(0, 1fr) minmax(3rem, 0.4fr) minmax(3rem, 0.4fr) 44px;
+    padding-inline: 8px;
+  }
+  .rs-summary-last {
+    display: none;
+  }
+}
+
+.ar-selection-layout:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ar-evidence > .ar-detail,
+.ar-evidence .ar-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ar-evidence .ar-card {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.ar-evidence .ar-card:last-child {
+  border-bottom: 0;
+}
+.ar-evidence canvas,
+.ar-evidence svg {
+  max-width: 100%;
+}
+.rs-target-editor .tm-cell,
+.rs-target-editor .tm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rs-target-editor .tm-cell + .tm-cell {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.rs-target-editor .tm-label,
+.tm-summary-label {
+  display: block;
+  color: var(--text3);
+  font-size: 0.75rem;
+}
+.rs-target-editor .tm-label {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+}
+@container rs-targets (min-width: 561px) {
+  .tm-summary > .tm-summary-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+.tm-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.75rem;
+}
+.tm-summary > span {
+  display: block;
+}
+.rs-workload-selection {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}
+
+.ar-page {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+/* View controls and selected rows are sized independently of the outer routing tab. */
+.ar-views {
+  display: flex;
+  justify-content: flex-start;
+}
+.ar-selection-layout .ar-expander[aria-pressed='true'] {
+  border-color: var(--accent-deep);
+  color: var(--accent-deep);
+}
+.rs-selection-field > select {
+  width: auto;
+}
+
+.rs-selection-layout > [data-testid='targets-unverified'] {
+  margin-block-end: 12px;
+}
+
+.rs-selection-section .rs-agent-limits {
+  padding: 0;
+}
+.rs-selection-section .br-panel {
+  margin-inline: 0;
 }

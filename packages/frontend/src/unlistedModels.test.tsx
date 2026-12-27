@@ -6,6 +6,7 @@
  * chosen or routed to — the Providers models list, the model picker, tier chains and
  * rule targets — and offer a Remove that states its consequences before it acts.
  */
+import { openAutoView } from './test/routingTabs';
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -356,6 +357,7 @@ describe('Routing page — anything routed to an unlisted model says so', () => 
     if (!tab) throw new Error('the Auto routing tab is not offered');
     tab.click();
     await flush();
+    openAutoView(h.host, 'Targets');
     const note = h.host.querySelector('[data-unlisted-target="gpt-5.4-mini"]');
     expect(note?.textContent).toMatch(/no longer listed by OpenAI — requests to it may fail/);
   });

@@ -241,3 +241,38 @@ models never overwrites it.
 `/metrics` counts every attempt that carried an effort as
 `polyrouter_reasoning_effort_total{outcome}`: `passed`, `mapped`, `clamped`, `dropped_unknown`
 or `dropped_unmappable`. Batch and bridged items are mapped the same way, once per item.
+
+
+### Pilot auto thinking effort on one agent
+
+In **Agents**, select the agent and open **Routing → Auto thinking effort**. It
+starts at **Provider default**. Choose **Low**, **Medium**, or **High** to ask
+polyrouter to add that effort on eligible synchronous `auto` attempts when
+the client omitted thinking controls. Any explicit client setting wins,
+including an explicit disable or budget. Named models, pinned tiers, and batch
+requests follow their usual behavior.
+
+The initial profile covers plain-text Chat Completions sent to native OpenAI
+`gpt-6-luna`. Tool or structured-output requests and requests with custom
+sampling or stop sequences keep their existing behavior. An explicit output
+limit must use `max_completion_tokens` and be between 25,000 and 128,000.
+Each fallback is checked separately, including whether the target accepts the
+agent's exact effort. OpenRouter GLM 5.4 has no verified profile in this
+release. See the [model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna)
+and the [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+
+1. Leave the selected pilot agent on **Provider default** for a baseline.
+   Choose representative tasks and use distinct `x-polyrouter-tag` values for
+   the baseline and pilot runs. Repeat the same tasks at one effort level.
+2. In **Requests**, filter by tag and compare the same served provider, model,
+   and workload. Check latency (including time to first token for streams),
+   request cost, and task success. Check tool calls and validate structured
+   output against their schemas in a separate sample to confirm those
+   requests still behave as expected. Keep fallback and estimated-usage
+   requests visible when interpreting the results.
+3. Open sample request traces and check **Thinking** for the configured
+   effort, what each attempt sent, and whether client precedence or
+   compatibility left a request unchanged. Reasoning-token counts are shown
+   when the provider reports them.
+4. To roll back, return that agent to **Provider default**. The change takes
+   effect on new requests; past traces retain their recorded values.

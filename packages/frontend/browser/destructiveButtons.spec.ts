@@ -302,25 +302,20 @@ for (const vp of [
   });
 }
 
-/** The Agents page, its rows' real Delete triggers, and how many agents are listed. */
-async function agentsPage(page: Page): Promise<Locator> {
+/** Select the second agent and align its delete button with the phone sheet's commit. */
+async function agentsPage(page: Page): Promise<{ trigger: Locator; rows: Locator }> {
   await open(page);
-  await page.evaluate(() => {
-    (globalThis as unknown as { __harnessStore: { go: (p: string) => void } }).__harnessStore.go(
-      'agents',
-    );
+  const rows = page.getByRole('button', { name: /^Settings for /, includeHidden: true });
+  await expect(rows).toHaveCount(2);
+  await rows.nth(1).click();
+  const trigger = page.locator('main button.btn-ghost--destructive', { hasText: 'Delete' });
+  await trigger.evaluate((el) => {
+    const button = el as HTMLElement;
+    button.style.marginInlineStart = 'auto';
+    button.style.scrollMarginBottom = '24px';
+    button.scrollIntoView({ block: 'end' });
   });
-  const triggers = page.locator('main button.btn-ghost--destructive', { hasText: 'Delete' });
-  await expect(triggers, 'the harness lists two agents').toHaveCount(2);
-  // Each agent card carries lines under its row (the bridge-ready switch, the model list and the
-  // client recipes), so where the second Delete falls depends on their height. Put it a fixed
-  // step above the viewport's bottom edge, where the phone sheet's commit is; `underTheCommit`
-  // still asserts that the two overlap.
-  await triggers.nth(1).evaluate((el) => {
-    (el as HTMLElement).style.scrollMarginBottom = '24px';
-    el.scrollIntoView({ block: 'end' });
-  });
-  return triggers;
+  return { trigger, rows };
 }
 
 const agentDialog = '[role="dialog"][aria-label^="Delete agent "]';
@@ -340,18 +335,18 @@ async function underTheCommit(page: Page, at: { x: number; y: number }): Promise
 }
 
 /** Exactly one confirmation is open, and nothing was deleted. */
-async function asksOnce(page: Page, triggers: Locator): Promise<void> {
+async function asksOnce(page: Page, rows: Locator): Promise<void> {
   await expect(page.locator('[role="dialog"]'), 'exactly one confirmation is open').toHaveCount(1);
-  await expect(triggers, 'the second click deleted the agent').toHaveCount(2);
+  await expect(rows, 'the second click deleted the agent').toHaveCount(2);
 }
 
 /** Committing on purpose still works: the guard does not refuse every click. A press aimed at
  * the dialog comes after its stray-press window (`STRAY_PRESS_MS`, 500ms in ConfirmDialog.tsx). */
-async function commitsOnPurpose(page: Page, triggers: Locator): Promise<void> {
+async function commitsOnPurpose(page: Page, rows: Locator): Promise<void> {
   await page.waitForTimeout(600);
   await page.locator(`${agentDialog} button.btn-destructive`).click();
   await expect(page.locator('[role="dialog"]')).toHaveCount(0);
-  await expect(triggers, 'a deliberate commit deletes once').toHaveCount(1);
+  await expect(rows, 'a deliberate commit deletes once').toHaveCount(1);
 }
 
 test.describe('a double activation on a destructive trigger', () => {
@@ -359,27 +354,27 @@ test.describe('a double activation on a destructive trigger', () => {
     test.use({ viewport: { width: 390, height: 684 } });
 
     test('a double-click asks once and does not commit', async ({ page }) => {
-      const triggers = await agentsPage(page);
-      const b = (await triggers.nth(1).boundingBox())!;
+      const { trigger, rows } = await agentsPage(page);
+      const b = (await trigger.boundingBox())!;
       const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
       await page.mouse.dblclick(at.x, at.y);
       await page.waitForTimeout(150);
-      await asksOnce(page, triggers);
+      await asksOnce(page, rows);
       await underTheCommit(page, at);
-      await commitsOnPurpose(page, triggers);
+      await commitsOnPurpose(page, rows);
     });
     test('a second press counted afresh asks once and does not commit', async ({ page }) => {
       // WebKit and Firefox count the second tap of a double-tap 1, not 2 (measured with
       // Playwright); only the dialog's stray-press window can tell it apart. The second press is
       // sent with a click count of 1, as theirs arrives, and its count is read, so the check
       // cannot pass on the count guard alone.
-      const triggers = await agentsPage(page);
+      const { trigger, rows } = await agentsPage(page);
       await page.evaluate(() => {
         const w = globalThis as unknown as { __counts: number[] };
         w.__counts = [];
         document.addEventListener('click', (e) => w.__counts.push(e.detail), true);
       });
-      const b = (await triggers.nth(1).boundingBox())!;
+      const b = (await trigger.boundingBox())!;
       const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
       await page.mouse.click(at.x, at.y);
       await page.mouse.down({ clickCount: 1 });
@@ -389,9 +384,9 @@ test.describe('a double activation on a destructive trigger', () => {
         () => (globalThis as unknown as { __counts: number[] }).__counts,
       );
       expect(counts, 'the second press was not counted afresh').toEqual([1, 1]);
-      await asksOnce(page, triggers);
+      await asksOnce(page, rows);
       await underTheCommit(page, at);
-      await commitsOnPurpose(page, triggers);
+      await commitsOnPurpose(page, rows);
     });
   });
 
@@ -399,16 +394,16 @@ test.describe('a double activation on a destructive trigger', () => {
     test.use({ viewport: { width: 390, height: 684 }, hasTouch: true, isMobile: true });
 
     test('a double-tap asks once and does not commit', async ({ page }) => {
-      const triggers = await agentsPage(page);
-      const b = (await triggers.nth(1).boundingBox())!;
+      const { trigger, rows } = await agentsPage(page);
+      const b = (await trigger.boundingBox())!;
       const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
       await page.touchscreen.tap(at.x, at.y);
       await page.waitForTimeout(120);
       await page.touchscreen.tap(at.x, at.y);
       await page.waitForTimeout(150);
-      await asksOnce(page, triggers);
+      await asksOnce(page, rows);
       await underTheCommit(page, at);
-      await commitsOnPurpose(page, triggers);
+      await commitsOnPurpose(page, rows);
     });
   });
 
@@ -416,11 +411,11 @@ test.describe('a double activation on a destructive trigger', () => {
     test.use({ viewport: { width: 1440, height: 900 } });
 
     test('a double-click opens the confirmation once and leaves it open', async ({ page }) => {
-      const triggers = await agentsPage(page);
-      await triggers.first().dblclick();
+      const { trigger, rows } = await agentsPage(page);
+      await trigger.dblclick();
       await page.waitForTimeout(150);
-      await asksOnce(page, triggers);
-      await commitsOnPurpose(page, triggers);
+      await asksOnce(page, rows);
+      await commitsOnPurpose(page, rows);
     });
 
     test('so does a double-click on a batch’s Cancel', async ({ page }) => {

@@ -15,6 +15,15 @@ heading is started.
 
 ## [Unreleased]
 
+### Added
+
+- The request inspector shows client thinking controls, the setting sent on each provider attempt, and provider-reported reasoning tokens with body capture off.
+- Each agent can opt into a default thinking effort for eligible automatic routing requests. The request inspector shows when the policy applied or was skipped.
+
+### Changed
+
+- Agents and Auto routing now use compact lists with dedicated settings and evidence panels.
+
 ## [0.35.0] — 2026-12-26
 
 [Release](https://github.com/izzoa/polyrouter/releases/tag/v0.35.0) ·

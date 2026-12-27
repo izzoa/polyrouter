@@ -20,7 +20,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Icon } from './components/Icon';
 import {
   EXPANDABLE_STAGES,
-  expandAllStages,
+  expandStage,
+  openAutoView,
   openTab,
   openTuning,
   type RoutingTab,
@@ -294,19 +295,22 @@ describe('replacing a glyph with artwork did not strip any accessible name', () 
         if (tab === 'Auto routing') {
           const expanders = (): HTMLButtonElement[] => [
             ...host.querySelectorAll<HTMLButtonElement>(
-              '[data-testid="auto-pipeline"] button[aria-expanded]',
+              '[data-testid="auto-pipeline"] button.ar-expander[aria-pressed]',
             ),
           ];
           expect(
             expanders().map((b) => b.getAttribute('aria-label')),
             'Auto routing does not offer exactly five stage expanders',
           ).toEqual(EXPANDABLE_STAGES.map((name) => `${name} details`));
-          await expandAllStages(host);
-          expect(
-            expanders().map((b) => b.getAttribute('aria-expanded')),
-            'a stage stayed collapsed, so its detail went unswept',
-          ).toEqual(['true', 'true', 'true', 'true', 'true']);
-          expect(host.querySelectorAll('[data-testid="stage-detail"]')).toHaveLength(5);
+          for (const name of EXPANDABLE_STAGES) {
+            await expandStage(host, name);
+            expect(host.querySelectorAll('[data-testid="stage-detail"]')).toHaveLength(1);
+            scan(`${page}/${tab}/${name}`);
+          }
+          for (const view of ['Targets', 'Layers'] as const) {
+            openAutoView(host, view);
+            scan(`${page}/${tab}/${view}`);
+          }
         }
         for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
         scan(`${page}/${tab}`);

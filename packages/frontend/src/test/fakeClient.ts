@@ -1495,6 +1495,18 @@ export class FakeApiClient implements ApiClient {
   /** When set, `setAgentDefaultTier` rejects with this error and changes nothing. */
   setAgentDefaultTierFailure: ApiError | null = null;
 
+  setAgentAutoThinkingEffort(
+    id: string,
+    effort: import('@polyrouter/shared').AutoThinkingEffort | null,
+  ): Promise<AgentDto> {
+    this.record('setAgentAutoThinkingEffort', id, { effort });
+    const existing = this.agents.find((a) => a.id === id);
+    if (!existing) return Promise.reject(new ApiError(404, 'Not Found', 'agent not found'));
+    const updated = { ...existing, autoThinkingEffort: effort };
+    this.agents = this.agents.map((a) => (a.id === id ? updated : a));
+    return Promise.resolve(updated);
+  }
+
   setAgentDefaultTier(id: string, tierKey: string | null): Promise<AgentDto> {
     this.record('setAgentDefaultTier', id, { tierKey });
     if (this.setAgentDefaultTierFailure) return Promise.reject(this.setAgentDefaultTierFailure);

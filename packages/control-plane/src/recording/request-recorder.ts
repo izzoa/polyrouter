@@ -9,7 +9,7 @@ import {
   type PartialUsage,
   type ResolvedUsage,
 } from '@polyrouter/data-plane';
-import type { AttemptFailureEntry, RouteLeg } from '@polyrouter/shared';
+import type { AttemptFailureEntry, RouteLeg, ThinkingTrace } from '@polyrouter/shared';
 import type {
   BodyCaptureMode,
   BodyCaptureOverride,
@@ -136,6 +136,8 @@ export interface RecordingContext {
    * builders (`routeLegsOf`). Persisted on EVERY status when non-empty, `cancelled`
    * included; absent on rows no walk produced (batch settlement). */
   readonly routeLegs?: readonly RouteLeg[];
+  /** Read after the stream settles, when any final upstream usage has arrived. */
+  readonly thinkingTrace?: () => ThinkingTrace;
   /** The commit time (record-commit-time design D2/D3): ms from `startedAt` to the
    * instant the served member's first successful upstream event passed the commit
    * gate. Set ONLY by the two streamed sites whose walk committed (the primary stream
@@ -339,6 +341,7 @@ export class RequestRecorder {
         ...(ctx.routeLegs !== undefined && ctx.routeLegs.length > 0
           ? { routeLegs: clampEndedMs(ctx.routeLegs, durationMs) }
           : {}),
+        ...(ctx.thinkingTrace !== undefined ? { thinkingTrace: ctx.thinkingTrace() } : {}),
         // The commit time rides EVERY status its committed walk settles (record-commit-
         // time D2): a stream that failed or lost its client after commit keeps it.
         ...(committedMs !== undefined ? { committedMs } : {}),

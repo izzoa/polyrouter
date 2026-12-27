@@ -209,10 +209,15 @@ function routeAsksOf(req: Request): RouteAsks | undefined {
   const pinnedTier = tierPinOf(req);
   // add-agent-default-tier: attached by the agent-key guard; absent for the session plane.
   const agentDefaultTier = (req as { agentDefaultTier?: string | null }).agentDefaultTier ?? null;
-  if (pinnedTier === undefined && agentDefaultTier === null) return undefined;
+  const autoThinkingEffort = (
+    req as { autoThinkingEffort?: RouteAsks['autoThinkingEffort'] | null }
+  ).autoThinkingEffort;
+  if (pinnedTier === undefined && agentDefaultTier === null && autoThinkingEffort == null)
+    return undefined;
   return {
     ...(pinnedTier !== undefined ? { pinnedTier } : {}),
     ...(agentDefaultTier !== null ? { agentDefaultTier } : {}),
+    ...(autoThinkingEffort != null ? { autoThinkingEffort } : {}),
   };
 }
 

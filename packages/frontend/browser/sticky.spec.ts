@@ -42,6 +42,7 @@ for (const vp of MATRIX) {
         .locator('[data-testid="routing-sections"] .rs-seg')
         .filter({ hasText: /^Auto routing$/ })
         .click();
+      await page.getByRole('button', { name: 'Layers', exact: true }).click();
       const cell = page.locator('[data-testid="sticky-cell"]');
       await cell.scrollIntoViewIfNeeded();
       await assertUnclipped(page, '[data-testid="sticky-cell"]', vp.width);

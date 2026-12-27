@@ -5,7 +5,7 @@ import {
   type CanActivate,
   type ExecutionContext,
 } from '@nestjs/common';
-import type { ModelListing } from '@polyrouter/shared';
+import type { AutoThinkingEffort, ModelListing } from '@polyrouter/shared';
 import { IDENTITY_PORT, userPrincipal, type IdentityPort } from '@polyrouter/shared/server';
 import { trace } from '@opentelemetry/api';
 import type { Request } from 'express';
@@ -84,6 +84,7 @@ export class AgentApiKeyGuard implements CanActivate {
       modelListing?: ModelListing;
       agentLimits?: AgentLimits;
       agentDefaultTier?: string | null;
+      autoThinkingEffort?: AutoThinkingEffort | null;
     };
     authed.agentId = record.id;
     // add-batch-bridge: the owner's "this client is set up for long waits" flag rides the
@@ -100,6 +101,7 @@ export class AgentApiKeyGuard implements CanActivate {
     };
     // add-agent-default-tier: the owner's pin, from the same record.
     authed.agentDefaultTier = record.defaultTierKey ?? null;
+    authed.autoThinkingEffort = record.autoThinkingEffort ?? null;
     // add-per-agent-calibration: the pair rides the record the guard already
     // read. Attaching it here is what lets the structural router resolve the
     // three-level chain without a second query — the same argument the tenant

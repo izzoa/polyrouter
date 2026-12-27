@@ -235,10 +235,14 @@ async function* views(page: Page): AsyncGenerator<string> {
     await open(page, `/browser-harness.html${query}#/routing`);
     await store(page, 'setRoutingSection', 'auto');
     await page.waitForSelector('[data-testid="pipeline-stage"]');
-    const closed = page.locator('button.ar-expander[aria-expanded="false"]');
-    for (let i = 0; i < 8 && (await closed.count()) > 0; i += 1) await closed.first().click();
+    await page.getByRole('button', { name: 'Classify details' }).click();
     await page.mouse.move(0, 0);
-    yield `routing${query} / Auto routing (every stage open)`;
+    yield `routing${query} / Pipeline evidence`;
+    await page
+      .getByRole('group', { name: 'Auto routing views' })
+      .getByRole('button', { name: 'Targets' })
+      .click();
+    yield `routing${query} / Targets`;
   }
   await open(page, '/browser-harness.html#/setup');
   for (const step of [1, 2, 3]) {

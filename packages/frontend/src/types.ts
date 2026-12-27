@@ -130,6 +130,7 @@ export interface Agent {
   silentAfterMinutes: number | null;
   /** The tier key the agent is pinned to (add-agent-default-tier); null = routing defaults. */
   defaultTierKey: string | null;
+  autoThinkingEffort?: import('@polyrouter/shared').AutoThinkingEffort | null;
   maxRequestsPerMinute: number | null;
   maxConcurrent: number | null;
 }

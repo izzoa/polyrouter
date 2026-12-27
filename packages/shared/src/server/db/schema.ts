@@ -16,6 +16,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { AttemptFailureEntry } from '../../attempt-failures';
 import type { RouteLeg } from '../../route-legs';
+import type { AutoThinkingEffort, ThinkingTrace } from '../../thinking-trace';
 import type { ClientVersionMode } from '../../client-version';
 import {
   BATCH_ENDPOINTS,
@@ -260,12 +261,17 @@ export const agents = pgTable(
     // defaults. A key, never an id, with no foreign key: a tier is late-bound by key, so
     // deleting one rewrites no agent and recreating it rebinds.
     defaultTierKey: text('default_tier_key'),
+    autoThinkingEffort: text('auto_thinking_effort').$type<AutoThinkingEffort>(),
     createdAt: createdAt(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   },
   (t) => [
     uniqueIndex('agent_api_key_prefix_unique').on(t.apiKeyPrefix),
     index('agent_owner_idx').on(t.ownerUserId),
+    check(
+      'agent_auto_thinking_effort_check',
+      sql`${t.autoThinkingEffort} in ('low', 'medium', 'high')`,
+    ),
     // The four calibrated_* columns travel together (all null or all set) —
     // the same invariant routing_settings carries one level up. A partial quad
     // would be a pair with half an anchor, which effectiveThresholds inerts
@@ -932,6 +938,7 @@ export const requestLogs = pgTable(
     // backfilled). No default, CHECK or index: the writer sanitizes it so it can never
     // fail an insert. Structure only (invariant 8).
     routeLegs: jsonb('route_legs').$type<RouteLeg[]>(),
+    thinkingTrace: jsonb('thinking_trace').$type<ThinkingTrace>(),
     // The commit time (record-commit-time design D3/D4): whole milliseconds from the
     // request's start (the origin of `duration_ms`) to the instant the proxy committed
     // to the member that served the row — its first successful upstream event, read at

@@ -118,6 +118,35 @@ describe('agent default tier owner endpoint e2e', () => {
     await pool?.end();
   });
 
+  it('sets auto thinking effort per agent and validates its owner-scoped endpoint', async () => {
+    const agent = await create(A);
+    const other = await create(A);
+    const set = (user: string, body: object) =>
+      request(server)
+        .put(`/api/agents/${agent.id}/auto-thinking-effort`)
+        .set('x-test-user', user)
+        .send(body);
+    expect(agent).toHaveProperty('autoThinkingEffort', null);
+    expect((await set(A, { effort: 'medium' }).expect(200)).body).toHaveProperty(
+      'autoThinkingEffort',
+      'medium',
+    );
+    await set(B, { effort: 'high' }).expect(404);
+    for (const body of [{}, { effort: 'max' }, { effort: 'low', extra: true }]) {
+      await set(A, body).expect(400);
+    }
+    expect(await listed(A, other.id)).toHaveProperty('autoThinkingEffort', null);
+    const rotated = await request(server)
+      .post(`/api/agents/${agent.id}/rotate-key`)
+      .set('x-test-user', A);
+    expect(rotated.body).toHaveProperty('autoThinkingEffort', 'medium');
+    expect((await set(A, { effort: null }).expect(200)).body).toHaveProperty(
+      'autoThinkingEffort',
+      null,
+    );
+    expect(await listed(A, agent.id)).toHaveProperty('autoThinkingEffort', null);
+  });
+
   it('sets and clears the pin, in the list too and across a rotation', async () => {
     const agent = await create(A);
     expect(agent.defaultTierKey).toBeNull();

@@ -24,7 +24,9 @@ import {
   type RouteCapability,
   type RouteClamp,
   type RouteDeferral,
+  sanitizeThinkingTrace,
   type RouteLeg,
+  type ThinkingTrace,
   type RouteLegEnd,
   type RouteStopper,
 } from '@polyrouter/shared';
@@ -172,6 +174,7 @@ export interface RequestLogDraft {
    * settled the row. The writer REBUILDS it through `routeLegsColumn` before the
    * insert, so a malformed record is narrowed or nulled and never fails the batch. */
   readonly routeLegs?: readonly RouteLeg[];
+  readonly thinkingTrace?: ThinkingTrace;
   /** The commit time (record-commit-time) — whole ms from the request's start to the
    * served member's model commit, already normalized and clamped to `durationMs` by the
    * recorder. Present only on a row whose streamed walk committed. The writer maps it
@@ -817,6 +820,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       workloadRevision: d.workloadRevision ?? null,
       attemptFailures: d.attemptFailures !== undefined ? [...d.attemptFailures] : null,
       routeLegs: routeLegsColumn(d.routeLegs),
+      thinkingTrace: sanitizeThinkingTrace(d.thinkingTrace),
       committedMs: committedMsColumn(d.committedMs),
       ...errorColumns(d),
     };

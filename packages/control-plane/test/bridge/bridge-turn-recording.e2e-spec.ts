@@ -149,6 +149,9 @@ describe('bridged turn recording (add-bridge-fallback task 8.3)', () => {
 
   it('a turn served by its third entry records ONE fallback row with the trail, and no ledger row for unbilled attempts', async () => {
     const t = await tenant('turn-three');
+    await h.pool.query("UPDATE agent SET auto_thinking_effort = 'high' WHERE owner_user_id = $1", [
+      t.userId,
+    ]);
     const walk = await addWalkTier(h, t, 'turn-three', [
       { shape: 'or' },
       { shape: 'oai' },
@@ -177,6 +180,7 @@ describe('bridged turn recording (add-bridge-fallback task 8.3)', () => {
       output_price_snapshot: third.outputPriceSnapshot,
       input_tokens: 5,
       output_tokens: 3,
+      thinking_trace: null,
       route_legs: null,
       committed_ms: null,
       routing_reason: `explicit tier ${walk.tier} batch bridge; fell back after: rate_limit@${walk.entries[0]!.model}, expired@${walk.entries[1]!.model}`,

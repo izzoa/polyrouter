@@ -87,6 +87,7 @@ async function store(page: Page, fn: string, ...args: unknown[]): Promise<void> 
 async function openTuningDrawer(page: Page, name: 'calibration' | 'learning'): Promise<void> {
   await store(page, 'go', 'routing');
   await store(page, 'setRoutingSection', 'auto');
+  await page.getByRole('button', { name: 'Layers', exact: true }).click();
   await page.locator(`[data-testid="tuning-entry"][data-tuning="${name}"]`).click();
   await page.waitForSelector(`[data-testid="tuning-drawer"][data-tuning="${name}"]`);
 }
@@ -269,6 +270,10 @@ export const SURFACES: readonly Surface[] = [
     sel: '[role="dialog"][aria-label^="Delete agent "]',
     open: async (page) => {
       await store(page, 'go', 'agents');
+      await page
+        .getByRole('button', { name: /^Settings for / })
+        .first()
+        .click();
       await page
         .locator('main button.btn-ghost--destructive', { hasText: 'Delete' })
         .first()

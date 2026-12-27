@@ -1,4 +1,5 @@
 import {
+  createContext,
   createEffect,
   createMemo,
   createSignal,
@@ -9,6 +10,7 @@ import {
   onMount,
   Show,
   Switch,
+  useContext,
   type JSX,
 } from 'solid-js';
 import { Chart } from '../components/Chart';
@@ -350,7 +352,7 @@ const RESERVED_NOTE_ID = 'tm-reserved-note';
 
 /**
  * The TARGETS MATRIX (redesign-auto-routing-pipeline D9; split-auto-routing-readout-setup
- * D9): every claim and band target at once, inside the Setup panel. An "Any request" row
+ * D9): every claim and band target in the Targets summary. An "Any request" row
  * carries the GENERIC band rules, then one row per workload class; the columns are Claim
  * (`auto_workload`), Strong (`auto_high`) and Cheap (`auto_low`). Read left to right, a row
  * is the proxy's precedence: a usable, live claim first, else the class's own band target,
@@ -367,7 +369,7 @@ const RESERVED_NOTE_ID = 'tm-reserved-note';
  * Rows render through `<Index>`: they never reorder, so a recompute (a reconcile, a
  * re-poll) updates each row in place, and a focused picker keeps its focus.
  */
-function TargetsMatrix() {
+function TargetsMatrix(props: { jump: () => { column: 'strong' | 'cheap' } | null }) {
   const app = useApp();
   const { state } = app;
   // The unverified notice stays up until a reconcile commits, so its Retry is busy (D14).
@@ -388,6 +390,31 @@ function TargetsMatrix() {
     }),
   );
   const semanticLive = (): boolean => state.autoLayers?.semanticWorkload ?? false;
+  const [active, setActive] = createSignal<TargetsRowVm['id']>('any');
+  const [editing, setEditing] = createSignal(false);
+  const selected = () => vm().rows.find((row) => row.id === active()) ?? vm().rows[0];
+  let heading: HTMLElement | undefined;
+  let opener: HTMLButtonElement | undefined;
+  const openRow = (id: TargetsRowVm['id'], button: HTMLButtonElement) => {
+    opener = button;
+    setActive(id);
+    setEditing(true);
+    queueMicrotask(() => heading?.focus());
+  };
+  const closeRow = () => {
+    setEditing(false);
+    queueMicrotask(() =>
+      (opener?.isConnected ? opener : document.getElementById(`tm-row-${active()}`))?.focus(),
+    );
+  };
+  createEffect(() => {
+    const jump = props.jump();
+    if (!jump) return;
+    setActive('any');
+    setEditing(true);
+    queueMicrotask(() => goToTargets(state, jump.column));
+  });
+
   /** Which columns an unverified write paused — the notice names them. */
   const pausedColumns = (): string =>
     [
@@ -399,30 +426,7 @@ function TargetsMatrix() {
     // The Pipeline's Targets controls land on a cell inside; when the band columns are
     // unverified they land on the notice, or here. The scroll margin keeps the focus ring
     // clear of the pane's top edge.
-    <section
-      id={TARGETS_ID}
-      tabindex="-1"
-      data-testid="targets-matrix"
-      aria-labelledby="ar-targets-title"
-      style="scroll-margin-top:12px"
-    >
-      <div class="ar-sub-title" id="ar-targets-title">
-        Targets
-      </div>
-      <div
-        data-testid="targets-precedence"
-        class="t-dense"
-        style="padding:0 16px 12px;color:var(--text3);max-width:760px"
-      >
-        Where stages 2 and 3 send a request, read left to right: a usable Claim takes its class's{' '}
-        <span class="mono" style="font-size:0.6875rem">
-          auto
-        </span>{' '}
-        requests first — before band targets, Layer 2, and the cascade; otherwise a confident
-        verdict goes to the row's Strong or Cheap target, and a class with none of its own in a
-        column uses the Any request row's. Ambiguous requests go on to Layer 2 and the cascade. An
-        explicit model or the tier header still wins over all of it.
-      </div>
+    <div class="rs-selection-layout" classList={{ 'rs-selection-open': editing() }}>
       {/* ONE notice for the whole matrix: a write landed (or may have) but the reconcile
           after it failed, so the matrix cannot claim the server's truth. The affected
           column's snapshot-dependent actions stay disabled until a reconcile commits. */}
@@ -433,7 +437,7 @@ function TargetsMatrix() {
           id={TARGETS_UNVERIFIED_ID}
           tabindex={-1}
           data-testid="targets-unverified"
-          style="margin:0 16px 12px"
+          style="grid-column:1 / -1"
           tone="caution"
           title="Unverified"
           action={{
@@ -447,64 +451,141 @@ function TargetsMatrix() {
           succeeds.
         </Notice>
       </Show>
-      <div class="rs-targets">
-        {/* The header row names the columns for sighted readers only: every cell carries
+      <section
+        class="rs-selection-list panel"
+        id={TARGETS_ID}
+        tabindex="-1"
+        data-testid="targets-matrix"
+        aria-labelledby="ar-targets-title"
+        style="scroll-margin-top:12px"
+      >
+        <div class="ar-sub-title" id="ar-targets-title">
+          Targets
+        </div>
+        <div
+          data-testid="targets-precedence"
+          class="t-dense"
+          style="padding:0 16px 12px;color:var(--text3);max-width:760px"
+        >
+          Where stages 2 and 3 send a request, read left to right: a usable Claim takes its class's{' '}
+          <span class="mono" style="font-size:0.6875rem">
+            auto
+          </span>{' '}
+          requests first — before band targets, Layer 2, and the cascade; otherwise a confident
+          verdict goes to the row's Strong or Cheap target, and a class with none of its own in a
+          column uses the Any request row's. Ambiguous requests go on to Layer 2 and the cascade. An
+          explicit model or the tier header still wins over all of it.
+        </div>
+        <div class="rs-targets">
+          {/* The header row names the columns for sighted readers only: every cell carries
             its own real field label, so assistive tech gets the name at every width and
             the stacked records need no second rendering. */}
-        <div class="rs-grid-targets tm-head" aria-hidden="true">
-          <div>Workload</div>
-          <For each={['claim', 'strong', 'cheap'] as const}>
-            {(col) => (
-              <div>
-                {TARGET_COLUMNS[col].label}
-                <span class="tm-head-sub"> · {TARGET_COLUMNS[col].sub}</span>
+          <div class="rs-grid-targets tm-head" aria-hidden="true">
+            <div>Workload</div>
+            <For each={['claim', 'strong', 'cheap'] as const}>
+              {(col) => (
+                <div>
+                  {TARGET_COLUMNS[col].label}
+                  <span class="tm-head-sub"> · {TARGET_COLUMNS[col].sub}</span>
+                </div>
+              )}
+            </For>
+          </div>
+          <Index each={vm().rows}>
+            {(row) => (
+              <TargetsRow
+                row={row()}
+                matrix={vm()}
+                current={active() === row().id}
+                onSelect={(button) => openRow(row().id, button)}
+              />
+            )}
+          </Index>
+          <Show when={vm().reservedNote}>
+            {(note) => (
+              <div
+                id={RESERVED_NOTE_ID}
+                class="tm-reserved-note"
+                data-testid="targets-reserved-note"
+              >
+                {note()}
               </div>
             )}
-          </For>
+          </Show>
         </div>
-        <Index each={vm().rows}>
-          {(row) => <TargetsRow row={row()} matrix={vm()} missingHalf={missingHalf()} />}
-        </Index>
-        <Show when={vm().reservedNote}>
-          {(note) => (
-            <div id={RESERVED_NOTE_ID} class="tm-reserved-note" data-testid="targets-reserved-note">
-              {note()}
-            </div>
-          )}
-        </Show>
-      </div>
-      <div class="ar-foot" data-testid="targets-footnote">
-        Claim cells read and write{' '}
-        <span class="mono" style="font-size:0.6875rem">
-          auto_workload
-        </span>{' '}
-        rules; Strong,{' '}
-        <span class="mono" style="font-size:0.6875rem">
-          auto_high
-        </span>
-        ; Cheap,{' '}
-        <span class="mono" style="font-size:0.6875rem">
-          auto_low
-        </span>
-        . Detection is structural: fenced code above the configured code thresholds, an image in the
-        request, a declared JSON output format. When several fire, one class wins: vision ›
-        structured › code.{' '}
-        <span data-testid="targets-reserved-footnote">
-          {semanticLive()
-            ? 'Research and writing are detected by the semantic workload source (one bounded embed per structural-none auto request, reused by Layer 2) — the semantic layer toggle governs both uses.'
-            : `Research and writing are not detected here yet (${missingHalf()}) — their rows go live when the semantic workload source is effective.`}
-        </span>{' '}
-        A class row's Strong and Cheap cells route by difficulty within that class. Busy and error
-        states are per band across every row, and per class for claims; the Cascade row's savings
-        basis stays the Any request row's Strong target.
-      </div>
-    </section>
+        <div class="ar-foot" data-testid="targets-footnote">
+          Claim cells read and write{' '}
+          <span class="mono" style="font-size:0.6875rem">
+            auto_workload
+          </span>{' '}
+          rules; Strong,{' '}
+          <span class="mono" style="font-size:0.6875rem">
+            auto_high
+          </span>
+          ; Cheap,{' '}
+          <span class="mono" style="font-size:0.6875rem">
+            auto_low
+          </span>
+          . Detection is structural: fenced code above the configured code thresholds, an image in
+          the request, a declared JSON output format. When several fire, one class wins: vision ›
+          structured › code.{' '}
+          <span data-testid="targets-reserved-footnote">
+            {semanticLive()
+              ? 'Research and writing are detected by the semantic workload source (one bounded embed per structural-none auto request, reused by Layer 2) — the semantic layer toggle governs both uses.'
+              : `Research and writing are not detected here yet (${missingHalf()}) — their rows go live when the semantic workload source is effective.`}
+          </span>{' '}
+          A class row's Strong and Cheap cells route by difficulty within that class. Busy and error
+          states are per band across every row, and per class for claims; the Cascade row's savings
+          basis stays the Any request row's Strong target.
+        </div>
+      </section>
+      <Show when={selected()}>
+        {(row) => (
+          <div class="rs-selection-detail">
+            <button type="button" class="btn-ghost rs-selection-back" onClick={closeRow}>
+              Back to targets
+            </button>
+            <aside
+              class="panel rs-selection-card rs-target-editor"
+              aria-labelledby="ar-target-editor-title"
+            >
+              <header class="rs-selection-section">
+                <h2
+                  class="rs-selection-title"
+                  id="ar-target-editor-title"
+                  tabindex={-1}
+                  ref={(el) => {
+                    heading = el;
+                  }}
+                >
+                  {row().label}
+                </h2>
+              </header>
+              <Show when={row().id} keyed>
+                {(_id) => (
+                  <div class="rs-selection-section">
+                    <TargetCell cell={row().claim} missingHalf={missingHalf()} />
+                    <TargetCell cell={row().strong} missingHalf={missingHalf()} />
+                    <TargetCell cell={row().cheap} missingHalf={missingHalf()} />
+                  </div>
+                )}
+              </Show>
+            </aside>
+          </div>
+        )}
+      </Show>
+    </div>
   );
 }
 
 /** One matrix row: the row's name with its detection signal, its three target cells, then
  * the notes that belong to the row rather than to one cell. */
-function TargetsRow(props: { row: TargetsRowVm; matrix: TargetsMatrixVm; missingHalf: string }) {
+function TargetsRow(props: {
+  row: TargetsRowVm;
+  matrix: TargetsMatrixVm;
+  current: boolean;
+  onSelect: (button: HTMLButtonElement) => void;
+}) {
   const r = () => props.row;
   // Fixed per row: the rows never reorder (`<Index>`), so neither does the id.
   const nameId = `tm-row-${props.row.id}`;
@@ -522,6 +603,7 @@ function TargetsRow(props: { row: TargetsRowVm; matrix: TargetsMatrixVm; missing
   return (
     <div
       class="tm-row"
+      classList={{ 'rs-selection-current': props.current }}
       role="group"
       aria-labelledby={nameId}
       data-testid="targets-row"
@@ -529,9 +611,16 @@ function TargetsRow(props: { row: TargetsRowVm; matrix: TargetsMatrixVm; missing
     >
       <div class="rs-grid-targets">
         <div class="tm-name">
-          <span id={nameId} class="t-label" style="color:var(--text)">
+          <button
+            type="button"
+            id={nameId}
+            class="btn-ghost rs-workload-selection"
+            aria-pressed={props.current}
+            aria-label={`Edit targets for ${r().label}`}
+            onClick={(ev) => props.onSelect(ev.currentTarget)}
+          >
             {r().label}
-          </span>{' '}
+          </button>{' '}
           <span class="ar-tag">{tag()}</span>
           <Show when={r().signal}>
             {(signal) => (
@@ -541,9 +630,22 @@ function TargetsRow(props: { row: TargetsRowVm; matrix: TargetsMatrixVm; missing
             )}
           </Show>
         </div>
-        <TargetCell cell={r().claim} missingHalf={props.missingHalf} />
-        <TargetCell cell={r().strong} missingHalf={props.missingHalf} />
-        <TargetCell cell={r().cheap} missingHalf={props.missingHalf} />
+        <For each={[r().claim, r().strong, r().cheap]}>
+          {(cell) => (
+            <div class="tm-summary" data-column={cell.column}>
+              <span class="tm-summary-label">{TARGET_COLUMNS[cell.column].label}</span>
+              <TargetSummary target={cell.target} unset={cell.valueText} />
+              <Show when={cell.claimedNote}>
+                <span class="t-caption rs-selection-muted">Claim wins</span>
+              </Show>
+              <Show
+                when={cell.notes.emptyTier || cell.notes.batchOnlyTier || cell.notes.unresolvedHint}
+              >
+                <span class="t-caption">Target unavailable</span>
+              </Show>
+            </div>
+          )}
+        </For>
       </div>
       <Show when={hasNotes()}>
         <div class="tm-notes">
@@ -1310,134 +1412,205 @@ function AutoRouting(props: { structural: boolean; onStranded: () => void }) {
     void app.retryAutoPerf();
     queueMicrotask(() => pipelineSection?.focus());
   };
-  // Which stages are open. Component-local, so it resets whenever the tab changes
-  // (the tab unmounts) — stages start collapsed, and opening one writes nothing.
-  const [open, setOpen] = createSignal<ReadonlySet<StageId>>(new Set());
-  const toggleStage = (id: StageId): void => {
-    const next = new Set(open());
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setOpen(next);
+  const [view, setView] = createSignal<'pipeline' | 'layers' | 'targets'>('pipeline');
+  const [currentStage, setCurrentStage] = createSignal<StageId>('classify');
+  const [detailOpen, setDetailOpen] = createSignal(false);
+  const [targetJump, setTargetJump] = createSignal<{ column: 'strong' | 'cheap' } | null>(null);
+  const stageDetail = () => vm().stages.find((stage) => stage.id === currentStage());
+  let stageHeading: HTMLElement | undefined;
+  let stageOpener: HTMLButtonElement | undefined;
+  const toggleStage = (id: StageId, button: HTMLButtonElement): void => {
+    stageOpener = button;
+    setCurrentStage(id);
+    setDetailOpen(true);
+    queueMicrotask(() => stageHeading?.focus());
   };
+  const backToPipeline = (): void => {
+    setDetailOpen(false);
+    queueMicrotask(() => stageOpener?.focus());
+  };
+  const openTargets = (column: 'strong' | 'cheap'): void => {
+    setTargetJump({ column });
+    setView('targets');
+  };
+  createEffect(() => {
+    if (!props.structural && view() === 'targets') setView('pipeline');
+  });
 
   return (
-    <>
-      <div class="t-body" style="color:var(--text3);max-width:720px">
-        Runs only when an agent sends model{' '}
-        <span
-          class="mono"
-          style="font-size:0.6875rem;background:var(--chip);padding:0 4px;border-radius:4px"
-        >
-          auto
-        </span>
-        . If a smart layer is down or a stage’s target is unusable, the request lands on the default
-        tier — requests never fail because routing got clever.
+    <TargetNavigation.Provider value={openTargets}>
+      <div class="ar-views">
+        <Segmented
+          group="Auto routing views"
+          options={
+            [
+              { id: 'pipeline', label: 'Pipeline' },
+              { id: 'layers', label: 'Layers' },
+              ...(props.structural ? [{ id: 'targets' as const, label: 'Targets' }] : []),
+            ] as const
+          }
+          value={view()}
+          onChange={(next) => {
+            setTargetJump(null);
+            setDetailOpen(false);
+            setView(next);
+          }}
+        />
       </div>
-
-      {/* The Pipeline is the Retry's landing spot: Retry swaps the failure notice for the
+      <Show when={view() === 'pipeline'}>
+        <div
+          class="rs-selection-layout ar-selection-layout"
+          classList={{ 'rs-selection-open': detailOpen() && props.structural }}
+        >
+          {/* The Pipeline is the Retry's landing spot: Retry swaps the failure notice for the
           rows' placeholders, unmounting the button just pressed, and without a stable
           landing spot focus would fall to <body>. */}
-      <section
-        ref={(el) => {
-          pipelineSection = el;
-        }}
-        tabindex={-1}
-        class="panel"
-        data-testid="auto-pipeline"
-        aria-labelledby="ar-pipeline-title"
-      >
-        <div class="ar-head" style="padding:16px 16px 12px">
-          <div>
-            <div class="section-title" id="ar-pipeline-title" style="margin-bottom:4px">
-              Pipeline
-            </div>
-            <div class="t-dense" style="color:var(--text3)">
-              In the order the proxy runs them. A request leaves at the first stage that routes it.
-            </div>
-          </div>
-          {/* The range frames every count on the rows; with the capability absent there is
-              no figure to frame. */}
-          <Show when={props.structural}>
-            <FocusGuard onStranded={props.onStranded} style="display:contents">
-              <div role="group" aria-label="Figures range" data-testid="auto-range">
-                <RangeSelector
-                  value={state.autoPerf.range}
-                  onChange={(r: Range) => app.setAutoPerfRange(r)}
-                />
-              </div>
-            </FocusGuard>
-          </Show>
-        </div>
-        <div class="ar-note" data-testid="layer0-note">
-          Before stage 1, an explicit model, an explicit tier, or an{' '}
-          <span class="mono" style="font-size:0.6875rem">
-            x-polyrouter-tier
-          </span>{' '}
-          header rule decides — auto runs only when none of them matches. Those live on{' '}
-          <button
-            type="button"
-            class="ar-note-link"
-            onClick={() => {
-              app.setRoutingSection('tiers');
-              // This button leaves with its tab: hand focus to the tab control.
-              queueMicrotask(props.onStranded);
+          <section
+            ref={(el) => {
+              pipelineSection = el;
             }}
+            tabindex={-1}
+            class="panel rs-selection-list"
+            data-testid="auto-pipeline"
+            aria-labelledby="ar-pipeline-title"
           >
-            Tiers &amp; headers
-          </button>
-          .
-        </div>
-        {/* ONE slot above the column header for the figures' designed states that are
+            <div class="ar-head" style="padding:16px 16px 12px">
+              <div>
+                <div class="section-title" id="ar-pipeline-title" style="margin-bottom:4px">
+                  Pipeline
+                </div>
+                <div class="t-dense" style="color:var(--text3)">
+                  In the order the proxy runs them. A request leaves at the first stage that routes
+                  it.
+                </div>
+              </div>
+              {/* The range frames every count on the rows; with the capability absent there is
+              no figure to frame. */}
+              <Show when={props.structural}>
+                <FocusGuard onStranded={props.onStranded} style="display:contents">
+                  <div role="group" aria-label="Figures range" data-testid="auto-range">
+                    <RangeSelector
+                      value={state.autoPerf.range}
+                      onChange={(r: Range) => app.setAutoPerfRange(r)}
+                    />
+                  </div>
+                </FocusGuard>
+              </Show>
+            </div>
+            <div class="ar-note" data-testid="layer0-note">
+              Before stage 1, an explicit model, an explicit tier, or an{' '}
+              <span class="mono" style="font-size:0.6875rem">
+                x-polyrouter-tier
+              </span>{' '}
+              header rule decides — auto runs only when none of them matches. Those live on{' '}
+              <button
+                type="button"
+                class="ar-note-link"
+                onClick={() => {
+                  app.setRoutingSection('tiers');
+                  // This button leaves with its tab: hand focus to the tab control.
+                  queueMicrotask(props.onStranded);
+                }}
+              >
+                Tiers &amp; headers
+              </button>
+              .
+            </div>
+            {/* ONE slot above the column header for the figures' designed states that are
             about the whole range (D1): a failure, a zero range, or no stage breakdown. */}
-        <Show when={props.structural}>
-          <PipelineNotice vm={vm()} onRetry={retry} />
-        </Show>
-        {/* The rows' query container is THIS wrapper, never the grid it holds: a container
+            <Show when={props.structural}>
+              <PipelineNotice vm={vm()} onRetry={retry} />
+            </Show>
+            {/* The rows' query container is THIS wrapper, never the grid it holds: a container
             query styles only descendants, so the grid's own tracks must sit one level down
             to be restated per mode (D2). */}
-        <div class="ar-pipeline">
-          {/* An explicit list role: WebKit drops list semantics from a marker-less list. */}
-          <ol class="ar-stages" role="list">
-            <li class="ar-colhead" aria-hidden="true">
-              <span class="ar-ch-name">Stage</span>
-              <span class="ar-ch-status">Status now</span>
+            <div class="ar-pipeline">
+              {/* An explicit list role: WebKit drops list semantics from a marker-less list. */}
+              <ol class="ar-stages" role="list">
+                <li class="ar-colhead" aria-hidden="true">
+                  <span class="ar-ch-name">Stage</span>
+                  <span class="ar-ch-status">Status now</span>
+                  <Show when={props.structural}>
+                    <span class="ar-ch-fig">Requests · {vm().range}</span>
+                  </Show>
+                </li>
+                <Index each={vm().stages}>
+                  {(stage) => (
+                    <StageRow
+                      stage={stage()}
+                      vm={vm()}
+                      structural={props.structural}
+                      open={currentStage() === stage().id}
+                      onToggle={toggleStage}
+                      onStranded={props.onStranded}
+                    />
+                  )}
+                </Index>
+              </ol>
+            </div>
+            <div class="ar-foot" data-testid="pipeline-unevaluated">
+              {/* Only where counts and a range control are on screen. */}
               <Show when={props.structural}>
-                <span class="ar-ch-fig">Requests · {vm().range}</span>
+                Counts are evaluated auto requests in the selected {vm().range} range.{' '}
               </Show>
-            </li>
-            <Index each={vm().stages}>
-              {(stage) => (
-                <StageRow
-                  stage={stage()}
-                  vm={vm()}
-                  structural={props.structural}
-                  open={open().has(stage().id)}
-                  onToggle={toggleStage}
-                  onStranded={props.onStranded}
-                />
-              )}
-            </Index>
-          </ol>
-        </div>
-        <div class="ar-foot" data-testid="pipeline-unevaluated">
-          {/* Only where counts and a range control are on screen. */}
-          <Show when={props.structural}>
-            Counts are evaluated auto requests in the selected {vm().range} range.{' '}
-          </Show>
-          <span class="mono" style="font-size:0.6875rem">
-            auto
-          </span>{' '}
-          requests Layer 1 never evaluated — the layer off, or a classification fault — go to the
-          default tier without being counted in any stage.
-        </div>
-      </section>
+              <span class="mono" style="font-size:0.6875rem">
+                auto
+              </span>{' '}
+              requests Layer 1 never evaluated — the layer off, or a classification fault — go to
+              the default tier without being counted in any stage.
+            </div>
+          </section>
 
-      <SetupPanel
-        structural={props.structural}
-        tuning={tuning()}
-        onTuning={setTuning}
-        onStranded={props.onStranded}
-      />
+          <Show when={props.structural && stageDetail()}>
+            {(stage) => (
+              <div class="rs-selection-detail">
+                <button type="button" class="btn-ghost rs-selection-back" onClick={backToPipeline}>
+                  Back to pipeline
+                </button>
+                <aside
+                  class="panel rs-selection-card ar-evidence"
+                  id="ar-stage-sidebar"
+                  aria-labelledby="ar-stage-title"
+                  data-testid="stage-detail"
+                >
+                  <header class="rs-selection-section">
+                    <h2
+                      class="rs-selection-title"
+                      id="ar-stage-title"
+                      tabindex={-1}
+                      ref={(el) => {
+                        stageHeading = el;
+                      }}
+                    >
+                      {stage().name}
+                    </h2>
+                  </header>
+                  <StageDetail
+                    id={stage().id}
+                    stage={stage()}
+                    vm={vm()}
+                    structural={props.structural}
+                    onStranded={props.onStranded}
+                  />
+                </aside>
+              </div>
+            )}
+          </Show>
+        </div>
+      </Show>
+      <Show when={view() === 'layers'}>
+        <SetupPanel
+          structural={props.structural}
+          tuning={tuning()}
+          onTuning={setTuning}
+          onStranded={props.onStranded}
+        />
+      </Show>
+      <Show when={view() === 'targets' && props.structural}>
+        <FocusGuard onStranded={props.onStranded} style="display:contents">
+          <TargetsMatrix jump={targetJump} />
+        </FocusGuard>
+      </Show>
 
       {/* The tuning drawers, beside the panels and outside every query container. A guard
           hands focus to the tab control when a lost precondition unmounts a drawer whose
@@ -1470,7 +1643,7 @@ function AutoRouting(props: { structural: boolean; onStranded: () => void }) {
           </TuningDrawer>
         </FocusGuard>
       </Show>
-    </>
+    </TargetNavigation.Provider>
   );
 }
 
@@ -1524,11 +1697,10 @@ function SetupPanel(props: {
     <section class="panel" data-testid="auto-setup" aria-labelledby="ar-setup-title">
       <div style="padding:16px 16px 12px">
         <div class="section-title" id="ar-setup-title" style="margin-bottom:4px">
-          Setup
+          Routing layers
         </div>
         <div class="t-dense" style="color:var(--text3)">
-          Every automatic-routing control. Changes apply to new requests; the Pipeline reads out
-          where traffic went.
+          Changes apply to new requests.
         </div>
       </div>
       <div class="ar-sub-title" id="ar-layers-title">
@@ -1551,15 +1723,6 @@ function SetupPanel(props: {
         </div>
       </div>
       <StickyCell onStranded={props.onStranded} />
-      {/* The Targets matrix: where the Confident band row points. It renders from routing
-          state alone, so it never waits on the aggregation — only on the capability. The
-          guard returns focus to the tab control when the capability goes away under a user
-          standing inside it. */}
-      <Show when={props.structural}>
-        <FocusGuard onStranded={props.onStranded}>
-          <TargetsMatrix />
-        </FocusGuard>
-      </Show>
     </section>
   );
 }
@@ -1873,8 +2036,10 @@ function Savings(props: {
 /** One control per affected band (D5), Strong first, each moving focus to the top of
  * that band's column in the Targets matrix. Named for the COLUMN, never a target: the
  * unroutable count is not scope-aware, so it cannot know which row's target is at fault. */
+const TargetNavigation = createContext<(column: 'strong' | 'cheap') => void>();
+
 function GoToColumns(props: { columns: readonly ('strong' | 'cheap')[] }) {
-  const { state } = useApp();
+  const navigate = useContext(TargetNavigation);
   return (
     <For each={props.columns}>
       {(column) => (
@@ -1885,7 +2050,7 @@ function GoToColumns(props: { columns: readonly ('strong' | 'cheap')[] }) {
             style={TEXT_ACTION}
             data-testid="go-to-column"
             data-column={column}
-            onClick={() => goToTargets(state, column)}
+            onClick={() => navigate?.(column)}
           >
             Go to {column === 'strong' ? 'Strong' : 'Cheap'} column
           </button>
@@ -1900,7 +2065,7 @@ function GoToColumns(props: { columns: readonly ('strong' | 'cheap')[] }) {
  * request cell WRAPPER, never its picker — the picker is the next Tab stop, so a stray
  * Arrow key on arrival cannot retarget live routing. While the band columns are
  * unverified or a band write is in flight the pickers are disabled, so it lands on the
- * matrix's unverified notice, or on the matrix itself. Focus never stays on the invoker.
+ * Targets' unverified notice or the selected editor's heading. Focus never stays on the invoker.
  */
 function goToTargets(
   state: { bt: { unverified: boolean; busy: Record<'auto_high' | 'auto_low', boolean> } },
@@ -1910,6 +2075,7 @@ function goToTargets(
   const el =
     (paused ? null : document.getElementById(TARGET_ANCHORS[column])) ??
     document.getElementById(TARGETS_UNVERIFIED_ID) ??
+    document.getElementById('ar-target-editor-title') ??
     document.getElementById(TARGETS_ID);
   el?.scrollIntoView({ block: 'start' });
   el?.focus({ preventScroll: true });
@@ -1981,13 +2147,11 @@ function StageRow(props: {
   vm: PipelineVm;
   structural: boolean;
   open: boolean;
-  onToggle: (id: StageId) => void;
+  onToggle: (id: StageId, button: HTMLButtonElement) => void;
   onStranded: () => void;
 }) {
-  const { state } = useApp();
-  // Fixed per row: the stages never reorder.
+  const navigate = useContext(TargetNavigation);
   const id = props.stage.id;
-  const detailId = `ar-detail-${id}`;
   const s = () => props.stage;
   const paused = (): string | null => {
     const st = s().status;
@@ -2007,7 +2171,12 @@ function StageRow(props: {
   };
 
   return (
-    <li class="ar-stage" data-testid="pipeline-stage" data-stage={id}>
+    <li
+      class="ar-stage"
+      classList={{ 'rs-selection-current': props.open }}
+      data-testid="pipeline-stage"
+      data-stage={id}
+    >
       <div class="ar-row">
         <span class="ar-num">{s().number}</span>
         <div class="ar-name">
@@ -2036,13 +2205,13 @@ function StageRow(props: {
             <button
               type="button"
               class="btn-ghost ar-act ar-expander"
-              aria-expanded={props.open}
-              aria-controls={props.open ? detailId : undefined}
+              aria-pressed={props.open}
+              aria-controls="ar-stage-sidebar"
               aria-label={`${s().name} details`}
-              onClick={() => props.onToggle(id)}
+              onClick={(ev) => props.onToggle(id, ev.currentTarget)}
             >
               <span class="ar-act-label">Details</span>
-              <Icon name="chevronDown" size={12} />
+              <Icon name="chevronRight" size={12} />
             </button>
           </Show>
           <Show when={props.structural && s().targetsLink}>
@@ -2051,7 +2220,7 @@ function StageRow(props: {
                 type="button"
                 class="btn-ghost ar-act"
                 aria-label="Go to Targets, Strong column"
-                onClick={() => goToTargets(state, 'strong')}
+                onClick={() => navigate?.('strong')}
               >
                 <span class="ar-act-label">Targets</span>
                 <Icon name="jump" size={12} />
@@ -2189,23 +2358,6 @@ function StageRow(props: {
           </Switch>
         </Show>
       </div>
-      <Show when={props.open && props.structural}>
-        <div
-          class="ar-detail"
-          id={detailId}
-          role="region"
-          aria-label={`${s().name} details`}
-          data-testid="stage-detail"
-        >
-          <StageDetail
-            id={id}
-            stage={s()}
-            vm={props.vm}
-            structural={props.structural}
-            onStranded={props.onStranded}
-          />
-        </div>
-      </Show>
     </li>
   );
 }
@@ -2240,7 +2392,7 @@ function Measured(props: {
 }
 
 /** What a stage's detail holds (split-auto-routing-readout-setup D4): MEASURED figures
- * only, framed to the range. Configuration lives in the Setup panel — the layer
+ * only, framed to the range. Configuration lives in Layers or Targets; the layer
  * descriptions in its Layers cells, self-calibration and semantic learning in its
  * drawers — and the routed-here totals and the unevaluated disclosure are the rows' and
  * the Pipeline foot's, so no detail repeats them. Everything here needs the structural
@@ -4047,7 +4199,7 @@ export function Routing() {
   });
 
   return (
-    <div class="rs-page" style="display:flex;flex-direction:column;gap:24px;max-width:1200px">
+    <div class="rs-page ar-page" style={{ 'max-width': active() === 'auto' ? '1320px' : '1200px' }}>
       {/* The group wrapper, not a new `Segmented` prop: the shared control has three
           other call sites and no reason to change, and the `data-testid` gives tests a
           selector that cannot also match RangeSelector's segments on the Auto routing

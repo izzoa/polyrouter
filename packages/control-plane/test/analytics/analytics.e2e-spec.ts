@@ -3267,6 +3267,7 @@ describe('analytics API (#17)', () => {
       expect(sync.priceMode).toBeNull();
       // record-route-legs: no chain walk produced a batch item, so none carries a route.
       for (const r of rows) expect(r).toHaveProperty('routeLegs', null);
+      for (const r of rows) expect(r).toHaveProperty('thinkingTrace', null);
       // record-commit-time: nor a commit time — a batch item never streamed.
       for (const r of rows) expect(r).toHaveProperty('committedMs', null);
     });
@@ -4119,6 +4120,13 @@ describe('analytics API (#17)', () => {
         clamps: [{ index: 0, model: 'rt-strong', to: 2_048 }],
       },
     ];
+    const THINKING_TRACE = {
+      requested: { effort: 'high' },
+      attempts: [
+        { leg: 'cheap', index: 0, sent: {} },
+        { leg: 'escalation', index: 0, sent: { effort: 'medium' }, mapping: 'clamped' },
+      ],
+    };
     const NULLABLE_FIELDS = ROUTE_TRACE_FIELDS.filter((f) => f !== 'usageEstimated');
     const traceFields = (r: Record<string, unknown>): Record<string, unknown> =>
       Object.fromEntries(ROUTE_TRACE_FIELDS.map((f) => [f, r[f]]));
@@ -4206,6 +4214,10 @@ describe('analytics API (#17)', () => {
         committedMs: 2_428,
         at: DAY1,
       });
+      await pool.query('UPDATE request_log SET thinking_trace = $1 WHERE id = $2', [
+        JSON.stringify(THINKING_TRACE),
+        id['escalated'],
+      ]);
       // A legacy, explicitly routed, unpriced row: every nullable route-trace column is
       // null. It names the kept provider (kind `api_key`) and the served model (whose key
       // has a catalog price), so a null kind and a null version here prove the listing
@@ -4321,6 +4333,14 @@ describe('analytics API (#17)', () => {
       expect(plain).toHaveProperty('qualitySignal', null);
     });
 
+    it('exposes the thinking snapshot only to the owner and preserves null for legacy rows', async () => {
+      const owned = await rowsById(T);
+      expect(owned.get(id['escalated']!)).toHaveProperty('thinkingTrace', THINKING_TRACE);
+      expect(owned.get(id['legacy']!)).toHaveProperty('thinkingTrace', null);
+      const foreign = await q('requests', A, { ...RANGE, requestId: id['escalated']! }).expect(200);
+      expect(foreign.body.rows).toEqual([]);
+    });
+
     // Last in this block: it changes the configuration the other cases were seeded under.
     it('recorded snapshots are never re-derived from current configuration', async () => {
       const before = await rowsById(T);
@@ -4361,6 +4381,7 @@ describe('analytics API (#17)', () => {
       // Every route-trace field on every row reads exactly as it did before the change.
       for (const [rowId, r] of before) {
         expect(traceFields(after.get(rowId)!)).toEqual(traceFields(r));
+        expect(after.get(rowId)!.thinkingTrace).toEqual(r.thinkingTrace);
       }
     });
   });

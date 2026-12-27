@@ -16,6 +16,7 @@
  * — and be announced again — on every poll. The notice node is captured and must be the same
  * node, still connected, through a poll in flight and after it fails again.
  */
+import { openAutoView } from './test/routingTabs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render } from 'solid-js/web';
@@ -447,6 +448,7 @@ describe('the migrated banners are notices, each with its role and its sentence 
     const h = await mount('routing');
     h.store.setRoutingSection('auto');
     await flush();
+    openAutoView(h.host, 'Targets');
     h.store.setState('bt', 'unverified', true);
     await flush();
     const n = only(h, 'Unverified');

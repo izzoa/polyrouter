@@ -1,4 +1,5 @@
 import type { ClientVersionMode } from '../client-version';
+import type { AutoThinkingEffort } from '../thinking-trace';
 /** Identity-plane accessors (auth change #3). Deliberately SEPARATE from the
  * tenant `PersistencePort`: these are authentication/bootstrap concerns, not
  * ownership-scoped data. Semantic methods only — no query builder, no raw
@@ -41,6 +42,7 @@ export interface AgentAuthRecord {
   /** The tier key the agent is pinned to (add-agent-default-tier), on the same projection.
    * NULL = no pin. Routing configuration, not a credential. */
   defaultTierKey: string | null;
+  autoThinkingEffort: AutoThinkingEffort | null;
 }
 
 export interface AgentAuthAccessor {

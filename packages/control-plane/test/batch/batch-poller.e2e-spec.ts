@@ -674,6 +674,9 @@ describe('OpenAI file-plane batches — Phase C (add-batch-inference)', () => {
 
   it('accepts a batch on a direct OpenAI provider and settles it exactly once (6.3)', async () => {
     const t = await tenant('oai-basic');
+    await h.pool.query("UPDATE agent SET auto_thinking_effort = 'high' WHERE owner_user_id = $1", [
+      t.userId,
+    ]);
     const res = await submit(t, 'oai-gpt-4o', [item('o1'), item('o2'), item('o3-fail')]);
     expect(res.status).toBe(202);
     const id = res.body.id as string;
@@ -687,6 +690,9 @@ describe('OpenAI file-plane batches — Phase C (add-batch-inference)', () => {
     // The upstream received the ITEMS, framed as JSONL and streamed through the
     // multipart envelope — never a temp file, never a second copy in memory.
     expect(upstream.requests.map((r) => r.custom_id)).toEqual(['o1', 'o2', 'o3-fail']);
+    for (const entry of upstream.requests) {
+      expect(entry.body).not.toHaveProperty('reasoning_effort');
+    }
     // The job id rides `metadata`, which is what makes reconciliation by id work.
     expect(upstream.jobId).toBe(id);
 

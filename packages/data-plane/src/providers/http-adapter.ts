@@ -4,7 +4,7 @@
  * else — JSON encode/decode, streaming, timeout/cancellation, error mapping —
  * lives here. Consumes #5's IR; defines no response shape (invariant 2).
  */
-import { APP_NAME, OPENROUTER_HOST, PROJECT_URL } from '@polyrouter/shared';
+import { APP_NAME, OPENROUTER_HOST, PROJECT_URL, readThinkingControl } from '@polyrouter/shared';
 import {
   POLYROUTER_USER_AGENT,
   SsrfError,
@@ -359,9 +359,28 @@ export function createHttpProviderAdapter(
     );
   };
 
+  function encodeChat(request: NormalizedRequest, stream: boolean, ctx?: CallContext): string {
+    const wire = spec.translate.requestOut({ ...request, stream });
+    const body = JSON.stringify(wire);
+    if (ctx?.onThinkingSent !== undefined && !ctx.signal?.aborted) {
+      try {
+        const protocol =
+          spec.protocol === 'openai_compatible'
+            ? 'openai'
+            : spec.protocol === 'anthropic_compatible'
+              ? 'anthropic'
+              : 'openai_responses';
+        ctx.onThinkingSent(readThinkingControl(protocol, wire));
+      } catch {
+        // Trace collection is best effort.
+      }
+    }
+    return body;
+  }
+
   async function chat(request: NormalizedRequest, ctx?: CallContext): Promise<NormalizedResponse> {
     try {
-      const body = JSON.stringify(spec.translate.requestOut({ ...request, stream: false }));
+      const body = encodeChat(request, false, ctx);
       const { res, dispose } = await openRequest(
         httpClient,
         chatUrl,
@@ -401,7 +420,7 @@ export function createHttpProviderAdapter(
   ): AsyncGenerator<NormalizedStreamEvent> {
     let opened;
     try {
-      const body = JSON.stringify(spec.translate.requestOut({ ...request, stream: true }));
+      const body = encodeChat(request, true, ctx);
       opened = await openRequest(
         httpClient,
         chatUrl,

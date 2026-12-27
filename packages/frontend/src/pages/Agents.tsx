@@ -1,4 +1,9 @@
-import { MODEL_LISTING_MODES, type ModelListing } from '@polyrouter/shared';
+import {
+  AUTO_THINKING_EFFORTS,
+  MODEL_LISTING_MODES,
+  type AutoThinkingEffort,
+  type ModelListing,
+} from '@polyrouter/shared';
 import { For, Show, createSignal, onMount, type JSX } from 'solid-js';
 import { BASE_URL } from '../data/catalog';
 import { createFigureLoad } from '../data/figureLoad';
@@ -7,6 +12,7 @@ import { fmtWhen } from '../data/format';
 import { FROM_DIALOG } from '../state/appState';
 import { useApp } from '../state/context';
 import type { Agent } from '../types';
+import { Icon } from '../components/Icon';
 import { StackedLabel } from '../components/StackedLabel';
 import { pageTitle } from '../components/Topbar';
 import { createBusyMap } from '../components/busy';
@@ -23,21 +29,6 @@ import { AgentLimits } from '../components/AgentLimits';
 import { AgentSilence, SILENCE_HELP, SILENCE_HELP_ID } from '../components/AgentSilence';
 import { Toggle } from '../components/Toggle';
 import { Segmented } from '../components/Segmented';
-
-/** One column definition, consumed by the head and by each stacked record's field
- * labels — the two used to be independent literals with nothing keeping them aligned. */
-/** The figure columns: right-aligned in the head as in every row (task 9.2). */
-const FIGURE_COLUMNS: ReadonlySet<string> = new Set(['Requests · 24h', 'Spend · 24h']);
-
-const COLUMNS = [
-  'Agent',
-  'Harness',
-  'Key',
-  'Requests · 24h',
-  'Spend · 24h',
-  'Last used',
-  'Actions',
-] as const;
 
 /** The one description every bridge-ready switch points at (`aria-describedby`): what turning
  * it on attests, what an agent left off gets, and that turning it off never withholds a job. */
@@ -61,6 +52,24 @@ export function Agents() {
   const [recipesFor, setRecipesFor] = createSignal<string | null>(null);
   // Rotate key starts a request and stays on screen while it runs (D14), per agent.
   const rotating = createBusyMap();
+  const effortBusy = createBusyMap();
+  const [effortFailure, setEffortFailure] = createSignal<string | null>(null);
+  const [selection, setSelection] = createSignal<string | null>(null);
+  const [detailOpen, setDetailOpen] = createSignal(false);
+  const selected = () => state.agents.find((agent) => agent.id === selection()) ?? state.agents[0];
+  let heading: HTMLHeadingElement | undefined;
+  let opener: HTMLButtonElement | undefined;
+  const select = (agent: Agent, button: HTMLButtonElement) => {
+    opener = button;
+    setSelection(agent.id);
+    setRecipesFor(null);
+    setDetailOpen(true);
+    queueMicrotask(() => heading?.focus());
+  };
+  const back = () => {
+    setDetailOpen(false);
+    queueMicrotask(() => (opener?.isConnected ? opener : tablePanel)?.focus());
+  };
 
   onMount(() => {
     void app.loadAgentStats();
@@ -102,7 +111,14 @@ export function Agents() {
       body: 'New requests with its key will be refused.',
       commitLabel: 'Delete agent',
       busyLabel: 'Deleting…',
-      run: () => app.deleteAgent(a, FROM_DIALOG),
+      run: async () => {
+        await app.deleteAgent(a, FROM_DIALOG);
+        if (selection() === a.id) {
+          setDetailOpen(false);
+          setSelection(null);
+          setRecipesFor(null);
+        }
+      },
       fallbackFocus: pageTitle,
     });
   };
@@ -150,181 +166,251 @@ export function Agents() {
         </Notice>
       </Show>
       <div
-        ref={(el) => {
-          tablePanel = el;
-        }}
-        tabindex={-1}
-        class="panel rs-table-panel rs-table-agents"
-        style="overflow:hidden;border-radius:10px"
+        class="rs-selection-layout"
+        classList={{ 'rs-selection-open': detailOpen() && !!selected() }}
       >
-        <div class="table-head">
-          <For each={COLUMNS}>
-            {(c, i) => (
-              <div
-                class={FIGURE_COLUMNS.has(c) ? 'cell-figure' : undefined}
-                style={i() === COLUMNS.length - 1 ? 'text-align:right' : undefined}
-                title={c}
-              >
-                {c}
-              </div>
-            )}
-          </For>
-        </div>
-        <Show
-          when={state.agents.length > 0}
-          fallback={
-            <div class="t-body" style="padding:24px 16px;color:var(--text3)">
-              No agents yet. Create one to mint a key.
-            </div>
-          }
+        <div
+          ref={(el) => {
+            tablePanel = el;
+          }}
+          tabindex={-1}
+          class="panel rs-selection-list rs-agents-summary"
         >
-          <For each={state.agents}>
-            {(a) => (
-              <div class="row-hover rs-agent-group">
-                <div
-                  class="rs-agent-row"
-                  style={{
-                    font: "400 0.75rem/1rem 'Geist',sans-serif",
-                    color: 'var(--text2)',
-                    'align-items': 'center',
-                  }}
-                >
-                  <div style="font-weight:500;color:var(--text);min-width:0">
-                    <span class="rs-cell-label">Agent</span>
-                    {/* An identifier: cut with an end ellipsis, full text kept (task 9.2). */}
-                    <span class="cell-id" title={a.name}>
-                      {a.name}
+          <div class="rs-agent-summary-grid rs-selection-header" aria-hidden="true">
+            <span>Agent</span>
+            <span class="cell-figure">Requests · 24h</span>
+            <span class="cell-figure">Spend · 24h</span>
+            <span class="rs-summary-last">Last used</span>
+            <span />
+          </div>
+          <Show
+            when={state.agents.length > 0}
+            fallback={
+              <p class="rs-selection-note t-body">No agents yet. Create one to mint a key.</p>
+            }
+          >
+            <ul class="rs-selection-rows" aria-label="Agents">
+              <For each={state.agents}>
+                {(a) => (
+                  <li
+                    class="rs-agent-summary-grid row-hover"
+                    classList={{ 'rs-selection-current': selected()?.id === a.id }}
+                  >
+                    <span class="rs-summary-identity">
+                      <strong>{a.name}</strong>
+                      <span>
+                        {a.harness}
+                        <Show when={a.autoThinkingEffort}>
+                          {(effort) => ` · ${effort()} thinking`}
+                        </Show>
+                      </span>
                     </span>
-                  </div>
-                  <div>
-                    <span class="rs-cell-label">Harness</span>
-                    <span class="chip">{a.harness}</span>
-                  </div>
-                  <div class="mono" style="font-size:0.6875rem;color:var(--text3);min-width:0">
-                    <span class="rs-cell-label">Key</span>
-                    <span class="cell-id" title={`${a.prefix}…`}>
-                      {a.prefix}…
+                    <span
+                      class="cell-figure figure"
+                      role="group"
+                      aria-label="Requests in the last 24 hours"
+                    >
+                      {figure('requests', () => String(state.agentStats[a.id]?.requests ?? 0))}
                     </span>
-                  </div>
-                  <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
-                    <span class="rs-cell-label">Requests · 24h</span>
-                    {figure('requests', () => String(state.agentStats[a.id]?.requests ?? 0))}
-                  </div>
-                  <div class="figure cell-figure" style="font-size:0.75rem;color:var(--text2)">
-                    <span class="rs-cell-label">Spend · 24h</span>
-                    {figure('spend', () =>
-                      money(microsOfUsd(state.agentStats[a.id]?.spend ?? 0), 'cents'),
-                    )}
-                  </div>
-                  <div style="font-size:0.6875rem;color:var(--text3)">
-                    <span class="rs-cell-label">Last used</span>
-                    {fmtWhen(a.lastUsedAt)}
-                  </div>
-                  <div class="rs-agent-actions">
-                    <span class="rs-cell-label">Actions</span>
+                    <span
+                      class="cell-figure figure"
+                      role="group"
+                      aria-label="Spend in the last 24 hours"
+                    >
+                      {figure('spend', () =>
+                        money(microsOfUsd(state.agentStats[a.id]?.spend ?? 0), 'cents'),
+                      )}
+                    </span>
+                    <span class="rs-summary-last">{fmtWhen(a.lastUsedAt)}</span>
                     <button
                       type="button"
-                      class="btn-ghost"
-                      disabled={rotating.busy(a.id)}
-                      aria-busy={rotating.busy(a.id) ? true : undefined}
-                      onClick={() => void rotating.run(a.id, () => app.rotateKey(a))}
+                      class="btn-ghost rs-selection-chevron"
+                      aria-label={`Settings for ${a.name}`}
+                      aria-pressed={selected()?.id === a.id}
+                      title="Agent settings"
+                      onClick={(ev) => select(a, ev.currentTarget)}
                     >
-                      <StackedLabel
-                        alt={rotating.busy(a.id)}
-                        rest="Rotate key"
-                        altLabel="Rotating…"
-                      />
+                      <Icon name="chevronRight" size={14} />
                     </button>
-                    <button
-                      type="button"
-                      class="btn-ghost btn-ghost--destructive"
-                      onClick={() => remove(a)}
-                    >
-                      Delete
-                    </button>
-                  </div>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+        </div>
+        <Show when={selected()}>
+          {(a) => (
+            <div class="rs-selection-detail">
+              <button type="button" class="btn-ghost rs-selection-back" onClick={back}>
+                All agents
+              </button>
+              <aside class="panel rs-selection-card" aria-labelledby="agent-settings-heading">
+                <div class="rs-selection-section">
+                  <h2
+                    class="rs-selection-title"
+                    id="agent-settings-heading"
+                    ref={(el) => {
+                      heading = el;
+                    }}
+                    tabindex={-1}
+                  >
+                    {a().name}
+                  </h2>
+                  <p class="t-dense rs-selection-muted">
+                    {a().harness} · {fmtWhen(a().lastUsedAt)}
+                  </p>
+                  <code class="mono t-caption">{a().prefix}…</code>
                 </div>
-                {/* The bridge line sits UNDER the row, not in it: the seven columns are a measured
-                  grid (`table-fit-agents`), and an eighth cell would move that threshold. */}
-                <div class="rs-agent-bridge">
-                  <span class="rs-agent-bridge-field">
-                    <Toggle
-                      on={a.bridgeReady}
-                      locked={state.agentBridgeSaving[a.id] ?? false}
-                      label={`Bridge-ready for ${a.name}`}
-                      describedBy={BRIDGE_HELP_ID}
-                      onToggle={() => void app.setAgentBridgeReady(a, !a.bridgeReady)}
-                    />
-                    <span class="t-label" style="color:var(--text2)" aria-hidden="true">
-                      Bridge-ready
-                    </span>
-                  </span>
-                  <Show when={state.agentBridgeFailed[a.id]}>
-                    <span role="alert" class="t-caption" style="color:var(--red-text)">
-                      Change not saved. Bridge-ready is still {a.bridgeReady ? 'on' : 'off'}. Try
-                      again.
-                    </span>
+                <section class="rs-selection-section" aria-label="Routing">
+                  <h3 class="section-title">Routing</h3>
+                  <AgentDefaultTier agent={a()} />
+                  <AgentDefaultTierStatus agent={a()} />
+                  <p id={TIER_HELP_ID} class="rs-selection-help">
+                    {TIER_HELP}
+                  </p>
+                  <label class="rs-selection-field">
+                    <span>Auto thinking effort</span>
+                    <select
+                      class="select"
+                      aria-label={`Auto thinking effort for ${a().name}`}
+                      aria-describedby="agent-thinking-help"
+                      value={a().autoThinkingEffort ?? ''}
+                      disabled={effortBusy.busy(a().id)}
+                      onChange={(ev) => {
+                        const agent = a();
+                        const value = ev.currentTarget.value;
+                        if (value !== '' && !AUTO_THINKING_EFFORTS.some((level) => level === value))
+                          return;
+                        const effort = value === '' ? null : (value as AutoThinkingEffort);
+                        ev.currentTarget.value = agent.autoThinkingEffort ?? '';
+                        setEffortFailure(null);
+                        void effortBusy.run(agent.id, async () => {
+                          if (!(await app.setAgentAutoThinkingEffort(agent, effort)))
+                            setEffortFailure(agent.id);
+                        });
+                      }}
+                    >
+                      <option value="">Provider default</option>
+                      <For each={AUTO_THINKING_EFFORTS}>
+                        {(level) => (
+                          <option value={level}>
+                            {level[0]?.toUpperCase()}
+                            {level.slice(1)}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </label>
+                  <p class="rs-selection-help" id="agent-thinking-help">
+                    Used on eligible auto requests when the client leaves thinking controls unset.
+                  </p>
+                  <Show when={effortFailure() === a().id}>
+                    <p class="rs-selection-error" role="alert">
+                      Auto thinking effort was not saved. Try again.
+                    </p>
                   </Show>
-                  <AgentDefaultTier agent={a} />
-                  <span class="rs-agent-listing">
-                    <span class="t-label" style="color:var(--text2)" aria-hidden="true">
+                  <div class="rs-selection-field">
+                    <span class="t-label" aria-hidden="true">
                       Model list
                     </span>
                     <Segmented
                       options={LISTING_OPTIONS}
-                      value={a.modelListing}
-                      group={`Model list for ${a.name}`}
+                      value={a().modelListing}
+                      group={`Model list for ${a().name}`}
                       describedBy={LISTING_HELP_ID}
-                      locked={state.agentListingSaving[a.id] ?? false}
-                      onChange={(v) => void app.setAgentModelListing(a, v)}
+                      locked={state.agentListingSaving[a().id] ?? false}
+                      onChange={(v) => void app.setAgentModelListing(a(), v)}
                     />
-                  </span>
-                  <Show when={state.agentListingFailed[a.id]}>
-                    <span role="alert" class="t-caption" style="color:var(--red-text)">
-                      Change not saved. Model list is still {LISTING_LABELS[a.modelListing]}. Try
+                  </div>
+                  <p id={LISTING_HELP_ID} class="rs-selection-help">
+                    {LISTING_HELP}
+                  </p>
+                  <Show when={state.agentListingFailed[a().id]}>
+                    <p role="alert" class="rs-selection-error">
+                      Change not saved. Model list is still {LISTING_LABELS[a().modelListing]}. Try
                       again.
-                    </span>
+                    </p>
                   </Show>
-                  <AgentSilence agent={a} />
+                </section>
+                <section class="rs-selection-section" aria-label="Limits and alerts">
+                  <h3 class="section-title">Limits &amp; alerts</h3>
+                  <AgentSilence agent={a()} />
+                  <p id={SILENCE_HELP_ID} class="rs-selection-help">
+                    {SILENCE_HELP}
+                  </p>
+                  <AgentLimits agent={a()} />
+                </section>
+                <section class="rs-selection-section" aria-label="Connection">
+                  <h3 class="section-title">Connection</h3>
+                  <span class="rs-agent-bridge-field">
+                    <Toggle
+                      on={a().bridgeReady}
+                      locked={state.agentBridgeSaving[a().id] ?? false}
+                      label={`Bridge-ready for ${a().name}`}
+                      describedBy={BRIDGE_HELP_ID}
+                      onToggle={() => void app.setAgentBridgeReady(a(), !a().bridgeReady)}
+                    />
+                    <span class="t-label" aria-hidden="true">
+                      Bridge-ready
+                    </span>
+                  </span>
+                  <p id={BRIDGE_HELP_ID} class="rs-selection-help">
+                    {BRIDGE_HELP}
+                  </p>
+                  <Show when={state.agentBridgeFailed[a().id]}>
+                    <p role="alert" class="rs-selection-error">
+                      Change not saved. Bridge-ready is still {a().bridgeReady ? 'on' : 'off'}. Try
+                      again.
+                    </p>
+                  </Show>
                   <button
                     type="button"
-                    class="btn-ghost rs-agent-bridge-action"
-                    aria-expanded={recipesFor() === a.id}
-                    aria-controls={`bridge-recipes-${a.id}`}
-                    aria-label={`Client recipes for ${a.name}`}
-                    onClick={() => setRecipesFor(recipesFor() === a.id ? null : a.id)}
+                    class="btn-ghost"
+                    aria-expanded={recipesFor() === a().id}
+                    aria-controls={recipesFor() === a().id ? `bridge-recipes-${a().id}` : undefined}
+                    aria-label={`Client recipes for ${a().name}`}
+                    onClick={() => setRecipesFor(recipesFor() === a().id ? null : a().id)}
                   >
                     Client recipes
                   </button>
-                </div>
-                <AgentDefaultTierStatus agent={a} />
-                <AgentLimits agent={a} />
-                <Show when={recipesFor() === a.id}>
-                  <BridgeRecipes
-                    id={`bridge-recipes-${a.id}`}
-                    agentName={a.name}
-                    harness={a.harness}
-                  />
-                </Show>
-              </div>
-            )}
-          </For>
+                  <Show when={recipesFor() === a().id}>
+                    <BridgeRecipes
+                      id={`bridge-recipes-${a().id}`}
+                      agentName={a().name}
+                      harness={a().harness}
+                    />
+                  </Show>
+                  <div class="rs-selection-actions">
+                    <button
+                      type="button"
+                      class="btn-ghost"
+                      disabled={rotating.busy(a().id)}
+                      aria-busy={rotating.busy(a().id) ? true : undefined}
+                      onClick={() => void rotating.run(a().id, () => app.rotateKey(a()))}
+                    >
+                      <StackedLabel
+                        alt={rotating.busy(a().id)}
+                        rest="Rotate key"
+                        altLabel="Rotating…"
+                      />
+                    </button>
+                    <Show when={a().id} keyed>
+                      {(_id) => (
+                        <button
+                          type="button"
+                          class="btn-ghost btn-ghost--destructive"
+                          onClick={() => remove(a())}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </Show>
+                  </div>
+                </section>
+              </aside>
+            </div>
+          )}
         </Show>
-      </div>
-      <div id={BRIDGE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
-        {BRIDGE_HELP}
-      </div>
-      <div id={TIER_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
-        {TIER_HELP}
-      </div>
-      <div id={LISTING_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
-        {LISTING_HELP}
-      </div>
-      <div id={SILENCE_HELP_ID} class="t-caption" style="color:var(--text3);padding:0 4px">
-        {SILENCE_HELP}
-      </div>
-      <div class="t-caption" style="color:var(--text3);padding:0 4px">
-        Per-agent request and spend figures cover the last 24 hours.
       </div>
     </div>
   );

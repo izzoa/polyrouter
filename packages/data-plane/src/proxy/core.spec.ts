@@ -47,7 +47,7 @@ import {
   type ProviderAdapter,
   type ProviderConfig,
 } from '../providers';
-import { errorResponse } from '../providers/testkit.testkit';
+import { errorResponse, jsonResponse, oaiSse, sseResponse } from '../providers/testkit.testkit';
 
 const OPTS = { firstEventTimeoutMs: 1000, created: 1_700_000_000 };
 
@@ -79,6 +79,164 @@ const START: NormalizedStreamEvent = {
 const TEXT: NormalizedStreamEvent = { type: 'text_delta', index: 0, text: 'hi' };
 const STOP: NormalizedStreamEvent = { type: 'message_delta', stopReason: 'stop' };
 const END: NormalizedStreamEvent = { type: 'message_stop' };
+
+describe('thinking trace through chain walkers', () => {
+  const client = getAdapter('openai');
+  const request: NormalizedRequest = {
+    model: 'auto',
+    messages: [],
+    params: {},
+    reasoning: { protocol: 'openai', effort: 'high' },
+  };
+
+  const fixture = (providerId: string, response: HttpClient) => ({
+    providerId,
+    externalModelId: providerId,
+    buildAdapter: () =>
+      Promise.resolve(
+        createOpenaiProviderAdapter(
+          {
+            protocol: 'openai_compatible',
+            baseUrl: 'https://example.test/v1',
+            credential: 'fake-key',
+            kind: 'api_key',
+            mode: 'cloud',
+          },
+          { httpClient: response },
+        ),
+      ),
+    onThinkingSent: jest.fn(),
+    onThinkingUsage: jest.fn(),
+    effort: { family: 'openai' as const, levels: ['medium'], fitSameFamily: true },
+  });
+
+  it('records rejected and served buffered members, omitting an open member and unreported usage', async () => {
+    const breaker = new CircuitBreaker(new InMemoryBreakerStore(), {
+      config: { ...DEFAULT_BREAKER_CONFIG, threshold: 1 },
+    });
+    const rejected = fixture('head', () => Promise.resolve(errorResponse(503, 'unavailable')));
+    const skipped = fixture('head', () => Promise.resolve(errorResponse(503, 'unavailable')));
+    const served = fixture('tail', () =>
+      Promise.resolve(
+        jsonResponse({
+          id: 'r',
+          model: 'm',
+          choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        }),
+      ),
+    );
+    const outcome = await runBufferedChain(
+      breaker,
+      [rejected, skipped, served],
+      client,
+      request,
+      { created: 1 },
+      new AbortController().signal,
+    );
+    expect(outcome).toMatchObject({ ok: true, servedIndex: 2 });
+    expect(rejected.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(skipped.onThinkingSent).not.toHaveBeenCalled();
+    expect(served.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(served.onThinkingUsage).not.toHaveBeenCalled();
+  });
+
+  it('records provider-reported zero usage even when the committed stream fails', async () => {
+    const served = fixture('tail', () =>
+      Promise.resolve(
+        sseResponse(
+          oaiSse([
+            { id: 'r', model: 'm', choices: [{ index: 0, delta: { content: 'ok' } }] },
+            {
+              id: 'r',
+              model: 'm',
+              choices: [],
+              usage: {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                completion_tokens_details: { reasoning_tokens: 0 },
+              },
+            },
+            { error: { message: 'stream failed', type: 'server_error' } },
+          ]),
+        ),
+      ),
+    );
+    const first = fixture('head', () => Promise.resolve(errorResponse(503, 'unavailable')));
+    const next = fixture('unused', () => Promise.resolve(errorResponse(503, 'unavailable')));
+    const configure =
+      (disposition: 'unsupported_target' | 'applied'): NonNullable<ChainAttempt['autoThinking']> =>
+      (ir) => ({
+        ir:
+          disposition === 'applied'
+            ? { ...ir, reasoning: { protocol: 'openai', effort: 'medium' } }
+            : ir,
+        policy: { source: 'agent', effort: 'medium', disposition },
+      });
+    const outcome = await openStreamChain(
+      new CircuitBreaker(new InMemoryBreakerStore()),
+      [
+        { ...first, autoThinking: configure('unsupported_target') },
+        { ...served, autoThinking: configure('applied') },
+        { ...next, autoThinking: configure('applied') },
+      ],
+      client,
+      { model: request.model, messages: request.messages, params: request.params },
+      OPTS,
+    );
+    expect(outcome.kind).toBe('stream');
+    if (outcome.kind !== 'stream') return;
+    await collect(outcome.frames);
+    expect(await outcome.outcome).toMatchObject({ status: 'error' });
+    expect(first.onThinkingSent).toHaveBeenCalledWith({}, undefined, {
+      source: 'agent',
+      effort: 'medium',
+      disposition: 'unsupported_target',
+    });
+    expect(served.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, undefined, {
+      source: 'agent',
+      effort: 'medium',
+      disposition: 'applied',
+    });
+    expect(served.onThinkingUsage).toHaveBeenCalledWith(0);
+    expect(next.onThinkingSent).not.toHaveBeenCalled();
+  });
+
+  it('retains an outbound observation when the caller disconnects before headers', async () => {
+    const abort = new AbortController();
+    const cancelled = fixture('head', () => {
+      abort.abort();
+      return Promise.reject(new Error('cancelled upstream'));
+    });
+    const outcome = await runBufferedChain(
+      new CircuitBreaker(new InMemoryBreakerStore()),
+      [cancelled],
+      client,
+      request,
+      { created: 1, isCallerAbort: () => abort.signal.aborted },
+      abort.signal,
+    );
+    expect(outcome).toMatchObject({ ok: false, callerAborted: true });
+    expect(cancelled.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(cancelled.onThinkingUsage).not.toHaveBeenCalled();
+  });
+
+  it('discards the observation when transport reports a pre-send guard refusal', async () => {
+    const blocked = fixture('head', () =>
+      Promise.reject(new SsrfError('blocked_ip', 'blocked by the guard')),
+    );
+    const onThinkingNotSent = jest.fn();
+    await runBufferedChain(
+      new CircuitBreaker(new InMemoryBreakerStore()),
+      [{ ...blocked, onThinkingNotSent }],
+      client,
+      request,
+      { created: 1 },
+      new AbortController().signal,
+    );
+    expect(blocked.onThinkingSent).toHaveBeenCalledTimes(1);
+    expect(onThinkingNotSent).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('openStream — commit boundary', () => {
   const client = getAdapter('openai');

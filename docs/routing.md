@@ -208,6 +208,42 @@ bundled Compose file gives Redis a data volume, so the digest can reach disk for
 **Metric.** `polyrouter_sticky_routing_total{outcome}` counts `hit`, `miss`, `first_turn`,
 `no_key`, `vision_bypass`, `unresolvable`, `fault`, `pinned` and `pin_fault`.
 
+## High effort and small output limits
+
+A thinking model spends your output limit on reasoning before it writes the answer. With
+reasoning effort `high` or above and a small `max_tokens`, that can return `finish_reason: length`
+with empty or cut-off content. polyrouter therefore **raises the limit** for such a request.
+
+- **When:** a synchronous request with an output limit, asking for effort `high`, `xhigh`, `max`,
+  `ultra` or `persistent` (`reasoning_effort`, `reasoning.effort`, or `output_config.effort`).
+  Anthropic `thinking` on its own does not count, and a request with no limit is left without one.
+- **To what:** the serving model's maximum: the smaller of its catalog output cap and the room its
+  context window leaves after the estimated prompt. It is worked out per attempt, so each member
+  of a fallback chain or cascade gets its own. It is never lowered. A model whose cap or window
+  is not in the catalog is sent your value (a manual price override can supply both).
+- **If the provider refuses it** (400, 402, 403, 404, 410, 413, 422, 429 or another 4xx the raise
+  can cause), the same model is called once more with your limit before any fallback. The breaker
+  counts one attempt.
+- **Recorded as** `output_cap_raised 1024→943718 (model)` in the routing reason, plus
+  `output_cap_raise_refused …` when it was retried, and counted by
+  `polyrouter_output_cap_raise_total{outcome}`.
+- **Not for** batch or bridged requests, or ChatGPT subscription (Responses backend) providers,
+  which take no output limit.
+
+**This applies to models you name too**, so `usage.completion_tokens` can exceed the `max_tokens`
+you sent. Set `PROXY_OUTPUT_LIMIT_RAISE=false` to turn it off.
+
+The risks of leaving it on:
+
+- A looping or very long generation can run to the model's maximum and cost far more. Budgets are
+  checked before the request, so one call can overshoot.
+- A long non-streaming answer can outlast a CDN's idle limit (Cloudflare drops a silent response
+  at about 125 s) while the provider still bills it, or exceed the first-byte timeout.
+- A longer cascade cheap leg can miss its deadline and escalate, billing both.
+- Providers that reserve credit or rate limit for the requested output have more of it used, and
+  aggregators may have fewer endpoints that accept the larger limit.
+- A refusal sent as a 5xx or inside a `200` stream is not retried.
+
 ## Reasoning effort
 
 A client states how hard a model should think with OpenAI Chat's `reasoning_effort` (or an

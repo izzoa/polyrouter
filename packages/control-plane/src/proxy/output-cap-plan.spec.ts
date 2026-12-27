@@ -1,5 +1,6 @@
 import { ProviderError, type AttemptFailure, type ChainAttempt } from '@polyrouter/data-plane';
 import {
+  applyOutputRaise,
   capacitySuffix,
   cappedDefault,
   dispatchedIndexes,
@@ -633,5 +634,59 @@ describe('resolveCatalogFacts — one batched read, fail-open (add-output-cap-gu
     );
     expect(called).toBe(false);
     expect(caps.size).toBe(0);
+  });
+});
+
+describe('applyOutputRaise (raise-output-limit-for-high-effort)', () => {
+  const facts = {
+    ask: 1024,
+    requestChars: 40,
+    imageLoad: { images: 0, base64Chars: 0 },
+    caps: new Map([
+      ['openai:roomy', { cap: 32_768, contextWindow: 200_000 }],
+      ['openai:tight', { cap: 8_192, contextWindow: 200_000 }],
+      ['openai:windowless', { cap: 8_192 }],
+    ]),
+  };
+
+  it('gives each member its own maximum and names only dispatched ones in the reason', () => {
+    const counted: string[] = [];
+    const bundle = bundleOf(['roomy', OPENAI], ['tight', OPENAI], ['windowless', OPENAI]);
+    const { bundle: raised, capacity } = applyOutputRaise(bundle, undefined, facts, (o) =>
+      counted.push(o),
+    );
+    expect(raised.attempts.map((a) => a.raise?.maxOutputTokens)).toEqual([
+      32_768,
+      8_192,
+      undefined,
+    ]);
+    // Nothing dispatched yet: no note, and the route record learns nothing from a raise.
+    expect(capacitySuffix(null, capacity, 0, [])).toBeNull();
+    raised.attempts[0]!.raise!.onDispatch!();
+    raised.attempts[0]!.raise!.onRefused!('bad_request');
+    expect(capacitySuffix('cheap', capacity, 0, [])).toBe(
+      'cheap[output_cap_raised 1024→32768 (roomy); ' +
+        'output_cap_raise_refused 32768→1024 (roomy, bad_request)]',
+    );
+    expect(counted).toEqual(['raised', 'refused_retried']);
+    expect(capacity?.deferredList).toEqual([]);
+    expect(capacity?.clampTo.size).toBe(0);
+    expect(capacity?.ask).toBeNull();
+  });
+
+  it('leaves a clamped member, an openai_responses one and an unknown host alone', () => {
+    const bundle = bundleOf(['roomy', OPENAI], ['tight', OPENAI], ['roomy', null]);
+    bundle.attempts[0] = { ...bundle.attempts[0]!, maxOutputTokens: 512 };
+    bundle.meta[1] = { ...bundle.meta[1]!, providerProtocol: 'openai_responses' };
+    const out = applyOutputRaise(bundle, undefined, facts, () => undefined);
+    expect(out.bundle).toBe(bundle);
+    expect(out.capacity).toBeUndefined();
+  });
+
+  it('subtracts from the listed window when it is the smaller one', () => {
+    const bundle = bundleOf(['roomy', OPENAI]);
+    bundle.meta[0] = { ...bundle.meta[0]!, listedContextWindow: 10_000 } as never;
+    const out = applyOutputRaise(bundle, undefined, facts, () => undefined);
+    expect(out.bundle.attempts[0]!.raise?.maxOutputTokens).toBe(10_000 - 15 - 1024);
   });
 });

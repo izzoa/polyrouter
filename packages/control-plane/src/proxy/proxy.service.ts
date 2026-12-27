@@ -39,6 +39,9 @@ import {
   participatingAsk,
   capabilityDemandOf,
   planDeliverability,
+  effortQualifiesForRaise,
+  imageLoadOf,
+  raisedOutputTarget,
   replayBufferedStream,
   resolveRoute,
   resolveTarget,
@@ -60,6 +63,7 @@ import {
   type NormalizedResponse,
   type ProtocolAdapter,
   type ProviderAdapter,
+  type ProviderErrorKind,
   type RouteDecision,
   type RoutingSnapshot,
   type StructuralVerdict,
@@ -179,6 +183,8 @@ interface AttemptMeta {
   /** The serving provider's WIRE protocol — the upstream's, never the client's
    * (`Prepared.protocol`). Cost prices a cache write by it (add-batch-cache-pricing D5). */
   readonly providerProtocol: string;
+  /** The model row's provider-listed context window (raise-output-limit-for-high-effort). */
+  readonly listedContextWindow?: number | null;
   readonly model: Pick<
     ModelRow,
     | 'externalModelId'
@@ -217,6 +223,18 @@ export interface CapacityAnnotations {
   readonly deferredList: readonly RouteDeferral[];
   /** The cap each clamped member is sent with, by effective index. */
   readonly clampTo: ReadonlyMap<number, number>;
+  /** The raised members by effective index (raise-output-limit-for-high-effort). Filled in by
+   * the walk; only the reason reads it, never the route record. */
+  readonly raises?: ReadonlyMap<number, RaiseState>;
+}
+
+/** One attempt's output raise, as the walk reports it. */
+export interface RaiseState {
+  readonly from: number;
+  readonly to: number;
+  readonly label: string;
+  sent: boolean;
+  refused?: ProviderErrorKind;
 }
 
 /** What the catalog KNOWS about a chain member, at its EXACT key
@@ -224,6 +242,7 @@ export interface CapacityAnnotations {
  * `false` is an assertion, and only an assertion defers a member. */
 export interface CatalogFacts {
   readonly cap?: number;
+  readonly contextWindow?: number;
   readonly supportsTools?: boolean;
   readonly supportsVision?: boolean;
 }
@@ -2039,10 +2058,21 @@ export class ProxyService {
     const clientNamed = decision.decisionLayer === 'explicit' && decision.tierKey === null;
     const planAsk = clientNamed ? null : participatingAsk(ir.params.maxOutputTokens);
     const demand = clientNamed ? [] : capabilityDemandOf(ir);
+    // The high-effort raise (raise-output-limit-for-high-effort) is NOT fenced for a client-named
+    // model: it never lowers or reorders, and the failure it fixes happens there too.
+    const raiseAsk =
+      this.rt.outputLimitRaise && effortQualifiesForRaise(ir)
+        ? participatingAsk(ir.params.maxOutputTokens)
+        : null;
     // The load condition covers capability on its own: a request carrying images
     // with a NON-participating `max_tokens` (0, negative, fractional) satisfies
     // neither cap arm, and would otherwise skip capability planning entirely.
-    if (planAsk !== null || ir.params.maxOutputTokens === undefined || demand.length > 0) {
+    if (
+      planAsk !== null ||
+      raiseAsk !== null ||
+      ir.params.maxOutputTokens === undefined ||
+      demand.length > 0
+    ) {
       const allMeta = [
         ...primary.meta,
         ...(cascadeRaw !== null ? [...cascadeRaw.cheap.meta, ...cascadeRaw.strong.meta] : []),
@@ -2099,6 +2129,36 @@ export class ProxyService {
 
     if (primary.attempts.length === 0 && cascade === undefined) {
       throw serviceUnavailable('no usable provider for the route');
+    }
+
+    // Applied per WALKED chain, after deferral planning (which still plans from the client's
+    // value), so every raised index is the one the walk and the trail use.
+    if (raiseAsk !== null) {
+      const facts = {
+        ask: raiseAsk,
+        requestChars,
+        imageLoad: imageLoadOf(ir),
+        caps: capsRef.current,
+      };
+      const raise = (bundle: Bundle, ann: CapacityAnnotations | undefined) =>
+        applyOutputRaise(bundle, ann, facts, (outcome) =>
+          this.metrics.recordOutputCapRaise(outcome),
+        );
+      if (cascade === undefined) {
+        const raised = raise(primary, capacity?.primary);
+        primary = raised.bundle;
+        if (raised.capacity !== undefined) capacity = { primary: raised.capacity };
+      } else {
+        const cheap = raise(cascade.cheap, capacity?.cheap);
+        const escalation = raise(cascade.escalation, capacity?.escalation);
+        cascade = { ...cascade, cheap: cheap.bundle, escalation: escalation.bundle };
+        if (cheap.capacity !== undefined || escalation.capacity !== undefined) {
+          capacity = {
+            ...(cheap.capacity !== undefined ? { cheap: cheap.capacity } : {}),
+            ...(escalation.capacity !== undefined ? { escalation: escalation.capacity } : {}),
+          };
+        }
+      }
     }
 
     // Fall-through transparency (add-auto-decision-telemetry / add-semantic-
@@ -2280,6 +2340,7 @@ export class ProxyService {
         providerKind: provider.kind,
         providerBillingMode: provider.billingMode,
         providerProtocol: provider.protocol,
+        listedContextWindow: model.listedContextWindow,
         model: {
           externalModelId: model.externalModelId,
           inputPricePer1m: model.inputPricePer1m,
@@ -2959,6 +3020,86 @@ export function planWalkedChain(
   return { bundle: { attempts, meta }, capacity };
 }
 
+/**
+ * Raise ONE walked chain's small output limit for a high-effort request
+ * (raise-output-limit-for-high-effort): each attempt to its own member's room, from the exact
+ * catalog key plus the model row's listed window. A clamped member and an `openai_responses`
+ * one (its adapter drops the limit) are left alone. The returned annotations carry a state per
+ * raised index that the walk's callbacks fill in, so the reason names dispatched raises only.
+ */
+export function applyOutputRaise(
+  bundle: Bundle,
+  capacity: CapacityAnnotations | undefined,
+  facts: {
+    readonly ask: number;
+    readonly requestChars: number;
+    readonly imageLoad: ReturnType<typeof imageLoadOf>;
+    readonly caps: ReadonlyMap<string, CatalogFacts>;
+  },
+  count: (outcome: 'raised' | 'refused_retried') => void,
+): { bundle: Bundle; capacity: CapacityAnnotations | undefined } {
+  const raises = new Map<number, RaiseState>();
+  const attempts = bundle.attempts.map((attempt, i): ChainAttempt => {
+    const meta = bundle.meta[i]!;
+    if (attempt.maxOutputTokens !== undefined || meta.providerProtocol === 'openai_responses') {
+      return attempt;
+    }
+    const key =
+      meta.providerBaseUrl !== null
+        ? deriveModelKey(meta.providerBaseUrl, meta.model.externalModelId)
+        : null;
+    const known = key !== null ? facts.caps.get(key) : undefined;
+    const to = raisedOutputTarget({
+      ask: facts.ask,
+      cap: known?.cap,
+      catalogWindow: known?.contextWindow,
+      listedWindow: meta.listedContextWindow,
+      requestChars: facts.requestChars,
+      imageLoad: facts.imageLoad,
+    });
+    if (to === null) return attempt;
+    const state: RaiseState = {
+      from: facts.ask,
+      to,
+      label: meta.model.externalModelId,
+      sent: false,
+    };
+    raises.set(i, state);
+    return {
+      ...attempt,
+      raise: {
+        maxOutputTokens: to,
+        onDispatch: () => {
+          state.sent = true;
+          count('raised');
+        },
+        onRefused: (kind) => {
+          state.refused = kind;
+          count('refused_retried');
+        },
+      },
+    };
+  });
+  if (raises.size === 0) return { bundle, capacity };
+  const base = capacity ?? {
+    deferred: null,
+    clampByIndex: new Map<number, string>(),
+    ask: null,
+    deferredList: [],
+    clampTo: new Map<number, number>(),
+  };
+  return { bundle: { attempts, meta: bundle.meta }, capacity: { ...base, raises } };
+}
+
+/** The reason notes of one raised attempt: nothing until it was dispatched. */
+function raiseNotes(r: RaiseState): string[] {
+  if (!r.sent) return [];
+  const raised = `output_cap_raised ${r.from}→${r.to} (${r.label})`;
+  return r.refused === undefined
+    ? [raised]
+    : [raised, `output_cap_raise_refused ${r.to}→${r.from} (${r.label}, ${r.refused})`];
+}
+
 /** The members ONE executed walked chain actually dispatched (record-route-legs
  * design D5): the served member, every dispatched failure (a member the walk's own
  * deadline cut off included), and a SENT member that stopped the walk — a
@@ -2989,7 +3130,7 @@ export function dispatchedIndexes(
  * first send. Pass the walker's `stopped` on an unserved walk; a served walk has none. */
 export function capacitySuffix(
   leg: 'cheap' | 'esc' | null,
-  ann: Pick<CapacityAnnotations, 'deferred' | 'clampByIndex'> | undefined,
+  ann: Pick<CapacityAnnotations, 'deferred' | 'clampByIndex' | 'raises'> | undefined,
   servedIndex: number | null,
   failures: readonly AttemptFailure[],
   stopped?: WalkStopper,
@@ -3000,6 +3141,7 @@ export function capacitySuffix(
   const parts: string[] = [];
   if (ann.deferred !== null) parts.push(ann.deferred);
   for (const [i, s] of ann.clampByIndex) if (dispatched.has(i)) parts.push(s);
+  for (const [i, r] of ann.raises ?? []) if (dispatched.has(i)) parts.push(...raiseNotes(r));
   if (parts.length === 0) return null;
   const joined = parts.join('; ');
   return leg === null ? joined : `${leg}[${joined}]`;
@@ -3177,6 +3319,7 @@ export async function resolveCatalogFacts(
     readonly {
       modelKey: string;
       maxOutputTokens: number | null;
+      contextWindow?: number | null;
       supportsTools?: boolean | null;
       supportsVision?: boolean | null;
     }[]
@@ -3196,8 +3339,12 @@ export async function resolveCatalogFacts(
     const facts = new Map<string, CatalogFacts>();
     for (const r of rows) {
       const cap = r.maxOutputTokens;
+      const window = r.contextWindow;
       facts.set(r.modelKey, {
         ...(cap !== null && Number.isInteger(cap) && cap > 0 ? { cap } : {}),
+        ...(typeof window === 'number' && Number.isInteger(window) && window > 0
+          ? { contextWindow: window }
+          : {}),
         // Null is UNKNOWN and is dropped here, so only an asserted boolean can
         // ever reach the planner — and only an assertion defers a member.
         ...(typeof r.supportsTools === 'boolean' ? { supportsTools: r.supportsTools } : {}),

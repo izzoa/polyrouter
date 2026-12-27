@@ -20,6 +20,7 @@ const raw = (over: Partial<ProxyRawConfig> = {}): ProxyRawConfig => ({
   PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
   PROXY_DRAIN_RETRY_AFTER_S: 60,
   PROXY_THROTTLE_RETRY_AFTER_S: 5,
+  PROXY_OUTPUT_LIMIT_RAISE: true,
   ...over,
 });
 
@@ -34,6 +35,7 @@ describe('proxyConfigSchema', () => {
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
       PROXY_DRAIN_RETRY_AFTER_S: 60,
       PROXY_THROTTLE_RETRY_AFTER_S: 5,
+      PROXY_OUTPUT_LIMIT_RAISE: true,
     });
   });
 
@@ -53,6 +55,7 @@ describe('proxyConfigSchema', () => {
       PROXY_STREAM_EARLY_COMMIT_MS: 20_000,
       PROXY_DRAIN_RETRY_AFTER_S: 60,
       PROXY_THROTTLE_RETRY_AFTER_S: 5,
+      PROXY_OUTPUT_LIMIT_RAISE: true,
     });
   });
 
@@ -249,5 +252,20 @@ describe('loadProxyRuntime carries PROXY_THROTTLE_RETRY_AFTER_S', () => {
       PROXY_THROTTLE_RETRY_AFTER_S: value,
     };
     expect(loadProxyRuntime().throttleRetryAfterS).toBe(expected);
+  });
+});
+
+describe('PROXY_OUTPUT_LIMIT_RAISE (raise-output-limit-for-high-effort)', () => {
+  it.each([
+    [undefined, true],
+    ['true', true],
+    ['', true],
+    ['0', true],
+    ['false', false],
+  ])('%s loads as %s (only `false` disables it)', (value, expected) => {
+    const parsed = proxyConfigSchema.parse(
+      value === undefined ? {} : { PROXY_OUTPUT_LIMIT_RAISE: value },
+    );
+    expect(parsed.PROXY_OUTPUT_LIMIT_RAISE).toBe(expected);
   });
 });

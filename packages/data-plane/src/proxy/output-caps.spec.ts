@@ -1,4 +1,12 @@
-import { planOutputCaps, participatingAsk, type CapPlanInput } from './output-caps';
+import {
+  imageLoadOf,
+  planOutputCaps,
+  participatingAsk,
+  raisedOutputTarget,
+  type CapPlanInput,
+  type OutputRaiseInput,
+} from './output-caps';
+import type { ContentBlock } from './translate';
 
 // Pairing fence: the "member" carries its OWN meta so a reorder that split
 // parallel arrays would be visible as a label/meta mismatch.
@@ -82,5 +90,103 @@ describe('planOutputCaps — two-stage deferral (add-output-cap-guardrails)', ()
     for (const bad of [0, -1, 0.5, Number.NaN, Infinity, -Infinity, '5', null, undefined]) {
       expect(participatingAsk(bad)).toBeNull();
     }
+  });
+});
+
+describe('raisedOutputTarget (raise-output-limit-for-high-effort)', () => {
+  const input = (over: Partial<OutputRaiseInput> = {}): OutputRaiseInput => ({
+    ask: 1024,
+    cap: 943_718,
+    catalogWindow: 1_310_720,
+    listedWindow: 1_048_576,
+    requestChars: 200,
+    imageLoad: { images: 0, base64Chars: 0 },
+    ...over,
+  });
+
+  it('raises a small prompt to the cap', () => {
+    expect(raisedOutputTarget(input())).toBe(943_718);
+  });
+
+  it('bounds the raise by the prompt and the smallest known window', () => {
+    expect(
+      raisedOutputTarget(
+        input({
+          cap: 100_000,
+          catalogWindow: 200_000,
+          listedWindow: 100_000,
+          requestChars: 40_000,
+        }),
+      ),
+    ).toBe(83_976);
+    expect(
+      raisedOutputTarget(
+        input({ cap: 100_000, catalogWindow: 100_000, listedWindow: null, requestChars: 40_000 }),
+      ),
+    ).toBe(83_976);
+    expect(
+      raisedOutputTarget(
+        input({
+          cap: 100_000,
+          catalogWindow: undefined,
+          listedWindow: 100_000,
+          requestChars: 40_000,
+        }),
+      ),
+    ).toBe(83_976);
+  });
+
+  it('does not raise on an unknown cap or window', () => {
+    expect(raisedOutputTarget(input({ cap: undefined }))).toBeNull();
+    expect(raisedOutputTarget(input({ catalogWindow: null, listedWindow: null }))).toBeNull();
+  });
+
+  it('never lowers, and ignores a non-participating ask', () => {
+    expect(raisedOutputTarget(input({ cap: 1024 }))).toBeNull();
+    // A clamped member's cap is below the ask.
+    expect(raisedOutputTarget(input({ cap: 512 }))).toBeNull();
+    expect(raisedOutputTarget(input({ catalogWindow: 2_000 }))).toBeNull();
+    for (const ask of [undefined, 0, -1, 1.5, Number.NaN]) {
+      expect(raisedOutputTarget(input({ ask }))).toBeNull();
+    }
+  });
+
+  it('counts a base64 image as an image, not as text', () => {
+    const data = 'A'.repeat(2_000_000);
+    const load = imageLoadOf({
+      messages: [{ content: [{ type: 'image', data, mediaType: 'image/png' }] }],
+    });
+    expect(load).toEqual({ images: 1, base64Chars: 2_000_000 });
+    expect(
+      raisedOutputTarget(
+        input({
+          cap: 16_384,
+          catalogWindow: 128_000,
+          listedWindow: null,
+          requestChars: 2_000_200,
+          imageLoad: load,
+        }),
+      ),
+    ).toBe(16_384);
+  });
+
+  it('counts images in the system prompt and inside tool results', () => {
+    const image: ContentBlock = { type: 'image', url: 'https://x.test/a.png' };
+    expect(
+      imageLoadOf({
+        system: [image],
+        messages: [
+          {
+            content: [
+              {
+                type: 'tool_result',
+                toolUseId: 't',
+                content: [{ type: 'image', data: 'abcd', mediaType: 'image/png' }],
+              },
+            ],
+          },
+        ],
+      }),
+    ).toEqual({ images: 2, base64Chars: 4 });
   });
 });

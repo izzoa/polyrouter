@@ -62,6 +62,18 @@ function sourceOf(
   return a === undefined ? undefined : { family: 'anthropic', value: a };
 }
 
+/** The effort words that ask for the high-effort output raise (raise-output-limit-for-high-effort):
+ * `high` and above, with the vendor words {@link ABOVE_SCALE} already treats as above `max`. */
+const RAISE_EFFORTS: readonly string[] = ['high', 'xhigh', 'max', 'ultra', 'persistent'];
+
+/** Whether the CLIENT's request asks for an effort that qualifies for the output raise. Read from
+ * the same source the mapping reads, never from a member's mapped value: a leg whose effort was
+ * dropped may still think by default. Anthropic `thinking` is never a source. */
+export function effortQualifiesForRaise(ir: NormalizedRequest): boolean {
+  const source = sourceOf(ir);
+  return source !== undefined && RAISE_EFFORTS.includes(source.value);
+}
+
 /**
  * Clamp `value` onto the supported levels. Only levels on the scale take part (a model's own
  * off-scale words, such as `ultra`, cannot be ordered). `undefined` means nothing is expressible.

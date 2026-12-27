@@ -167,3 +167,15 @@ POSTs went to `/backend-api/codex/responses` with `store: false`, `stream: true`
 polyrouter sends the closest value the model accepts: `none` and `minimal` become its lowest
 level (`low` when its levels are unknown), `ultra` and `persistent` its highest, and a value with
 no closest match is dropped.
+
+## Reasoning effort after v0.35.0 (2026-12-26)
+
+Two requests with the same prompt to `gpt-6.2-sol` on the ChatGPT provider, through a deployed
+v0.35.0. Read from the Requests page.
+
+| `reasoning_effort` | Tokens in | Tokens out | Status |
+| ------------------ | --------- | ---------- | ------ |
+| `low`              | 36        | 6          | OK     |
+| `high`             | 36        | 35         | OK     |
+
+Pass: the higher effort produced more output tokens.

@@ -109,6 +109,10 @@ export const REASONING_EFFORT_OUTCOMES = [
 ] as const;
 export type ReasoningEffortOutcome = (typeof REASONING_EFFORT_OUTCOMES)[number];
 
+/** The ONLY label of `polyrouter_output_cap_raise_total` (raise-output-limit-for-high-effort). */
+export const OUTPUT_CAP_RAISE_OUTCOMES = ['raised', 'refused_retried'] as const;
+export type OutputCapRaiseOutcome = (typeof OUTPUT_CAP_RAISE_OUTCOMES)[number];
+
 /** What the sticky hold did for one request or pin write (add-sticky-auto-routing): the ONLY
  * label of `polyrouter_sticky_routing_total`, a closed set, so no tenant, agent, tier, model or
  * digest can ride it. */
@@ -359,6 +363,12 @@ export class ProxyMetrics {
     labelNames: ['outcome'] as const,
     registers: [this.registry],
   });
+  private readonly outputCapRaise = new Counter({
+    name: 'polyrouter_output_cap_raise_total',
+    help: 'Upstream attempts sent with a raised output limit (raised), and refused ones repeated at the client limit (refused_retried)',
+    labelNames: ['outcome'] as const,
+    registers: [this.registry],
+  });
   private readonly bridgeCacheTokens = new Counter({
     name: 'polyrouter_bridge_cache_tokens_total',
     help: 'Input tokens of landed bridged items by cache kind: read, write_5m, write_1h, fresh',
@@ -547,6 +557,11 @@ export class ProxyMetrics {
   /** One upstream attempt whose request carried a reasoning effort. */
   recordReasoningEffort(outcome: ReasoningEffortOutcome): void {
     this.safe(() => this.reasoningEffort.inc({ outcome }));
+  }
+
+  /** One raised dispatch, or one refused raise being retried. */
+  recordOutputCapRaise(outcome: OutputCapRaiseOutcome): void {
+    this.safe(() => this.outputCapRaise.inc({ outcome }));
   }
 
   /** Tokens of one kind on a landed bridged item; nothing for an amount that is not a positive

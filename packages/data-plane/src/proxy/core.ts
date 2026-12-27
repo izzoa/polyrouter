@@ -570,6 +570,11 @@ export interface ChainAttempt {
    * deferral's tail dispatches each member with `maxOutputTokens` clamped to
    * its OWN cap. Absent = the request's value verbatim. */
   readonly maxOutputTokens?: number;
+  /** The high-effort output raise for THIS member (raise-output-limit-for-high-effort). The
+   * walkers send it in place of the request's value and, when the provider refuses it in a way
+   * the raise can cause, call the same member once more with the request's value inside the same
+   * breaker admission. Never set beside a clamp. */
+  readonly raise?: OutputRaise;
   /** THIS attempt's settle hook (add-provider-health-signals): invoked once when
    * the attempt's breaker completion is settled on the shared primary store. Per
    * attempt, so two members of the same provider each see their own outcome and
@@ -600,6 +605,54 @@ export interface ChainAttempt {
     readonly fitSameFamily?: boolean;
     readonly onOutcome?: (outcome: EffortOutcome) => void;
   };
+}
+
+/** One member's raised output limit, and what the walker tells the caller about it. */
+export interface OutputRaise {
+  readonly maxOutputTokens: number;
+  /** The raised request is being handed to the adapter. */
+  readonly onDispatch?: () => void;
+  /** It was refused and is being repeated with the request's own value. */
+  readonly onRefused?: (kind: ProviderErrorKind) => void;
+}
+
+/**
+ * Whether a refused raised call is repeated at the client's limit (design D3): only an upstream
+ * HTTP 4xx refusal the raise itself can cause. 401/405/408/409/415, any 5xx, a status-less fault
+ * (network, timeout, in-stream error), a legal or moderation denial and a plan account state are
+ * never retried.
+ */
+export function retriesRefusedRaise(err: unknown): err is ProviderError {
+  if (!(err instanceof ProviderError)) return false;
+  const status = err.status;
+  if (status === undefined || status < 400 || status >= 500) return false;
+  if ([401, 405, 408, 409, 415].includes(status)) return false;
+  switch (err.kind) {
+    case 'bad_request':
+    case 'insufficient_funds':
+    case 'rate_limit':
+    case 'permission':
+    case 'unknown_model':
+    case 'upstream_rejected':
+      return true;
+    case 'unavailable':
+      return status === 404 || status === 410;
+    default:
+      return false;
+  }
+}
+
+/** Observability and recording callbacks never throw into a request. */
+function quietly(fn: (() => void) | undefined): void {
+  try {
+    fn?.();
+  } catch {
+    // ignored
+  }
+}
+
+function withOutputLimit(request: NormalizedRequest, maxOutputTokens: number): NormalizedRequest {
+  return { ...request, params: { ...request.params, maxOutputTokens } };
 }
 
 /** The request one DISPATCHED attempt sends (add-reasoning-effort-mapping): the member's request
@@ -1051,15 +1104,36 @@ export async function runBufferedChain(
             // A signal that fired during admission or build means the member was never
             // sent: the adapter's own entry check throws before any request leaves.
             snap.sent = !signal.aborted;
+            // Prepare effort once for both dispatches when a raised limit is refused.
             const { ir, ...thinkingHook } = dispatchRequest(req, attempt);
-            const reply = await adapter.chat(ir, {
+            const call = {
               signal,
               onBytes: admission.renewOnActivity,
               ...thinkingHook,
               ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),
-            });
-            observeThinkingUsage(attempt, reply.usage?.reasoningTokens);
-            return reply;
+            };
+            const send = async (request: NormalizedRequest): Promise<NormalizedResponse> => {
+              const reply = await adapter.chat(request, call);
+              observeThinkingUsage(attempt, reply.usage?.reasoningTokens);
+              return reply;
+            };
+            const raise = attempt.raise;
+            if (raise === undefined) return await send(ir);
+            if (snap.sent) quietly(raise.onDispatch);
+            try {
+              return await send(withOutputLimit(ir, raise.maxOutputTokens));
+            } catch (refusal) {
+              if (
+                !retriesRefusedRaise(refusal) ||
+                signal.aborted ||
+                ctx.isCallerAbort?.() === true
+              ) {
+                throw refusal;
+              }
+              quietly(() => raise.onRefused?.(refusal.kind));
+              admission.renewOnActivity();
+              return await send(ir);
+            }
           } catch (callErr) {
             snapshotRejection(snap, signal, ctx.isCallerAbort);
             throw callErr;
@@ -1250,6 +1324,8 @@ export async function openStreamChain(
               },
               admission,
               snap,
+              bound,
+              opts,
               // The WALK's signal, not the attempt's: the attempt's also fires on the
               // first-event watchdog, a provider timeout that is never a deadline cut.
               () => snapshotRejection(snap, opts.signal, opts.isCallerAbort),
@@ -1368,27 +1444,69 @@ async function* buildThenStream(
   onBytes: () => void,
   admission: BreakerAdmission | undefined,
   snap: AttemptSnapshot,
+  bound: { ms: number },
+  walk: Pick<ProxyStreamOptions, 'signal' | 'isCallerAbort'>,
   onReject: () => void,
 ): AsyncGenerator<NormalizedStreamEvent> {
   try {
     const adapter = await attempt.buildAdapter(admission);
     snap.sent = !signal.aborted;
     const { ir, ...thinkingHook } = dispatchRequest(request, attempt);
-    const stream = adapter.chatStream(ir, {
+    const call = {
       signal,
       onBytes,
       ...thinkingHook,
       ...(attempt.onPlanUsage !== undefined ? { onPlanUsage: attempt.onPlanUsage } : {}),
-    });
-    if (attempt.onThinkingUsage === undefined) {
-      yield* stream;
+    };
+    const send = async function* (body: NormalizedRequest): AsyncGenerator<NormalizedStreamEvent> {
+      const stream = adapter.chatStream(body, call);
+      if (attempt.onThinkingUsage === undefined) {
+        yield* stream;
+        return;
+      }
+      for await (const event of stream) {
+        if (event.type === 'message_start' || event.type === 'message_delta') {
+          observeThinkingUsage(attempt, event.usage?.reasoningTokens);
+        }
+        yield event;
+      }
+    };
+    const raise = attempt.raise;
+    if (raise === undefined) {
+      yield* send(ir);
       return;
     }
-    for await (const event of stream) {
-      if (event.type === 'message_start' || event.type === 'message_delta') {
-        observeThinkingUsage(attempt, event.usage?.reasoningTokens);
+    if (snap.sent) quietly(raise.onDispatch);
+    const startedAt = Date.now();
+    let yielded = false;
+    try {
+      for await (const ev of send(withOutputLimit(ir, raise.maxOutputTokens))) {
+        yielded = true;
+        yield ev;
       }
-      yield event;
+      return;
+    } catch (refusal) {
+      // Only while nothing has been yielded: no model output can have reached the client.
+      if (
+        yielded ||
+        !retriesRefusedRaise(refusal) ||
+        signal.aborted ||
+        walk.signal?.aborted === true ||
+        walk.isCallerAbort?.() === true
+      ) {
+        throw refusal;
+      }
+      quietly(() => raise.onRefused?.(refusal.kind));
+      admission?.renewOnActivity();
+    }
+    // The retry gets the refused call's time back on the FIRST-event watchdog only: the same
+    // mutable bound also limits the gaps between later events, so it is taken off again.
+    let added = Date.now() - startedAt;
+    bound.ms += added;
+    for await (const ev of send(ir)) {
+      bound.ms -= added;
+      added = 0;
+      yield ev;
     }
   } catch (err) {
     onReject();

@@ -41,7 +41,7 @@ export { canonRequest, canonResponse } from './canon';
 export { sseFrames, formatSseData, formatSseEvent, fromChunks, collect } from './stream';
 export { mergePartialUsage } from './usage';
 // Reasoning-effort mapping across wire families (add-reasoning-effort-mapping).
-export { retagReasoningEffort, EFFORT_SCALE } from './effort';
+export { retagReasoningEffort, effortQualifiesForRaise, EFFORT_SCALE } from './effort';
 export type { EffortFamily, EffortLevel, EffortOutcome, EffortRetag } from './effort';
 
 const responsesAdapter = createResponsesAdapter();

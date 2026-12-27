@@ -17,6 +17,7 @@ const REQ = { headers: {} } as unknown as Request;
 const runtime = (): ProxyRuntime => ({
   key: 'k'.repeat(64),
   mode: 'selfhosted',
+  outputLimitRaise: true,
   defaultMaxOutputTokens: 4096,
   firstByteTimeoutMs: 30_000,
   firstEventTimeoutMs: 30_500,

@@ -208,3 +208,74 @@ function containsImage(blocks: readonly ContentBlock[], depth = 0): boolean {
   }
   return false;
 }
+
+/** Estimated input tokens one image block adds (raise-output-limit-for-high-effort): a URL image
+ * is a few characters on the wire and thousands of tokens to the model. */
+const RAISE_TOKENS_PER_IMAGE = 4096;
+/** Head room over the `chars/4` estimate, which undercounts code. */
+const RAISE_ESTIMATE_MARGIN = 1.5;
+const RAISE_WINDOW_RESERVE = 1024;
+
+export interface ImageLoad {
+  readonly images: number;
+  /** Characters of base64 image data, which the wire length counts and the estimate must not. */
+  readonly base64Chars: number;
+}
+
+/** The image blocks of a request, tool results included. */
+export function imageLoadOf(ir: {
+  readonly system?: readonly ContentBlock[];
+  readonly messages: readonly { readonly content: readonly ContentBlock[] }[];
+}): ImageLoad {
+  let images = 0;
+  let base64Chars = 0;
+  const visit = (blocks: readonly ContentBlock[], depth: number): void => {
+    if (depth > 4) return; // structural guard; real nesting is 1 level
+    for (const b of blocks) {
+      if (b.type === 'image') {
+        images += 1;
+        if ('data' in b) base64Chars += b.data.length;
+      } else if (b.type === 'tool_result') {
+        visit(b.content, depth + 1);
+      }
+    }
+  };
+  visit(ir.system ?? [], 0);
+  for (const m of ir.messages) visit(m.content, 0);
+  return { images, base64Chars };
+}
+
+export interface OutputRaiseInput {
+  /** The client's output limit as the IR carries it. */
+  readonly ask: unknown;
+  /** The member's exact-key catalog output cap. */
+  readonly cap: number | null | undefined;
+  /** The exact-key catalog context window. */
+  readonly catalogWindow: number | null | undefined;
+  /** The provider-listed context window on the model row. */
+  readonly listedWindow: number | null | undefined;
+  /** Length of the serialized client request body. */
+  readonly requestChars: number;
+  readonly imageLoad: ImageLoad;
+}
+
+/**
+ * The limit a high-effort attempt is raised to on one member: the smaller of its cap and the room
+ * its smallest known window leaves after the estimated prompt. Null = no raise: a non-participating
+ * ask, an unknown cap or window, or a target that would not exceed the ask (nothing is ever
+ * lowered or invented).
+ */
+export function raisedOutputTarget(input: OutputRaiseInput): number | null {
+  const ask = participatingAsk(input.ask);
+  const cap = knownCap(input.cap);
+  const windows = [knownCap(input.catalogWindow), knownCap(input.listedWindow)].filter(
+    (w): w is number => w !== null,
+  );
+  if (ask === null || cap === null || windows.length === 0) return null;
+  const textChars = Math.max(0, input.requestChars - input.imageLoad.base64Chars);
+  const estimate = Math.ceil(textChars / 4) + RAISE_TOKENS_PER_IMAGE * input.imageLoad.images;
+  const room =
+    Math.min(...windows) - Math.ceil(RAISE_ESTIMATE_MARGIN * estimate) - RAISE_WINDOW_RESERVE;
+  const target = Math.min(cap, room);
+  return target > ask ? target : null;
+}

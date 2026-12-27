@@ -1,4 +1,10 @@
-import { EFFORT_SCALE, retagReasoningEffort, type EffortFamily } from './effort';
+import {
+  EFFORT_SCALE,
+  effortQualifiesForRaise,
+  retagReasoningEffort,
+  type EffortFamily,
+} from './effort';
+import { getAdapter } from './index';
 import type { NormalizedRequest } from './ir';
 
 const base: NormalizedRequest = {
@@ -301,5 +307,33 @@ describe('retagReasoningEffort — a same-family effort fitted to the backend', 
     const r = retagReasoningEffort(original, 'openai', levels);
     expect(r.ir).toBe(original);
     expect(r.outcome).toBe('passed');
+  });
+});
+
+describe('effortQualifiesForRaise (raise-output-limit-for-high-effort)', () => {
+  const chat = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
+  const messages = { ...chat, max_tokens: 1024 };
+
+  it.each(['high', 'xhigh', 'max', 'ultra', 'persistent'])('%s qualifies', (effort) => {
+    expect(effortQualifiesForRaise(openai(effort))).toBe(true);
+  });
+
+  it.each(['none', 'minimal', 'low', 'medium', 'HIGH', ''])('%s does not', (effort) => {
+    expect(effortQualifiesForRaise(openai(effort))).toBe(false);
+  });
+
+  it('reads each client surface', () => {
+    const q = (protocol: 'openai' | 'anthropic' | 'openai_responses', body: object): boolean =>
+      effortQualifiesForRaise(getAdapter(protocol).requestIn(body));
+    expect(q('openai', { ...chat, reasoning_effort: 'max' })).toBe(true);
+    expect(q('openai', { ...chat, reasoning: { effort: 'high' } })).toBe(true);
+    expect(q('openai_responses', { model: 'm', input: 'hi', reasoning: { effort: 'xhigh' } })).toBe(
+      true,
+    );
+    expect(q('anthropic', { ...messages, output_config: { effort: 'high' } })).toBe(true);
+    expect(
+      q('anthropic', { ...messages, thinking: { type: 'enabled', budget_tokens: 32_000 } }),
+    ).toBe(false);
+    expect(q('anthropic', { ...messages, thinking: { type: 'adaptive' } })).toBe(false);
   });
 });

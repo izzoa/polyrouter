@@ -12,6 +12,7 @@ import type { ProxyRuntime } from './proxy.config';
 const runtime = (streamDrainDeadlineMs: number, drainRetryAfterS = 60): ProxyRuntime => ({
   key: 'k'.repeat(64),
   mode: 'selfhosted',
+  outputLimitRaise: true,
   defaultMaxOutputTokens: 4096,
   firstByteTimeoutMs: 30_000,
   firstEventTimeoutMs: 30_500,

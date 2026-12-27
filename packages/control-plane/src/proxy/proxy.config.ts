@@ -67,6 +67,12 @@ export const proxyConfigSchema = z.object({
   // add-breaker-threshold-setting: consecutive tripping failures that open a closed breaker.
   // Unset by default; a threshold saved on the Settings page wins over it.
   PROXY_BREAKER_THRESHOLD: z.coerce.number().int().min(1).max(100).optional(),
+  // raise-output-limit-for-high-effort: a high-effort request with a small output limit is sent
+  // with the limit raised to the serving model's maximum. `false` turns it off.
+  PROXY_OUTPUT_LIMIT_RAISE: z
+    .string()
+    .optional()
+    .transform((v) => v !== 'false'), // default true
 });
 
 registerConfig('proxy', proxyConfigSchema);
@@ -81,6 +87,7 @@ export type ProxyRawConfig = {
   PROXY_DRAIN_RETRY_AFTER_S: number;
   PROXY_THROTTLE_RETRY_AFTER_S: number;
   PROXY_BREAKER_THRESHOLD?: number | undefined;
+  PROXY_OUTPUT_LIMIT_RAISE: boolean;
 };
 
 /** The `/v1` stream keepalive settings (add-stream-keepalive). `0` = disabled. */
@@ -138,6 +145,8 @@ export interface ProxyRuntime {
   readonly throttleRetryAfterS: number;
   /** `/v1` stream keepalive + early response commit (add-stream-keepalive). */
   readonly streamKeepalive: StreamKeepaliveConfig;
+  /** Raise a high-effort request's small output limit (raise-output-limit-for-high-effort). */
+  readonly outputLimitRaise: boolean;
 }
 
 /** Pure derivation of the body/timeout bounds from the validated proxy config,
@@ -172,5 +181,6 @@ export function loadProxyRuntime(): ProxyRuntime {
     drainRetryAfterS: raw.PROXY_DRAIN_RETRY_AFTER_S,
     throttleRetryAfterS: raw.PROXY_THROTTLE_RETRY_AFTER_S,
     streamKeepalive: resolveStreamKeepalive(raw),
+    outputLimitRaise: raw.PROXY_OUTPUT_LIMIT_RAISE,
   };
 }

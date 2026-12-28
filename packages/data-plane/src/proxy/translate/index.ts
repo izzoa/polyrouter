@@ -40,6 +40,7 @@ export { minCacheableTokens } from './cache-minimums';
 export { canonRequest, canonResponse } from './canon';
 export { sseFrames, formatSseData, formatSseEvent, fromChunks, collect } from './stream';
 export { mergePartialUsage } from './usage';
+export { reportedFinishReason, reportedReplyEnd } from './stop-reason';
 // Reasoning-effort mapping across wire families (add-reasoning-effort-mapping).
 export { retagReasoningEffort, effortQualifiesForRaise, EFFORT_SCALE } from './effort';
 export type { EffortFamily, EffortLevel, EffortOutcome, EffortRetag } from './effort';

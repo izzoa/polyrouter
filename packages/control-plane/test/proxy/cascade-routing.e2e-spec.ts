@@ -609,6 +609,7 @@ describe('cascade routing e2e', () => {
     expect(row1.qualitySignal).toBe(0);
     expect(row1.escalationSource).toBe('quality_gate'); // scored verdict (add-auto-threshold-calibration)
     expect(row1.modelId).toBe(modelId['strong']);
+    expect(row1).toHaveProperty('finishReason', 'stop');
 
     await pool.query('DELETE FROM request_log WHERE owner_user_id = $1', [userId]);
     const plain = await send('sysConf2');
@@ -631,20 +632,31 @@ describe('cascade routing e2e', () => {
     expect(row.escalated).toBe(true);
     expect(row.escalationSource).toBe('quality_gate'); // the streamed gate scored it too
     expect(row.modelId).toBe(modelId['strong']);
+    expect(row).toHaveProperty('finishReason', 'stop');
     await setBand('auto_low', 'cheap-bad');
   });
 
-  it('length-only truncation serves cheap at the default threshold with quality_signal 0.5', async () => {
-    await setBand('auto_low', 'cheap-lenstop');
-    const res = await send('sysLen');
-    expect(res.status).toBe(200);
-    const row = await log();
-    expect(row.escalated).toBe(false); // 0.5 !< 0.5 — the decision is unchanged
-    expect(row.qualitySignal).toBe(0.5); // the sharper label, visibly recorded
-    expect(row.escalationSource).toBeNull(); // a decided pass carries no provenance
-    expect(row.modelId).toBe(modelId['cheapLenstop']);
-    await setBand('auto_low', 'cheap-bad');
-  });
+  it.each([false, true])(
+    'records the length reason when the cheap leg serves (stream=%s)',
+    async (mode) => {
+      await setBand('auto_low', 'cheap-lenstop');
+      try {
+        const res = await send(mode ? 'sysLenStream' : 'sysLenBuffered', mode);
+        expect(res.status).toBe(200);
+        const row = await log();
+        expect(row).toMatchObject({
+          decisionLayer: 'cascade',
+          escalated: false,
+          qualitySignal: 0.5,
+          escalationSource: null,
+          modelId: modelId['cheapLenstop'],
+          finishReason: 'length',
+        });
+      } finally {
+        await setBand('auto_low', 'cheap-bad');
+      }
+    },
+  );
 
   it('a resolved plan whose strong target is missing falls through with the verdict recorded (add-auto-decision-telemetry)', async () => {
     // Remove the auto_high rule: cascade.plan() returns null (no strong target)
@@ -1880,6 +1892,7 @@ describe('cascade routing e2e', () => {
           expect(res.status).toBeGreaterThanOrEqual(500);
           const row = await log();
           expect(row.errorKind).toBe(kind);
+          expect(row).toHaveProperty('finishReason', null);
           expectBilled(row);
         } finally {
           await port.routingEntries.replaceForTier(principal, defaultTierId, [modelId['default']!]);

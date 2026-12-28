@@ -119,6 +119,9 @@ export function usageToOpenai(u: NormalizedUsage): OaiUsage {
     prompt_tokens: promptTokens,
     completion_tokens: u.outputTokens,
     total_tokens: promptTokens + u.outputTokens,
+    ...(u.reasoningTokens !== undefined
+      ? { completion_tokens_details: { reasoning_tokens: u.reasoningTokens } }
+      : {}),
     ...(u.cacheReadTokens !== undefined || u.cacheWriteTokens !== undefined
       ? { prompt_tokens_details: details }
       : {}),

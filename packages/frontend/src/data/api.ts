@@ -1131,6 +1131,7 @@ export interface RequestRow {
    * before. */
   routeLegs: RouteLeg[] | null;
   thinkingTrace?: ThinkingTrace | null;
+  finishReason?: string | null;
   /** The commit time (record-commit-time): whole milliseconds from the request's start to the
    * instant the proxy committed to the member that served it — that member's first successful
    * upstream event — verbatim from `request_log.committed_ms`, never past `durationMs`. Present on

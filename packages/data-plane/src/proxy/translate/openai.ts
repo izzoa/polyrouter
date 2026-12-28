@@ -699,6 +699,7 @@ function usagePartialToWire(p: PartialUsage): ReturnType<typeof usageToOpenai> |
   return usageToOpenai({
     inputTokens: p.inputTokens,
     outputTokens: p.outputTokens,
+    ...(p.reasoningTokens !== undefined ? { reasoningTokens: p.reasoningTokens } : {}),
     ...(p.cacheReadTokens !== undefined ? { cacheReadTokens: p.cacheReadTokens } : {}),
     ...(p.cacheWriteTokens !== undefined ? { cacheWriteTokens: p.cacheWriteTokens } : {}),
   });

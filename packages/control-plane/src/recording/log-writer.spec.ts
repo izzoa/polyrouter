@@ -10,6 +10,7 @@ import {
   LogWriter,
   routeLegsColumn,
   committedMsColumn,
+  finishReasonColumn,
   type LogWriterConfig,
   type RequestAttemptDraft,
   type RequestLogDraft,
@@ -1504,4 +1505,19 @@ describe('LogWriter cache-write columns (add-batch-cache-pricing)', () => {
       cacheWrite1hTokens: 100,
     });
   });
+});
+
+describe('finish reason writer guard', () => {
+  it.each(['stop', 'length', 'tool_use', 'content_filter', 'pause', 'error', 'other'])(
+    'allows %s',
+    (reason) => {
+      expect(finishReasonColumn(reason)).toBe(reason);
+    },
+  );
+  it.each([undefined, null, 'provider details', 'constructor', {}, 42])(
+    'discards unknown reason %j',
+    (reason) => {
+      expect(finishReasonColumn(reason)).toBeNull();
+    },
+  );
 });

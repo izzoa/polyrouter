@@ -80,6 +80,7 @@ import {
   type WalkStopper,
   type WorkloadVerdict,
   UnsupportedRequestError,
+  reportedReplyEnd,
 } from '@polyrouter/data-plane';
 import {
   AdapterBuildError,
@@ -668,6 +669,7 @@ export class ProxyService {
         status,
         ...(result.response.usage !== undefined ? { providerUsage: result.response.usage } : {}),
         outputChars: countOutputChars(result.response.content),
+        ...reportedReplyEnd(result.response),
       });
       this.holdOnServed(p, p.meta[result.servedIndex]!, status);
       return result.wire;
@@ -778,6 +780,7 @@ export class ProxyService {
         status,
         providerUsage: o.usage,
         outputChars: o.outputChars,
+        ...(o.finishReason !== undefined ? { finishReason: o.finishReason } : {}),
         ...(o.error !== undefined ? { error: recordedError(o.error) } : {}),
       });
       this.holdOnServed(p, p.meta[result.servedIndex]!, status);
@@ -974,6 +977,7 @@ export class ProxyService {
             status: cheap.failures.length > 0 ? 'fallback' : 'success',
             ...(cheap.response.usage !== undefined ? { providerUsage: cheap.response.usage } : {}),
             outputChars: countOutputChars(cheap.response.content),
+            ...reportedReplyEnd(cheap.response),
             escalated: false,
             qualitySignal: score,
           },
@@ -1189,6 +1193,7 @@ export class ProxyService {
         status: result.failures.length > 0 ? 'fallback' : 'success',
         ...(result.response.usage !== undefined ? { providerUsage: result.response.usage } : {}),
         outputChars: countOutputChars(result.response.content),
+        ...reportedReplyEnd(result.response),
         escalated: true,
         qualitySignal: score,
         escalationSource: source,
@@ -1273,6 +1278,7 @@ export class ProxyService {
                 ? { providerUsage: cheap.response.usage }
                 : {}),
               outputChars: countOutputChars(cheap.response.content),
+              ...reportedReplyEnd(cheap.response),
               escalated: false,
               qualitySignal: score,
             });
@@ -1490,6 +1496,7 @@ export class ProxyService {
         status,
         providerUsage: o.usage,
         outputChars: o.outputChars,
+        ...(o.finishReason !== undefined ? { finishReason: o.finishReason } : {}),
         escalated: true,
         qualitySignal: score,
         escalationSource: source,

@@ -168,24 +168,28 @@ describe('Responses goldens — Chat and Anthropic clients on a Responses upstre
       content: [{ type: 'text' }, { id: 'call_sf' }, { id: 'call_nyc' }],
       usage: { input_tokens: 40, output_tokens: 12 },
     });
-    // Reasoning tokens are a Responses-client figure only.
+    // Chat relays the count; neither client receives reasoning content.
     const reasoned = adapter.responseIn(plain.response);
-    expect(JSON.stringify(openaiAdapter.responseOut(reasoned))).not.toContain('reasoning');
+    const chat = openaiAdapter.responseOut(reasoned);
+    expect(chat).toMatchObject({ usage: { completion_tokens_details: { reasoning_tokens: 4 } } });
+    expect(JSON.stringify(chat)).not.toContain('reasoning_content');
     expect(JSON.stringify(anthropicAdapter.responseOut(reasoned))).not.toContain('thinking');
   });
 
   it('serializes a Responses upstream stream to Chat and Anthropic clients', async () => {
-    const run = (client: typeof openaiAdapter) =>
+    const run = (client: typeof openaiAdapter, includeUsage = true) =>
       collect(
         client.streamSerialize(adapter.streamParse(fromChunks(dataFrames(streamed.finalized))), {
-          includeUsage: true,
+          includeUsage,
         }),
       );
     const chat = (await run(openaiAdapter)).join('');
     expect(chat).toContain('"content":"Check"');
     expect(chat).toContain('"finish_reason":"tool_calls"');
     expect(chat).toContain('"prompt_tokens":30');
-    expect(chat).not.toContain('reasoning');
+    expect(chat).toContain('"completion_tokens_details":{"reasoning_tokens":6}');
+    expect(chat).not.toContain('reasoning_content');
+    expect((await run(openaiAdapter, false)).join('')).not.toContain('completion_tokens_details');
     const ant = (await run(anthropicAdapter)).join('');
     expect(ant).toContain('"partial_json":"{\\"city\\":"');
     expect(ant).toContain('"stop_reason":"tool_use"');

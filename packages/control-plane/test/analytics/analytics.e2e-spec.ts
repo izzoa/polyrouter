@@ -4214,10 +4214,10 @@ describe('analytics API (#17)', () => {
         committedMs: 2_428,
         at: DAY1,
       });
-      await pool.query('UPDATE request_log SET thinking_trace = $1 WHERE id = $2', [
-        JSON.stringify(THINKING_TRACE),
-        id['escalated'],
-      ]);
+      await pool.query(
+        'UPDATE request_log SET thinking_trace = $1, finish_reason = $2 WHERE id = $3',
+        [JSON.stringify(THINKING_TRACE), 'length', id['escalated']],
+      );
       // A legacy, explicitly routed, unpriced row: every nullable route-trace column is
       // null. It names the kept provider (kind `api_key`) and the served model (whose key
       // has a catalog price), so a null kind and a null version here prove the listing

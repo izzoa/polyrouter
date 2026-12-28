@@ -376,10 +376,11 @@ describe('request-logging e2e', () => {
 
   it('a routed request writes exactly one metadata RequestLog (no body)', async () => {
     const before = (await port.requestLogs.list(principal)).length;
+    const prompt = 'private-request-logging-probe';
     const res = await request(server)
       .post('/v1/chat/completions')
       .set('Authorization', `Bearer ${key}`)
-      .send({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] });
+      .send({ model: 'gpt-4o', messages: [{ role: 'user', content: prompt }] });
     expect(res.status).toBe(200);
     await writer.flush();
 
@@ -395,14 +396,14 @@ describe('request-logging e2e', () => {
     expect(row.durationMs).toBeGreaterThanOrEqual(0);
     // record-route-legs: one served primary leg, and nothing else — a client-named model
     // is never deferred or clamped, and nothing stopped the walk. The whole-row guard
-    // below runs over the route record too (no key or enum value carries `hi`).
+    // below runs over the route record too.
     expect(row.routeLegs).toEqual([
       { leg: 'primary', end: 'served', servedIndex: 0, endedMs: expect.any(Number) as number },
     ]);
     expectEndedWithin(row.routeLegs![0]!.endedMs, row.durationMs);
     // record-commit-time: a buffered request has no upstream commit.
     expect(row.committedMs).toBeNull();
-    expect(JSON.stringify(row)).not.toContain('hi'); // no prompt/response body
+    expect(JSON.stringify(row)).not.toContain(prompt);
     expect(row.attemptFailures).toBeNull(); // add-fallback-attempt-detail: success rows carry none
     expect(row.billed).toBe(true); // zero-cost-unbilled-errors: a served row is always billed
   });
@@ -417,6 +418,7 @@ describe('request-logging e2e', () => {
     const row = (await port.requestLogs.list(principal)).find((r) => r.status === 'fallback');
     expect(row).toBeDefined();
     expect(row!.modelId).toBe(gpt4oModelId); // the served member, not the failed primary
+    expect(row!.finishReason).toBe('stop');
     expect(row!.routingReason).toContain('fell back'); // sanitized trail
     expect(row!.billed).toBe(true); // zero-cost-unbilled-errors: a fallback row is always billed
     // add-request-error-detail decision 2: a SERVED request carries no error detail —

@@ -187,7 +187,14 @@ function openaiJson(res: ServerResponse, model: string): void {
       choices: [
         { index: 0, message, finish_reason: model.includes('toolcall') ? 'tool_calls' : finish },
       ],
-      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      usage: {
+        prompt_tokens: 3,
+        completion_tokens: 2,
+        total_tokens: 5,
+        ...(model.includes('reasonusage')
+          ? { completion_tokens_details: { reasoning_tokens: 1 } }
+          : {}),
+      },
     }),
   );
 }
@@ -331,7 +338,7 @@ function openaiStream(res: ServerResponse, model: string): void {
   // `*withusage*` (add-responses-endpoint) → the trailing usage-only chunk.
   if (model.includes('withusage')) {
     res.write(
-      `data: ${JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', created: 1, model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } })}\n\n`,
+      `data: ${JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', created: 1, model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, ...(model.includes('reasonusage') ? { completion_tokens_details: { reasoning_tokens: 1 } } : {}) } })}\n\n`,
     );
   }
   res.write('data: [DONE]\n\n');

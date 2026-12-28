@@ -45,6 +45,7 @@ import {
   sanitizeRequestId,
   scrubSecrets,
   type ResolvedUsage,
+  type NormalizedStopReason,
 } from '@polyrouter/data-plane';
 import { ProxyMetrics } from '../observability/proxy-metrics';
 import { TRACER_NAME } from '../observability/tracing';
@@ -99,6 +100,7 @@ export interface CapturedBodyDraft {
 /** A metadata-only request-log job. `id` is pre-allocated so a retry is
  * idempotent; the owner is the `principal` (forced at insert, not client input). */
 export interface RequestLogDraft {
+  readonly finishReason?: NormalizedStopReason;
   readonly id: string;
   readonly principal: Principal;
   readonly agentId: string | null;
@@ -427,6 +429,22 @@ export function routeLegsColumn(value: unknown): RouteLeg[] | null {
   } catch {
     return null; // a hostile getter or proxy object: the row still inserts, without a record
   }
+}
+
+const FINISH_REASONS = {
+  stop: true,
+  length: true,
+  tool_use: true,
+  content_filter: true,
+  pause: true,
+  error: true,
+  other: true,
+} satisfies Record<NormalizedStopReason, true>;
+
+export function finishReasonColumn(value: unknown): NormalizedStopReason | null {
+  return typeof value === 'string' && Object.hasOwn(FINISH_REASONS, value)
+    ? (value as NormalizedStopReason)
+    : null;
 }
 
 /** The largest value a Postgres `integer` column holds. */
@@ -821,6 +839,7 @@ export class LogWriter implements OnModuleInit, OnApplicationShutdown {
       attemptFailures: d.attemptFailures !== undefined ? [...d.attemptFailures] : null,
       routeLegs: routeLegsColumn(d.routeLegs),
       thinkingTrace: sanitizeThinkingTrace(d.thinkingTrace),
+      finishReason: finishReasonColumn(d.finishReason),
       committedMs: committedMsColumn(d.committedMs),
       ...errorColumns(d),
     };

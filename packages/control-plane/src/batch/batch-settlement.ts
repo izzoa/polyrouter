@@ -6,6 +6,7 @@ import {
   type BatchItemOutcome,
   type ProviderErrorKind,
   type ResolvedUsage,
+  reportedFinishReason,
 } from '@polyrouter/data-plane';
 import {
   PERSISTENCE_PORT,
@@ -295,6 +296,10 @@ export class BatchSettlement {
         // aggregates exclude batch rows precisely because of this (D10).
         durationMs,
         status: outcome.ok ? (later ? 'fallback' : 'success') : 'error',
+        finishReason: outcome.ok
+          ? (reportedFinishReason(outcome.response.stopReason, outcome.response.rawStopReason) ??
+            null)
+          : null,
         ...(outcome.ok ? {} : { errorKind: outcome.kind, errorStatus: outcome.statusCode ?? null }),
         escalated: false,
       });

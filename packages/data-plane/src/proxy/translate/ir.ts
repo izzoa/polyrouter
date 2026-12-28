@@ -193,7 +193,7 @@ export interface NormalizedUsage {
   readonly cacheWrite1hTokens?: number;
   /** The part of `outputTokens` the model spent reasoning, when the upstream reports it
    * (add-responses-endpoint). A SUBSET of `outputTokens`: never added to it, never priced
-   * and never stored. Only the Responses client serializer emits it. */
+   * separately. Chat and Responses clients receive it, and synchronous attempt traces can record it. */
   readonly reasoningTokens?: number;
 }
 

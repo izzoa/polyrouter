@@ -1944,3 +1944,22 @@ describe("a bridged request's trace draws its job and delivery (add-bridge-dashb
     expect(b).toEqual(a);
   });
 });
+
+describe('the reply end in the inspector', () => {
+  it.each([
+    ['stop', 'finished (stop)'],
+    ['length', 'cut off at a length limit (length)'],
+    ['tool_use', 'called a tool (tool_use)'],
+    ['content_filter', 'stopped by a content filter (content_filter)'],
+    ['pause', 'paused (pause)'],
+    ['error', 'ended in an error (error)'],
+    ['other', 'another reason (other)'],
+    [null, null],
+    ['unknown', 'unknown'],
+  ])('renders the bounded reason %s', async (finishReason, label) => {
+    h = await mount([{ ...ROWS.success, finishReason }]);
+    const drawer = await open('success');
+    const value = drawer.querySelector('[data-testid="inspector-finish-reason"]');
+    expect(value?.textContent ?? null).toBe(label);
+  });
+});

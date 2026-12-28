@@ -132,6 +132,24 @@ async function syncFrames(
   return out;
 }
 
+it('delivers a provider-reported reasoning count to a Chat client', async () => {
+  const response = getAdapter('openai').responseIn({
+    id: 'reasoned',
+    model: 'fixture',
+    choices: [{ message: { role: 'assistant', content: 'Done' }, finish_reason: 'stop' }],
+    usage: {
+      prompt_tokens: 5,
+      completion_tokens: 4,
+      completion_tokens_details: { reasoning_tokens: 3 },
+    },
+  });
+  const delivery = await deliver(response, { protocol: 'openai', stream: false });
+  expect(delivery).toMatchObject({
+    kind: 'wire',
+    wire: { usage: { completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 3 } } },
+  });
+});
+
 describe('a delivered bridged result equals the synchronous rendering (task 9.1, D13)', () => {
   for (const provider of FIXTURES) {
     for (const clientProtocol of PROTOCOLS) {

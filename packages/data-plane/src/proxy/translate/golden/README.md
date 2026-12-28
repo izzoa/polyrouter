@@ -375,3 +375,8 @@ they belong to the provider layer (#6) and the proxy (#10). The streamed
 `/v1/messages` client wire (the Anthropic serializer, incl. the single
 usage-bearing `message_delta` before `message_stop`) is asserted end-to-end in
 `packages/control-plane/test/proxy/inference-proxy.e2e-spec.ts`.
+
+Chat Completions includes a reported reasoning-token count in
+`usage.completion_tokens_details.reasoning_tokens`. Streaming carries it in the
+terminal usage chunk when the client requests usage. The count is part of
+`completion_tokens`.

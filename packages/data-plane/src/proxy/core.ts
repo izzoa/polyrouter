@@ -10,6 +10,9 @@ import type { ThinkingControlSnapshot, ThinkingPolicySnapshot } from '@polyroute
 import { SsrfError } from '@polyrouter/shared/server';
 import {
   mergePartialUsage,
+  reportedFinishReason,
+  reportedReplyEnd,
+  type NormalizedStopReason,
   retagReasoningEffort,
   type EffortFamily,
   type EffortOutcome,
@@ -86,6 +89,7 @@ export interface StreamOutcome {
    * genuine provider failure whose client merely disconnected during drain (A-3). */
   readonly callerAborted: boolean;
   readonly usage: PartialUsage;
+  readonly finishReason?: NormalizedStopReason;
   readonly outputChars: number;
   /** The provider failure that terminated a COMMITTED stream (add-request-error-
    * detail) — the same error that produced the terminal frame, captured at
@@ -172,6 +176,7 @@ export async function runBuffered(
 
 interface Accumulator {
   usage: PartialUsage;
+  finishReason?: NormalizedStopReason;
   outputChars: number;
   /** Optional bounded content assembly (add-body-capture) — armed per request
    * by the caller; fed every event, retention stops at its byte cap. */
@@ -182,8 +187,13 @@ interface Accumulator {
 function accumulate(acc: Accumulator, ev: NormalizedStreamEvent): void {
   acc.collector?.onEvent(ev);
   switch (ev.type) {
+    case 'message_delta': {
+      const reason = reportedFinishReason(ev.stopReason, ev.rawStopReason);
+      if (reason !== undefined) acc.finishReason = reason;
+      if (ev.usage !== undefined) acc.usage = mergePartialUsage(acc.usage, ev.usage);
+      break;
+    }
     case 'message_start':
-    case 'message_delta':
       if (ev.usage !== undefined) acc.usage = mergePartialUsage(acc.usage, ev.usage);
       break;
     case 'text_delta':
@@ -249,7 +259,7 @@ export async function replayBufferedStream(
   const settle = (status: 'success' | 'error', callerAborted: boolean): void => {
     if (settled) return;
     settled = true;
-    resolveOutcome({ status, callerAborted, usage, outputChars });
+    resolveOutcome({ status, callerAborted, usage, outputChars, ...reportedReplyEnd(response) });
   };
   // eslint-disable-next-line @typescript-eslint/require-await -- AsyncGenerator by contract; frames are pre-materialized
   const inner = (async function* (): AsyncGenerator<string> {
@@ -369,6 +379,7 @@ export async function openAttemptStream(
       status,
       callerAborted,
       usage: acc.usage,
+      ...(acc.finishReason !== undefined ? { finishReason: acc.finishReason } : {}),
       outputChars: acc.outputChars,
       ...(error !== undefined ? { error } : {}),
     });

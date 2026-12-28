@@ -54,6 +54,12 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "ir.reasoning?.protocol === 'openai' && typeof ir.reasoning.effort === 'string'",
   ],
   'data-plane/src/routing/structural/features.ts': ["ir.reasoning.protocol === 'openai'"],
+  // Thinking metadata field selection. These checks only observe controls on the given wire.
+  'shared/src/thinking-trace.ts': [
+    "if (wire === 'anthropic') {",
+    "const anthropic = wire === 'anthropic';",
+    "const direct = wire === 'openai' ? request['reasoning_effort'] : undefined;",
+  ],
   // Effort families (two by definition).
   'data-plane/src/proxy/translate/effort.ts': [
     "if (ir.reasoning?.protocol === 'openai' && isUsableEffort(ir.reasoning.effort)) {",

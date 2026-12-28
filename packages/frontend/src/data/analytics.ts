@@ -238,6 +238,7 @@ export interface InspectorView {
   decisionLayer: string;
   routingReason: string;
   thinkingRequested: string;
+  finishReason: string | null;
   /** The matched routing header rendered as `name: value` (built-in) or the bare
    * name (custom rule — value never recorded); null hides the row entirely
    * (legacy + non-header layers). Gated on the NAME: a stray value without a
@@ -1650,6 +1651,7 @@ export function toInspectorView(r: RequestRow): InspectorView {
     recordedProvider: outcomeNode(r).provider === null ? (r.providerLabel ?? r.providerId) : null,
     decisionLayer: r.decisionLayer,
     routingReason: r.routingReason,
+    finishReason: finishReasonText(r.finishReason),
     thinkingRequested:
       r.thinkingTrace == null
         ? 'Not recorded'
@@ -1769,4 +1771,25 @@ export function toAgentStrip(rows: readonly BreakdownRow[]): AgentStripEntry[] {
     requests: r.requests,
     filterable: r.key !== '',
   }));
+}
+
+function finishReasonText(reason: string | null | undefined): string | null {
+  switch (reason) {
+    case 'stop':
+      return 'finished (stop)';
+    case 'length':
+      return 'cut off at a length limit (length)';
+    case 'tool_use':
+      return 'called a tool (tool_use)';
+    case 'content_filter':
+      return 'stopped by a content filter (content_filter)';
+    case 'pause':
+      return 'paused (pause)';
+    case 'error':
+      return 'ended in an error (error)';
+    case 'other':
+      return 'another reason (other)';
+    default:
+      return reason ?? null;
+  }
 }

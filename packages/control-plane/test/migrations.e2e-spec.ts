@@ -97,6 +97,7 @@ const LATER_LEDGER_COLUMNS = [
   ...CACHE_POLICY_COLUMNS.request_log,
   'client_tag', // request_log only
   'thinking_trace', // request_log only
+  'finish_reason', // request_log only
 ];
 
 /** A row without the columns `LATER_LEDGER_COLUMNS` names, for "this migration touched no
@@ -108,7 +109,7 @@ const withoutLaterLedger = (row: Record<string, unknown>): Record<string, unknow
 
 /** `request_log` columns added after the older migrations judged below, beyond the ledger
  * columns above (add-request-id-echo-and-tag). */
-const LATER_LOG_COLUMNS: readonly string[] = ['client_tag', 'thinking_trace'];
+const LATER_LOG_COLUMNS: readonly string[] = ['client_tag', 'thinking_trace', 'finish_reason'];
 
 /** `agent` columns added after the older migrations judged below (add-model-listing-scope,
  * add-agent-rate-and-concurrency-caps). */
@@ -1484,6 +1485,13 @@ describe('request_log.route_legs migration (database-schema, record-route-legs)'
 
     // Every legacy row reads NULL, nothing is rebuilt from its reason or trail, and
     // every other value is untouched.
+    const finishColumn = await pool.query(
+      `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+       WHERE table_name = 'request_log' AND column_name = 'finish_reason'`,
+    );
+    expect(finishColumn.rows).toEqual([
+      { data_type: 'text', is_nullable: 'YES', column_default: null },
+    ]);
     const logAfter = await rowsOf('request_log');
     for (const r of logAfter) expect(r[COLUMN]).toBeNull();
     expect(
@@ -1804,9 +1812,11 @@ describe('request_log.client_tag migration (database-schema, add-request-id-echo
       [COLUMN],
     );
     expect(col.rows).toEqual([{ data_type: 'text', is_nullable: 'YES', column_default: null }]);
-    expect((await columnsOf('request_log')).filter((name) => name !== 'thinking_trace')).toEqual(
-      [...logColsBefore, COLUMN].sort(),
-    );
+    expect(
+      (await columnsOf('request_log')).filter(
+        (name) => name !== 'thinking_trace' && name !== 'finish_reason',
+      ),
+    ).toEqual([...logColsBefore, COLUMN].sort());
     const traceColumn = await pool.query(
       `SELECT data_type, is_nullable, column_default FROM information_schema.columns
        WHERE table_name = 'request_log' AND column_name = 'thinking_trace'`,
@@ -1829,10 +1839,13 @@ describe('request_log.client_tag migration (database-schema, add-request-id-echo
     for (const r of logAfter) {
       expect(r[COLUMN]).toBeNull();
       expect(r['thinking_trace']).toBeNull();
+      expect(r['finish_reason']).toBeNull();
     }
-    expect(logAfter.map(({ [COLUMN]: _tag, thinking_trace: _thinking, ...rest }) => rest)).toEqual(
-      logBefore,
-    );
+    expect(
+      logAfter.map(
+        ({ [COLUMN]: _tag, thinking_trace: _thinking, finish_reason: _finish, ...rest }) => rest,
+      ),
+    ).toEqual(logBefore);
     expect(await columnsOf('request_attempt')).toEqual(attemptColsBefore);
     expect(await columnsOf('batch_job')).toEqual(jobColsBefore);
   }, 120_000);

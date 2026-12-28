@@ -737,6 +737,19 @@ export function Inspector() {
                         {view().thinkingRequested}
                       </span>
                     </div>
+                    <Show when={view().finishReason}>
+                      {(reason) => (
+                        <div style="display:flex;justify-content:space-between;gap:16px">
+                          <span style="color:var(--text3);flex:none">reply ended</span>
+                          <span
+                            style="color:var(--text);text-align:right;overflow-wrap:anywhere;min-width:0"
+                            data-testid="inspector-finish-reason"
+                          >
+                            {reason()}
+                          </span>
+                        </div>
+                      )}
+                    </Show>
                     {/* The served tier (design D7): it rode the old provider chip, which the
                         trace replaced. It follows `tier_assigned` alone, never the header gate
                         below; a tier name is an identifier, and the kv-box sets Mono. It wraps

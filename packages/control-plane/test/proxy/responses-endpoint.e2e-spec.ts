@@ -195,7 +195,14 @@ async function seedTenant(
     });
     models[ext] = model!.id;
   };
-  for (const ext of ['gpt-4o', 'oai-toolcall', 'oai-withusage', 'oai-miderror', 'oai-slowfail']) {
+  for (const ext of [
+    'gpt-4o',
+    'oai-toolcall',
+    'oai-withusage',
+    'oai-withusage-lenstop-reasonusage',
+    'oai-miderror',
+    'oai-slowfail',
+  ]) {
     await add(ext, 'openai_compatible');
   }
   for (const ext of ['claude-x', 'anthro-toolcall', 'anthro-miderror', 'anthro-firsterror']) {
@@ -880,6 +887,34 @@ describe('POST /v1/responses e2e', () => {
       await clearRows();
     }
   }, 120_000);
+
+  it.each([false, true])(
+    'returns reasoning usage and records why the reply ended (stream=%s)',
+    async (stream) => {
+      await clearRows();
+      const res = await post('/v1/chat/completions', A.key, {
+        model: 'oai-withusage-lenstop-reasonusage',
+        messages: [{ role: 'user', content: 'hello' }],
+        stream,
+        ...(stream ? { stream_options: { include_usage: true } } : {}),
+      });
+      expect(res.status).toBe(200);
+      if (stream) {
+        expect(res.text).toContain('"finish_reason":"length"');
+        expect(res.text).toContain('"completion_tokens_details":{"reasoning_tokens":1}');
+      } else {
+        expect(res.body).toMatchObject({
+          choices: [{ finish_reason: 'length' }],
+          usage: {
+            completion_tokens: 2,
+            total_tokens: 5,
+            completion_tokens_details: { reasoning_tokens: 1 },
+          },
+        });
+      }
+      expect(await lastRow(A)).toMatchObject({ finishReason: 'length', outputTokens: 2 });
+    },
+  );
 
   // --- 5.7 recording and cost ---
 

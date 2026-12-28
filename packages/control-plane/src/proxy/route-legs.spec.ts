@@ -33,6 +33,7 @@ import {
   type CapacityAnnotations,
   type LegWalk,
 } from './proxy.service';
+import { ThinkingTraceCollector } from './thinking-trace';
 
 /** What one fake upstream member does when the walk reaches it. */
 type Behaviour =
@@ -273,6 +274,7 @@ async function run(mode: 'buffered' | 'streamed', s: Scenario): Promise<Recorded
     client: protocol,
     requestId: 'req-1',
     protocol: 'openai',
+    thinking: new ThinkingTraceCollector({}),
     routed: { model: 'auto', messages: [], params: {} },
     structuredDemand: false,
     learningGate: DISABLED_LEARNING_GATE,
@@ -666,6 +668,7 @@ describe('route record — a streamed leg ends at commit, whatever the stream do
       client: getAdapter('openai'),
       requestId: 'req-1',
       protocol: 'openai',
+      thinking: new ThinkingTraceCollector({}),
       routed: { model: 'x', messages: [], params: {} },
       learningGate: DISABLED_LEARNING_GATE,
       learningEvidence: null,
@@ -788,6 +791,7 @@ describe('commit time — set only where a streamed walk committed', () => {
       client: getAdapter('openai'),
       requestId: 'req-1',
       protocol: 'openai',
+      thinking: new ThinkingTraceCollector({}),
       routed: { model: 'x', messages: [], params: {} },
       learningGate: DISABLED_LEARNING_GATE,
       learningEvidence: null,

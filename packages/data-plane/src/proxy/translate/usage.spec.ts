@@ -643,6 +643,13 @@ describe('reasoning tokens and the Responses usage (add-responses-endpoint)', ()
     expect(responses.responseIn({ status: 'completed', usage: rsp }).usage).toEqual(expected);
   });
 
+  it('writes the same bounded count to Chat usage and keeps zero', () => {
+    expect(usageToOpenai(expected)).toEqual({ ...oai, total_tokens: 16 });
+    expect(usageToOpenai({ ...expected, reasoningTokens: 0 }).completion_tokens_details).toEqual({
+      reasoning_tokens: 0,
+    });
+  });
+
   it('is read from all three streamed upstream wires', async () => {
     const data = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
     const runs: [{ streamParse: typeof openaiAdapter.streamParse }, string[]][] = [

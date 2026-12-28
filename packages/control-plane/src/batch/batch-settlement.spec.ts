@@ -1,3 +1,5 @@
+import { getAdapter } from '@polyrouter/data-plane';
+import { resultLine } from './batch-object';
 import { computeCost, type BatchItemOutcome, type NormalizedUsage } from '@polyrouter/data-plane';
 import { DOCUMENTED_1H_WRITE_RULE } from '@polyrouter/shared';
 import { DOCUMENTED_1H_WRITE_RULE as SERVER_RULE } from '@polyrouter/shared/server';
@@ -613,6 +615,35 @@ describe('BatchSettlement echo verification for a bridged job (add-batch-bridge 
   });
 });
 
+it('returns the reasoning count on Chat results and records only a reported finish reason', async () => {
+  const { settlement, rows } = make();
+  const usage = { inputTokens: 10, outputTokens: 4, reasoningTokens: 3 };
+  const item: BatchItemOutcome = {
+    ...success('cut', usage),
+    ok: true,
+    statusCode: 200,
+    response: { ...okResponse(usage), stopReason: 'length' },
+  };
+  expect(resultLine(job, item, getAdapter('openai'))).toMatchObject({
+    response: {
+      body: {
+        usage: {
+          completion_tokens: 4,
+          completion_tokens_details: { reasoning_tokens: 3 },
+        },
+      },
+    },
+  });
+  await settlement.settle(
+    job,
+    stream([item, failure('failed', 429, 'rate_limit', true)]),
+    SETTLED_AT,
+    'p',
+  );
+  expect(rowOf(rows, job, 'cut')).toMatchObject({ finishReason: 'length', outputTokens: 4 });
+  expect(rowOf(rows, job, 'failed')).toHaveProperty('finishReason', null);
+});
+
 describe('BatchSettlement rows of a bridged job (add-batch-bridge task 11.1, design D15)', () => {
   const usage: NormalizedUsage = { inputTokens: 100, outputTokens: 20, cacheWriteTokens: 500 };
   const bridgedJob = (over: Partial<BatchJobRow> = {}): BatchJobRow =>
@@ -637,6 +668,7 @@ describe('BatchSettlement rows of a bridged job (add-batch-bridge task 11.1, des
       decisionLayer: 'explicit',
       priceMode: 'batch',
       batchId: 'job-br',
+      finishReason: 'stop',
     });
     expect(r).not.toHaveProperty('attemptFailures');
     expect(r).not.toHaveProperty('routeLegs');

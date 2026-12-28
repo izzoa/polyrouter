@@ -4,6 +4,7 @@
 // without the tag belongs in this table.
 import { userPrincipal } from '@polyrouter/shared/server';
 import { ProxyService } from './proxy.service';
+import { ThinkingTraceCollector } from './thinking-trace';
 
 const meta = {
   providerId: 'p1',
@@ -22,6 +23,7 @@ const prepared = (clientTag: string | undefined): unknown => ({
   requestId: 'req-1',
   agentId: 'a1',
   protocol: 'openai',
+  thinking: new ThinkingTraceCollector({}),
   meta: [meta],
   decision: {
     tierKey: 'default',

@@ -8,6 +8,7 @@ import {
   type ContentBlock,
   type PartialUsage,
   type ResolvedUsage,
+  type NormalizedStopReason,
 } from '@polyrouter/data-plane';
 import type { AttemptFailureEntry, RouteLeg, ThinkingTrace } from '@polyrouter/shared';
 import type {
@@ -175,6 +176,7 @@ export interface RecordedError {
 }
 
 export interface RecordOutcome {
+  readonly finishReason?: NormalizedStopReason;
   readonly status: RecordStatus;
   readonly providerUsage?: PartialUsage;
   readonly outputChars: number;
@@ -341,6 +343,7 @@ export class RequestRecorder {
         ...(ctx.routeLegs !== undefined && ctx.routeLegs.length > 0
           ? { routeLegs: clampEndedMs(ctx.routeLegs, durationMs) }
           : {}),
+        ...(outcome.finishReason !== undefined ? { finishReason: outcome.finishReason } : {}),
         ...(ctx.thinkingTrace !== undefined ? { thinkingTrace: ctx.thinkingTrace() } : {}),
         // The commit time rides EVERY status its committed walk settles (record-commit-
         // time D2): a stream that failed or lost its client after commit keeps it.

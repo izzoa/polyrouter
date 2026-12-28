@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await, require-yield -- fake async generators in tests */
+import { reportedFinishReason } from './translate/stop-reason';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { SsrfError } from '@polyrouter/shared/server';
@@ -235,6 +236,67 @@ describe('thinking trace through chain walkers', () => {
     );
     expect(blocked.onThinkingSent).toHaveBeenCalledTimes(1);
     expect(onThinkingNotSent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('reported finish reason', () => {
+  it.each(['stop', 'length', 'tool_use', 'content_filter', 'pause', 'error', 'other'] as const)(
+    'retains the normalized %s value',
+    (reason) => {
+      expect(reportedFinishReason(reason, 'provider value')).toBe(reason);
+    },
+  );
+  it('omits missing upstream evidence', () => {
+    expect(reportedFinishReason(undefined)).toBeUndefined();
+    expect(reportedFinishReason('other')).toBeUndefined();
+  });
+  it.each([false, true])(
+    'keeps only a reported reason when a stream is cut (reported %s)',
+    async (reported) => {
+      const provider = providerFrom(async function* () {
+        yield START;
+        yield TEXT;
+        if (reported)
+          yield { type: 'message_delta', stopReason: 'length', rawStopReason: 'length' };
+        yield { type: 'error', error: { type: 'server_error', message: 'interrupted' } };
+      });
+      const result = await openStream(
+        provider,
+        getAdapter('openai'),
+        { model: 'm', messages: [], params: {} },
+        OPTS,
+      );
+      if (result.kind !== 'stream') throw new Error('expected a committed stream');
+      await collect(result.frames);
+      expect(await result.outcome).toMatchObject({ status: 'error' });
+      expect((await result.outcome).finishReason).toBe(reported ? 'length' : undefined);
+    },
+  );
+  it('keeps the reason observed before the consumer cancels', async () => {
+    const provider = providerFrom(async function* () {
+      yield START;
+      yield TEXT;
+      yield { type: 'message_delta', stopReason: 'length', rawStopReason: 'length' };
+      yield END;
+    });
+    const result = await openStream(
+      provider,
+      getAdapter('openai'),
+      { model: 'm', messages: [], params: {} },
+      OPTS,
+    );
+    if (result.kind !== 'stream') throw new Error('expected a committed stream');
+    for (;;) {
+      const next = await result.frames.next();
+      if (next.done) throw new Error('expected a finish-reason frame');
+      if (next.value.includes('"finish_reason":"length"')) break;
+    }
+    await result.frames.return(undefined);
+    expect(await result.outcome).toMatchObject({
+      status: 'error',
+      callerAborted: true,
+      finishReason: 'length',
+    });
   });
 });
 

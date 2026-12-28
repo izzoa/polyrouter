@@ -939,6 +939,7 @@ export const requestLogs = pgTable(
     // fail an insert. Structure only (invariant 8).
     routeLegs: jsonb('route_legs').$type<RouteLeg[]>(),
     thinkingTrace: jsonb('thinking_trace').$type<ThinkingTrace>(),
+    finishReason: text('finish_reason'),
     // The commit time (record-commit-time design D3/D4): whole milliseconds from the
     // request's start (the origin of `duration_ms`) to the instant the proxy committed
     // to the member that served the row — its first successful upstream event, read at

@@ -110,3 +110,19 @@ export function stopReasonToAnthropic(reason: NormalizedStopReason, raw?: string
       return 'end_turn';
   }
 }
+
+/** Keep the bounded reason only when the upstream reported one. */
+export function reportedFinishReason(
+  reason: NormalizedStopReason | undefined,
+  raw?: string,
+): NormalizedStopReason | undefined {
+  return reason === 'other' && raw === undefined ? undefined : reason;
+}
+
+export function reportedReplyEnd(reply: {
+  readonly stopReason: NormalizedStopReason;
+  readonly rawStopReason?: string;
+}): { finishReason?: NormalizedStopReason } {
+  const finishReason = reportedFinishReason(reply.stopReason, reply.rawStopReason);
+  return finishReason === undefined ? {} : { finishReason };
+}

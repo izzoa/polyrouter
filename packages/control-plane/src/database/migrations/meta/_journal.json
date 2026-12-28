@@ -470,6 +470,13 @@
       "when": 1798385847082,
       "tag": "0066_shocking_thunderbolt_ross",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1798404395269,
+      "tag": "0067_fuzzy_the_phantom",
+      "breakpoints": true
     }
   ]
 }

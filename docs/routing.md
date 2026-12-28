@@ -29,6 +29,10 @@ Whatever layer decides, the tier's fallback chain applies on provider failure, b
 enforced, and the decision (`decision_layer` + `routing_reason`) is recorded for the
 inspector. If a smart layer is unavailable, `auto` silently degrades to the default tier.
 
+If an exhausted chain ends on a circuit-open skip, a dispatched upstream `429` from a failed leg
+supplies the answer. The existing retry delay still reflects the chain's earliest retry window.
+The attempt that supplied the error is marked in the request log.
+
 **Batch-only tiers.** A tier whose every entry is reserved for batch (the Routing page
 marks it **Batch only**) has no capacity for interactive traffic. A synchronous request
 that resolves to it — by the `model` field, the `x-polyrouter-tier` header, a header or

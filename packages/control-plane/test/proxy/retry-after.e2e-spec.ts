@@ -207,6 +207,7 @@ describe('throttle Retry-After e2e (add-retry-after-on-throttle)', () => {
     off = await boot(0);
     redis = on.get<Redis>(REDIS_CLIENT);
     const port = on.get<PersistencePort>(PERSISTENCE_PORT);
+    const models: Record<string, string> = {};
 
     userId = (
       await pool.query<{ id: string }>(
@@ -227,9 +228,15 @@ describe('throttle Retry-After e2e (add-retry-after-on-throttle)', () => {
       const model = await port.models.createForProvider(principal, provider.id, {
         externalModelId: ext,
       });
+      models[ext] = model!.id;
       const tier = await port.tiers.insert(principal, { key: ext });
       await port.routingEntries.replaceForTier(principal, tier.id, [model!.id]);
     }
+    const skipTier = await port.tiers.insert(principal, { key: 'limit-skip' });
+    await port.routingEntries.replaceForTier(principal, skipTier.id, [
+      models['s429']!,
+      models['s503open']!,
+    ]);
     const minted = mintAgentKey(HMAC);
     await pool.query(
       `INSERT INTO agent (id, owner_user_id, name, api_key_hash, api_key_prefix, harness_type)
@@ -327,6 +334,22 @@ describe('throttle Retry-After e2e (add-retry-after-on-throttle)', () => {
       expect(['17', '18']).toContain(res.headers['retry-after']);
     }
     expect(upstreamCalls).toBe(before);
+  });
+
+  it('preserves a dispatched rate limit over a final circuit skip on all inference endpoints', async () => {
+    const prime = { model: 's503open', messages: msg };
+    for (let i = 0; i < 5; i += 1) await send(on, '/v1/chat/completions', prime).expect(503);
+    for (const [path, body] of ENDPOINTS) {
+      for (const stream of [false, true]) {
+        // Only the terminal provider stays tripped between cases.
+        await redis.del(`cb:${providers['s429']!}`);
+        const before = upstreamCalls;
+        const res = await send(on, `/tier/limit-skip${path}`, { ...body('auto'), stream });
+        expect(res.status).toBe(429);
+        expect(res.headers['retry-after']).toBe('5');
+        expect(upstreamCalls - before).toBe(1);
+      }
+    }
   });
 
   it('PROXY_THROTTLE_RETRY_AFTER_S=0 restores the answer as it was before the change', async () => {

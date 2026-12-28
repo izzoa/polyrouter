@@ -1362,6 +1362,14 @@ describe('the route trace lights only a served outcome (add-route-trace-inspecto
       provider: null,
       text: 'failed · 2.10s',
     });
+    const earlierCause: RequestRow = {
+      ...exhausted,
+      attemptFailures: [
+        entry({ index: 0, providerId: 'p1', model: 'a', status: 429, terminal: true }),
+        entry({ index: 1, providerId: 'p2', model: 'b', dispatched: false }),
+      ],
+    };
+    expect(outcomeOf(toRouteTrace(earlierCause)).provider).toBeNull();
     // A terminal entry that recorded no provider id cannot confirm it either.
     const unknownTerminal: RequestRow = {
       ...exhausted,

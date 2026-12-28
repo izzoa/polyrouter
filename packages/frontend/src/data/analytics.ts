@@ -1011,7 +1011,7 @@ function supersededNode(
  * but only when the row shows it was the last provider tried. The recorder records a failed
  * or cancelled walk against its final leg's FIRST member (`failedContext` → `meta[0]`, and a
  * cascade leg's `servedFrom(…, 0, …)`), not the member that ended the walk. So:
- * - an exhausted chain names it only when its terminal entry, the last member tried, is on
+ * - an exhausted chain names it only when the last member tried is on
  *   that provider;
  * - any other row names it only when no recorded attempt is on that provider. The member
  *   that ended such a walk never enters the trail (a non-retryable stop's or a post-commit
@@ -1031,7 +1031,7 @@ function unlitProvider(r: RequestRow): string | null {
   const terminal = entries.find((a) => a.terminal === true);
   const lastTried =
     terminal !== undefined
-      ? terminal.providerId === r.providerId
+      ? entries.at(-1)?.providerId === r.providerId
       : entries.every((a) => a.providerId !== r.providerId);
   return lastTried ? provider : null;
 }

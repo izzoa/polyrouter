@@ -147,6 +147,22 @@ describe('attemptTrailEntries (add-fallback-attempt-detail)', () => {
     expect(entries.some((e) => e.terminal === true)).toBe(false);
   });
 
+  it('marks the rate-limited cheap attempt when it supplied the answer over a circuit skip', () => {
+    const limit = err('rate_limit', 429);
+    const entries = attemptTrailEntries(
+      [
+        { failures: [fail(0, limit)], meta: metaOf('cheap'), leg: 'cheap' },
+        {
+          failures: [fail(0, err('unavailable'), false)],
+          meta: metaOf('strong'),
+          leg: 'escalation',
+        },
+      ],
+      limit,
+    );
+    expect(entries.map((entry) => entry.terminal === true)).toEqual([true, false]);
+  });
+
   it('aggregates cascade legs in execution order with leg-relative indices, terminal on the FINAL leg only', () => {
     const cheapMeta = metaOf('cheap-a', 'cheap-b');
     const escMeta = metaOf('strong-a');

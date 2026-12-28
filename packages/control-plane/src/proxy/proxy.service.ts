@@ -674,14 +674,15 @@ export class ProxyService {
       this.holdOnServed(p, p.meta[result.servedIndex]!, status);
       return result.wire;
     }
-    this.recorder.record(this.failedContext(p, result, endedMs), {
+    const error = exhaustedAnswer(result);
+    this.recorder.record(this.failedContext(p, result, endedMs, error), {
       status: result.callerAborted ? 'cancelled' : 'error',
       outputChars: 0,
-      error: recordedError(result.error),
+      error: recordedError(error),
       unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
     });
     if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId);
-    throw walkError(result, this.rt.throttleRetryAfterS);
+    throw walkError({ ...result, error }, this.rt.throttleRetryAfterS);
   }
 
   /** Streaming: walk the chain (or the cascade) to the first committed member;
@@ -745,14 +746,15 @@ export class ProxyService {
     // record-route-legs D4: a streamed leg's instant is its commit or its give-up.
     const endedMs = legEndedMs(p.startedAt);
     if (result.kind === 'error') {
-      this.recorder.record(this.failedContext(p, result, endedMs), {
+      const error = exhaustedAnswer(result);
+      this.recorder.record(this.failedContext(p, result, endedMs, error), {
         status: result.callerAborted ? 'cancelled' : 'error',
         outputChars: 0,
-        error: recordedError(result.error),
+        error: recordedError(error),
         unbilledWalk: walkUnbilled(chainBillingEvidence(result)),
       });
       if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId);
-      throw walkError(result, this.rt.throttleRetryAfterS);
+      throw walkError({ ...result, error }, this.rt.throttleRetryAfterS);
     }
     // record-commit-time D2: set on the context built right after the walker returned —
     // before any frame is pulled — so a client that leaves as the first event arrives
@@ -1140,6 +1142,7 @@ export class ProxyService {
       { failures: result.failures, meta: c.escalation.meta, leg: 'escalation' },
     ];
     if (!result.ok) {
+      const error = exhaustedAnswer(result, cheapServed === null ? cheapFailures : []);
       const requestId = this.recorder.record(
         this.servedFrom(
           p,
@@ -1152,7 +1155,7 @@ export class ProxyService {
           ),
           score,
           result.failures,
-          attemptTrailEntries(trailLegs, result.error),
+          attemptTrailEntries(trailLegs, error),
           c.scope,
           routeLegs,
         ),
@@ -1162,7 +1165,7 @@ export class ProxyService {
           escalated: true,
           qualitySignal: score,
           escalationSource: source,
-          error: recordedError(result.error),
+          error: recordedError(error),
           unbilledWalk: walkUnbilled([...cheapBilling, ...chainBillingEvidence(result)]),
         },
       );
@@ -1170,7 +1173,7 @@ export class ProxyService {
       // even when every escalation member failed (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
       if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId); // client hang-up ≠ provider fault (A-3)
-      throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
+      throw walkError({ ...result, error }, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     if (p.capture !== undefined) p.capture.buffered = result.response.content;
     const requestId = this.recorder.record(
@@ -1427,6 +1430,7 @@ export class ProxyService {
       { failures: result.failures, meta: c.escalation.meta, leg: 'escalation' },
     ];
     if (result.kind === 'error') {
+      const error = exhaustedAnswer(result, cheapServed === null ? cheapFailures : []);
       const requestId = this.recorder.record(
         this.servedFrom(
           p,
@@ -1439,7 +1443,7 @@ export class ProxyService {
           ),
           score,
           result.failures,
-          attemptTrailEntries(trailLegs, result.error),
+          attemptTrailEntries(trailLegs, error),
           c.scope,
           routeLegs,
         ),
@@ -1449,7 +1453,7 @@ export class ProxyService {
           escalated: true,
           qualitySignal: score,
           escalationSource: source,
-          error: recordedError(result.error),
+          error: recordedError(error),
           unbilledWalk: walkUnbilled([...cheapBilling, ...chainBillingEvidence(result)]),
         },
       );
@@ -1457,7 +1461,7 @@ export class ProxyService {
       // escalation failure (§7.7, spend completeness).
       if (cheapServed !== null) this.recordCheapAttempt(p, c, requestId, cheapServed);
       if (!result.callerAborted) this.notifyFailed(p.principal, p.agentId); // client hang-up ≠ provider fault (A-3)
-      throw walkError(result, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
+      throw walkError({ ...result, error }, this.rt.throttleRetryAfterS, cheapRetryAfterMs);
     }
     const ctx: RecordingContext = {
       ...this.servedFrom(
@@ -2572,15 +2576,16 @@ export class ProxyService {
 
   /** Total-chain failure is recorded against the primary (its leg's member 0 —
    * the price snapshot's source; the route record names the stopper). The
-   * terminal error is the chain result's own error — the entry-composer marks the
-   * matching tail entry (exhaustion) and leaves a non-retryable stop unmarked
+   * terminal error is the one reported to the client. The entry-composer marks the
+   * matching entry and leaves a non-retryable stop unmarked
    * (identity mismatch). */
   private failedContext(
     p: Prepared,
     walk: Extract<LegWalk, { ended: WalkEnd }>,
     endedMs: number,
+    error = walk.error,
   ): RecordingContext {
-    return this.contextFor(p, 0, walk, endedMs, walk.error);
+    return this.contextFor(p, 0, walk, endedMs, error);
   }
 
   /** The recording context of a primary (non-cascade) walk — every settle of that
@@ -2960,24 +2965,39 @@ export interface AttemptTrailLeg {
   readonly leg?: 'cheap' | 'escalation';
 }
 
-/** Compose the per-attempt failure metadata for #11 (add-fallback-attempt-
- * detail): every executed leg's pre-commit failures/skips in execution order,
- * leg-relative indices, bounded at {@link ATTEMPT_FAILURES_MAX}. The terminal
- * marker is set by IDENTITY — the FINAL leg's entry whose error IS the chain
- * result's terminal error. That is true only on whole-chain exhaustion (the
- * walker's `lastError` is the pushed tail's own instance); a non-retryable
- * stop's or a post-commit stream failure's terminal error never enters the
- * failure list, so no entry matches and none is marked. */
+/** A final breaker skip cannot override a dispatched rate limit on a failed leg. */
+function exhaustedAnswer(
+  walk: Extract<LegWalk, { ended: WalkEnd }>,
+  earlierFailures: readonly AttemptFailure[] = [],
+): ProviderError {
+  const last = walk.failures.at(-1);
+  if (walk.ended !== 'exhausted' || last?.dispatched !== false || last.skip !== undefined) {
+    return walk.error;
+  }
+  const isRateLimit = (failure: AttemptFailure): boolean =>
+    failure.dispatched !== false &&
+    failure.stop === undefined &&
+    failure.error.kind === 'rate_limit' &&
+    failure.error.status === 429;
+  return (
+    walk.failures.findLast(isRateLimit)?.error ??
+    earlierFailures.findLast(isRateLimit)?.error ??
+    walk.error
+  );
+}
+
+/** Compose bounded failures in walk order. The last entry whose error matches
+ * the client-facing error by identity carries the terminal marker. */
 export function attemptTrailEntries(
   legs: readonly AttemptTrailLeg[],
   terminalError: unknown,
 ): AttemptFailureEntry[] {
   const entries: AttemptFailureEntry[] = [];
-  for (let li = 0; li < legs.length; li += 1) {
-    const { failures, meta, leg } = legs[li]!;
-    const last = li === legs.length - 1;
+  let terminalIndex = -1;
+  for (const { failures, meta, leg } of legs) {
     for (const f of failures) {
       const m = meta[f.index];
+      if (f.error === terminalError) terminalIndex = entries.length;
       entries.push({
         index: f.index,
         providerId: m?.providerId ?? null,
@@ -2993,10 +3013,11 @@ export function attemptTrailEntries(
         // dispatched member off; `leg` says which walk.
         ...(f.stop === 'deadline' ? { stopReason: f.stop } : {}),
         ...(leg !== undefined ? { leg } : {}),
-        ...(last && terminalError !== null && f.error === terminalError ? { terminal: true } : {}),
       });
     }
   }
+  const terminal = entries[terminalIndex];
+  if (terminal !== undefined) entries[terminalIndex] = { ...terminal, terminal: true };
   return entries.slice(0, ATTEMPT_FAILURES_MAX);
 }
 

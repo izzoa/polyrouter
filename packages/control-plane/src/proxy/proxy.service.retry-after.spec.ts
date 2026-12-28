@@ -20,13 +20,16 @@ const failing = (providerId: string, kind: ProviderErrorKind = 'rate_limit'): Ch
   externalModelId: providerId,
   buildAdapter: () =>
     Promise.resolve({
-      chat: () => Promise.reject(new ProviderError(kind, 'no')),
+      chat: () => Promise.reject(new ProviderError(kind, 'no', failureStatus(kind))),
       // eslint-disable-next-line require-yield, @typescript-eslint/require-await
       chatStream: async function* () {
-        throw new ProviderError(kind, 'no');
+        throw new ProviderError(kind, 'no', failureStatus(kind));
       },
     } as unknown as ProviderAdapter),
 });
+
+const failureStatus = (kind: ProviderErrorKind): { status?: number } =>
+  kind === 'rate_limit' ? { status: 429 } : {};
 
 const meta = (id: string) => [{ providerId: id, providerName: id, model: { externalModelId: id } }];
 
@@ -109,9 +112,30 @@ describe('ProxyService attaches the throttle Retry-After (add-retry-after-on-thr
     // Trip the strong member's breaker: it is then skipped with 30 s left.
     await rejection(h.call(method, { attempts: [failing('strong', 'unavailable')] }));
     const err = await rejection(h.call(method, h.cascadeOf(failing('cheap'), failing('strong'))));
-    expect(err).toMatchObject({ status: 503 });
+    expect(err).toMatchObject({ status: 429, code: 'rate_limited' });
     expect(err.headers).toEqual({ 'retry-after': '7' });
   });
+
+  it.each(streamedOrNot)(
+    '%s: a final circuit skip preserves an earlier rate limit',
+    async (method) => {
+      const h = harness(7);
+      const down = failing('down', 'unavailable');
+      await rejection(h.call(method, { attempts: [down] }));
+      const allSkipped = await rejection(h.call(method, { attempts: [down] }));
+      expect(allSkipped.status).toBe(503);
+      const skippedTail = await rejection(h.call(method, { attempts: [failing('a'), down] }));
+      expect(skippedTail).toMatchObject({
+        status: 429,
+        code: 'rate_limited',
+        headers: { 'retry-after': '7' },
+      });
+      const dispatchedTail = await rejection(
+        h.call(method, { attempts: [failing('b'), failing('fresh-down', 'unavailable')] }),
+      );
+      expect(dispatchedTail.status).toBe(503);
+    },
+  );
 
   it.each(streamedOrNot)('%s: a delay only the cheap leg has still counts', async (method) => {
     const h = harness(7);

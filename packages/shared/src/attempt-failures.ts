@@ -46,8 +46,8 @@ export interface AttemptFailureEntry {
   readonly markers?: readonly string[];
   /** The executed cascade leg; absent for a primary (non-cascade) chain. */
   readonly leg?: 'cheap' | 'escalation';
-  /** Recorder-set: this entry IS the chain's terminal error (final-leg
-   * exhaustion only). A non-retryable stop's or a post-commit stream failure's
+  /** Recorder-set: this entry supplied the error answered on exhaustion.
+   * A non-retryable stop's or a post-commit stream failure's
    * terminal error never enters the failure list, so no entry is marked then. */
   readonly terminal?: boolean;
 }

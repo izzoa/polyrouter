@@ -26,6 +26,10 @@ heading is started.
 - Agents and Auto routing now use compact lists with dedicated settings and evidence panels.
 - **A high-effort request with a small output limit is now given the model's maximum.** When a request asks for reasoning effort `high` or above and its `max_tokens` (or equivalent) is below what the serving model allows, the limit is raised, so thinking no longer consumes the whole budget and leaves empty or cut-off content. This also applies when you name a concrete model, so a response can exceed the limit you sent and cost more. `PROXY_OUTPUT_LIMIT_RAISE=false` turns it off. No migration. See "High effort and small output limits" in `docs/routing.md`.
 
+### Fixed
+
+- Exhausted fallback chains preserve a dispatched rate limit when the final member was skipped by its circuit breaker.
+
 ## [0.35.0] — 2026-12-26
 
 [Release](https://github.com/izzoa/polyrouter/releases/tag/v0.35.0) ·

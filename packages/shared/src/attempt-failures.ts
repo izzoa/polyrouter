@@ -1,3 +1,19 @@
+const CONTEXT_SIZE_CODES = [
+  'context_length_exceeded',
+  'context_window_exceeded',
+  'model_context_window_exceeded',
+  'exceed_context_size_error',
+  'request_too_large',
+] as const;
+
+type ContextSizeCode = (typeof CONTEXT_SIZE_CODES)[number];
+
+export function contextSizeCode(
+  markers: readonly string[] | undefined,
+): ContextSizeCode | undefined {
+  return CONTEXT_SIZE_CODES.find((code) => markers?.includes(code));
+}
+
 /**
  * Per-attempt failure metadata recorded on request-log rows (add-fallback-attempt-
  * detail): kept on `error` and `fallback` rows and on an escalated cascade row that
@@ -44,6 +60,8 @@ export interface AttemptFailureEntry {
    * contribute no verbatim PROSE is preserved — no message field exists here.
    * Absent on entries predating capture, which read as unknown. */
   readonly markers?: readonly string[];
+  /** Exact match from the sanitized structured provider markers. */
+  readonly contextSizeCode?: ContextSizeCode;
   /** The executed cascade leg; absent for a primary (non-cascade) chain. */
   readonly leg?: 'cheap' | 'escalation';
   /** Recorder-set: this entry supplied the error answered on exhaustion.

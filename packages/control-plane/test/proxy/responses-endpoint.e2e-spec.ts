@@ -514,13 +514,29 @@ describe('POST /v1/responses e2e', () => {
       logged.find((r) => r.id === res.headers['x-polyrouter-request-id'])?.thinkingTrace,
     ).toEqual({
       requested: { effort: 'high' },
-      attempts: [{ leg: 'primary', index: 0, sent: { effort: 'high' }, mapping: 'passed' }],
+      attempts: [
+        {
+          leg: 'primary',
+          index: 0,
+          sent: { effort: 'high' },
+          mapping: 'passed',
+          outputLimitsSent: [null],
+        },
+      ],
     });
     expect(
       logged.find((r) => r.id === ant.headers['x-polyrouter-request-id'])?.thinkingTrace,
     ).toEqual({
       requested: { effort: 'high' },
-      attempts: [{ leg: 'primary', index: 0, sent: {}, mapping: 'dropped_unknown' }],
+      attempts: [
+        {
+          leg: 'primary',
+          index: 0,
+          sent: {},
+          mapping: 'dropped_unknown',
+          outputLimitsSent: [4096],
+        },
+      ],
     });
   });
 

@@ -33,6 +33,11 @@ If an exhausted chain ends on a circuit-open skip, a dispatched upstream `429` f
 supplies the answer. The existing retry delay still reflects the chain's earliest retry window.
 The attempt that supplied the error is marked in the request log.
 
+For context-limit diagnostics, the request listing records `thinkingTrace.requestedOutputLimit`
+and `thinkingTrace.attempts[].outputLimitsSent`. The sent limits are in wire order, including a
+retry at the original limit. A `null` entry means the upstream wire omitted the limit. An attempt
+with a recognized structured size error also records `attemptFailures[].contextSizeCode`.
+
 **Batch-only tiers.** A tier whose every entry is reserved for batch (the Routing page
 marks it **Batch only**) has no capacity for interactive traffic. A synchronous request
 that resolves to it — by the `model` field, the `x-polyrouter-tier` header, a header or

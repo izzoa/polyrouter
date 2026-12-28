@@ -17,6 +17,7 @@ heading is started.
 
 ### Added
 
+- Request metadata records requested and serialized output limits and flags recognized context-size refusals.
 - The request inspector shows client thinking controls, the setting sent on each provider attempt, and provider-reported reasoning tokens with body capture off.
 - Chat Completions reports provider-supplied reasoning-token counts, and the request inspector shows why the reply ended when the provider reported a reason.
 - Each agent can opt into a default thinking effort for eligible automatic routing requests. The request inspector shows when the policy applied or was skipped.

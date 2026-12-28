@@ -223,6 +223,7 @@ describe('attemptTrailEntries (add-fallback-attempt-detail)', () => {
       'skipReason',
       'stopReason',
       'markers',
+      'contextSizeCode',
       'leg',
       'terminal',
     ]);

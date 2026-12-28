@@ -11,15 +11,26 @@ import type { ChainAttempt } from '@polyrouter/data-plane';
 export class ThinkingTraceCollector {
   private readonly attempts: (ThinkingAttemptSnapshot | undefined)[] = [];
 
-  constructor(private readonly requested: ThinkingControlSnapshot) {}
+  constructor(
+    private readonly requested: ThinkingControlSnapshot,
+    private readonly requestedOutputLimit?: number,
+  ) {}
 
   wrap(leg: RouteLegName, attempts: readonly ChainAttempt[]): ChainAttempt[] {
     return attempts.map((attempt, index) => {
       let slot: number | undefined;
       return {
         ...attempt,
-        onThinkingSent: (sent, mapping, policy) => {
-          if (slot !== undefined || this.attempts.length >= MAX_THINKING_ATTEMPTS) return;
+        onThinkingSent: (sent, mapping, policy, outputLimit) => {
+          if (slot !== undefined) {
+            const previous = this.attempts[slot];
+            const limits = previous?.outputLimitsSent;
+            if (previous && limits?.length === 1 && outputLimit !== undefined) {
+              this.attempts[slot] = { ...previous, outputLimitsSent: [...limits, outputLimit] };
+            }
+            return;
+          }
+          if (this.attempts.length >= MAX_THINKING_ATTEMPTS) return;
           slot = this.attempts.length;
           this.attempts.push({
             leg,
@@ -27,6 +38,7 @@ export class ThinkingTraceCollector {
             sent,
             ...(policy !== undefined ? { policy } : {}),
             ...(mapping !== undefined ? { mapping } : {}),
+            ...(outputLimit !== undefined ? { outputLimitsSent: [outputLimit] } : {}),
           });
         },
         onThinkingUsage: (reasoningTokens) => {
@@ -34,8 +46,19 @@ export class ThinkingTraceCollector {
           const observation = this.attempts[slot];
           if (observation !== undefined) this.attempts[slot] = { ...observation, reasoningTokens };
         },
-        onThinkingNotSent: () => {
-          if (slot !== undefined) this.attempts[slot] = undefined;
+        onThinkingNotSent: (keepFirst) => {
+          if (slot === undefined) return;
+          const first = this.attempts[slot];
+          if (keepFirst && first) {
+            if (first.outputLimitsSent?.length === 2) {
+              this.attempts[slot] = {
+                ...first,
+                outputLimitsSent: first.outputLimitsSent.slice(0, 1),
+              };
+            }
+            return;
+          }
+          this.attempts[slot] = undefined;
           slot = undefined;
         },
       };
@@ -45,5 +68,8 @@ export class ThinkingTraceCollector {
   snapshot = (): ThinkingTrace => ({
     requested: this.requested,
     attempts: this.attempts.filter((attempt) => attempt !== undefined),
+    ...(this.requestedOutputLimit !== undefined
+      ? { requestedOutputLimit: this.requestedOutputLimit }
+      : {}),
   });
 }

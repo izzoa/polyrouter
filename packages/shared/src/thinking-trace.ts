@@ -37,11 +37,14 @@ export interface ThinkingAttemptSnapshot {
   readonly mapping?: ThinkingMappingOutcome;
   readonly policy?: ThinkingPolicySnapshot;
   readonly reasoningTokens?: number;
+  /** In wire order, including the original-limit retry. Null means omitted on that wire. */
+  readonly outputLimitsSent?: readonly (number | null)[];
 }
 
 export interface ThinkingTrace {
   readonly requested: ThinkingControlSnapshot;
   readonly attempts: readonly ThinkingAttemptSnapshot[];
+  readonly requestedOutputLimit?: number;
 }
 
 /** A cascade can walk one cheap tier followed by the strong and default tiers. */
@@ -55,6 +58,18 @@ function object(value: unknown): Record<string, unknown> | undefined {
 
 function budget(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function readWireOutputLimit(wire: ThinkingWire, body: unknown): number | undefined {
+  const request = object(body);
+  switch (wire) {
+    case 'openai':
+      return budget(request?.['max_completion_tokens'] ?? request?.['max_tokens']);
+    case 'anthropic':
+      return budget(request?.['max_tokens']);
+    case 'openai_responses':
+      return budget(request?.['max_output_tokens']);
+  }
 }
 
 function effort(value: unknown): ThinkingEffort | undefined {
@@ -157,6 +172,10 @@ function readStoredTrace(value: unknown): ThinkingTrace | null {
     const mapping = attempt['mapping'];
     const policy = safePolicy(attempt['policy']);
     const reasoningTokens = budget(attempt['reasoningTokens']);
+    const rawLimits = attempt['outputLimitsSent'];
+    const outputLimitsSent = Array.isArray(rawLimits)
+      ? (rawLimits.slice(0, 2) as unknown[]).map((limit) => (limit === null ? null : budget(limit)))
+      : [];
     attempts.push({
       leg,
       index,
@@ -170,9 +189,17 @@ function readStoredTrace(value: unknown): ThinkingTrace | null {
         ? { mapping }
         : {}),
       ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+      ...(outputLimitsSent.length > 0 && outputLimitsSent.every((limit) => limit !== undefined)
+        ? { outputLimitsSent }
+        : {}),
     });
   }
-  return { requested: safeControl(requested), attempts };
+  const requestedOutputLimit = budget(trace?.['requestedOutputLimit']);
+  return {
+    requested: safeControl(requested),
+    attempts,
+    ...(requestedOutputLimit !== undefined ? { requestedOutputLimit } : {}),
+  };
 }
 
 function safePolicy(value: unknown): ThinkingPolicySnapshot | undefined {

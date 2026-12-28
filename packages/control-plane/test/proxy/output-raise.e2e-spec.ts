@@ -30,6 +30,7 @@ import type { App } from 'supertest/types';
 import { Pool } from 'pg';
 import type { Redis } from 'ioredis';
 import { configureApp } from '../../src/app.setup';
+import { mountBodyParsing } from '../../src/auth/mount';
 import { AgentApiKeyGuard } from '../../src/auth/agent-key.guard';
 import { mintAgentKey } from '../../src/agents/agent-keys';
 import { ChatCompletionsController } from '../../src/proxy/chat-completions.controller';
@@ -104,7 +105,14 @@ function startStub(): Server {
       const status = refusal(model, limit ?? 0);
       if (status !== null) {
         res.writeHead(status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: `refused-${String(status)}` } }));
+        res.end(
+          JSON.stringify({
+            error: {
+              message: `refused-${String(status)}`,
+              ...(status === 422 ? { code: 'context_length_exceeded' } : {}),
+            },
+          }),
+        );
         return;
       }
       const usage = { prompt_tokens: 100, completion_tokens: 900, total_tokens: 1000 };
@@ -228,8 +236,12 @@ describe('high-effort output raise e2e (raise-output-limit-for-high-effort)', ()
         { provide: APP_FILTER, useClass: ProxyExceptionFilter },
       ],
     }).compile();
-    const app = moduleRef.createNestApplication<NestExpressApplication>();
+    const app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false });
     configureApp(app as NestExpressApplication, { NODE_ENV: 'test' }, 'http://localhost:3000');
+    mountBodyParsing(
+      app.getHttpAdapter().getInstance(),
+      app.get<ProxyRuntime>(PROXY_RUNTIME).maxBodyBytes,
+    );
     await app.init();
     return app;
   };
@@ -467,6 +479,10 @@ describe('high-effort output raise e2e (raise-output-limit-for-high-effort)', ()
       expect(row['status']).toBe('success');
       expect(row['attemptFailures']).toBeNull();
       expect(row['outputTokens']).toBe(900);
+      expect(row['thinkingTrace']).toMatchObject({
+        requestedOutputLimit: 1024,
+        attempts: [{ outputLimitsSent: [100_000, 1024] }],
+      });
       expect(row['routingReason']).toContain(
         'output_cap_raised 1024→100000 (oraise-picky); ' +
           'output_cap_raise_refused 100000→1024 (oraise-picky, bad_request)',
@@ -485,6 +501,28 @@ describe('high-effort output raise e2e (raise-output-limit-for-high-effort)', ()
     // The SECOND call's refusal is the one recorded and mapped to the client.
     expect(row['errorStatus']).toBe(422);
     expect(row['routingReason']).toContain('output_cap_raise_refused 100000→1024');
+  });
+
+  it('records the requested limit and structured refusal for a synthetic million-token request', async () => {
+    const prompt = 'synthetic-private-probe-' + 'Z'.repeat(4_075_000);
+    const res = await post('/v1/chat/completions', {
+      model: 'oraise-broken',
+      max_completion_tokens: 1024,
+      messages: [{ role: 'user', content: prompt }],
+    });
+    expect(res.status).toBe(400);
+    expect(limits()).toEqual([1024]);
+    const row = await onlyRow();
+    expect(row).toMatchObject({
+      errorKind: 'bad_request',
+      errorStatus: 422,
+      usageEstimated: true,
+      attemptFailures: [{ contextSizeCode: 'context_length_exceeded', status: 422 }],
+      thinkingTrace: { requestedOutputLimit: 1024, attempts: [{ outputLimitsSent: [1024] }] },
+    });
+    expect(row['inputTokens']).toEqual(expect.any(Number));
+    expect(Number(row['inputTokens'])).toBeGreaterThanOrEqual(1_000_000);
+    expect(JSON.stringify(row)).not.toContain('synthetic-private-probe-');
   });
 
   it('a client-named model is raised too', async () => {

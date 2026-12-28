@@ -4,7 +4,9 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   ATTEMPT_FAILURES_MAX,
+  contextSizeCode,
   readThinkingControl,
+  readWireOutputLimit,
   ROUTE_CAPABILITIES,
   type AttemptFailureEntry,
   type AutoThinkingEffort,
@@ -2251,7 +2253,10 @@ export class ProxyService {
       };
     }
 
-    const thinking = new ThinkingTraceCollector(requestedThinking);
+    const thinking = new ThinkingTraceCollector(
+      requestedThinking,
+      readWireOutputLimit(protocol, wireBody),
+    );
     if (cascade !== undefined) {
       cascade = {
         ...cascade,
@@ -2997,6 +3002,7 @@ export function attemptTrailEntries(
   for (const { failures, meta, leg } of legs) {
     for (const f of failures) {
       const m = meta[f.index];
+      const sizeCode = contextSizeCode(f.error.markers);
       if (f.error === terminalError) terminalIndex = entries.length;
       entries.push({
         index: f.index,
@@ -3007,6 +3013,7 @@ export function attemptTrailEntries(
         // fix-bad-request-dead-end: each member's OWN classification, so a RECOVERED
         // request's trail explains every refusal, not just the terminal one.
         ...(f.error.markers !== undefined ? { markers: f.error.markers } : {}),
+        ...(sizeCode !== undefined ? { contextSizeCode: sizeCode } : {}),
         dispatched: f.dispatched !== false,
         ...(f.skip === 'plan_cooldown' ? { skipReason: f.skip } : {}),
         // keep-cheap-leg-attempt-trail (design D4): the walk's own deadline cut this

@@ -135,9 +135,19 @@ describe('thinking trace through chain walkers', () => {
       new AbortController().signal,
     );
     expect(outcome).toMatchObject({ ok: true, servedIndex: 2 });
-    expect(rejected.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(rejected.onThinkingSent).toHaveBeenCalledWith(
+      { effort: 'medium' },
+      'clamped',
+      undefined,
+      null,
+    );
     expect(skipped.onThinkingSent).not.toHaveBeenCalled();
-    expect(served.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(served.onThinkingSent).toHaveBeenCalledWith(
+      { effort: 'medium' },
+      'clamped',
+      undefined,
+      null,
+    );
     expect(served.onThinkingUsage).not.toHaveBeenCalled();
   });
 
@@ -188,16 +198,26 @@ describe('thinking trace through chain walkers', () => {
     if (outcome.kind !== 'stream') return;
     await collect(outcome.frames);
     expect(await outcome.outcome).toMatchObject({ status: 'error' });
-    expect(first.onThinkingSent).toHaveBeenCalledWith({}, undefined, {
-      source: 'agent',
-      effort: 'medium',
-      disposition: 'unsupported_target',
-    });
-    expect(served.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, undefined, {
-      source: 'agent',
-      effort: 'medium',
-      disposition: 'applied',
-    });
+    expect(first.onThinkingSent).toHaveBeenCalledWith(
+      {},
+      undefined,
+      {
+        source: 'agent',
+        effort: 'medium',
+        disposition: 'unsupported_target',
+      },
+      null,
+    );
+    expect(served.onThinkingSent).toHaveBeenCalledWith(
+      { effort: 'medium' },
+      undefined,
+      {
+        source: 'agent',
+        effort: 'medium',
+        disposition: 'applied',
+      },
+      null,
+    );
     expect(served.onThinkingUsage).toHaveBeenCalledWith(0);
     expect(next.onThinkingSent).not.toHaveBeenCalled();
   });
@@ -217,7 +237,12 @@ describe('thinking trace through chain walkers', () => {
       abort.signal,
     );
     expect(outcome).toMatchObject({ ok: false, callerAborted: true });
-    expect(cancelled.onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, 'clamped');
+    expect(cancelled.onThinkingSent).toHaveBeenCalledWith(
+      { effort: 'medium' },
+      'clamped',
+      undefined,
+      null,
+    );
     expect(cancelled.onThinkingUsage).not.toHaveBeenCalled();
   });
 

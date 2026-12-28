@@ -37,6 +37,7 @@ import {
   type BreakerOpenListener,
   type BreakerSettleListener,
   type BreakerStateListener,
+  type CallContext,
   type CircuitBreaker,
   type PlanCooldown,
   type PlanUsageObservation,
@@ -555,13 +556,14 @@ export interface ChainAttempt {
     sent: ThinkingControlSnapshot,
     mapping?: EffortOutcome,
     policy?: ThinkingPolicySnapshot,
+    outputLimit?: number | null,
   ) => void;
   readonly autoThinking?: (request: NormalizedRequest) => {
     ir: NormalizedRequest;
     policy: ThinkingPolicySnapshot;
   };
   readonly onThinkingUsage?: (tokens: number) => void;
-  readonly onThinkingNotSent?: () => void;
+  readonly onThinkingNotSent?: (keepFirst?: true) => void;
   readonly providerId: string;
   readonly externalModelId: string;
   readonly buildAdapter: (admission?: BreakerAdmission) => Promise<ProviderAdapter>;
@@ -674,7 +676,7 @@ function withOutputLimit(request: NormalizedRequest, maxOutputTokens: number): N
 function dispatchRequest(
   request: NormalizedRequest,
   attempt: ChainAttempt,
-): { ir: NormalizedRequest; onThinkingSent?: (sent: ThinkingControlSnapshot) => void } {
+): { ir: NormalizedRequest; onThinkingSent?: NonNullable<CallContext['onThinkingSent']> } {
   const effort = attempt.effort;
   const mapped =
     effort === undefined
@@ -696,8 +698,9 @@ function dispatchRequest(
     ? { ir }
     : {
         ir,
-        onThinkingSent: (sent) => {
-          if (policy === undefined) observe(sent, mapped.outcome);
+        onThinkingSent: (sent, outputLimit) => {
+          if (outputLimit !== undefined) observe(sent, mapped.outcome, policy?.policy, outputLimit);
+          else if (policy === undefined) observe(sent, mapped.outcome);
           else observe(sent, mapped.outcome, policy.policy);
         },
       };
@@ -712,10 +715,11 @@ function observeThinkingUsage(attempt: ChainAttempt, tokens: number | undefined)
   }
 }
 
-function clearUnsentThinking(attempt: ChainAttempt, billing: AttemptBilling): void {
+function clearUnsentThinking(attempt: ChainAttempt, billing: AttemptBilling, retried: boolean): void {
   if (billing !== 'not_sent') return;
   try {
-    attempt.onThinkingNotSent?.();
+    if (retried) attempt.onThinkingNotSent?.(true);
+    else attempt.onThinkingNotSent?.();
   } catch {
     // Trace collection is best effort.
   }
@@ -951,6 +955,8 @@ export type StreamChainResult =
  * Fresh per attempt; a callback that never rejected leaves the defaults, which
  * decide nothing. */
 interface AttemptSnapshot {
+  /** A first call was refused and the original limit was retried. */
+  retried: boolean;
   /** The member was handed to its adapter with the attempt's signal not yet fired. */
   sent: boolean;
   /** The WALK's own signal had fired when the attempt's call rejected. */
@@ -961,7 +967,7 @@ interface AttemptSnapshot {
 }
 
 function freshSnapshot(): AttemptSnapshot {
-  return { sent: false, walkAborted: false, caller: undefined };
+  return { sent: false, walkAborted: false, caller: undefined, retried: false };
 }
 
 /** Record, at the instant the attempt's call rejected, whether the walk's signal had
@@ -1143,6 +1149,7 @@ export async function runBufferedChain(
               }
               quietly(() => raise.onRefused?.(refusal.kind));
               admission.renewOnActivity();
+              snap.retried = true;
               return await send(ir);
             }
           } catch (callErr) {
@@ -1173,7 +1180,7 @@ export async function runBufferedChain(
       // (zero-cost-unbilled-errors): a non-retryable stop never enters `failures`, so
       // it rides the result as `terminalBilling`.
       const billing = attemptBilling(err, mapped);
-      clearUnsentThinking(attempt, billing);
+      clearUnsentThinking(attempt, billing, snap.retried);
       const recorded = attempt.planCooldown
         ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
         : null;
@@ -1366,7 +1373,7 @@ export async function openStreamChain(
     // Billing evidence from the RAW error, before it is flattened (zero-cost-
     // unbilled-errors) — see the buffered walker.
     const billing = attemptBilling(result.error, mapped);
-    clearUnsentThinking(attempt, billing);
+    clearUnsentThinking(attempt, billing, snap.retried);
     const recorded = attempt.planCooldown
       ? await breaker.recordPlanCooldown(attempt.providerId, mapped)
       : null;
@@ -1514,6 +1521,7 @@ async function* buildThenStream(
     // mutable bound also limits the gaps between later events, so it is taken off again.
     let added = Date.now() - startedAt;
     bound.ms += added;
+    snap.retried = true;
     for await (const ev of send(ir)) {
       bound.ms -= added;
       added = 0;

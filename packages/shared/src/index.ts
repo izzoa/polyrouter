@@ -159,7 +159,7 @@ export type {
   BridgeSummaryView,
   BridgeWaitEntry,
 } from './bridge-insights';
-export type { AttemptFailureEntry } from './attempt-failures';
+export { contextSizeCode, type AttemptFailureEntry } from './attempt-failures';
 export { CACHE_WRITE_1H_BASES, DOCUMENTED_1H_WRITE_RULE } from './pricing-rules';
 export type { CacheWrite1hBasis } from './pricing-rules';
 export { breakEvenShare } from './bridge-economics';
@@ -199,6 +199,7 @@ export {
   type AutoThinkingEffort,
   MAX_THINKING_ATTEMPTS,
   readThinkingControl,
+  readWireOutputLimit,
   sanitizeThinkingTrace,
   type ThinkingAttemptSnapshot,
   type ThinkingControlSnapshot,

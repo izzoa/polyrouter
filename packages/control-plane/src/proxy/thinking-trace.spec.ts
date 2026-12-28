@@ -37,4 +37,17 @@ describe('synchronous thinking trace settlement', () => {
     });
     expect(beforeUsage.attempts.at(-1)).not.toHaveProperty('reasoningTokens');
   });
+
+  it('keeps a refused raised send when the retry never dispatches', () => {
+    const collector = new ThinkingTraceCollector({}, 64);
+    const [attempt] = collector.wrap('primary', [member]);
+    attempt?.onThinkingSent?.({}, undefined, undefined, 256);
+    attempt?.onThinkingSent?.({}, undefined, undefined, 64);
+    expect(collector.snapshot()).toMatchObject({
+      requestedOutputLimit: 64,
+      attempts: [{ outputLimitsSent: [256, 64] }],
+    });
+    attempt?.onThinkingNotSent?.(true);
+    expect(collector.snapshot().attempts[0]?.outputLimitsSent).toEqual([256]);
+  });
 });

@@ -107,7 +107,7 @@ describe('thinking trace at the outbound wire boundary', () => {
     expect(body).toBe(calls[0]?.init.body);
     if (typeof body !== 'string') throw new Error('expected a JSON request body');
     expect(JSON.parse(body)).toMatchObject({ reasoning_effort: 'high' });
-    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'high' });
+    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'high' }, null);
   });
 
   it('observes the Messages stream after discarding a foreign effort', async () => {
@@ -124,7 +124,7 @@ describe('thinking trace at the outbound wire boundary', () => {
     expect(body).toBe(calls[0]?.init.body);
     if (typeof body !== 'string') throw new Error('expected a JSON request body');
     expect(JSON.parse(body)).not.toHaveProperty('thinking');
-    expect(onThinkingSent).toHaveBeenCalledWith({});
+    expect(onThinkingSent).toHaveBeenCalledWith({}, 4096);
   });
 });
 
@@ -503,7 +503,7 @@ describe('Responses adapter buffered facade forwards onPlanUsage', () => {
       { ...request, reasoning: { protocol: 'openai', effort: 'medium' } },
       { ...probe.ctx, onThinkingSent },
     );
-    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' });
+    expect(onThinkingSent).toHaveBeenCalledWith({ effort: 'medium' }, null);
     expect(probe.seen).toHaveLength(1);
     expect(probe.seen[0]!.windows.map((w) => [w.span, w.usedPercent])).toEqual([
       ['5h', 13],

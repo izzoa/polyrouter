@@ -27,7 +27,7 @@ export type RuntimeMode = 'selfhosted' | 'cloud';
  * for the caller's own correlation (never the credential). */
 export interface CallContext {
   readonly signal?: AbortSignal;
-  readonly onThinkingSent?: (sent: ThinkingControlSnapshot) => void;
+  readonly onThinkingSent?: (sent: ThinkingControlSnapshot, outputLimit?: number | null) => void;
   readonly traceId?: string;
   /** Per-attempt liveness callback (fix-long-call-timeouts): invoked on
    * upstream body-byte arrival (keepalive comments included). Inert once its

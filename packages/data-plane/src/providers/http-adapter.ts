@@ -4,7 +4,13 @@
  * else — JSON encode/decode, streaming, timeout/cancellation, error mapping —
  * lives here. Consumes #5's IR; defines no response shape (invariant 2).
  */
-import { APP_NAME, OPENROUTER_HOST, PROJECT_URL, readThinkingControl } from '@polyrouter/shared';
+import {
+  APP_NAME,
+  OPENROUTER_HOST,
+  PROJECT_URL,
+  readThinkingControl,
+  readWireOutputLimit,
+} from '@polyrouter/shared';
 import {
   POLYROUTER_USER_AGENT,
   SsrfError,
@@ -370,7 +376,10 @@ export function createHttpProviderAdapter(
             : spec.protocol === 'anthropic_compatible'
               ? 'anthropic'
               : 'openai_responses';
-        ctx.onThinkingSent(readThinkingControl(protocol, wire));
+        ctx.onThinkingSent(
+          readThinkingControl(protocol, wire),
+          readWireOutputLimit(protocol, wire) ?? null,
+        );
       } catch {
         // Trace collection is best effort.
       }

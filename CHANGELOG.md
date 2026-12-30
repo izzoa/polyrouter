@@ -30,6 +30,7 @@ heading is started.
 ### Fixed
 
 - Exhausted fallback chains preserve a dispatched rate limit when the final member was skipped by its circuit breaker.
+- A trailing comma after the last member of a streamed batch JSON object is now rejected as malformed instead of being accepted.
 
 ## [0.35.0] — 2026-12-26
 

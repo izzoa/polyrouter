@@ -126,6 +126,8 @@ describe('scanTopLevelObject', () => {
     ['{"a" 1}', 'malformed'],
     ['{"a": }', 'malformed'],
     ['{"requests": [1,]}', 'malformed'],
+    ['{"a": 1,}', 'malformed'],
+    ['{"requests": [1],}', 'malformed'],
     ['{"requests": [,1]}', 'malformed'],
     ['{"requests": [1] "x": 1}', 'malformed'],
     ['{"a": 1} trailing', 'malformed'],

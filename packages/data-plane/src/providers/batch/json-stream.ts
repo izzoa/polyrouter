@@ -44,7 +44,8 @@ export class JsonStreamError extends Error {
 
 type Phase =
   | 'start' // expect `{`
-  | 'key_or_end' // expect `"` (a key) or `}` (empty / trailing)
+  | 'key_or_end' // expect `"` (a key) or `}` (empty object only)
+  | 'key_required' // after `,` at the top level: a key MUST follow (no trailing comma)
   | 'key' // inside the key string
   | 'colon' // expect `:`
   | 'value_start' // expect the first char of a value
@@ -135,8 +136,10 @@ export async function* scanTopLevelObject(
         phase = 'key_or_end';
         return;
       case 'key_or_end':
+      case 'key_required':
         if (WS.has(c)) return;
         if (c === '}') {
+          if (phase === 'key_required') fail('malformed', 'trailing comma in object');
           phase = 'done';
           return;
         }
@@ -187,7 +190,7 @@ export async function* scanTopLevelObject(
         if (capture(c, '}')) {
           pending.push({ type: 'member', key, value: parse(buf, `value for "${key}"`) });
           buf = '';
-          phase = c === '}' ? 'done' : 'key_or_end';
+          phase = c === '}' ? 'done' : 'key_required';
         }
         return;
       case 'element_start':
@@ -220,7 +223,7 @@ export async function* scanTopLevelObject(
         return;
       case 'after_array':
         if (WS.has(c)) return;
-        if (c === ',') phase = 'key_or_end';
+        if (c === ',') phase = 'key_required';
         else if (c === '}') phase = 'done';
         else fail('malformed', `expected "," or "}" after "${key}"`);
         return;

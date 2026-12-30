@@ -1,5 +1,6 @@
 ---
 '@polyrouter/control-plane': patch
+'@polyrouter/data-plane': patch
 '@polyrouter/frontend': patch
 ---
 
